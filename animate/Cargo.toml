@@ -25,6 +25,7 @@ iced_wgpu = { workspace = true, optional = true }
 iced_tiny_skia = { workspace = true, optional = true }
 lyon_tessellation = { workspace = true, optional = true }
 log.workspace = true
+arc-swap.workspace = true
 svgtypes = { workspace = true, optional = true }
 
 [dev-dependencies]

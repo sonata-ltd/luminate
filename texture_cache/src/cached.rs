@@ -2,12 +2,15 @@
 
 use std::rc::Rc;
 
+use std::cell::Cell;
+
+use iced_animate::transform::{Affine, TransformList, TransformOrigin};
 use iced_animate::{Anim, Tier};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Operation, Tree, Widget, tree};
 use iced_core::{
-    Clipboard, Element, Event, Length, Point, Rectangle, Shell, Size, Transformation, Vector,
-    border, mouse, overlay, renderer, window,
+    Clipboard, Element, Event, Length, Point, Rectangle, Shell, Size, Vector, border, mouse,
+    overlay, renderer, window,
 };
 
 use crate::ancestors;
@@ -25,6 +28,25 @@ use crate::warp::{Genie, GenieShape, Warp};
 /// Logical pixels of content padding recorded around the layout bounds, so
 /// bilinear filtering at the texture's edge does not clip anti-aliasing.
 const BLEED: u32 = 2;
+
+/// The corners a morph composites with under `transform`, on a renderer at
+/// `scale`.
+///
+/// The frame crops the content, and an axis-aligned crop is the clip
+/// rectangle. Under a rotation or a skew the clip can only be the frame's
+/// bounding rectangle, so the crop is left to the mask, which cuts the
+/// shape — straight edges included — whenever any corner is round: a radius
+/// far below a device pixel makes it cut a square frame exactly. A skew too
+/// slight to show across the frame leaves the clip exact enough.
+fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Radius {
+    const SQUARE: f32 = 1e-3;
+    let corners = morph.corners();
+    if geometry::nearly_axis_aligned(transform, morph.frame, scale) || has_corners(corners) {
+        corners
+    } else {
+        border::Radius::from(SQUARE)
+    }
+}
 
 /// Whether `corners` round anything at all.
 fn has_corners(corners: border::Radius) -> bool {
@@ -115,13 +137,17 @@ pub enum PixelSnap {
 /// # Hit-testing and overlays
 ///
 /// Only the `cursor` handed to the content is mapped through
-/// [`translate`](Self::translate) and [`scale`](Self::scale); positions
+/// [`translate`](Self::translate), [`scale`](Self::scale) and
+/// [`transform`](Self::transform) — through the inverse of the whole map, so
+/// a rotated or skewed button is pressed where it is drawn; positions
 /// carried *by events* (`CursorMoved`, touch) reach the content untransformed,
 /// and so do the bounds seen by operations (`focus`, scroll-to). An overlay
 /// (pick list menu, tooltip) of translated content opens where the image
-/// is; iced's overlay API has no scale, so the overlay of *scaled* content
-/// opens at the layout origin. A scale within `1e-4` of zero disables
-/// hit-testing (the cursor becomes `Unavailable`).
+/// is; iced's overlay API can only translate, so the overlay of *scaled*,
+/// rotated or skewed content opens at the layout origin. A map that
+/// collapses the content (a scale within `1e-4` of zero, a skew of 90°)
+/// draws nothing and disables hit-testing (the cursor becomes
+/// `Unavailable`).
 ///
 /// # Z-order
 ///
@@ -165,6 +191,10 @@ where
     supersample: f32,
     translate: Anim<Vector>,
     scale: Anim<f32>,
+    /// See [`Cached::transform`].
+    transform: Anim<TransformList>,
+    /// See [`Cached::transform_origin`].
+    origin: Anim<TransformOrigin>,
     opacity: Anim<f32>,
     auto_invalidate: bool,
     /// See [`Cached::live_at_rest`].
@@ -195,6 +225,8 @@ where
             .field("supersample", &self.supersample)
             .field("translate", &self.translate)
             .field("scale", &self.scale)
+            .field("transform", &self.transform)
+            .field("origin", &self.origin)
             .field("opacity", &self.opacity)
             .field("auto_invalidate", &self.auto_invalidate)
             .field("live_at_rest", &self.live_at_rest)
@@ -238,6 +270,8 @@ where
             supersample: 1.0,
             translate: Anim::constant(Vector::ZERO),
             scale: Anim::constant(1.0),
+            transform: Anim::constant(TransformList::new()),
+            origin: Anim::constant(TransformOrigin::CENTRE),
             opacity: Anim::constant(1.0),
             auto_invalidate: true,
             live_at_rest: false,
@@ -403,15 +437,75 @@ where
         self
     }
 
-    /// Scales the cached texture about its own centre when compositing.
-    /// The layout box is unchanged, so siblings do not move. Pair a scale-up
-    /// with [`supersample`](Self::supersample) to keep it sharp. Scale is
-    /// expected to be positive; a scale within `1e-4` of zero draws nothing
-    /// useful and disables hit-testing.
+    /// Scales the cached texture about its
+    /// [`transform_origin`](Self::transform_origin) — its own centre unless
+    /// told otherwise — when compositing. The layout box is unchanged, so
+    /// siblings do not move. Pair a scale-up with
+    /// [`supersample`](Self::supersample) to keep it sharp. A scale within
+    /// `1e-4` of zero draws nothing and disables hit-testing; a negative one
+    /// mirrors, as a [`transform`](Self::transform) with `scale(-1, -1)`
+    /// would.
     #[must_use]
     pub fn scale(mut self, scale: impl Into<Anim<f32>>) -> Self {
         self.scale = scale.into();
         self.scale.mark_tier(Tier::Composite);
+        self
+    }
+
+    /// Transforms the cached texture when compositing, by a CSS transform
+    /// list: rotations, skews, non-uniform and negative scales, matrices and
+    /// translations, applied in order about the
+    /// [`transform_origin`](Self::transform_origin). Resolved every frame
+    /// inside the widget, and costs neither a relayout nor a re-record
+    /// ([`Tier::Composite`]): the texture is recorded upright and resampled
+    /// under the whole map.
+    ///
+    /// The map composited is CSS's, with [`translate`](Self::translate) and
+    /// [`scale`](Self::scale) standing in for the `translate` and `scale`
+    /// properties: `translate · T(origin) · scale · list · T(−origin)`.
+    /// Percentages in the list are of the layout box, resolved as it is
+    /// laid out, so they follow it when it changes size.
+    ///
+    /// Animate it with [`Motion::transition`](iced_animate::Motion::transition),
+    /// which interpolates lists the CSS way (see
+    /// [`TransformList`]). Both backends resample through the
+    /// [`FilterQuality`] and anti-alias the rotated quad's edges; a map that
+    /// collapses the content draws nothing.
+    ///
+    /// The pointer follows the picture: the cursor handed to the content is
+    /// mapped through the inverse, so a press lands on what it is drawn
+    /// over. An overlay of rotated or skewed content opens at the layout
+    /// origin, since iced's overlay API can only translate. Content too
+    /// large for a texture is drawn in place under the closest map iced can
+    /// express (the same centre and area, unrotated), with a warning.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use iced::Degrees;
+    /// use iced::widget::text;
+    /// use iced_texture_cache::transform::TransformList;
+    /// use iced_texture_cache::{TextureCache, cached};
+    ///
+    /// let cache = TextureCache::new();
+    /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("tilted"))
+    ///     .transform(TransformList::new().rotate(Degrees(-8.0)).skew_x(Degrees(4.0)))
+    ///     .into();
+    /// ```
+    #[must_use]
+    pub fn transform(mut self, transform: impl Into<Anim<TransformList>>) -> Self {
+        self.transform = transform.into();
+        self.transform.mark_tier(Tier::Composite);
+        self
+    }
+
+    /// The point [`transform`](Self::transform) and [`scale`](Self::scale)
+    /// act about, in the layout box: CSS `transform-origin`, the centre by
+    /// default. Composite-tier like the transform itself.
+    #[must_use]
+    pub fn transform_origin(mut self, origin: impl Into<Anim<TransformOrigin>>) -> Self {
+        self.origin = origin.into();
+        self.origin.mark_tier(Tier::Composite);
         self
     }
 
@@ -544,13 +638,15 @@ where
     fn is_moving(&self) -> bool {
         self.translate.is_animating()
             || self.scale.is_animating()
+            || self.transform.is_animating()
+            || self.origin.is_animating()
             || self.warp_progress.is_animating()
             || self.morph_progress.is_animating()
     }
 
     /// Whether this frame is drawn live rather than composited from a
     /// texture; see [`Cached::live_at_rest`].
-    fn draws_live(&self) -> bool {
+    fn draws_live(&self, bounds: Rectangle, scale: f32) -> bool {
         self.live_at_rest
             && !self.is_moving()
             && !self.opacity.is_animating()
@@ -560,6 +656,12 @@ where
             // Drawn live there is no texture to cut, and a rounded layer
             // would show square corners at rest and round ones in motion.
             && !has_corners(self.corners)
+            // Live drawing goes through iced's own transformations, which
+            // only translate and scale uniformly: the map must be one of
+            // those to within a negligible fraction of a device pixel
+            // anywhere over the content, or live and composited frames
+            // would differ.
+            && geometry::expressible(self.affine(bounds), bounds, scale).is_some()
     }
 
     /// Draws the content in place for [`Cached::live_at_rest`]: like the
@@ -578,12 +680,17 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let transform = self.transform(bounds);
-        let Some(clip) = geometry::composite_clip(bounds.expand(BLEED as f32), transform, viewport)
+        let affine = self.affine(bounds);
+        let Some(clip) = geometry::composite_clip(bounds.expand(BLEED as f32), affine, viewport)
         else {
             return;
         };
-        let cursor = self.content_cursor(cursor, bounds, transform, renderer);
+        // `draws_live` admits only maps iced can express to within a
+        // negligible fraction of a pixel; the pointer follows what is drawn.
+        let Some(transform) = geometry::expressible(affine, bounds, renderer.scale_factor()) else {
+            return;
+        };
+        let cursor = self.content_cursor(cursor, bounds, Affine::from(transform), renderer);
         let content_viewport = clip * transform.inverse();
         renderer.with_layer(clip, |r| {
             r.with_transformation(transform, |r| {
@@ -607,10 +714,24 @@ where
     /// to minify through. `CatmullRom`'s high-frequency boost makes that
     /// worse rather than better, so a live warp drops to a single bilinear
     /// tap and the configured tier returns at rest.
-    fn composite_filter(&self, renderer: &Renderer, warp: Warp) -> FilterQuality {
+    ///
+    /// A rotated or skewed grid never lands on the device's, so `Snap` has
+    /// nothing to snap there and composites with the single bilinear tap it
+    /// shares with `Bilinear`, on both backends — unless the turn or skew
+    /// moves nothing visibly across the content at `bounds`.
+    fn composite_filter(
+        &self,
+        renderer: &Renderer,
+        warp: Warp,
+        transform: Affine,
+        bounds: Rectangle,
+    ) -> FilterQuality {
         let filter = self.filter.unwrap_or_else(|| renderer.filter_quality());
 
-        if (warp.is_live() || self.is_morphing()) && !filter.snaps() {
+        let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
+        let off_the_grid = filter.snaps()
+            && !geometry::nearly_axis_aligned(transform, bounds, renderer.scale_factor());
+        if minifies || off_the_grid {
             FilterQuality::Bilinear
         } else {
             filter
@@ -644,10 +765,14 @@ where
 
         let warp = self.warp();
 
-        let user_transform = self.transform(bounds);
+        let user_transform = self.affine(bounds);
+        // A collapsed map shows nothing and has no inverse to hit-test by.
+        if user_transform.is_singular() {
+            return;
+        }
 
         let at_rest = state.at_rest;
-        let filter = self.composite_filter(renderer, warp);
+        let filter = self.composite_filter(renderer, warp, user_transform, bounds);
 
         let supersample =
             geometry::record_supersample(self.supersample, self.supersample_in_motion, at_rest);
@@ -662,11 +787,16 @@ where
         let snap = geometry::snap_decision(
             filter,
             self.pixel_snap,
-            self.scale.is_live() || warp.is_live() || self.is_morphing(),
-            geometry::is_translation_only(&user_transform),
+            self.scale.is_live()
+                || self.transform.is_live()
+                || warp.is_live()
+                || self.is_morphing(),
+            geometry::nearly_translation(user_transform, bounds, scale),
             at_rest,
         );
-        let transform = if snap {
+        // Snapping moves the texture origin onto the grid, which lands the
+        // whole texel grid there only when the map keeps it axis-aligned.
+        let transform = if snap && geometry::nearly_axis_aligned(user_transform, bounds, scale) {
             geometry::snap_transform(user_transform, composite.cache_bounds.position(), scale)
         } else {
             user_transform
@@ -685,80 +815,105 @@ where
             Some(morph) => morph.clip(transform, viewport),
             None => geometry::composite_clip(composite.cache_bounds, transform, viewport),
         };
-        let Some(clip) = clip else {
+        // Content too large for a texture is drawn in place instead, under
+        // the closest map iced can express — upright under a rotation or a
+        // skew — and that picture may be on screen when the turned one is
+        // not. Whether it is too large is only known once it is recorded,
+        // so only what neither picture reaches is culled here. (A texture
+        // that fits is then recorded and not drawn: once, while it stays
+        // valid, and only where the two pictures differ.)
+        let in_place = || InPlace::new(transform, morph, warp, bounds, &composite, viewport, scale);
+        if clip.is_none() && in_place().is_none() {
             return;
-        };
+        }
 
         let cursor = self.content_cursor(cursor, bounds, user_transform, renderer);
-        let content = &self.content;
-        let content_tree = &tree.children[0];
         let record = self.record(tree, renderer, theme, style, layout, cursor, &composite);
 
-        match (record, morph) {
-            (Record::Fresh | Record::Reused, Some(morph)) => {
+        match (record, morph, clip) {
+            (Record::Fresh | Record::Reused, _, None) => {}
+            (Record::Fresh | Record::Reused, Some(morph), Some(clip)) => {
                 renderer.draw_cached(
                     &self.cache,
                     composite.cache_bounds,
                     morph.crop,
                     clip,
-                    transform * morph.transform(),
-                    Composite {
-                        opacity,
-                        corners: morph.corners(),
-                        ..Composite::plain(filter)
-                    },
+                    Composite::new(filter)
+                        .transform(transform * Affine::from(morph.transform()))
+                        .opacity(opacity)
+                        .corners(morph_corners(morph, transform, scale)),
                 );
             }
-            (Record::Fresh | Record::Reused, None) => {
+            (Record::Fresh | Record::Reused, None, Some(clip)) => {
                 renderer.draw_cached(
                     &self.cache,
                     composite.cache_bounds,
                     composite.content_bounds,
                     clip,
-                    transform,
-                    Composite {
-                        opacity,
-                        corners: self.corners,
-                        warp,
-                        ..Composite::plain(filter)
-                    },
+                    Composite::new(filter)
+                        .transform(transform)
+                        .opacity(opacity)
+                        .corners(self.corners)
+                        .warp(warp),
                 );
             }
-            (Record::Uncacheable, morph) => {
-                // Too large for a texture: draw in place with the same clip
-                // (opened in the enclosing layout space, outside the user
-                // transform, because iced's clip layers do not intersect with
-                // their parent) and the same transform. Group opacity cannot
-                // be applied without a texture, and neither can the genie:
-                // the software backend's affine approximation stands in, so
-                // the content still collapses and the pointer mapping above
-                // agrees with what is drawn. A morph keeps its scale and its
-                // crop, square-cornered. The viewport is that clip in the
-                // content's space, so huge content still culls.
-                let transform = if let Some(morph) = morph {
-                    transform * morph.transform()
-                } else {
-                    let Some(fallback) = warp.affine_transform(bounds) else {
-                        return;
-                    };
-                    transform * fallback
-                };
-                let content_viewport = clip * transform.inverse();
-                renderer.with_layer(clip, |r| {
-                    r.with_transformation(transform, |r| {
-                        content.as_widget().draw(
-                            content_tree,
-                            r,
-                            theme,
-                            style,
-                            layout,
-                            cursor,
-                            &content_viewport,
-                        );
-                    });
-                });
+            (Record::Uncacheable, ..) => {
+                if let Some(in_place) = in_place() {
+                    self.draw_in_place(
+                        state, in_place, tree, renderer, theme, style, layout, cursor,
+                    );
+                }
             }
         }
+    }
+
+    /// Draws content too large for a texture in place, clipped to where
+    /// that picture lands (the clip is opened in the enclosing layout
+    /// space, outside the user transform, because iced's clip layers do not
+    /// intersect with their parent). Group opacity cannot be applied
+    /// without a texture, and neither can the genie: the software backend's
+    /// affine approximation stands in, so the content still collapses and
+    /// the pointer mapping agrees with what is drawn. A morph keeps its
+    /// scale and its crop, square-cornered. The viewport is that clip in
+    /// the content's space, so huge content still culls.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_in_place(
+        &self,
+        state: &State,
+        in_place: InPlace,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        let InPlace {
+            transformation: transform,
+            clip,
+            upright,
+        } = in_place;
+        if upright && !state.warned_approximation.replace(true) {
+            log::warn!(
+                "{} is too large for a texture and is drawn in place, where its rotation \
+                 or skew cannot be drawn; it is shown upright at the same centre and area",
+                self.cache.id()
+            );
+        }
+        let content_viewport = clip * transform.inverse();
+        renderer.with_layer(clip, |r| {
+            r.with_transformation(transform, |r| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    r,
+                    theme,
+                    style,
+                    layout,
+                    cursor,
+                    &content_viewport,
+                );
+            });
+        });
     }
 
     /// Records the content into the texture if it is stale, at the place
@@ -820,9 +975,16 @@ where
         }
     }
 
-    /// The transform actually composited this frame.
-    fn transform(&self, bounds: Rectangle) -> Transformation {
-        geometry::effective_transform(self.translate.get(), self.scale.get(), bounds)
+    /// The map composited this frame, before any snapping, for content laid
+    /// out at `bounds`.
+    fn affine(&self, bounds: Rectangle) -> Affine {
+        geometry::effective_transform(
+            self.translate.get(),
+            self.scale.get(),
+            &self.transform.get(),
+            self.origin.get(),
+            bounds,
+        )
     }
 
     /// The cursor as the content sees it: back through the affine
@@ -835,10 +997,38 @@ where
         &self,
         cursor: mouse::Cursor,
         bounds: Rectangle,
-        transform: Transformation,
+        transform: Affine,
         renderer: &Renderer,
     ) -> mouse::Cursor {
-        let cursor = geometry::translate_cursor(cursor, transform);
+        // Content too large for a texture is drawn under the closest map
+        // iced can express to the whole map, morph or warp included; the
+        // pointer goes back through that same map, and lands on the content
+        // only where the picture shows it: inside the morph's crop, or inside
+        // the bounds a live warp collapses.
+        if self.cache.is_uncacheable() {
+            let morph = self.morph_frame(bounds);
+            let warp = self.warp();
+            let Some(map) = InPlace::map(transform, morph, warp, bounds) else {
+                return mouse::Cursor::Unavailable;
+            };
+            let Some(drawn) = geometry::closest_transformation(map, bounds) else {
+                return mouse::Cursor::Unavailable;
+            };
+            let drawn = Affine::from(drawn);
+            let shown = |point: Point| match morph {
+                Some(morph) => morph.crop.contains(point),
+                None => !warp.is_live() || bounds.contains(point),
+            };
+            return match geometry::map_cursor(cursor, drawn) {
+                mouse::Cursor::Available(point) if shown(point) => mouse::Cursor::Available(point),
+                mouse::Cursor::Levitating(point) if shown(point) => {
+                    mouse::Cursor::Levitating(point)
+                }
+                _ => mouse::Cursor::Unavailable,
+            };
+        }
+
+        let cursor = geometry::map_cursor(cursor, transform);
 
         if let Some(morph) = self.morph_frame(bounds) {
             let map = |point| morph.source_point(point);
@@ -853,8 +1043,73 @@ where
             };
         }
 
-        let exact = renderer.backend() == Backend::Wgpu && !self.cache.is_uncacheable();
+        let exact = renderer.backend() == Backend::Wgpu;
         self.warp().map_cursor(exact, bounds, cursor)
+    }
+}
+
+/// How content too large for a texture is drawn in place; see
+/// [`InPlace::new`].
+#[derive(Debug, Clone, Copy)]
+struct InPlace {
+    transformation: iced_core::Transformation,
+    /// Where it lands, cut to the viewport.
+    clip: Rectangle,
+    /// Whether the map was a rotation or a skew, drawn upright instead.
+    upright: bool,
+}
+
+impl InPlace {
+    /// The whole map content too large for a texture stands in for:
+    /// `transform` composed with the morph, or with the warp's affine
+    /// stand-in. Drawing and the pointer both take the closest map iced can
+    /// express to *this*, never `transform` approximated first and the rest
+    /// composed after: under a rotation or a skew the two place the picture
+    /// differently whenever the morph or the warp moves its centre. `None`
+    /// once the warp has closed to nothing.
+    fn map(
+        transform: Affine,
+        morph: Option<MorphFrame>,
+        warp: Warp,
+        bounds: Rectangle,
+    ) -> Option<Affine> {
+        Some(match morph {
+            Some(morph) => transform * Affine::from(morph.transform()),
+            None => transform * Affine::from(warp.affine_transform(bounds)?),
+        })
+    }
+
+    /// How content too large for a texture is drawn in place: under the
+    /// closest map iced can express to [`map`](Self::map), and clipped to
+    /// where that lands in `viewport`. iced's transformations only
+    /// translate and scale uniformly, so a rotation or a skew is drawn
+    /// upright, with the same centre and area. `None` once the warp has
+    /// closed to nothing, or when the picture misses `viewport`.
+    fn new(
+        transform: Affine,
+        morph: Option<MorphFrame>,
+        warp: Warp,
+        bounds: Rectangle,
+        composite: &geometry::CompositeGeometry,
+        viewport: &Rectangle,
+        scale: f32,
+    ) -> Option<Self> {
+        let map = Self::map(transform, morph, warp, bounds)?;
+        let drawn = morph.map_or(composite.cache_bounds, |morph| morph.crop);
+        // No finite stand-in, or none that lands anywhere finite, draws
+        // nothing: see `closest_transformation`.
+        let transformation = geometry::closest_transformation(map, bounds)?;
+        let landed = Affine::from(transformation).bounds_of(drawn);
+        if !geometry::is_finite(landed) {
+            return None;
+        }
+        let clip = landed.intersection(viewport)?;
+
+        Some(Self {
+            transformation,
+            clip,
+            upright: geometry::expressible(map, bounds, scale).is_none(),
+        })
     }
 }
 
@@ -867,7 +1122,7 @@ struct State {
     /// that moved, not the cursor, so the cache must be re-recorded.
     last_interaction: mouse::Interaction,
     /// The effective transform seen on the previous `RedrawRequested`.
-    last_transform: Option<Transformation>,
+    last_transform: Option<Affine>,
     /// The layout bounds seen on the previous `RedrawRequested`.
     ///
     /// A `Cached` with no animation of its own can still be moving: an
@@ -894,11 +1149,14 @@ struct State {
     /// the previous `RedrawRequested`. These change the picture without
     /// re-recording this texture, so an enclosing texture that bakes it in
     /// must be told about them separately.
-    last_composite: Option<(Transformation, f32, f32, f32)>,
+    last_composite: Option<(Affine, f32, f32, f32)>,
     /// Whether the previous frame was drawn live ([`Cached::live_at_rest`]).
     /// Starts `true`, so a layer that is moving from its very first frame
     /// records afresh even with a cache that holds another tree's picture.
     live: bool,
+    /// Whether the warning that content too large for a texture is drawn
+    /// unrotated has been logged. Once per widget.
+    warned_approximation: Cell<bool>,
 }
 
 impl State {
@@ -914,6 +1172,7 @@ impl State {
             propagated_generation: 0,
             last_composite: None,
             live: true,
+            warned_approximation: Cell::new(false),
         }
     }
 }
@@ -985,7 +1244,7 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let user_transform = self.transform(bounds);
+        let user_transform = self.affine(bounds);
         let cursor = self.content_cursor(cursor, bounds, user_transform, renderer);
 
         let redraw_now = match event {
@@ -1026,7 +1285,7 @@ where
             // was drawn live, so the first moving frame must record afresh.
             // Tracked whatever the option says now: switching it off leaves
             // live drawing as well.
-            let live = self.draws_live();
+            let live = self.draws_live(bounds, renderer.scale_factor());
             if state.live && !live {
                 self.cache.invalidate();
             }
@@ -1108,7 +1367,7 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let cursor = self.content_cursor(cursor, bounds, self.transform(bounds), renderer);
+        let cursor = self.content_cursor(cursor, bounds, self.affine(bounds), renderer);
 
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
@@ -1128,13 +1387,15 @@ where
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         // An overlay of translated content opens where the image is; iced's
-        // overlay API has no scale, so scaled content keeps the layout origin.
-        let transform = self.transform(layout.bounds());
-        let translation = if geometry::is_translation_only(&transform) {
-            translation + transform.translation()
-        } else {
-            translation
-        };
+        // overlay API can only translate, so scaled, rotated or skewed
+        // content keeps the layout origin.
+        let transform = self.affine(layout.bounds());
+        let translation =
+            if geometry::nearly_translation(transform, layout.bounds(), renderer.scale_factor()) {
+                translation + transform.translation()
+            } else {
+                translation
+            };
 
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
@@ -1155,7 +1416,7 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if self.draws_live() {
+        if self.draws_live(layout.bounds(), renderer.scale_factor()) {
             self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
         } else {
             self.leave_live(tree.state.downcast_ref::<State>());

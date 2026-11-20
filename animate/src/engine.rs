@@ -1,15 +1,19 @@
 //! The [`Motion`] handle and its engine.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
 
 use iced_core::time::Instant;
 
 use crate::key::MotionKey;
 use crate::set::MotionSet;
 use crate::track::{Curve, Phase, Step, Tier, Track};
-use crate::value::{Anim, Animatable, MAX_COMPONENTS};
+use crate::transform::Interpolate;
+use crate::value::{Anim, Animatable, MAX_COMPONENTS, Reading};
 
 /// How many view builds a settled, unreferenced track survives after the
 /// last one that touched it.
@@ -97,8 +101,50 @@ pub enum Presence {
     Gone,
 }
 
+/// The two ends of a [`Motion::transition`]: its progress runs from `from`
+/// at 0 to `to` at 1.
+struct Segment<T> {
+    from: T,
+    to: T,
+    /// The run of the progress track these ends belong to; see
+    /// [`Track::restart_with`].
+    run: u64,
+    /// The value where that run comes to rest: the blend at the progress
+    /// track's own final value, which is `to`, or `from` again after an even
+    /// number of alternating runs. What [`Anim::target`] reads.
+    rest: T,
+}
+
+/// Reports a key reused with another type, or across a plain track and a
+/// transition's progress: a programming error, asserted in debug builds
+/// and logged in release, where the existing track is used as it is.
+fn check_reuse(key: MotionKey, track: &Track, components: usize, progress: bool) {
+    let same_type = track.components() == components;
+    debug_assert!(
+        same_type,
+        "{key:?} was reused with a different `Animatable` type"
+    );
+    if !same_type {
+        log::error!("{key:?} was reused with a different `Animatable` type");
+    }
+
+    let same_kind = track.is_progress() == progress;
+    debug_assert!(
+        same_kind,
+        "{key:?} was reused across `Motion::transition` and a plain track"
+    );
+    if !same_kind {
+        log::error!("{key:?} was reused across `Motion::transition` and a plain track");
+    }
+}
+
 struct Engine {
     tracks: Mutex<HashMap<MotionKey, Arc<Track>>>,
+    /// The two ends of each [`Motion::transition`], by key: an
+    /// `Arc<ArcSwap<Segment<T>>>` with its `T` erased. Every handle on the
+    /// key shares it, so a retarget reaches handles made before it. Dropped
+    /// with the key's track.
+    segments: Mutex<HashMap<MotionKey, Arc<dyn Any + Send + Sync>>>,
     /// Counts `view()` builds. This is the garbage collector's clock. See
     /// [`GC_IDLE_BUILDS`].
     build: AtomicU64,
@@ -150,6 +196,7 @@ impl Motion {
     pub fn new() -> Self {
         Self(Arc::new(Engine {
             tracks: Mutex::new(HashMap::new()),
+            segments: Mutex::new(HashMap::new()),
             build: AtomicU64::new(0),
             last_tick: Mutex::new(None),
             ticked: AtomicBool::new(false),
@@ -225,7 +272,8 @@ impl Motion {
         }
     }
 
-    /// Looks up the track at `key`, creating it at `initial` if absent.
+    /// Looks up the plain track at `key`, creating it at `initial` if
+    /// absent.
     ///
     /// Returns the track and whether this call created it.
     fn track_for(
@@ -241,12 +289,22 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        self.track_in(&mut tracks, key, curve, initial, components, false)
+    }
+
+    /// [`track_for`](Self::track_for) on a map the caller has locked, for
+    /// a plain track or, with `progress`, a transition's.
+    fn track_in(
+        &self,
+        tracks: &mut HashMap<MotionKey, Arc<Track>>,
+        key: MotionKey,
+        curve: Curve,
+        initial: [f32; MAX_COMPONENTS],
+        components: usize,
+        progress: bool,
+    ) -> (Arc<Track>, bool) {
         if let Some(track) = tracks.get(&key) {
-            debug_assert_eq!(
-                track.components(),
-                components,
-                "{key:?} was reused with a different `Animatable` type"
-            );
+            check_reuse(key, track, components, progress);
             return (Arc::clone(track), false);
         }
 
@@ -254,6 +312,7 @@ impl Motion {
             curve,
             initial,
             components,
+            progress,
             self.0.build.load(Ordering::Relaxed),
         ));
 
@@ -339,6 +398,156 @@ impl Motion {
         self.note_started();
 
         Anim::live(track)
+    }
+
+    /// Animates a structured value toward `target`, the way a CSS
+    /// `transition` does: through a progress from 0 to 1, with the value
+    /// blending its two ends itself ([`Interpolate`]).
+    ///
+    /// This is how a value with more than
+    /// [`MAX_COMPONENTS`](crate::MAX_COMPONENTS) scalars is animated — a
+    /// [`TransformList`](crate::transform::TransformList), say, whose
+    /// interpolation is not per number but per function, by CSS's rules.
+    ///
+    /// Idempotent like [`to`]: safe to call from `view()` on every rebuild.
+    /// A key seen for the first time rests at `target`. A `target` that
+    /// differs from the last one starts a new transition from wherever the
+    /// value is now, so an interrupted transition carries on from its
+    /// current pose rather than jumping; the progress restarts at 0 under
+    /// `curve`, without the velocity of the previous run (two blends have
+    /// no common velocity to keep). The same `target` again changes
+    /// nothing.
+    ///
+    /// Every handle on the key reads the same two ends, held behind a
+    /// lock-free [`ArcSwap`]: a handle obtained before a retarget — kept in
+    /// a widget's state across rebuilds, say — follows the new transition
+    /// from its first frame, never the old ends with the new progress. The
+    /// ends are tagged with the run of the progress they belong to, so this
+    /// holds even for a read on another thread racing the retarget, and two
+    /// threads declaring a new key at once share one pair of ends. A read is
+    /// a few atomic loads and the blend itself, which for a
+    /// [`TransformList`](crate::transform::TransformList) allocates the
+    /// blended list; keep the list short.
+    ///
+    /// Reusing a key of another transition type, or a key of a plain
+    /// track ([`to`], [`play`], [`enter`], [`retire`]) — or the other way
+    /// round — is a programming error: a debug assertion and an error in
+    /// the log. In release the transition takes the key over with its ends
+    /// reset to `target`.
+    ///
+    /// [`to`]: Self::to
+    /// [`play`]: Self::play
+    /// [`enter`]: Self::enter
+    /// [`retire`]: Self::retire
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn transition<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: Curve,
+        target: T,
+    ) -> Anim<T> {
+        let mut rest = [0.0; MAX_COMPONENTS];
+        rest[0] = 1.0;
+
+        // The track and its ends are found, or made, under both locks at
+        // once (in `collect`'s order), so two first declarations of a key
+        // cannot each install ends of their own and leave one handle on
+        // ends nothing updates. Retargets stay under the ends' lock, one at
+        // a time.
+        let mut tracks = self
+            .0
+            .tracks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut segments = self
+            .0
+            .segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (track, created) = self.track_in(&mut tracks, key, curve, rest, 1, true);
+        drop(tracks);
+
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .map(|erased| Arc::clone(erased).downcast::<ArcSwap<Segment<T>>>());
+
+        let segment = match existing {
+            Some(Ok(segment)) => {
+                let ends = segment.load_full();
+                if ends.to != target {
+                    // The new ends go out under the progress track's lock,
+                    // tagged with the run that starts from them: a reader
+                    // never pairs them with the old run's progress.
+                    track.restart_with(
+                        curve,
+                        &[0.0; MAX_COMPONENTS],
+                        &rest,
+                        |progress, run, end| {
+                            let from = ends.from.interpolate(&ends.to, progress[0]);
+                            let rest = from.interpolate(&target, end[0]);
+                            segment.store(Arc::new(Segment {
+                                from,
+                                to: target,
+                                run,
+                                rest,
+                            }));
+                        },
+                    );
+                }
+                segment
+            }
+            other => {
+                // Ends of another type belong to another transition. A key
+                // without ends that is not new is a plain track, which
+                // `track_in` has reported already.
+                let mistyped = matches!(other, Some(Err(_)));
+                debug_assert!(
+                    !mistyped,
+                    "{key:?} was reused with a different transition type"
+                );
+                if mistyped {
+                    log::error!("{key:?} was reused with a different transition type");
+                }
+                let segment = Arc::new(ArcSwap::from_pointee(Segment {
+                    from: target.clone(),
+                    rest: target.clone(),
+                    to: target,
+                    run: track.run(),
+                }));
+                let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&segment) as _;
+                let _ = segments.insert(key, erased);
+                segment
+            }
+        };
+        drop(segments);
+
+        track.touch();
+        track.set_phase(Phase::Present);
+        if !track.is_settled() {
+            self.note_started();
+        }
+
+        Anim::derived(track, move |track, reading| match reading {
+            // Stored with the ends, so it is always the rest of the run
+            // they belong to.
+            Reading::Target => segment.load().rest.clone(),
+            Reading::Value => {
+                // The run, then the progress, then the ends: the ends are
+                // then at least as new as the progress (see
+                // `Track::restart_with`). Newer ones belong to a run whose
+                // first progress this read just missed, which is 0, where
+                // the blend is exactly their `from`.
+                let run = track.run();
+                let progress = track.value()[0];
+                let ends = segment.load();
+                if ends.run > run {
+                    ends.from.clone()
+                } else {
+                    ends.from.interpolate(&ends.to, progress)
+                }
+            }
+        })
     }
 
     /// Animates a property in the first time `key` is seen, then behaves like
@@ -453,11 +662,7 @@ impl Motion {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let track = tracks.get(&key)?;
 
-        debug_assert_eq!(
-            track.components(),
-            T::COMPONENTS,
-            "{key:?} was reused with a different `Animatable` type"
-        );
+        check_reuse(key, track, T::COMPONENTS, false);
 
         track.touch();
 
@@ -665,6 +870,14 @@ impl Motion {
                 || (!track.is_settled() && !track.is_forever())
                 || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
         });
+
+        // A transition's ends go with its track. Lock order: tracks, then
+        // segments, as nowhere takes them the other way round.
+        self.0
+            .segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, _| tracks.contains_key(key));
     }
 
     /// Runs [`collect`](Self::collect) once per view build rather than once
@@ -1664,5 +1877,316 @@ mod tests {
             m.collect();
         }
         assert_eq!(m.track_count(), 1, "asking about a key touches it");
+    }
+
+    mod transition {
+        use std::time::Duration;
+
+        use iced_core::{Degrees, Radians};
+
+        use crate::testing::FrameClock;
+        use crate::transform::{Interpolate, TransformFunction, TransformList};
+        use crate::{Curve, Easing, Motion, Tier, key};
+
+        const LINEAR: Curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+        fn angle(list: &TransformList) -> f32 {
+            match list.functions().as_deref() {
+                Some([TransformFunction::Rotate(Radians(angle))]) => angle.to_degrees(),
+                other => panic!("expected one rotation, got {other:?}"),
+            }
+        }
+
+        fn rotate(degrees: f32) -> TransformList {
+            TransformList::new().rotate(Degrees(degrees))
+        }
+
+        #[test]
+        fn a_new_key_rests_at_its_target() {
+            let m = Motion::new();
+            let value = m.transition(key!(), LINEAR, rotate(30.0));
+            assert!(!value.is_animating());
+            assert_eq!(value.get(), rotate(30.0));
+            assert_eq!(value.target(), rotate(30.0));
+        }
+
+        #[test]
+        fn a_new_target_blends_from_the_old_one_and_arrives() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let _ = m.transition(k, LINEAR, rotate(0.0));
+            let value = m.transition(k, LINEAR, rotate(90.0));
+            assert!(value.is_animating());
+            assert_eq!(value.target(), rotate(90.0));
+            assert!(angle(&value.get()).abs() < 1e-4, "it starts where it was");
+
+            let _ = clock.run(3);
+            let mid = angle(&value.get());
+            assert!(mid > 0.0 && mid < 90.0, "{mid}");
+
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), rotate(90.0));
+        }
+
+        #[test]
+        fn the_same_target_again_changes_nothing() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let _ = m.transition(k, LINEAR, rotate(0.0));
+            let first = m.transition(k, LINEAR, rotate(90.0));
+            let _ = clock.run(2);
+            let before = angle(&first.get());
+            let again = m.transition(k, LINEAR, rotate(90.0));
+            assert_eq!(angle(&again.get()), before, "no restart");
+        }
+
+        #[test]
+        fn a_retarget_mid_flight_starts_from_the_current_pose_for_every_handle() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let _ = m.transition(k, LINEAR, rotate(0.0));
+            // Kept across rebuilds, as a widget's state would keep it.
+            let held = m.transition(k, LINEAR, rotate(100.0));
+            let _ = clock.run(3);
+            let before = angle(&held.get());
+
+            let fresh = m.transition(k, LINEAR, rotate(-50.0));
+            assert!(
+                (angle(&held.get()) - before).abs() < 1e-3,
+                "the old handle does not jump on the retarget frame"
+            );
+            assert!((angle(&fresh.get()) - before).abs() < 1e-3);
+            assert_eq!(held.target(), rotate(-50.0), "it heads for the new target");
+
+            let _ = clock.run(1);
+            let next = angle(&held.get());
+            assert!(next < before, "and moves toward it: {before} then {next}");
+            assert_eq!(angle(&held.get()), angle(&fresh.get()));
+
+            let _ = clock.run_until_settled();
+            assert_eq!(held.get(), rotate(-50.0));
+        }
+
+        #[test]
+        fn a_mismatched_transition_blends_by_matrix_and_lands_exactly() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let from = TransformList::new().rotate(Degrees(10.0));
+            let to = TransformList::new().skew_x(Degrees(20.0));
+            let _ = m.transition(k, LINEAR, from.clone());
+            let value = m.transition(k, LINEAR, to.clone());
+            let _ = clock.run(3);
+            assert_eq!(value.get().functions(), None, "a blended matrix");
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), to);
+            assert_eq!(from.interpolate(&to, 1.0), to);
+        }
+
+        #[test]
+        fn the_handle_marks_its_progress_and_keeps_its_ends_alive() {
+            let m = Motion::new();
+            let k = key!();
+            let value = m.transition(k, LINEAR, rotate(5.0));
+            value.mark_tier(Tier::Composite);
+            assert_eq!(value.tier(), Some(Tier::Composite));
+
+            for _ in 0..=crate::engine::GC_IDLE_BUILDS {
+                m.end_build();
+                m.collect();
+            }
+            assert_eq!(m.track_count(), 1, "the handle holds the track");
+            assert_eq!(value.get(), rotate(5.0));
+
+            drop(value);
+            m.collect();
+            assert_eq!(m.track_count(), 0);
+            // A collected key starts afresh, at rest.
+            let again = m.transition(k, LINEAR, rotate(7.0));
+            assert!(!again.is_animating());
+            assert_eq!(again.get(), rotate(7.0));
+        }
+
+        /// A plain `to` track has no ends to blend; reusing its key for a
+        /// transition is the same programming error as reusing a key with
+        /// another type, and must be reported as one.
+        #[test]
+        #[cfg(debug_assertions)]
+        #[should_panic(expected = "was reused")]
+        fn a_plain_key_reused_for_a_transition_is_caught() {
+            let m = Motion::new();
+            let k = key!();
+            let _ = m.to(k, LINEAR, 99.0_f32);
+            let _ = m.transition(k, LINEAR, rotate(5.0));
+        }
+
+        /// And the other way round: a transition's progress is not a value
+        /// to drive with `to`.
+        #[test]
+        #[cfg(debug_assertions)]
+        #[should_panic(expected = "was reused")]
+        fn a_transition_key_reused_for_a_plain_track_is_caught() {
+            let m = Motion::new();
+            let k = key!();
+            let _ = m.transition(k, LINEAR, rotate(5.0));
+            let _ = m.to(k, LINEAR, 99.0_f32);
+        }
+
+        /// In release the transition takes the key over, resting at its
+        /// target as documented.
+        #[test]
+        #[cfg(not(debug_assertions))]
+        fn a_plain_key_reused_for_a_transition_rests_at_the_target_in_release() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let _ = m.to(k, LINEAR, 99.0_f32);
+            let value = m.transition(k, LINEAR, rotate(5.0));
+            assert_eq!(value.get(), rotate(5.0));
+            let value = m.transition(k, LINEAR, rotate(15.0));
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), rotate(15.0));
+        }
+
+        /// An even number of alternating runs ends where it began, and the
+        /// target is where the progress comes to rest, not the declared end:
+        /// a widget laying out at `target()` must get the final pose.
+        #[test]
+        fn the_target_is_where_an_alternating_transition_comes_to_rest() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let there_and_back = LINEAR.repeat(crate::Repeat::times(2).alternate());
+            let _ = m.transition(k, there_and_back, Scalar(0.0));
+            let value = m.transition(k, there_and_back, Scalar(10.0));
+            let mapped = value.map(|scalar| scalar.0 * 2.0);
+            assert_eq!(value.target(), Scalar(0.0), "it will come back");
+            assert_eq!(mapped.target(), 0.0);
+
+            let _ = clock.run(4);
+            assert!(value.get().0 > 0.0, "it went out first");
+            assert_eq!(value.target(), Scalar(0.0));
+
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), Scalar(0.0));
+            assert_eq!(value.target(), Scalar(0.0));
+            assert_eq!(mapped.target(), 0.0);
+
+            // An odd number of runs ends at the far end.
+            let once_more = LINEAR.repeat(crate::Repeat::times(3).alternate());
+            let value = m.transition(k, once_more, Scalar(20.0));
+            assert_eq!(value.target(), Scalar(20.0));
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), Scalar(20.0));
+        }
+
+        /// A one-number `Interpolate` for the stress tests: cheap to blend
+        /// and ordered, so a reading that goes backwards is easy to see.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        struct Scalar(f32);
+
+        impl Interpolate for Scalar {
+            fn interpolate(&self, to: &Self, t: f32) -> Self {
+                Self(self.0 + (to.0 - self.0) * t)
+            }
+        }
+
+        /// Two threads declaring the same new key at once must end up with
+        /// one shared pair of ends: a handle left holding an abandoned pair
+        /// never follows a later retarget.
+        ///
+        /// Probabilistic: it races the two declarations of each of many
+        /// keys, and before the fix lost a handle in most runs, not all.
+        #[test]
+        fn concurrent_first_declarations_share_one_pair_of_ends() {
+            use std::sync::{Arc, Barrier};
+
+            const KEYS: u64 = 50_000;
+            // One call site for every key, so the racers and the retarget
+            // below name the same ones.
+            fn key_of(i: u64) -> crate::MotionKey {
+                key!(i)
+            }
+            let m = Motion::new();
+            let start = Arc::new(Barrier::new(2));
+            let racer = |m: Motion, start: Arc<Barrier>| {
+                move || {
+                    (0..KEYS)
+                        .map(|i| {
+                            let _ = start.wait();
+                            m.transition(key_of(i), LINEAR, Scalar(0.0))
+                        })
+                        .collect::<Vec<_>>()
+                }
+            };
+            let a = std::thread::spawn(racer(m.clone(), Arc::clone(&start)));
+            let b = std::thread::spawn(racer(m.clone(), start));
+            let (a, b) = (a.join().expect("racer a"), b.join().expect("racer b"));
+
+            for i in 0..KEYS {
+                let _ = m.transition(key_of(i), LINEAR, Scalar(1.0));
+            }
+            let mut clock = FrameClock::new(&m);
+            let _ = clock.run_until_settled();
+
+            let detached = a
+                .iter()
+                .chain(&b)
+                .filter(|handle| handle.get() != Scalar(1.0))
+                .count();
+            assert_eq!(detached, 0, "handles left on abandoned ends");
+        }
+
+        /// A reader on another thread sees each retarget whole: never the
+        /// new ends with the old progress, which jumps ahead and then back.
+        ///
+        /// Probabilistic in the same way; before the fix it read backwards
+        /// thousands of times per run.
+        #[test]
+        fn a_concurrent_reader_never_sees_a_half_published_retarget() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let m = Motion::new();
+            let k = key!();
+            let handle = m.transition(k, LINEAR, Scalar(0.0));
+            let done = Arc::new(AtomicBool::new(false));
+            let reader = {
+                let (handle, done) = (handle.clone(), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let (mut last, mut backwards) = (f32::NEG_INFINITY, 0_u64);
+                    while !done.load(Ordering::Relaxed) {
+                        let now = handle.get().0;
+                        if now < last {
+                            backwards += 1;
+                        }
+                        last = now;
+                    }
+                    backwards
+                })
+            };
+
+            // Targets that only ever grow, under a linear curve: the value
+            // never decreases, so neither may any reading of it.
+            let mut clock = FrameClock::new(&m);
+            for step in 1..=20_000 {
+                let _ = m.transition(k, LINEAR, Scalar(step as f32 * 10.0));
+                let _ = clock.run(1);
+            }
+            done.store(true, Ordering::Relaxed);
+            let backwards = reader.join().expect("reader");
+            assert_eq!(backwards, 0, "readings went backwards");
+        }
+
+        #[test]
+        fn a_constant_list_converts_into_a_handle() {
+            let value: crate::Anim<TransformList> = rotate(3.0).into();
+            assert_eq!(value.get(), rotate(3.0));
+            assert!(!value.is_live());
+            assert!(crate::Anim::<TransformList>::default().get().is_none());
+        }
     }
 }

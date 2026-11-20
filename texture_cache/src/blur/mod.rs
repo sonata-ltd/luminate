@@ -9,7 +9,7 @@
 //! spread the downscale itself already carries, and where a pane of glass
 //! falls inside its source texture. No renderer, no GPU, no backend feature.
 
-use iced_core::{Rectangle, Size};
+use iced_core::Size;
 
 use crate::texture_cache::TextureCacheId;
 
@@ -241,69 +241,6 @@ fn nearest_power_of_two(requested: u32) -> u32 {
     }
 }
 
-/// Where `glass` falls inside `source`, both in screen coordinates, as
-/// normalised texture coordinates of the source texture.
-///
-/// This is the whole of the backdrop semantics: the pane samples what lies
-/// under it, rather than stretching the source across itself. Values may
-/// fall outside `0..1` — the caller clamps, and clamp-to-edge is what the
-/// CSS `backdrop-filter` specification prescribes there.
-pub(crate) fn source_uv(glass: Rectangle, source: Rectangle) -> Option<Rectangle> {
-    if !(source.width > 0.0 && source.height > 0.0) {
-        return None;
-    }
-    if !(glass.width > 0.0 && glass.height > 0.0) {
-        return None;
-    }
-
-    Some(Rectangle {
-        x: (glass.x - source.x) / source.width,
-        y: (glass.y - source.y) / source.height,
-        width: glass.width / source.width,
-        height: glass.height / source.height,
-    })
-}
-
-/// The block of derived texels a pane of glass covers.
-///
-/// Only the software store's `frosted` builds and reads one — on the GPU
-/// the sub-rectangle is chosen by the sampler for free — so this is absent
-/// from a wgpu-only build; the tests below exercise it unconditionally.
-#[cfg(any(feature = "tiny-skia", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Crop {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// The texels of a `target`-sized derived texture that `uv` covers, grown
-/// outwards to whole texels and clamped into the texture.
-///
-/// Only the software path needs this: on the GPU the sub-rectangle is
-/// chosen by the sampler for free. `None` when `uv` misses the texture
-/// entirely.
-#[cfg(any(feature = "tiny-skia", test))]
-pub(crate) fn crop(uv: Rectangle, target: Size<u32>) -> Option<Crop> {
-    let (w, h) = (target.width as f32, target.height as f32);
-
-    let left = (uv.x * w).floor().clamp(0.0, w);
-    let top = (uv.y * h).floor().clamp(0.0, h);
-    let right = ((uv.x + uv.width) * w).ceil().clamp(0.0, w);
-    let bottom = ((uv.y + uv.height) * h).ceil().clamp(0.0, h);
-
-    let width = (right - left) as u32;
-    let height = (bottom - top) as u32;
-
-    (width > 0 && height > 0).then_some(Crop {
-        x: left as u32,
-        y: top as u32,
-        width,
-        height,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,34 +248,6 @@ mod tests {
 
     fn blur(radius: f32, scale: f32, downscale: u32) -> Blur {
         Blur::resolve(radius, scale, downscale).expect("a positive radius blurs")
-    }
-
-    /// Where a [`Crop`] of a `target`-sized derived texture *would* land on
-    /// screen, given where its source was composited: the exact inverse of
-    /// the mapping [`source_uv`] and [`crop`] went through, and what the GPU
-    /// path's sampler reads.
-    ///
-    /// Test-only, because the software path cannot draw there — see
-    /// `TinySkiaCacheStore::frosted` — and this is how the gap between them
-    /// is measured rather than left to drift.
-    fn placement(crop: Crop, target: Size<u32>, source: Rectangle) -> Rectangle {
-        let (w, h) = (target.width as f32, target.height as f32);
-
-        Rectangle {
-            x: source.x + (crop.x as f32 / w) * source.width,
-            y: source.y + (crop.y as f32 / h) * source.height,
-            width: (crop.width as f32 / w) * source.width,
-            height: (crop.height as f32 / h) * source.height,
-        }
-    }
-
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
-        Rectangle {
-            x,
-            y,
-            width,
-            height,
-        }
     }
 
     #[test]
@@ -438,62 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn the_software_stretch_stays_under_one_derived_texel() {
-        // The GPU samples `uv` and puts the backdrop exactly where the
-        // source's own texels are. The software path draws a cut buffer,
-        // already grown outwards to whole texels, stretched back into the
-        // glass, because `iced_tiny_skia` can only place a pixmap at an
-        // integer multiple of its own texel size. This is the test that
-        // holds the size of that difference down.
-        let source = rect(100.0, 50.0, 200.0, 100.0);
-        let target = Size::new(40, 20);
-        // One derived texel is five screen pixels across, two and a half
-        // down. Nothing below lands on a texel edge.
-        let (texel_x, texel_y) = (200.0 / 40.0, 100.0 / 20.0);
-        let glass = rect(137.0, 73.0, 61.0, 29.0);
-
-        let uv = source_uv(glass, source).expect("overlaps");
-        let window = crop(uv, target).expect("non-empty");
-        let exact = placement(window, target, source);
-
-        // The cut really does cover more than the glass on every side —
-        // which is why it cannot simply be drawn at `exact` and clipped.
-        assert!(exact.x < glass.x && exact.y < glass.y);
-        assert!(exact.x + exact.width > glass.x + glass.width);
-        assert!(exact.y + exact.height > glass.y + glass.height);
-
-        // Stretching `exact` into `glass` maps a point at true position `x`
-        // to `glass.x + (x - exact.x) * glass.width / exact.width`. The
-        // error is zero once inside and largest at the two ends, where it
-        // is exactly how far the crop was grown — under one texel each.
-        let left = glass.x - exact.x;
-        let right = (glass.x + glass.width) - (exact.x + exact.width);
-        assert!(left > 0.0 && left < texel_x, "left end off by {left}");
-        assert!(right < 0.0 && -right < texel_x, "right end off by {right}");
-
-        let top = glass.y - exact.y;
-        let bottom = (glass.y + glass.height) - (exact.y + exact.height);
-        assert!(top > 0.0 && top < texel_y, "top off by {top}");
-        assert!(bottom < 0.0 && -bottom < texel_y, "bottom off by {bottom}");
-
-        // Somewhere between them the two agree exactly: the stretch is
-        // anchored at the centre of the pane, which is what keeps one
-        // downscale looking like another.
-        let ratio = glass.width / exact.width;
-        let fixed = (glass.x - exact.x * ratio) / (1.0 - ratio);
-        assert!(
-            glass.x < fixed && fixed < glass.x + glass.width,
-            "the fixed point {fixed} is outside the glass"
-        );
-
-        // And a crop that needed no growing is the glass exactly: an
-        // aligned pane has no error at all, on either backend.
-        let aligned = rect(105.0, 55.0, 50.0, 25.0);
-        let exact = crop(source_uv(aligned, source).expect("overlaps"), target).expect("non-empty");
-        assert_eq!(placement(exact, target, source), aligned);
-    }
-
-    #[test]
     fn the_key_separates_sources_radii_and_downscales() {
         let a = TextureCache::new().id();
         let b = TextureCache::new().id();
@@ -527,72 +380,5 @@ mod tests {
         assert_eq!(b.target_size(Size::new(301, 299)), Size::new(76, 75));
         assert_eq!(b.target_size(Size::new(1, 1)), Size::new(1, 1));
         assert_eq!(b.target_size(Size::new(0, 0)), Size::new(1, 1));
-    }
-
-    #[test]
-    fn glass_reads_the_part_of_the_source_it_covers() {
-        let source = rect(100.0, 50.0, 200.0, 100.0);
-        // The whole source.
-        assert_eq!(
-            source_uv(source, source).expect("overlaps"),
-            rect(0.0, 0.0, 1.0, 1.0)
-        );
-        // The bottom-right quarter.
-        assert_eq!(
-            source_uv(rect(200.0, 100.0, 100.0, 50.0), source).expect("overlaps"),
-            rect(0.5, 0.5, 0.5, 0.5)
-        );
-    }
-
-    #[test]
-    fn a_degenerate_source_or_glass_reads_nothing() {
-        let source = rect(0.0, 0.0, 200.0, 100.0);
-        assert!(source_uv(rect(0.0, 0.0, 10.0, 10.0), rect(0.0, 0.0, 0.0, 100.0)).is_none());
-        assert!(source_uv(rect(0.0, 0.0, 0.0, 10.0), source).is_none());
-        assert!(source_uv(rect(0.0, 0.0, 10.0, -1.0), source).is_none());
-    }
-
-    #[test]
-    fn a_crop_covers_the_uv_rectangle_and_stays_inside_the_texture() {
-        let target = Size::new(80, 40);
-        assert_eq!(
-            crop(rect(0.0, 0.0, 1.0, 1.0), target).expect("non-empty"),
-            Crop {
-                x: 0,
-                y: 0,
-                width: 80,
-                height: 40
-            }
-        );
-        assert_eq!(
-            crop(rect(0.5, 0.5, 0.5, 0.5), target).expect("non-empty"),
-            Crop {
-                x: 40,
-                y: 20,
-                width: 40,
-                height: 20
-            }
-        );
-        // A fractional edge grows outwards: the crop must cover the request.
-        assert_eq!(
-            crop(rect(0.01, 0.01, 0.1, 0.1), target).expect("non-empty"),
-            Crop {
-                x: 0,
-                y: 0,
-                width: 9,
-                height: 5
-            }
-        );
-        // Outside the texture is clamped, not wrapped.
-        assert_eq!(
-            crop(rect(-1.0, -1.0, 3.0, 3.0), target).expect("non-empty"),
-            Crop {
-                x: 0,
-                y: 0,
-                width: 80,
-                height: 40
-            }
-        );
-        assert!(crop(rect(2.0, 0.0, 1.0, 1.0), target).is_none());
     }
 }

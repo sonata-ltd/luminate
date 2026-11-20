@@ -89,3 +89,7 @@ required-features = ["wgpu"]
 [[example]]
 name = "genie"
 required-features = ["wgpu"]
+
+[[example]]
+name = "transform"
+required-features = ["wgpu"]

@@ -3,8 +3,8 @@
 Texture caching for [iced](https://iced.rs) 0.14 without an iced fork. Wrap an
 expensive subtree in
 `Cached`: it is rasterized once into a texture and composited as a single
-textured quad on every following frame, optionally translated, scaled or
-faded by an animated value from `iced_animate`. That is the *compositor tier*
+textured quad on every following frame, optionally translated, scaled,
+rotated, skewed or faded by an animated value from `iced_animate`. That is the *compositor tier*
 of the animation engine. Moving the image does not run layout or record the
 subtree again.
 
@@ -106,6 +106,51 @@ bound. `LayoutOnly` snaps only the layout origin. `supersample_in_motion(true)`
 records at ≥ 1.5× while moving and drops back at rest (one extra record per
 rest↔motion transition).
 
+### Transforms
+
+`Cached::transform` takes a CSS transform list (`iced_animate::transform`,
+re-exported here as `transform`): `translate`, `rotate`, `scale` (negative
+and non-uniform too), `skew`, `skew_x`, `skew_y` and `matrix`, applied in
+order about `Cached::transform_origin` (the centre by default). The map
+composited is CSS's, with `translate` and `scale` standing in for the CSS
+properties of those names: `translate · T(origin) · scale · list ·
+T(−origin)`. Percentages (`Offset::with_fraction`) refer to the layout box
+and are resolved as it is laid out, so `translate(-50%)` keeps working while
+the box changes size.
+
+```rust
+use iced::Degrees;
+use iced_texture_cache::transform::{Offset, TransformList};
+
+let tilt = TransformList::new()
+    .translate(Offset::with_fraction(-0.5), 0.0)
+    .rotate(Degrees(12.0))
+    .skew_x(Degrees(-6.0));
+assert_eq!(tilt.len(), 3);
+```
+
+Animate a list with `Motion::transition(key, curve, list)`, which
+interpolates the CSS way: matching functions one by one, the rest by matrix
+decomposition. The texture is recorded upright and resampled under the
+whole map every frame, so animating a transform never re-records or
+relays out (`Tier::Composite`). Both backends resample through the same
+`FilterQuality` kernel and anti-alias the rotated quad's edges and its
+rounded corners across one device pixel.
+
+The pointer follows the picture: the cursor handed to the content is mapped
+through the inverse, so a rotated button is pressed where it is drawn. A
+host that hit-tests without rendering through this crate can ask the same
+maps directly — `TransformList::to_affine`, `Affine::around`,
+`Affine::to_local` and `Affine::hits` are plain arithmetic in
+`iced_animate`. Nested transformed caches compose: the inner one is baked,
+turned, into the outer texture, and the pointer is mapped back through both.
+
+A transform that collapses the content (`scale(0)`, a 90° skew) draws
+nothing and is not hit, as in CSS. Under a rotation or a skew `Snap` has no
+grid to land on and composites with one bilinear tap; `live_at_rest` draws
+live only while the map is a translation and a positive uniform scale, which
+is all iced's own transformations can express.
+
 ### Reconstruction filter
 
 A texture composited between device pixels has to be resampled, and
@@ -123,8 +168,12 @@ from the shader, so it snaps whatever that policy asks for.
 Without a choice the tier follows the graphics adapter — `CatmullRom` on a
 discrete GPU, `Bilinear` on an integrated one, `Snap` on anything else
 (software, virtual, unknown), where a fragment-heavy kernel would hurt most.
-The software backend has no adapter and composites `Bilinear`; it has no
-bicubic kernel either, so `CatmullRom` degrades to the same bilinear tap there.
+The software backend has no adapter and composites `Bilinear` by default.
+Both backends run the same kernels: the software backend resamples each
+composite on the CPU (`resample.rs`) with the arithmetic of the wgpu shader —
+the same Catmull-Rom weights, the same integer-phase shortcuts, the same
+clamping — so `CatmullRom` is as sharp there as on a GPU, at the cost of up
+to sixteen texel reads per pixel while the composite moves.
 
 `set_filter_quality(quality)` forces one tier for the whole process (call it
 before `run()`; `set_filter_quality(None)` restores the automatic choice), and
@@ -207,13 +256,16 @@ public, returning the frame, its radius, the scale and the crop. Use it for anyt
 follow the content — a shadow drawn outside the texture, for instance, which
 a crop would otherwise cut off on the first frame. Progress is clamped to
 `0..=1`; drive it with a critically damped spring. On the software backend
-the mask is cut on the CPU on every frame of the morph.
+every frame of the morph is resampled on the CPU, mask and all.
 
 ### Frosted glass
 
 `frosted(source)` composites a **blurred copy of somebody else's cached
 texture** as its own backdrop: the part of `source` that lies under the
-pane's bounds on screen, not the source stretched across it.
+pane's bounds on screen, not the source stretched across it. Each pixel of
+the pane reads the point of the source drawn there, through the inverse of
+the map the source was composited under, so a source turned, skewed or
+mirrored by `Cached::transform` shows through the glass the way it is drawn.
 
 ```rust,ignore
 stack![
@@ -230,8 +282,9 @@ on wgpu, three box passes on `tiny_skia` — and both calibrate to it.
 The blur is computed **once per rasterisation of the source**, at a reduced
 resolution (`downscale`, a power of two in `1..=8`, derived from the radius
 by default). Moving the pane, resizing it, clipping it and fading it cost
-nothing but a composite; only changing content underneath, the radius or
-the downscale re-blurs. Reconstruction is always bilinear, whatever
+no blur, only the composite (on `tiny_skia`, a resample of the pixels the
+pane covers, kept while it rests); only changing content underneath, the
+radius or the downscale re-blurs. Reconstruction is always bilinear, whatever
 `set_filter_quality` says: sharpening what was deliberately blurred would
 ring on flat gradients and cost nine taps instead of one.
 
@@ -327,7 +380,7 @@ examples use `env_logger`).
 | Feature | Default | Effect |
 |---|---|---|
 | `wgpu` | yes | The GPU backend (`iced_wgpu`); textures are GPU textures. |
-| `tiny-skia` | yes | The software backend; caches are pixmaps composited through the image pipeline, so it enables `iced_tiny_skia/image` (the `image` decoder) even without `image`. |
+| `tiny-skia` | yes | The software backend; caches are pixmaps, resampled on the CPU and composited through the image pipeline, so it enables `iced_tiny_skia/image` (the `image` decoder) even without `image`. |
 | `crisp` | yes | iced's text crispness (`iced_core/crisp`). |
 | `web-colors` | yes | iced's sRGB-in-non-sRGB colour handling; off = gamma-correct linear colour (disable it in your `iced` line too). |
 | `x11`, `wayland` | yes | Linux window platforms for the software path; no effect elsewhere. |
@@ -357,9 +410,13 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   will re-record every frame.
 * The texture covers the whole layout box, not the visible part: a `Cached`
   around a long list inside a `scrollable` records the entire list.
-* Only the cursor is mapped through `translate`/`scale`; positions carried by
-  events reach the content untransformed, and overlays of *scaled* content
-  open at the layout origin.
+* Only the cursor is mapped through `translate`, `scale` and `transform`;
+  positions carried by events reach the content untransformed, and overlays
+  of scaled, rotated or skewed content open at the layout origin.
+* The software backend resamples a composite on the CPU over the pixels it
+  covers: once while it rests, once per frame while it moves.
+* Content too large for a texture is drawn in place upright (same centre
+  and area) under a rotation or a skew, with a warning.
 * Order follows draw order and layers; there is no explicit z-index.
 * The scale factor used for recording lags one frame behind a DPI change.
 * Textures are bounded by the device limit (GPU) or 16 384 px and 256 MiB
@@ -378,15 +435,6 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   different colour spaces (linear on wgpu, stored sRGB bytes on
   `tiny_skia`) and can diverge by up to 73/255 at a high-contrast edge; see
   "Frosted glass" above.
-* The two backends also disagree geometrically: the GPU backend samples its
-  blurred backdrop at the source's exact texel positions, while the
-  software backend stretches it into place instead, so its backdrop can sit
-  off by up to one derived texel (bounded by the test
-  `the_software_stretch_stays_under_one_derived_texel`). `iced_tiny_skia`
-  places a pixmap only at an integer multiple of its own texel size, so
-  exact placement is not expressible through that API — the only exact
-  route is resampling the cut by the sub-texel residual, a candidate for a
-  later change. At typical radii it is sub-pixel on screen.
 
 ## Related crates
 
@@ -407,6 +455,7 @@ and are not part of the published crate):
 | `compositor` | `translate`/`scale`/`opacity`, auto-invalidate, nesting | `ANIM_AUTOPLAY=1` flips every 1.5 s |
 | `pager` | `Pager` | `ANIM_AUTOPLAY=1` advances every 1.5 s |
 | `cache_benchmark` | a heavy scene cached vs direct, the z-order rule, all knobs in-UI | `BENCH_LOG=1` prints statistics to stderr |
+| `transform` | `Cached::transform` driven by `Motion::transition`: rotation, skew, mirror, a mismatched list, and a turned button | `ANIM_AUTOPLAY=1` flips every 1.5 s |
 
 Measurements are in
 [BENCHMARKS.md](https://github.com/sonata-ltd/luminate/blob/master/texture_cache/BENCHMARKS.md);

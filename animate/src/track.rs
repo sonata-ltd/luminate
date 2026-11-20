@@ -348,6 +348,28 @@ fn solve(
 }
 
 /// Sets the solver up for the run after the one that just ended.
+/// The repeat a cycle from `origin` to `declared` actually runs — a cycle
+/// that goes nowhere runs once — and where it comes to rest: back at
+/// `origin` after an even number of alternating runs, else at `declared`.
+fn cycle(
+    requested: Repeat,
+    origin: [f32; MAX_COMPONENTS],
+    declared: [f32; MAX_COMPONENTS],
+    components: usize,
+) -> (Repeat, [f32; MAX_COMPONENTS]) {
+    let repeat = if same(&origin, &declared, components) {
+        Repeat::ONCE
+    } else {
+        requested
+    };
+    let rest = if repeat.rests_at_start() {
+        origin
+    } else {
+        declared
+    };
+    (repeat, rest)
+}
+
 fn start_next_run(state: &mut State, components: usize) {
     // `u32::MAX` is odd, so wrapping to 2 keeps the direction of a forever
     // cycle that outlives the counter.
@@ -428,9 +450,23 @@ pub(crate) enum Step {
 /// [`value`] loads them. The mutex guards only the solver, which is touched
 /// once per frame by the tick and again when the view retargets it.
 ///
+/// Every publication is a `Release` store and every read an `Acquire` load,
+/// so a reader that sees a value also sees whatever was written before it
+/// was published; [`restart_with`](Self::restart_with) relies on that.
+///
 /// [`value`]: Self::value
 pub(crate) struct Track {
     value: [AtomicU32; MAX_COMPONENTS],
+    /// How many times the track has been [restarted](Self::restart): which
+    /// run the published value belongs to. Stored after the run's first
+    /// value, so a reader that sees a run sees that value, or a later one.
+    run: AtomicU64,
+    /// Whether this is the progress of a [`Motion::transition`], read
+    /// through the ends the engine keeps beside it rather than as a value
+    /// of its own.
+    ///
+    /// [`Motion::transition`]: crate::Motion::transition
+    progress: bool,
     /// The target of [`state`](Self::state), mirrored into atomics so that a
     /// widget can read it in `layout` as cheaply as it reads the value.
     target: [AtomicU32; MAX_COMPONENTS],
@@ -462,13 +498,15 @@ impl std::fmt::Debug for Track {
 }
 
 impl Track {
-    /// Creates a track resting at `initial`, holding `components` scalars.
+    /// Creates a track resting at `initial`, holding `components` scalars;
+    /// `progress` marks the progress of a transition.
     ///
     /// A non-finite `initial` rests at `0.0` for that component.
     pub(crate) fn new(
         curve: Curve,
         initial: [f32; MAX_COMPONENTS],
         components: usize,
+        progress: bool,
         build: u64,
     ) -> Self {
         let mut start = initial;
@@ -477,6 +515,8 @@ impl Track {
         Self {
             value: std::array::from_fn(|i| AtomicU32::new(start[i].to_bits())),
             target: std::array::from_fn(|i| AtomicU32::new(start[i].to_bits())),
+            run: AtomicU64::new(0),
+            progress,
             components,
             settled: AtomicBool::new(true),
             tier: AtomicU8::new(UNMARKED),
@@ -506,9 +546,21 @@ impl Track {
         self.components
     }
 
+    /// Whether this is the progress of a transition; see the field.
+    pub(crate) fn is_progress(&self) -> bool {
+        self.progress
+    }
+
     /// Returns the published value of every component.
     pub(crate) fn value(&self) -> [f32; MAX_COMPONENTS] {
-        std::array::from_fn(|i| f32::from_bits(self.value[i].load(Ordering::Relaxed)))
+        std::array::from_fn(|i| f32::from_bits(self.value[i].load(Ordering::Acquire)))
+    }
+
+    /// The run the published value belongs to: see the field. Read it
+    /// *before* [`value`](Self::value); the value is then of this run or a
+    /// later one.
+    pub(crate) fn run(&self) -> u64 {
+        self.run.load(Ordering::Acquire)
     }
 
     /// Returns the target of every component: where the track is headed, or
@@ -519,7 +571,7 @@ impl Track {
 
     fn publish(&self, value: &[f32; MAX_COMPONENTS]) {
         for (slot, component) in self.value.iter().zip(value.iter()) {
-            slot.store(component.to_bits(), Ordering::Relaxed);
+            slot.store(component.to_bits(), Ordering::Release);
         }
     }
 
@@ -585,11 +637,7 @@ impl Track {
         origin: [f32; MAX_COMPONENTS],
         declared: [f32; MAX_COMPONENTS],
     ) {
-        let repeat = if same(&origin, &declared, self.components) {
-            Repeat::ONCE
-        } else {
-            requested
-        };
+        let (repeat, rest) = cycle(requested, origin, declared, self.components);
 
         state.requested = requested;
         state.repeat = repeat;
@@ -597,11 +645,6 @@ impl Track {
         state.declared = declared;
         state.run = 1;
 
-        let rest = if repeat.rests_at_start() {
-            origin
-        } else {
-            declared
-        };
         for (slot, component) in self.target.iter().zip(rest.iter()) {
             slot.store(component.to_bits(), Ordering::Relaxed);
         }
@@ -742,6 +785,28 @@ impl Track {
         from: &[f32; MAX_COMPONENTS],
         target: &[f32; MAX_COMPONENTS],
     ) {
+        self.restart_with(curve, from, target, |_, _, _| {});
+    }
+
+    /// [`restart`](Self::restart), calling `before` first with the value
+    /// the old run reached, the number of the new run and where the new
+    /// run will come to rest (its [`target`](Self::target), which an
+    /// alternating repeat brings back to `from`), under the lock that keeps
+    /// the tick out.
+    ///
+    /// This is how a transition publishes its new ends: `before` stores
+    /// them tagged with the new run, the old run cannot advance past the
+    /// value they start from, and the run number is stored only after the
+    /// new run's first value. A reader that loads the run, then the value,
+    /// then the ends therefore sees ends at least as new as the value, and
+    /// knows when they are newer.
+    pub(crate) fn restart_with(
+        &self,
+        curve: Curve,
+        from: &[f32; MAX_COMPONENTS],
+        target: &[f32; MAX_COMPONENTS],
+        before: impl FnOnce(&[f32; MAX_COMPONENTS], u64, &[f32; MAX_COMPONENTS]),
+    ) {
         let components = self.components;
 
         debug_assert!(
@@ -762,6 +827,11 @@ impl Track {
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
+        // Only the lock holder stores the run, so this cannot race.
+        let run = self.run.load(Ordering::Relaxed) + 1;
+        let (_, rest) = cycle(curve.repeat, start, goal, components);
+        before(&self.value(), run, &rest);
+
         state.delay = curve.delay;
         state.target = goal;
         state.delay_left = curve.delay.as_secs_f32();
@@ -780,6 +850,7 @@ impl Track {
         }
 
         self.publish(&start);
+        self.run.store(run, Ordering::Release);
         self.settled.store(false, Ordering::Release);
     }
 

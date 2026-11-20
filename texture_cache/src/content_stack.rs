@@ -738,8 +738,7 @@ where
                         composite.cache_bounds,
                         composite.cache_bounds,
                         clip,
-                        Transformation::translate(-offset_x, 0.0),
-                        Composite::plain(filter),
+                        Composite::new(filter).transform(Transformation::translate(-offset_x, 0.0)),
                     ),
                     // Too large for a texture: draw it where it belongs, by
                     // the same rule, so nothing jumps when it fits again.

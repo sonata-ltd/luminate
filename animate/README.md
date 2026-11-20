@@ -88,6 +88,7 @@ makes exit animations possible.
 | `enter(key, curve, from, to)` | Like `play`, but replays only the first time the key is seen. |
 | `retire(key, curve, to)` | Start the exit animation; `presence(key)` reports `Exiting` then `Gone`. |
 | `get::<T>(key)` | Look a track up without retargeting it. |
+| `transition(key, curve, value)` | Animate a structured value (a `TransformList`) towards `value` through a 0→1 progress; idempotent, and a retarget starts from the current pose. |
 | `host(content)` | Wrap the root of the view; ticks the engine on every redraw. |
 
 `Motion::end_build()` and `Motion::collect()` are for hosts that are not the
@@ -164,6 +165,40 @@ what moves is a scalar and the geometry follows it where it is drawn
 `PathData::parse` reads SVG path data (feature `svg-path`); the `path()`
 widget needs the `geometry` feature and a renderer with iced's `canvas`.
 
+### Transforms
+
+`iced_animate::transform` is CSS's 2D transform model as plain arithmetic on
+`iced_core` types, with no renderer behind it. `TransformList` is a
+`<transform-list>` built with `translate`, `rotate`, `scale`, `skew`,
+`skew_x`, `skew_y` and `matrix`; percentages are kept as `Offset`s until the
+box is known; `TransformOrigin` is `transform-origin`. `Affine` is the map
+itself, with composition, inverse, `around(origin)`, `bounds_of`, and the
+hit test a host needs: `to_local(rect, point)` and `hits(rect, point)`.
+
+```rust
+use iced_animate::transform::{Affine, Interpolate, TransformList};
+use iced_core::{Degrees, Point, Rectangle, Size};
+
+let from = TransformList::new().rotate(Degrees(0.0));
+let to = TransformList::new().rotate(Degrees(270.0));
+// Matching functions interpolate one by one: halfway is 135°, not a blend
+// of two matrices that would lose the turn.
+let half = from.interpolate(&to, 0.5);
+
+let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0));
+let map: Affine = half.to_affine(bounds.size()).around(bounds.center());
+assert!(map.hits(bounds, map.map_point(Point::new(90.0, 10.0))));
+```
+
+Interpolation follows CSS Transforms 1 §9: the shorter list is padded with
+identity functions, pairs are interpolated while they share a name or a
+primitive, and the remainder is blended by 2D matrix decomposition (§11.2),
+with percentages carried through. A track holds at most four numbers, so a
+list is animated through a progress instead: `Motion::transition` drives
+0→1 and the list blends its two ends (`Interpolate`). Every handle on the key
+shares the ends behind a lock-free `ArcSwap`, so a handle kept from before a
+retarget follows the new transition without a jump.
+
 ## Feature flags
 
 - `geometry` — the `path()` widget (draws through `iced_graphics::geometry`).
@@ -180,8 +215,11 @@ widget needs the `geometry` feature and a renderer with iced's `canvas`.
 ## Limitations
 
 * Values are interpolated per component (`Animatable`, at most
-  `MAX_COMPONENTS` = 4); a path is handled separately (see Paths, above) and
-  there is still no keyframe or timeline animation.
+  `MAX_COMPONENTS` = 4); a path and a transform list are animated through a
+  progress instead (see Paths and Transforms, above), and there is still no
+  keyframe or timeline animation.
+* A `transition` restarts its progress at each retarget: it starts from the
+  current pose but not with the previous run's velocity.
 * Non-finite targets are replaced by the current value and logged as an error.
 * A track is advanced only while a `Host` is in the view; without one, nothing
   moves. One `Motion` per window: two hosts ticking one engine in the same

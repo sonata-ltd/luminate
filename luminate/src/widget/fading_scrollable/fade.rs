@@ -1,5 +1,5 @@
 //! Opt-in alpha fades, without imposing `TextureRenderer` on other scrollables.
-use iced::{Padding, Rectangle, Size, Transformation, Vector};
+use iced::{Padding, Rectangle, Size, Vector};
 
 use iced_texture_cache::{Composite, Record, TextureCache, TextureRenderer};
 
@@ -134,11 +134,7 @@ fn composite_axis<Renderer: TextureRenderer>(
                 recorded,
                 recorded,
                 clip,
-                Transformation::IDENTITY,
-                Composite {
-                    opacity: opacity * alpha,
-                    ..Composite::plain(filter)
-                },
+                Composite::new(filter).opacity(opacity * alpha),
             );
         }
     };

@@ -9,9 +9,9 @@
 use iced_core::Renderer as _;
 use iced_core::renderer::Headless;
 use iced_core::text::{Alignment, LineHeight, Renderer as _, Shaping, Text, Wrapping};
-use iced_core::{Color, Font, Pixels, Point, Rectangle, Size, Transformation, alignment};
+use iced_core::{Color, Font, Pixels, Point, Rectangle, Size, alignment};
 use iced_texture_cache::{
-    Composite, FilterQuality, Record, Renderer, TextureCache, TextureRenderer, Warp,
+    Composite, FilterQuality, Record, Renderer, TextureCache, TextureRenderer,
 };
 
 fn headless_wgpu() -> Renderer {
@@ -136,13 +136,7 @@ fn a_resting_cached_composite_is_as_sharp_as_drawing_in_place() {
             cache_bounds,
             cache_bounds,
             Rectangle::with_size(Size::new(CANVAS.width as f32, CANVAS.height as f32)),
-            Transformation::IDENTITY,
-            Composite {
-                opacity: 1.0,
-                filter,
-                corners: iced::border::Radius::default(),
-                warp: Warp::None,
-            },
+            Composite::new(filter),
         );
         let shot = renderer.screenshot(CANVAS, scale, Color::WHITE);
         let cached = report(&format!("cached ({filter:?})"), &shot);
@@ -223,19 +217,7 @@ fn a_fractional_vertical_offset_costs_far_more_than_a_horizontal_one() {
                 width: physical.width as f32 / scale,
                 height: physical.height as f32 / scale,
             };
-            renderer.draw_cached(
-                &cache,
-                bounds,
-                bounds,
-                canvas,
-                Transformation::IDENTITY,
-                Composite {
-                    opacity: 1.0,
-                    filter,
-                    corners: iced::border::Radius::default(),
-                    warp: Warp::None,
-                },
-            );
+            renderer.draw_cached(&cache, bounds, bounds, canvas, Composite::new(filter));
             let s = spread(&renderer.screenshot(CANVAS, scale, Color::WHITE));
             println!(
                 "{label}  {filter:?}: spread={s:.2}  (+{:.0}% vs direct)",
@@ -313,13 +295,7 @@ fn the_pager_policy_recovers_the_axis_aligned_sharpness() {
             bounds,
             bounds,
             canvas,
-            Transformation::IDENTITY,
-            Composite {
-                opacity: 1.0,
-                filter: FilterQuality::CatmullRom,
-                corners: iced::border::Radius::default(),
-                warp: Warp::None,
-            },
+            Composite::new(FilterQuality::CatmullRom),
         );
         let s = spread(&renderer.screenshot(CANVAS, scale, Color::WHITE));
         println!(

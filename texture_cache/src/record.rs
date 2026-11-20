@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
-use iced_core::{Rectangle, Size, Transformation, border};
+use iced_animate::transform::{Affine as TransformAffine, Transform};
+use iced_core::{Rectangle, Size, border};
 
 use crate::filter::FilterQuality;
 use crate::renderer::Backend;
@@ -74,12 +75,37 @@ pub struct Frost {
 /// How a cached texture is painted into its place.
 ///
 /// Grouped for the same reason as [`Frost`]: these answer *how* the texture
-/// is drawn, while the rest of [`draw_cached`](TextureRenderer::draw_cached)
-/// answers *where*. Without the grouping the method would carry eight loose
-/// arguments, which is both harder to read and a thing the caller can get
-/// out of order silently.
+/// is drawn — under which map, how opaque, through which kernel, cut to
+/// which corners, warped how — while the rest of
+/// [`draw_cached`](TextureRenderer::draw_cached) answers *which* texture
+/// and *where it was laid out*.
+///
+/// Built with [`Composite::new`] and the unprefixed setters; the struct is
+/// `#[non_exhaustive]`, so a field added later is not a breaking change.
+///
+/// ```
+/// use iced_texture_cache::transform::{Affine, Transform};
+/// use iced_texture_cache::{Composite, FilterQuality};
+/// use iced_core::Degrees;
+///
+/// let composite = Composite::new(FilterQuality::Bilinear)
+///     .transform(Affine::with_rotation(Degrees(15.0)))
+///     .opacity(0.8)
+///     .corners(12.0);
+/// assert_eq!(composite.opacity, 0.8);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Composite {
+    /// The map from the space the texture's `bounds` are given in to the
+    /// renderer's current space: any 2D affine map, rotations, skews and
+    /// mirrors included. The identity draws the texture where it was laid
+    /// out.
+    ///
+    /// Both backends resample the texture under the whole map, and both
+    /// anti-alias the quad's edges across one device pixel. A map that
+    /// collapses the plane draws nothing.
+    pub transform: Transform,
     /// Group opacity, clamped to `0.0..=1.0` by the implementation; `NaN`
     /// or `<= 0` draws nothing.
     pub opacity: f32,
@@ -87,22 +113,22 @@ pub struct Composite {
     /// the composite, never the recorded texture, so switching it does not
     /// invalidate a cache. [`FilterQuality::Snap`] expects the transform to
     /// have been snapped by the caller (`Cached` and `Pager` do); the
-    /// backends do not re-snap it.
+    /// backends do not re-snap it, and under a rotation or a skew, where no
+    /// snap lands on the grid, they composite it with one bilinear tap.
     pub filter: FilterQuality,
     /// Corners of the **content** rectangle, in **logical** pixels. Zero is
-    /// a rectangle. The implementation grows them by the padding around the
-    /// content, so the arc lands on the content's corner rather than in the
-    /// transparent margin, and scales them down together when two on one
-    /// side would overlap.
+    /// a rectangle. They are cut on the content, inside the padding around
+    /// it, and scaled down together when two on one side would overlap.
     ///
     /// Nothing in iced rounds this for us: `iced_tiny_skia` never reads
     /// `image::Image::border_radius`, and this crate's own wgpu composite
     /// draws an unmasked quad. Changing it never re-records a texture — it
-    /// is a property of the composite, not of the recording.
+    /// is a property of the composite, not of the recording. Both backends
+    /// ramp the cut across one device pixel, under any transform.
     ///
     /// A warp keeps the same corners at the same radius, in screen pixels,
     /// however far it squeezes the content (wgpu only: the software
-    /// backend's affine stand-in scales the rounded texture with it).
+    /// backend's affine stand-in scales the corners with it).
     pub corners: border::Radius,
     /// The non-affine warp applied to the texture; [`Warp::None`] draws it
     /// as recorded. See [`Cached::genie`](crate::Cached::genie).
@@ -110,11 +136,12 @@ pub struct Composite {
 }
 
 impl Composite {
-    /// Opaque, square and unwarped: the texture painted exactly as it was
-    /// recorded, through `filter`.
+    /// Opaque, square, unwarped and untransformed: the texture painted
+    /// exactly as it was recorded, through `filter`.
     #[must_use]
-    pub const fn plain(filter: FilterQuality) -> Self {
+    pub const fn new(filter: FilterQuality) -> Self {
         Self {
+            transform: Transform::IDENTITY,
             opacity: 1.0,
             filter,
             corners: border::Radius {
@@ -125,6 +152,41 @@ impl Composite {
             },
             warp: Warp::None,
         }
+    }
+
+    /// Sets the [`transform`](Self::transform).
+    #[must_use]
+    pub fn transform(mut self, transform: impl Into<Transform>) -> Self {
+        self.transform = transform.into();
+        self
+    }
+
+    /// Sets the [`opacity`](Self::opacity).
+    #[must_use]
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// Sets the [`filter`](Self::filter).
+    #[must_use]
+    pub fn filter(mut self, filter: FilterQuality) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Sets the [`corners`](Self::corners).
+    #[must_use]
+    pub fn corners(mut self, corners: impl Into<border::Radius>) -> Self {
+        self.corners = corners.into();
+        self
+    }
+
+    /// Sets the [`warp`](Self::warp).
+    #[must_use]
+    pub fn warp(mut self, warp: impl Into<Warp>) -> Self {
+        self.warp = warp.into();
+        self
     }
 }
 
@@ -192,11 +254,11 @@ pub trait TextureRenderer: iced_core::Renderer {
         f: impl FnOnce(&mut Self),
     ) -> Record;
 
-    /// Composites the texture of `cache` into `bounds` under `transform`,
-    /// clipped to `clip`.
+    /// Composites the texture of `cache` into `bounds` under
+    /// `composite.transform`, clipped to `clip`.
     ///
-    /// `bounds` is in the transformed space; `clip` is in the current
-    /// (untransformed) space and is applied first, as a clip layer, because
+    /// `bounds` is in the space before the transform; `clip` is in the
+    /// current (untransformed) space and is applied first, as a clip layer, because
     /// iced's clip layers do not intersect with their parent: a composite
     /// that overhangs an enclosing clip (a `scrollable`, say) would
     /// otherwise escape it. No-op if the cache was never recorded or is
@@ -207,33 +269,39 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// [`Composite`]'s corners round it and its warp collapses into one of
     /// its corners, not the texture's. Without padding, pass `bounds`.
     ///
-    /// `composite` says how the texture is painted; see [`Composite`] for
-    /// what each field does and what it costs.
+    /// `composite` says how the texture is painted — under which transform
+    /// among the rest; see [`Composite`] for what each field does and what
+    /// it costs.
     fn draw_cached(
         &mut self,
         cache: &TextureCache,
         bounds: Rectangle,
         content: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
         composite: Composite,
     );
 
     /// Composites a blurred copy of the texture of `source` into `bounds`
     /// under `transform`, clipped to `clip`.
     ///
-    /// The pane reads what lies **under it**: the part of the source
-    /// texture its own screen bounds cover, not the source stretched across
-    /// it. Nothing is recorded — `source` is written by somebody else's
-    /// [`Cached`](crate::Cached), and this only reads it, which is why the
-    /// "one handle per widget" rule is not broken.
+    /// The pane reads what lies **under it**: each of its pixels shows the
+    /// point of the source drawn there, found through the inverse of the
+    /// map the source was last composited under — rotated, skewed or
+    /// mirrored as it was drawn — not the source stretched across the pane.
+    /// The pane itself may be turned, skewed or mirrored by `transform` in
+    /// the same way; its edges and its [`Frost::corners`] are cut in its own
+    /// frame and anti-aliased across one device pixel, and it draws only
+    /// where it and the source overlap. Nothing is recorded — `source` is
+    /// written by somebody else's [`Cached`](crate::Cached), and this only
+    /// reads it, which is why the "one handle per widget" rule is not
+    /// broken.
     ///
     /// `frost` is the blur applied (see [`Frost`]). `opacity` is clamped to
     /// `0.0..=1.0`; `NaN` or `<= 0` draws nothing.
     ///
     /// The blur is computed lazily, once per source rasterisation: moving,
-    /// resizing, fading or clipping the pane costs an integer comparison
-    /// and a composite. Reconstruction is always
+    /// resizing, fading or clipping the pane costs no blur, only an integer
+    /// comparison and the composite itself. Reconstruction is always
     /// [`FilterQuality::Bilinear`], whatever the app's tier — sharpening
     /// what was just deliberately blurred would ring on flat gradients and
     /// cost nine taps instead of one.
@@ -249,7 +317,7 @@ pub trait TextureRenderer: iced_core::Renderer {
         source: &TextureCache,
         bounds: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
+        transform: Transform,
         opacity: f32,
         frost: Frost,
     );
@@ -316,14 +384,21 @@ enum Entry<T> {
     },
 }
 
+/// The placement of a texture that has never been composited: it collapses
+/// the texture to a point, so no pane of glass finds anything under it.
+const UNPLACED: TransformAffine = TransformAffine::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
 /// What a pane of glass needs to know about the texture it reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Source {
     /// Epoch of the last rasterisation. A derived blur texture compares
     /// this against its own to decide whether it is still current.
     epoch: u64,
-    /// Where that texture was last composited, in screen coordinates.
-    bounds: Rectangle,
+    /// Where that texture was last composited: the map from its own
+    /// normalised coordinates (`0..1` across it) to the screen, rotated,
+    /// skewed or mirrored as it was drawn. [`UNPLACED`] until the first
+    /// composite.
+    pub(crate) placement: TransformAffine,
     /// Its size in physical pixels — the buffer the blur chain runs over.
     size: Size<u32>,
     /// The scale it was recorded at: the device scale times the widget's
@@ -343,8 +418,9 @@ trait Texture {
     // `lib.rs` refuses a build with neither backend, so there is a caller
     // in every configuration that compiles.
     fn source(&self) -> Source;
-    /// Adopts a new screen placement after a composite.
-    fn note_composited(&mut self, bounds: Rectangle);
+    /// Adopts a new screen placement after a composite: see
+    /// [`Source::placement`].
+    fn note_composited(&mut self, placement: TransformAffine);
 }
 
 impl<T: Texture> Entry<T> {
@@ -364,61 +440,13 @@ struct Entries<T> {
 
 /// A texture composited into another one's recording: the size it was drawn
 /// at, and how that drawn rectangle (origin at its corner) maps into the
-/// space of the texture it was drawn into.
+/// space of the texture it was drawn into — rotated, skewed or mirrored as
+/// it was drawn.
 #[derive(Debug, Clone, Copy)]
 struct Nested {
     id: Id,
     size: Size,
-    to_parent: Affine,
-}
-
-/// A scale per axis followed by an offset: what a composite can do to a
-/// rectangle. iced's `Transformation` scales uniformly only, but a texture
-/// drawn into bounds of another aspect ratio is stretched per axis.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Affine {
-    scale: iced_core::Vector,
-    offset: iced_core::Vector,
-}
-
-impl Affine {
-    fn new(sx: f32, sy: f32, offset: iced_core::Vector) -> Self {
-        Self {
-            scale: iced_core::Vector::new(sx, sy),
-            offset,
-        }
-    }
-
-    /// Each axis is read from the matrix on its own: iced's constructors
-    /// scale uniformly, but a product with `orthographic` need not. Like
-    /// `Rectangle * Transformation`, a rotation or shear is not representable
-    /// and its cross terms are dropped.
-    fn from_transformation(transformation: Transformation) -> Self {
-        let x = iced_core::Vector::new(1.0, 0.0) * transformation;
-        let y = iced_core::Vector::new(0.0, 1.0) * transformation;
-        Self::new(x.x, y.y, transformation.translation())
-    }
-
-    /// `inner` first, then `self`.
-    fn then(self, inner: Self) -> Self {
-        Self::new(
-            self.scale.x * inner.scale.x,
-            self.scale.y * inner.scale.y,
-            iced_core::Vector::new(
-                self.offset.x + self.scale.x * inner.offset.x,
-                self.offset.y + self.scale.y * inner.offset.y,
-            ),
-        )
-    }
-
-    fn apply(self, rect: Rectangle) -> Rectangle {
-        Rectangle {
-            x: rect.x * self.scale.x + self.offset.x,
-            y: rect.y * self.scale.y + self.offset.y,
-            width: rect.width * self.scale.x,
-            height: rect.height * self.scale.y,
-        }
-    }
+    to_parent: TransformAffine,
 }
 
 /// Which textures were composited into which recording.
@@ -518,15 +546,12 @@ impl<T: Texture> Entries<T> {
     ///
     /// Whatever was composited into the texture of `id` is placed again
     /// through this composite; see [`Nesting`].
-    fn note_composited(&self, id: Id, bounds: Rectangle, transform: iced_core::Transformation) {
+    fn note_composited(&self, id: Id, bounds: Rectangle, transform: TransformAffine) {
         let nested = Nested {
             id,
             size: bounds.size(),
-            to_parent: Affine::from_transformation(transform).then(Affine::new(
-                1.0,
-                1.0,
-                iced_core::Vector::new(bounds.x, bounds.y),
-            )),
+            to_parent: transform
+                * TransformAffine::with_translation(iced_core::Vector::new(bounds.x, bounds.y)),
         };
 
         let mut nesting = self.nesting();
@@ -632,7 +657,7 @@ fn place<T: Texture>(
     let Some(Entry::Recorded(texture)) = map.get_mut(&id) else {
         return;
     };
-    texture.note_composited(to_parent.apply(Rectangle::with_size(size)));
+    texture.note_composited(to_parent * TransformAffine::with_scale(size.width, size.height));
 
     let (recorded, scale) = texture.recorded();
     let logical = Size::new(
@@ -643,11 +668,7 @@ fn place<T: Texture>(
     if !(stretch.width.is_finite() && stretch.height.is_finite()) {
         return;
     }
-    let texture_to_parent = to_parent.then(Affine::new(
-        stretch.width,
-        stretch.height,
-        iced_core::Vector::ZERO,
-    ));
+    let texture_to_parent = to_parent * TransformAffine::with_scale(stretch.width, stretch.height);
 
     path.push(id);
     for child in children.get(&id).into_iter().flatten() {
@@ -658,7 +679,7 @@ fn place<T: Texture>(
             map,
             children,
             Nested {
-                to_parent: texture_to_parent.then(child.to_parent),
+                to_parent: texture_to_parent * child.to_parent,
                 ..*child
             },
             path,
@@ -676,7 +697,10 @@ mod gpu {
     use iced_core::{Color, Font, Pixels, Rectangle, Size};
     use iced_graphics::Viewport;
 
-    use super::{Entries, Entry, Pool, Record, Source, Texture, clamp_size, fits, needs_record};
+    use super::{
+        Entries, Entry, Pool, Record, Source, Texture, TransformAffine, clamp_size, fits,
+        needs_record,
+    };
     use crate::blur::gpu::{BlurPipelines, TargetPool};
     use crate::filter::FilterQuality;
     use crate::texture_cache::{Inner, TextureCache, TextureCacheId as Id};
@@ -708,10 +732,10 @@ mod gpu {
         /// derived blur texture compares it against its own to decide
         /// whether it is still current.
         epoch: u64,
-        /// Where this texture was last composited, in screen coordinates.
-        /// Zero-sized until the first composite; `blur::source_uv` treats
-        /// that as "no backdrop to read".
-        screen_bounds: Rectangle,
+        /// Where this texture was last composited: see
+        /// [`Source::placement`]. [`UNPLACED`](super::UNPLACED), which no
+        /// pane of glass can read through, until the first composite.
+        placement: TransformAffine,
     }
 
     impl Texture for WgpuTexture {
@@ -726,23 +750,23 @@ mod gpu {
         fn source(&self) -> Source {
             Source {
                 epoch: self.epoch,
-                bounds: self.screen_bounds,
+                placement: self.placement,
                 size: self.size,
                 scale: self.scale_factor,
             }
         }
 
-        fn note_composited(&mut self, bounds: Rectangle) {
-            self.screen_bounds = bounds;
+        fn note_composited(&mut self, placement: TransformAffine) {
+            self.placement = placement;
         }
     }
 
     /// A blurred, downscaled copy of one source texture.
     ///
     /// The GPU counterpart of `cpu::Derived`, and shorter by exactly the
-    /// crop and the size: the sampler picks the sub-rectangle a pane of
-    /// glass covers for free, so nothing is cut out and nothing is cached
-    /// per pane, and normalised texture coordinates need no size to sample.
+    /// resample and the size: the shader samples it through the pane's map
+    /// for free, so nothing is cached per pane, and normalised texture
+    /// coordinates need no size to sample.
     struct DerivedView {
         view: Arc<wgpu::TextureView>,
         /// The source epoch this was built from.
@@ -899,9 +923,9 @@ mod gpu {
             self.pool.return_renderer(renderer);
 
             let mut entries = self.entries.lock();
-            let screen_bounds = match entries.get(&cache.id()) {
-                Some(Entry::Recorded(texture)) => texture.screen_bounds,
-                _ => Rectangle::with_size(Size::new(0.0, 0.0)),
+            let placement = match entries.get(&cache.id()) {
+                Some(Entry::Recorded(texture)) => texture.placement,
+                _ => super::UNPLACED,
             };
             let _ = entries.insert(
                 cache.id(),
@@ -911,7 +935,7 @@ mod gpu {
                     scale_factor,
                     liveness: cache.liveness(),
                     epoch: super::next_epoch(),
-                    screen_bounds,
+                    placement,
                 }),
             );
             drop(entries);
@@ -937,25 +961,21 @@ mod gpu {
             &self,
             id: Id,
             bounds: Rectangle,
-            transform: iced_core::Transformation,
+            transform: impl Into<TransformAffine>,
         ) {
-            self.entries.note_composited(id, bounds, transform);
+            self.entries.note_composited(id, bounds, transform.into());
         }
 
-        /// The blurred backdrop for a pane of glass at `glass`: the derived
-        /// view, the sub-rectangle of it to sample in normalised
-        /// coordinates, and the screen rectangle to draw into.
+        /// The blurred backdrop of the texture of `id`: the derived view,
+        /// which spans the same normalised coordinates as the source, and
+        /// the source's [placement](Source::placement) on screen, which a
+        /// pane of glass samples it through.
         ///
         /// The blur runs at most once per source epoch: a derivative
         /// remembers the epoch it was built from, so moving, resizing,
         /// fading or clipping the glass costs one integer comparison.
         /// `None` when there is nothing to show — the source was never
-        /// recorded, is uncacheable, has never been composited, or does not
-        /// lie under the glass at all.
-        ///
-        /// Unlike the software path this returns no crop: the sub-rectangle
-        /// is normalised texture coordinates of the derived view, and the
-        /// sampler cuts it out for free.
+        /// recorded or is uncacheable.
         ///
         /// `frost` is resolved here rather than by the caller because the
         /// scale it must be measured against is the source's own recorded
@@ -964,8 +984,7 @@ mod gpu {
             &self,
             id: Id,
             frost: super::Frost,
-            glass: Rectangle,
-        ) -> Option<(Arc<wgpu::TextureView>, Rectangle, Rectangle)> {
+        ) -> Option<(Arc<wgpu::TextureView>, TransformAffine)> {
             // The source's size is read here and the view itself only after
             // `derived` is taken, so a re-record landing between the two
             // would pair a size with a texture of a different one. The
@@ -975,9 +994,7 @@ mod gpu {
             // would rebuild the derivative anyway.
             let source = self.entries.source(id)?;
             let blur = crate::blur::Blur::resolve(frost.radius, source.scale, frost.downscale)?;
-            let (epoch, source_bounds, source_size) = (source.epoch, source.bounds, source.size);
-            let visible = glass.intersection(&source_bounds)?;
-            let uv = crate::blur::source_uv(visible, source_bounds)?;
+            let (epoch, source_size) = (source.epoch, source.size);
             let key = blur.key(id);
 
             // Lock order is always derived -> entries, matching the software
@@ -1025,7 +1042,7 @@ mod gpu {
             let entry = derived.get_mut(&key)?;
             entry.idle = 0;
 
-            Some((entry.view.clone(), uv, visible))
+            Some((entry.view.clone(), source.placement))
         }
 
         /// Blurs run so far. Diagnostics only.
@@ -1052,13 +1069,14 @@ mod cpu {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, PoisonError, Weak};
 
-    use iced_core::{Color, Font, Pixels, Point, Rectangle, Size, image};
+    use iced_core::{Color, Font, Pixels, Rectangle, Size, image};
     use iced_graphics::Viewport;
 
     use super::{
         CPU_MAX_BYTES, CPU_MAX_DIMENSION, Entries, Entry, Pool, Record, Source, Texture,
-        clamp_size, fits_cpu, needs_record,
+        TransformAffine, clamp_size, fits_cpu, needs_record,
     };
+    use crate::resample::{Resample, Texels};
     use crate::texture_cache::{Inner, TextureCache, TextureCacheId as Id};
 
     /// A cache recorded on `tiny_skia`.
@@ -1066,14 +1084,11 @@ mod cpu {
         /// Straight-alpha RGBA of the last record; a new handle per record so
         /// iced's raster cache reloads it.
         handle: image::Handle,
-        /// The last rounded variant of `handle`, and the corners it was cut
-        /// to. `iced_tiny_skia` never reads `image::Image::border_radius`,
-        /// so a rounded composite has to be a rounded *handle*; cutting it
-        /// is a pass over the texture, so it is kept until the corners, the
-        /// shape they are cut on or the recording change. One slot, because
-        /// a texture composited at two different radii in one frame is not a
-        /// thing any widget here does.
-        rounded: Option<(iced_core::border::Radius, Rectangle, image::Handle)>,
+        /// The last resample of this texture into a device raster (see
+        /// [`TinySkiaCacheStore::handle_resampled`]) and what it was made
+        /// from. One slot: a resting composite is resampled once and then
+        /// reused, a moving one once per frame.
+        resampled: Option<(ResampleKey, image::Handle)>,
         /// Scratch pixmap and clip mask, reused while the size is unchanged.
         /// `None` while a record is in progress.
         scratch: Option<(tiny_skia::Pixmap, tiny_skia::Mask)>,
@@ -1084,10 +1099,10 @@ mod cpu {
         /// derived blur texture compares it against its own to decide
         /// whether it is still current.
         epoch: u64,
-        /// Where this texture was last composited, in screen coordinates.
-        /// Zero-sized until the first composite; `blur::source_uv` treats
-        /// that as "no backdrop to read".
-        screen_bounds: Rectangle,
+        /// Where this texture was last composited: see
+        /// [`Source::placement`]. [`UNPLACED`](super::UNPLACED), which no
+        /// pane of glass can read through, until the first composite.
+        placement: TransformAffine,
     }
 
     impl Texture for TinySkiaTexture {
@@ -1102,19 +1117,19 @@ mod cpu {
         fn source(&self) -> Source {
             Source {
                 epoch: self.epoch,
-                bounds: self.screen_bounds,
+                placement: self.placement,
                 size: self.size,
                 scale: self.scale_factor,
             }
         }
 
-        fn note_composited(&mut self, bounds: Rectangle) {
-            self.screen_bounds = bounds;
+        fn note_composited(&mut self, placement: TransformAffine) {
+            self.placement = placement;
         }
     }
 
-    /// A blurred, downscaled copy of one source texture, plus the crop of it
-    /// that was last asked for.
+    /// A blurred, downscaled copy of one source texture, plus the resample
+    /// of it that was last asked for.
     struct Derived {
         /// Premultiplied BGRA at the downscaled size — the same
         /// representation the pixmap uses, so nothing is converted until
@@ -1123,25 +1138,20 @@ mod cpu {
         size: Size<u32>,
         /// The source epoch this was built from.
         epoch: u64,
-        /// The last crop, the radii and the pane shape its mask was built
-        /// for — both in the cut's own pixels — and the handle cut from it.
-        /// Both are part of the key, and both in those pixels: two panes can
-        /// share one crop and one radius yet round different corners, when
-        /// one overhangs the source and the other does not, or when the
-        /// source is drawn at a different size, so a logical radius covers a
-        /// different number of texels.
+        /// The last resample of this derivative for a pane of glass, and
+        /// everything that decided its pixels.
         ///
-        /// On the GPU the sub-rectangle is free — the sampler picks it. Here
-        /// an `image::Handle` is drawn whole, so the crop costs a copy. A
-        /// still pane pays it once; a moving one pays a copy of a buffer
-        /// `downscale²` times smaller than the source per frame.
+        /// On the GPU the backdrop is sampled per fragment for free. Here an
+        /// `image::Handle` is drawn whole, so it costs a resample over the
+        /// pixels the pane covers: a still pane pays it once, a moving one
+        /// once per frame, reading a buffer `downscale²` times smaller than
+        /// the source.
         ///
-        /// Exactly one crop is kept, so two panes at the same radius over
-        /// one source but at different positions evict each other and both
-        /// recut every frame. That is the intended trade: the derivative
-        /// itself — the expensive part — is still shared between them, and
-        /// the cut is the cheap part the cost model budgets for.
-        crop: Option<(crate::blur::Crop, [f32; 4], Rectangle, image::Handle)>,
+        /// Exactly one is kept, so two panes at the same radius over one
+        /// source but at different positions evict each other and both
+        /// resample every frame. That is the intended trade: the derivative
+        /// itself — the expensive part — is still shared between them.
+        resampled: Option<(ResampleKey, image::Handle)>,
         /// Frames since this was last drawn.
         idle: u32,
         liveness: Weak<Inner>,
@@ -1159,6 +1169,77 @@ mod cpu {
         derived: Mutex<HashMap<crate::blur::DerivedKey, Derived>>,
         /// Blurs run so far, for [`TinySkiaCacheStore::blur_count`].
         blurs: AtomicU64,
+        /// Resamples run so far, for
+        /// [`TinySkiaCacheStore::resample_count`].
+        resamples: AtomicU64,
+    }
+
+    /// Everything that decides the pixels of one resample, compared
+    /// exactly: a resample is reused only when it would come out the same.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(super) struct ResampleKey {
+        epoch: u64,
+        kernel: crate::resample::Kernel,
+        origin: (i32, i32),
+        size: Size<u32>,
+        numbers: [f32; 32],
+    }
+
+    impl ResampleKey {
+        fn new(epoch: u64, resample: &Resample, origin: (i32, i32), size: Size<u32>) -> Self {
+            let m = resample.to_local.to_array();
+            let bounds = resample.bounds;
+            let (shape, radii) = resample
+                .corners
+                .map_or((Rectangle::default(), [0.0; 4]), |corners| {
+                    (corners.shape, corners.radii)
+                });
+            let (to_pane, pane, pane_radii) = resample
+                .pane
+                .map_or(([0.0; 6], Rectangle::default(), [0.0; 4]), |pane| {
+                    (pane.to_shape.to_array(), pane.shape, pane.radii)
+                });
+            Self {
+                epoch,
+                kernel: resample.kernel,
+                origin,
+                size,
+                numbers: [
+                    m[0],
+                    m[1],
+                    m[2],
+                    m[3],
+                    m[4],
+                    m[5],
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    shape.x,
+                    shape.y,
+                    shape.width,
+                    shape.height,
+                    radii[0],
+                    radii[1],
+                    radii[2],
+                    radii[3],
+                    to_pane[0],
+                    to_pane[1],
+                    to_pane[2],
+                    to_pane[3],
+                    to_pane[4],
+                    to_pane[5],
+                    pane.x,
+                    pane.y,
+                    pane.width,
+                    pane.height,
+                    pane_radii[0],
+                    pane_radii[1],
+                    pane_radii[2],
+                    pane_radii[3],
+                ],
+            }
+        }
     }
 
     impl TinySkiaCacheStore {
@@ -1170,6 +1251,7 @@ mod cpu {
                 pool: Pool::new(),
                 derived: Mutex::new(HashMap::new()),
                 blurs: AtomicU64::new(0),
+                resamples: AtomicU64::new(0),
             }
         }
 
@@ -1274,25 +1356,25 @@ mod cpu {
             match entry {
                 Entry::Recorded(texture) => {
                     texture.handle = handle;
-                    texture.rounded = None;
+                    texture.resampled = None;
                     texture.scratch = Some((pixmap, mask));
                     texture.size = size;
                     texture.scale_factor = scale_factor;
                     texture.epoch = super::next_epoch();
-                    // `screen_bounds` is left as-is: the texture is updated
+                    // `placement` is left as-is: the texture is updated
                     // in place, so its last composited placement still
                     // applies until the next composite moves it.
                 }
                 Entry::Uncacheable { .. } => {
                     *entry = Entry::Recorded(TinySkiaTexture {
                         handle,
-                        rounded: None,
+                        resampled: None,
                         scratch: Some((pixmap, mask)),
                         size,
                         scale_factor,
                         liveness: cache.liveness(),
                         epoch: super::next_epoch(),
-                        screen_bounds: Rectangle::with_size(Size::new(0.0, 0.0)),
+                        placement: super::UNPLACED,
                     });
                 }
             }
@@ -1302,59 +1384,56 @@ mod cpu {
             Record::Fresh
         }
 
-        /// The image of `id` cut to `corners` on `shape`, if recorded.
+        /// The texture of `id` resampled by `resample` into the device
+        /// rectangle at `origin`, `size` pixels large, as a handle drawn one
+        /// texel per device pixel; `None` if it was never recorded or a
+        /// record is in progress.
         ///
-        /// `shape` is the rounded rectangle's place in the texture, in
-        /// logical pixels from its origin — the content, inside the padding
-        /// recorded around it. Zero corners hand back the square handle
-        /// untouched. Otherwise the cut is rebuilt from the pixmap — the
-        /// radii and the shape are in logical pixels and the texture is in
-        /// its own, so they are scaled by the recording scale on the way in.
-        pub(crate) fn handle_rounded(
+        /// The pass is kept until anything that decides its pixels changes
+        /// — the recording, the map, the raster, the kernel, the corners —
+        /// so a composite at rest costs it once and one moving costs it
+        /// once per frame, over the pixels it covers.
+        pub(crate) fn handle_resampled(
             &self,
             id: Id,
-            corners: iced_core::border::Radius,
-            shape: Rectangle,
+            resample: &Resample,
+            origin: (i32, i32),
+            size: Size<u32>,
         ) -> Option<image::Handle> {
-            let radii: [f32; 4] = corners.into();
-            if radii.iter().all(|radius| *radius <= 0.0) {
-                return self.handle(id);
-            }
-
             let mut entries = self.entries.lock();
             let Some(Entry::Recorded(texture)) = entries.get_mut(&id) else {
                 return None;
             };
 
-            if let Some((cached, cached_shape, handle)) = &texture.rounded
-                && *cached == corners
-                && *cached_shape == shape
+            let key = ResampleKey::new(texture.epoch, resample, origin, size);
+            if let Some((cached, handle)) = &texture.resampled
+                && *cached == key
             {
                 return Some(handle.clone());
             }
 
             let (pixmap, _) = texture.scratch.as_ref()?;
-            let mut rgba = pixmap_to_rgba(pixmap.data());
-            let scale = texture.scale_factor;
-            round_corners(
-                &mut rgba,
-                texture.size,
-                Rectangle {
-                    x: shape.x * scale,
-                    y: shape.y * scale,
-                    width: shape.width * scale,
-                    height: shape.height * scale,
-                },
-                radii.map(|radius| radius * scale),
-            );
+            let texels = Texels {
+                bytes: pixmap.data(),
+                size: texture.size,
+            };
+            let rgba = resample.run(texels, origin, size);
+            let _ = self.resamples.fetch_add(1, Ordering::Relaxed);
 
-            let handle = image::Handle::from_rgba(texture.size.width, texture.size.height, rgba);
-            texture.rounded = Some((corners, shape, handle.clone()));
+            let handle = image::Handle::from_rgba(size.width, size.height, rgba);
+            texture.resampled = Some((key, handle.clone()));
 
             Some(handle)
         }
 
-        /// The image of `id`, if recorded.
+        /// Resamples run so far. Diagnostics only.
+        pub(crate) fn resample_count(&self) -> u64 {
+            self.resamples.load(Ordering::Relaxed)
+        }
+
+        /// The image of `id`, if recorded. Only the store's own tests ask:
+        /// a composite draws a resample of the pixmap instead.
+        #[cfg(test)]
         pub(crate) fn handle(&self, id: Id) -> Option<image::Handle> {
             match self.entries.lock().get(&id)? {
                 Entry::Recorded(texture) => Some(texture.handle.clone()),
@@ -1380,67 +1459,50 @@ mod cpu {
             &self,
             id: Id,
             bounds: Rectangle,
-            transform: iced_core::Transformation,
+            transform: impl Into<TransformAffine>,
         ) {
-            self.entries.note_composited(id, bounds, transform);
+            self.entries.note_composited(id, bounds, transform.into());
         }
 
-        /// The blurred backdrop a pane of glass at `glass` reads from the
-        /// texture of `id`, and the screen rectangle to draw it into.
+        /// The blurred backdrop of the texture of `id`, resampled for a pane
+        /// of glass into a raster of device pixels drawn one texel per
+        /// pixel, as a composite is (see [`handle_resampled`]).
         ///
-        /// # Where the two backends differ
-        ///
-        /// The cut is grown outwards to whole derived texels (see
-        /// [`crate::blur::crop`]), so it covers a little more than the
-        /// rectangle returned here, and the caller stretches it back into
-        /// that rectangle. The GPU path has no such step: it hands the
-        /// sampler the unsnapped normalised coordinates and reads exactly
-        /// them. So the software backdrop carries a scale error of up to
-        /// one derived texel across the pane — zero somewhere inside the
-        /// glass, growing towards its edges, and central only when the crop
-        /// happened to grow by the same amount on both sides — and a moving
-        /// pane shifts that error about as the crop snaps.
-        ///
-        /// Drawing the cut at the texels' own screen positions instead
-        /// would be exact, and is not expressible: `iced_tiny_skia`'s
-        /// raster pipeline places a pixmap at an integer multiple of its
-        /// own texel size (`raster.rs`: `(bounds.x / width_scale) as i32`),
-        /// which truncates towards zero rather than rounding, with any
-        /// layer transformation already folded into the bounds, so the
-        /// whole texel it truncates to is the best it can do — a rigid
-        /// offset of up to a full texel over the *whole* pane, which is
-        /// worse where it is most visible and, measured, makes one
-        /// downscale disagree with another by 23/255 where stretching
-        /// disagrees by 7/255 (`tests/frosted.rs`,
-        /// `the_same_sigma_survives_every_downscale`). Making it exact
-        /// means resampling the cut by the sub-texel residual, which is a
-        /// design change rather than a correction.
+        /// `raster` is handed the source's [placement](Source::placement)
+        /// and returns the resample — whose map runs from device pixels to
+        /// the source's normalised coordinates, so `bounds` is the unit
+        /// square, and whose [`Pane`](crate::resample::Pane) cuts it to the
+        /// glass — and the device rectangle to fill, or `None` when the
+        /// glass and the source do not meet. The derived texture spans the
+        /// source's normalised coordinates at its own, lower, resolution, so
+        /// the backdrop is read at exactly the positions the GPU reads it,
+        /// rotated, skewed or mirrored as the source was drawn.
         ///
         /// The blur runs at most once per source epoch: a derivative
         /// remembers the epoch it was built from, so moving, resizing,
-        /// fading or clipping the glass costs one integer comparison.
-        /// `None` when there is nothing to show — the source was never
-        /// recorded, is uncacheable, has never been composited, or does not
-        /// lie under the glass at all.
+        /// fading or clipping the glass costs a resample of the pixels it
+        /// covers, and a still pane not even that. `None` when there is
+        /// nothing to show — the source was never recorded, is uncacheable,
+        /// has never been composited, or does not lie under the glass.
         ///
         /// `frost` is resolved here rather than by the caller because the
         /// scale it must be measured against is the source's own recorded
         /// one, which only this entry knows (see [`Source::scale`]).
+        ///
+        /// [`handle_resampled`]: Self::handle_resampled
         pub(crate) fn frosted(
             &self,
             id: Id,
             frost: super::Frost,
-            glass: Rectangle,
-        ) -> Option<(image::Handle, Rectangle)> {
+            raster: impl FnOnce(TransformAffine) -> Option<(Resample, (i32, i32), Size<u32>)>,
+        ) -> Option<image::Handle> {
             let source = self.entries.source(id)?;
             let blur = crate::blur::Blur::resolve(frost.radius, source.scale, frost.downscale)?;
-            let (epoch, source_bounds, source_size) = (source.epoch, source.bounds, source.size);
-            let visible = glass.intersection(&source_bounds)?;
-            let uv = crate::blur::source_uv(visible, source_bounds)?;
+            let (resample, origin, size) = raster(source.placement)?;
+            let (epoch, source_size) = (source.epoch, source.size);
 
             let key = blur.key(id);
             let target = blur.target_size(source_size);
-            let window = crate::blur::crop(uv, target)?;
 
             // Lock order is always derived -> entries: `blurred_pixels`
             // below takes and releases the entries lock on its own, nested
@@ -1464,7 +1526,7 @@ mod cpu {
                         pixels,
                         size: target,
                         epoch,
-                        crop: None,
+                        resampled: None,
                         idle: 0,
                         liveness,
                     },
@@ -1474,44 +1536,22 @@ mod cpu {
             let entry = derived.get_mut(&key)?;
             entry.idle = 0;
 
-            // The corners belong to the whole pane, but the cut is only the
-            // part of it lying over the source, at the derived texture's
-            // resolution — so both the shape and the radii are mapped into
-            // the cut's own pixels.
-            let scale = window.width as f32 / visible.width;
-            let shape = Rectangle {
-                x: (glass.x - visible.x) * scale,
-                y: (glass.y - visible.y) * scale,
-                width: glass.width * scale,
-                height: glass.height * scale,
+            let wanted = ResampleKey::new(entry.epoch, &resample, origin, size);
+            if let Some((cached, handle)) = &entry.resampled
+                && *cached == wanted
+            {
+                return Some(handle.clone());
+            }
+
+            let texels = Texels {
+                bytes: &entry.pixels,
+                size: entry.size,
             };
+            let rgba = resample.run(texels, origin, size);
+            let handle = image::Handle::from_rgba(size.width, size.height, rgba);
+            entry.resampled = Some((wanted, handle.clone()));
 
-            let radii = <[f32; 4]>::from(frost.corners).map(|radius| radius * scale);
-
-            let handle = match &entry.crop {
-                Some((cached, cached_radii, cached_shape, handle))
-                    if *cached == window && *cached_radii == radii && *cached_shape == shape =>
-                {
-                    handle.clone()
-                }
-                _ => {
-                    let cut = crate::blur::cpu::crop_out(&entry.pixels, entry.size, window);
-                    let mut rgba = pixmap_to_rgba(&cut);
-
-                    round_corners(
-                        &mut rgba,
-                        Size::new(window.width, window.height),
-                        shape,
-                        radii,
-                    );
-
-                    let handle = image::Handle::from_rgba(window.width, window.height, rgba);
-                    entry.crop = Some((window, radii, shape, handle.clone()));
-                    handle
-                }
-            };
-
-            Some((handle, visible))
+            Some(handle)
         }
 
         /// Downscales and blurs the pixmap of `id`. `None` if the pixmap is
@@ -1568,53 +1608,6 @@ mod cpu {
         }
     }
 
-    /// Multiplies the alpha of a straight-alpha RGBA buffer by the coverage
-    /// of a rounded rectangle, so a composited texture can have corners.
-    ///
-    /// Alpha only: in straight alpha the colour of a partly covered pixel is
-    /// unchanged and only its coverage differs, so scaling the colour too
-    /// would darken every rounded edge — the same mistake, in the other
-    /// direction, that blurring in straight alpha would make.
-    ///
-    /// `iced_tiny_skia` never reads `image::Image::border_radius` (it
-    /// destructures the field away), so the software backend has no rounded
-    /// image of its own and this is where the corners come from. Runs once
-    /// per buffer, not per frame.
-    ///
-    /// `shape` and `radii` are both in this buffer's pixels, not in logical
-    /// ones: the caller scales them, because only it knows what the buffer
-    /// is a picture of.
-    pub(crate) fn round_corners(
-        rgba: &mut [u8],
-        size: Size<u32>,
-        shape: Rectangle,
-        radii: [f32; 4],
-    ) {
-        if radii.iter().all(|radius| *radius <= 0.0) {
-            return;
-        }
-
-        let extent = iced_core::Size::new(shape.width, shape.height);
-
-        for y in 0..size.height {
-            for x in 0..size.width {
-                // Sampled at the pixel's centre: a pixel is fully covered
-                // when its middle is inside, not when its top-left corner is.
-                // `shape` is where the rounded rectangle sits in this
-                // buffer's own pixels — usually the whole of it, but a pane
-                // of glass clipped to its source draws only part of a shape
-                // that extends past the buffer.
-                let centre = Point::new(x as f32 + 0.5 - shape.x, y as f32 + 0.5 - shape.y);
-                let coverage = crate::geometry::rounded_coverage(centre, extent, radii);
-
-                if coverage < 1.0 {
-                    let alpha = ((y * size.width + x) * 4 + 3) as usize;
-                    rgba[alpha] = (f32::from(rgba[alpha]) * coverage).round() as u8;
-                }
-            }
-        }
-    }
-
     /// Converts an `iced_tiny_skia` pixmap into the straight-alpha RGBA that
     /// `image::Handle::from_rgba` expects.
     ///
@@ -1653,7 +1646,7 @@ mod cpu {
 #[cfg(feature = "tiny-skia")]
 pub(crate) use cpu::TinySkiaCacheStore;
 #[cfg(all(test, feature = "tiny-skia"))]
-use cpu::{pixmap_to_rgba, round_corners};
+use cpu::pixmap_to_rgba;
 
 #[cfg(test)]
 mod tests {
@@ -1728,8 +1721,17 @@ mod tests {
 #[cfg(all(test, feature = "tiny-skia"))]
 mod store_tests {
     use super::*;
+    use crate::resample::{Kernel, Pane, Resample};
     use iced_core::Renderer as _;
-    use iced_core::{Font, Pixels};
+    use iced_core::{Font, Pixels, Point, Transformation, image};
+
+    /// The square `Source::placement` maps onto the texture.
+    const UNIT: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
 
     const SIZE: Size<u32> = Size {
         width: 4,
@@ -1770,8 +1772,14 @@ mod store_tests {
         assert_eq!(record, Record::Fresh);
     }
 
-    fn placed(store: &TinySkiaCacheStore, cache: &TextureCache) -> Rectangle {
-        store.source(cache.id()).expect("recorded").bounds
+    /// Where the texture of `cache` was placed on screen, as the
+    /// rectangle that bounds it.
+    fn screen_bounds(store: &TinySkiaCacheStore, cache: &TextureCache) -> Rectangle {
+        store
+            .source(cache.id())
+            .expect("recorded")
+            .placement
+            .bounds_of(UNIT)
     }
 
     #[test]
@@ -1789,7 +1797,7 @@ mod store_tests {
         let bounds = Rectangle::new(iced_core::Point::new(50.0, 0.0), Size::new(200.0, 100.0));
         store.note_composited(outer.id(), bounds, Transformation::IDENTITY);
         assert_eq!(
-            placed(&store, &inner),
+            screen_bounds(&store, &inner),
             Rectangle::new(iced_core::Point::new(70.0, 10.0), Size::new(40.0, 20.0))
         );
     }
@@ -1813,7 +1821,7 @@ mod store_tests {
 
         store.note_composited(outer.id(), bounds, stretch);
         assert_eq!(
-            placed(&store, &inner),
+            screen_bounds(&store, &inner),
             Rectangle::new(iced_core::Point::new(20.0, 10.0), Size::new(40.0, 20.0))
         );
     }
@@ -1833,7 +1841,7 @@ mod store_tests {
         );
         for cache in [&inner[0], &inner[1099]] {
             assert_eq!(
-                placed(&store, cache),
+                screen_bounds(&store, cache),
                 at + iced_core::Vector::new(100.0, 0.0)
             );
         }
@@ -1858,7 +1866,10 @@ mod store_tests {
             Rectangle::with_size(Size::new(100.0, 100.0)),
             Transformation::translate(5.0, 0.0),
         );
-        assert_eq!(placed(&store, &b), at + iced_core::Vector::new(5.0, 0.0));
+        assert_eq!(
+            screen_bounds(&store, &b),
+            at + iced_core::Vector::new(5.0, 0.0)
+        );
     }
 
     #[test]
@@ -1935,85 +1946,6 @@ mod store_tests {
         assert_eq!(cache.record_count(), 4);
     }
 
-    /// Straight-alpha RGBA, `width` x `height`, every pixel opaque red.
-    fn opaque_red(width: u32, height: u32) -> Vec<u8> {
-        [255u8, 0, 0, 255].repeat((width * height) as usize)
-    }
-
-    #[test]
-    fn a_zero_radius_leaves_every_byte_alone() {
-        let mut pixels = opaque_red(8, 8);
-        let before = pixels.clone();
-        round_corners(
-            &mut pixels,
-            Size::new(8, 8),
-            Rectangle::with_size(iced_core::Size::new(8.0, 8.0)),
-            [0.0; 4],
-        );
-        assert_eq!(pixels, before);
-    }
-
-    #[test]
-    fn rounding_clears_the_corners_and_spares_the_centre() {
-        let mut pixels = opaque_red(16, 16);
-        round_corners(
-            &mut pixels,
-            Size::new(16, 16),
-            Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
-            [6.0; 4],
-        );
-
-        let alpha = |x: u32, y: u32| pixels[((y * 16 + x) * 4 + 3) as usize];
-        for (x, y) in [(0, 0), (15, 0), (15, 15), (0, 15)] {
-            assert_eq!(alpha(x, y), 0, "corner ({x}, {y}) should be cut away");
-        }
-        assert_eq!(alpha(8, 8), 255, "the centre is untouched");
-        assert_eq!(alpha(8, 0), 255, "the middle of an edge is untouched");
-    }
-
-    #[test]
-    fn rounding_scales_alpha_only_and_never_the_colour() {
-        // Straight alpha: the colour of a partly covered pixel does not
-        // change, only how much of it there is. Scaling RGB here would
-        // darken every rounded edge — the same class of bug premultiplied
-        // blurring exists to avoid.
-        let mut pixels = opaque_red(16, 16);
-        round_corners(
-            &mut pixels,
-            Size::new(16, 16),
-            Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
-            [6.0; 4],
-        );
-
-        for pixel in pixels.as_chunks::<4>().0 {
-            assert_eq!(pixel[0], 255, "red channel untouched");
-            assert_eq!(pixel[1], 0);
-            assert_eq!(pixel[2], 0);
-        }
-    }
-
-    #[test]
-    fn the_arc_is_antialiased_rather_than_stepped() {
-        let mut pixels = opaque_red(32, 32);
-        round_corners(
-            &mut pixels,
-            Size::new(32, 32),
-            Rectangle::with_size(iced_core::Size::new(32.0, 32.0)),
-            [10.0; 4],
-        );
-
-        let alpha = |x: u32, y: u32| pixels[((y * 32 + x) * 4 + 3) as usize];
-        let partial = (0..32)
-            .flat_map(|y| (0..32).map(move |x| (x, y)))
-            .filter(|&(x, y)| (1..255).contains(&alpha(x, y)))
-            .count();
-
-        assert!(
-            partial >= 8,
-            "expected a soft arc, found {partial} partly covered pixels"
-        );
-    }
-
     #[test]
     fn pixmap_bytes_are_swizzled_and_demultiplied() {
         // Premultiplied BGRA: 50 %-alpha pure red, transparent, opaque (r=30,g=20,b=10).
@@ -2051,10 +1983,10 @@ mod store_tests {
         let cache = TextureCache::new();
         assert_eq!(store.record(&cache, SIZE, 1.0, empty), Record::Fresh);
 
-        let bounds = store.source(cache.id()).expect("recorded").bounds;
+        let bounds = screen_bounds(&store, &cache);
         assert_eq!(
-            bounds,
-            Rectangle::with_size(Size::new(0.0, 0.0)),
+            bounds.size(),
+            Size::new(0.0, 0.0),
             "a texture that was never composited claims no place on screen"
         );
 
@@ -2065,7 +1997,7 @@ mod store_tests {
             height: 4.0,
         };
         store.note_composited(cache.id(), placed, Transformation::IDENTITY);
-        let bounds = store.source(cache.id()).expect("recorded").bounds;
+        let bounds = screen_bounds(&store, &cache);
         assert_eq!(bounds, placed);
 
         // A re-record must not lose the placement: the texture is replaced,
@@ -2074,7 +2006,7 @@ mod store_tests {
         // of glass sampling nothing.
         cache.invalidate();
         assert_eq!(store.record(&cache, SIZE, 1.0, empty), Record::Fresh);
-        let bounds = store.source(cache.id()).expect("recorded").bounds;
+        let bounds = screen_bounds(&store, &cache);
         assert_eq!(bounds, placed, "an invalidation keeps the placement");
 
         // A resize reaches the same entry down a different path.
@@ -2082,7 +2014,7 @@ mod store_tests {
             store.record(&cache, Size::new(5, 4), 1.0, empty),
             Record::Fresh
         );
-        let bounds = store.source(cache.id()).expect("recorded").bounds;
+        let bounds = screen_bounds(&store, &cache);
         assert_eq!(bounds, placed, "so does a resize");
 
         // An unknown or uncacheable id is a no-op, not a panic.
@@ -2104,7 +2036,7 @@ mod store_tests {
         // The stale texture was dropped, so the new one has never been
         // composited — unlike a re-record, there is no placement to carry.
         assert_eq!(store.record(&cache, SIZE, 1.0, empty), Record::Fresh);
-        let bounds = store.source(cache.id()).expect("recorded").bounds;
+        let bounds = screen_bounds(&store, &cache);
         assert_eq!(bounds.width, 0.0);
         assert_eq!(bounds.height, 0.0);
     }
@@ -2145,6 +2077,40 @@ mod store_tests {
         }
     }
 
+    /// The backdrop of `id` for a pane of glass at `glass` on a screen at
+    /// scale 1, asked for the way the software renderer asks: through the
+    /// inverse of the source's placement, over the whole pixels where the
+    /// two overlap.
+    fn frosted_at(
+        store: &TinySkiaCacheStore,
+        id: Id,
+        frost: Frost,
+        glass: Rectangle,
+    ) -> Option<image::Handle> {
+        store.frosted(id, frost, |placement| {
+            let to_source = placement.inverse()?;
+            let device = glass.intersection(&placement.bounds_of(UNIT))?;
+            let origin = (device.x.floor() as i32, device.y.floor() as i32);
+            let size = Size::new(
+                (device.x + device.width).ceil() as u32 - origin.0 as u32,
+                (device.y + device.height).ceil() as u32 - origin.1 as u32,
+            );
+            let resample = Resample {
+                to_local: to_source,
+                bounds: UNIT,
+                kernel: Kernel::Bilinear,
+                edge: crate::geometry::edge_scale(to_source),
+                corners: None,
+                pane: Some(Pane {
+                    to_shape: TransformAffine::IDENTITY,
+                    shape: glass,
+                    radii: [0.0; 4],
+                }),
+            };
+            Some((resample, origin, size))
+        })
+    }
+
     /// A source recorded and composited over `GLASS`, ready to be frosted.
     fn frosted_source(store: &TinySkiaCacheStore) -> TextureCache {
         let cache = TextureCache::new();
@@ -2159,7 +2125,7 @@ mod store_tests {
         let cache = frosted_source(&store);
         let blur = frost_of(2.0, 2);
 
-        assert!(store.frosted(cache.id(), blur, GLASS).is_some());
+        assert!(frosted_at(&store, cache.id(), blur, GLASS).is_some());
         assert_eq!(store.blur_count(), 1);
 
         // Redrawing the same glass, and moving, resizing and clipping it,
@@ -2172,13 +2138,13 @@ mod store_tests {
                 ..GLASS
             },
         ] {
-            assert!(store.frosted(cache.id(), blur, glass).is_some());
+            assert!(frosted_at(&store, cache.id(), blur, glass).is_some());
         }
         assert_eq!(store.blur_count(), 1, "moving the glass is free");
 
         cache.invalidate();
         assert_eq!(store.record(&cache, SIZE, 1.0, red), Record::Fresh);
-        assert!(store.frosted(cache.id(), blur, GLASS).is_some());
+        assert!(frosted_at(&store, cache.id(), blur, GLASS).is_some());
         assert_eq!(store.blur_count(), 2, "a new source epoch re-blurs once");
     }
 
@@ -2187,12 +2153,12 @@ mod store_tests {
         let store = store();
         let cache = frosted_source(&store);
 
-        let _ = store.frosted(cache.id(), frost_of(2.0, 2), GLASS);
-        let _ = store.frosted(cache.id(), frost_of(2.0, 2), GLASS);
+        let _ = frosted_at(&store, cache.id(), frost_of(2.0, 2), GLASS);
+        let _ = frosted_at(&store, cache.id(), frost_of(2.0, 2), GLASS);
         assert_eq!(store.derived_len(), 1, "same radius, one derivative");
         assert_eq!(store.blur_count(), 1);
 
-        let _ = store.frosted(cache.id(), frost_of(4.0, 2), GLASS);
+        let _ = frosted_at(&store, cache.id(), frost_of(4.0, 2), GLASS);
         assert_eq!(store.derived_len(), 2, "a second radius, a second one");
         assert_eq!(store.blur_count(), 2);
     }
@@ -2201,7 +2167,7 @@ mod store_tests {
     fn derivatives_die_with_their_source() {
         let store = store();
         let cache = frosted_source(&store);
-        let _ = store.frosted(cache.id(), frost_of(2.0, 2), GLASS);
+        let _ = frosted_at(&store, cache.id(), frost_of(2.0, 2), GLASS);
         assert_eq!(store.derived_len(), 1);
 
         store.begin_frame();
@@ -2217,7 +2183,7 @@ mod store_tests {
     fn a_derivative_nobody_draws_is_released() {
         let store = store();
         let cache = frosted_source(&store);
-        let _ = store.frosted(cache.id(), frost_of(2.0, 2), GLASS);
+        let _ = frosted_at(&store, cache.id(), frost_of(2.0, 2), GLASS);
 
         for _ in 0..crate::blur::DERIVED_IDLE_FRAMES {
             store.begin_frame();
@@ -2235,7 +2201,7 @@ mod store_tests {
 
         // Never recorded.
         let missing = TextureCache::new();
-        assert!(store.frosted(missing.id(), blur, GLASS).is_none());
+        assert!(frosted_at(&store, missing.id(), blur, GLASS).is_none());
 
         // Uncacheable.
         let oversized = TextureCache::new();
@@ -2244,12 +2210,12 @@ mod store_tests {
             store.record(&oversized, too_big, 1.0, empty),
             Record::Uncacheable
         );
-        assert!(store.frosted(oversized.id(), blur, GLASS).is_none());
+        assert!(frosted_at(&store, oversized.id(), blur, GLASS).is_none());
 
         // Recorded but never composited: it claims no place on screen.
         let unplaced = TextureCache::new();
         assert_eq!(store.record(&unplaced, SIZE, 1.0, red), Record::Fresh);
-        assert!(store.frosted(unplaced.id(), blur, GLASS).is_none());
+        assert!(frosted_at(&store, unplaced.id(), blur, GLASS).is_none());
 
         // Composited, but the glass is somewhere else entirely.
         let elsewhere = frosted_source(&store);
@@ -2258,7 +2224,7 @@ mod store_tests {
             y: 500.0,
             ..GLASS
         };
-        assert!(store.frosted(elsewhere.id(), blur, away).is_none());
+        assert!(frosted_at(&store, elsewhere.id(), blur, away).is_none());
 
         assert_eq!(store.blur_count(), 0);
         assert_eq!(store.derived_len(), 0);
@@ -2274,7 +2240,7 @@ mod store_tests {
         assert_eq!(store.record(&cache, SIZE, 2.0, red), Record::Fresh);
         store.note_composited(cache.id(), GLASS, Transformation::IDENTITY);
 
-        assert!(store.frosted(cache.id(), frost_of(6.0, 1), GLASS).is_some());
+        assert!(frosted_at(&store, cache.id(), frost_of(6.0, 1), GLASS).is_some());
 
         let blurs = store.derived_blurs();
         assert_eq!(blurs.len(), 1);
@@ -2285,30 +2251,41 @@ mod store_tests {
         );
     }
 
+    /// A pane turned with its source reads the texel drawn under each of
+    /// its pixels: the resample runs through the inverse of the source's
+    /// placement, so a quarter turn turns the backdrop too.
     #[test]
-    fn frosted_returns_the_part_of_the_glass_the_source_covers() {
+    fn the_backdrop_is_read_through_the_sources_own_map() {
         let store = store();
-        let cache = frosted_source(&store);
-        // Glass that hangs off the right-hand edge of the source.
-        let overhang = Rectangle {
-            x: 2.0,
-            y: 0.0,
-            width: 8.0,
-            height: 4.0,
+        let cache = TextureCache::new();
+        // Red on the left half, transparent on the right.
+        let half = |mut renderer: iced_tiny_skia::Renderer, viewport: &iced_graphics::Viewport| {
+            renderer.reset(Rectangle::with_size(viewport.logical_size()));
+            renderer.fill_quad(
+                iced_core::renderer::Quad {
+                    bounds: Rectangle::new(Point::ORIGIN, Size::new(10.0, 20.0)),
+                    ..iced_core::renderer::Quad::default()
+                },
+                iced_core::Color::from_rgb(1.0, 0.0, 0.0),
+            );
+            renderer
         };
-
-        let (_, drawn) = store
-            .frosted(cache.id(), frost_of(2.0, 2), overhang)
-            .expect("they overlap");
-
         assert_eq!(
-            drawn,
-            Rectangle {
-                x: 2.0,
-                y: 0.0,
-                width: 2.0,
-                height: 4.0
-            }
+            store.record(&cache, Size::new(20, 20), 1.0, half),
+            Record::Fresh
         );
+        let bounds = Rectangle::with_size(iced_core::Size::new(20.0, 20.0));
+        let quarter =
+            TransformAffine::with_rotation(iced_core::Degrees(90.0)).around(bounds.center());
+        store.note_composited(cache.id(), bounds, quarter);
+
+        let handle = frosted_at(&store, cache.id(), frost_of(1.0, 1), bounds).expect("overlaps");
+        let image::Handle::Rgba { pixels, width, .. } = handle else {
+            panic!("a resample is raw RGBA");
+        };
+        let alpha = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
+        // Turned clockwise, the red left half is now the top.
+        assert_eq!(alpha(10, 3), 255, "the top is opaque");
+        assert_eq!(alpha(10, 16), 0, "the bottom is clear");
     }
 }

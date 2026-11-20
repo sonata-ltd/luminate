@@ -5,8 +5,8 @@ use iced_animate::{Anim, Curve, Motion, MotionKey, Tier};
 use iced_core::layout::{Layout, Limits, Node};
 use iced_core::widget::{Id, Operation, Tree, tree};
 use iced_core::{
-    Clipboard, Element, Event, Length, Pixels, Point, Rectangle, Shell, Size, Transformation,
-    Vector, Widget, mouse, overlay, renderer, window,
+    Clipboard, Element, Event, Length, Pixels, Point, Rectangle, Shell, Size, Vector, Widget,
+    mouse, overlay, renderer, window,
 };
 
 use crate::ancestors;
@@ -934,8 +934,7 @@ where
                         composite.cache_bounds,
                         composite.cache_bounds,
                         clip,
-                        Transformation::IDENTITY,
-                        Composite::plain(filter),
+                        Composite::new(filter),
                     ),
                     // Too large for a texture: the page is already laid out
                     // where it is drawn, so draw it there under the same clip.

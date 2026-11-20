@@ -1,6 +1,5 @@
 //! What the engine can interpolate, and how a widget reads it back.
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 use iced_core::{Color, Padding, Pixels, Point, Radians, Rectangle, Size, Vector, border::Radius};
@@ -233,13 +232,40 @@ pub struct Anim<T> {
     inner: Inner<T>,
 }
 
-/// A projection from a track's raw slots to the value a derived handle reads.
-type Project<T> = Arc<dyn Fn(&[f32; MAX_COMPONENTS]) -> T + Send + Sync>;
+/// Which of a track's two published states a handle is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// Where it is now: [`Anim::get`].
+    Value,
+    /// Where it is headed: [`Anim::target`].
+    Target,
+}
+
+impl Reading {
+    /// The slots of `track` this reading reads.
+    pub(crate) fn slots(self, track: &Track) -> [f32; MAX_COMPONENTS] {
+        match self {
+            Self::Value => track.value(),
+            Self::Target => track.target(),
+        }
+    }
+}
+
+/// A projection from a track to the value a derived handle reads.
+///
+/// It is handed the track itself rather than a copy of its slots, so that
+/// a projection which reads more than the slots — a transition's ends —
+/// can order its loads against the track's (see
+/// [`Track::restart_with`]).
+type Project<T> = Arc<dyn Fn(&Track, Reading) -> T + Send + Sync>;
 
 #[derive(Clone)]
 enum Inner<T> {
     Const(T),
-    Live(Arc<Track>, PhantomData<fn() -> T>),
+    /// A track read as `T`: the projection is the type's own
+    /// [`Animatable::read`], kept as a plain function pointer so that the
+    /// variant needs no bound on `T` and allocates nothing.
+    Live(Arc<Track>, fn(&[f32; MAX_COMPONENTS]) -> T),
     /// A value computed from another track's, every time it is read: a point
     /// on a path from a progress, say. See [`Anim::map`].
     Derived(Arc<Track>, Project<T>),
@@ -259,17 +285,9 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
 }
 
 impl<T: Animatable> Anim<T> {
-    /// A value that never moves.
-    #[must_use]
-    pub const fn constant(value: T) -> Self {
-        Self {
-            inner: Inner::Const(value),
-        }
-    }
-
     pub(crate) fn live(track: Arc<Track>) -> Self {
         Self {
-            inner: Inner::Live(track, PhantomData),
+            inner: Inner::Live(track, T::read),
         }
     }
 
@@ -288,8 +306,32 @@ impl<T: Animatable> Anim<T> {
             Inner::Const(value) => Anim::constant(convert(value)),
             Inner::Live(track, _) => Anim::live(track),
             Inner::Derived(track, project) => Anim {
-                inner: Inner::Derived(track, Arc::new(move |slots| convert(project(slots)))),
+                inner: Inner::Derived(
+                    track,
+                    Arc::new(move |track, reading| convert(project(track, reading))),
+                ),
             },
+        }
+    }
+}
+
+impl<T: Clone + 'static> Anim<T> {
+    /// A value that never moves.
+    #[must_use]
+    pub const fn constant(value: T) -> Self {
+        Self {
+            inner: Inner::Const(value),
+        }
+    }
+
+    /// A handle whose value is `project` of `track`, computed on every
+    /// read: how a structured value is read through a progress.
+    pub(crate) fn derived(
+        track: Arc<Track>,
+        project: impl Fn(&Track, Reading) -> T + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Inner::Derived(track, Arc::new(project)),
         }
     }
 
@@ -315,19 +357,29 @@ impl<T: Animatable> Anim<T> {
     /// `f` runs on every [`get`](Self::get) and [`target`](Self::target),
     /// inside `draw` or `layout`: keep it cheap, and precompute anything
     /// heavy (a path's length table) outside it.
+    ///
+    /// `U` need not be [`Animatable`]: a progress can be mapped into any
+    /// value at all, such as a
+    /// [`TransformList`](crate::transform::TransformList) blended by it.
     #[must_use]
-    pub fn map<U: Animatable>(&self, f: impl Fn(T) -> U + Send + Sync + 'static) -> Anim<U> {
+    pub fn map<U: Clone + 'static>(&self, f: impl Fn(T) -> U + Send + Sync + 'static) -> Anim<U> {
         match &self.inner {
-            Inner::Const(value) => Anim::constant(f(*value)),
-            Inner::Live(track, _) => Anim {
-                inner: Inner::Derived(Arc::clone(track), Arc::new(move |slots| f(T::read(slots)))),
-            },
+            Inner::Const(value) => Anim::constant(f(value.clone())),
+            Inner::Live(track, read) => {
+                let read = *read;
+                Anim {
+                    inner: Inner::Derived(
+                        Arc::clone(track),
+                        Arc::new(move |track, reading| f(read(&reading.slots(track)))),
+                    ),
+                }
+            }
             Inner::Derived(track, project) => {
                 let project = Arc::clone(project);
                 Anim {
                     inner: Inner::Derived(
                         Arc::clone(track),
-                        Arc::new(move |slots| f(project(slots))),
+                        Arc::new(move |track, reading| f(project(track, reading))),
                     ),
                 }
             }
@@ -343,18 +395,20 @@ impl<T: Animatable> Anim<T> {
     /// engine method can take `&self`, but a multi-component value read from
     /// another thread while the engine ticks may tear (one channel from this
     /// frame, another from the next). The engine is single-threaded by
-    /// design.
+    /// design. A [`Motion::transition`](crate::Motion::transition) handle
+    /// is the exception: it reads one progress against the ends it belongs
+    /// to, from any thread.
     #[must_use]
     pub fn get(&self) -> T {
         match &self.inner {
-            Inner::Const(value) => *value,
-            Inner::Live(track, _) => {
+            Inner::Const(value) => value.clone(),
+            Inner::Live(track, read) => {
                 track.touch();
-                T::read(&track.value())
+                read(&track.value())
             }
             Inner::Derived(track, project) => {
                 track.touch();
-                project(&track.value())
+                project(track, Reading::Value)
             }
         }
     }
@@ -372,14 +426,14 @@ impl<T: Animatable> Anim<T> {
     #[must_use]
     pub fn target(&self) -> T {
         match &self.inner {
-            Inner::Const(value) => *value,
-            Inner::Live(track, _) => {
+            Inner::Const(value) => value.clone(),
+            Inner::Live(track, read) => {
                 track.touch();
-                T::read(&track.target())
+                read(&track.target())
             }
             Inner::Derived(track, project) => {
                 track.touch();
-                project(&track.target())
+                project(track, Reading::Target)
             }
         }
     }
@@ -430,7 +484,12 @@ impl<T: Animatable> From<T> for Anim<T> {
     }
 }
 
-impl<T: Animatable> From<&Anim<T>> for Anim<T> {
+/// A borrowed handle converts into a clone of it, for any value a handle
+/// can be read as — a structured one such as a
+/// [`TransformList`](crate::transform::TransformList) included — so a
+/// setter taking `impl Into<Anim<T>>` accepts `&handle` as it accepts
+/// `handle.clone()`.
+impl<T: Clone + 'static> From<&Anim<T>> for Anim<T> {
     fn from(value: &Anim<T>) -> Self {
         value.clone()
     }
@@ -439,6 +498,23 @@ impl<T: Animatable> From<&Anim<T>> for Anim<T> {
 impl<T: Animatable + Default> Default for Anim<T> {
     fn default() -> Self {
         Self::constant(T::default())
+    }
+}
+
+#[cfg(test)]
+mod borrowed_conversion {
+    use crate::Anim;
+    use crate::transform::TransformList;
+
+    /// A setter taking `impl Into<Anim<T>>` accepts a borrowed handle of any
+    /// readable `T`, structured values included, as it accepts a clone.
+    #[test]
+    fn a_borrowed_handle_of_a_structured_value_converts() {
+        fn take(value: impl Into<Anim<TransformList>>) -> Anim<TransformList> {
+            value.into()
+        }
+        let handle = Anim::constant(TransformList::new().scale(2.0, 1.0));
+        assert_eq!(take(&handle).get(), handle.get());
     }
 }
 

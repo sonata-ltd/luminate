@@ -34,6 +34,8 @@ struct Harness {
     now: Instant,
     cursor: mouse::Cursor,
     size: Size,
+    /// Every message published so far.
+    published: Vec<()>,
 }
 
 impl Harness {
@@ -44,6 +46,7 @@ impl Harness {
             now: Instant::now(),
             cursor: mouse::Cursor::Unavailable,
             size,
+            published: Vec::new(),
         }
     }
 
@@ -56,13 +59,12 @@ impl Harness {
             UserInterface::build(root, self.size, cache, &mut self.renderer);
         let mut all = vec![Event::Window(window::Event::RedrawRequested(self.now))];
         all.extend_from_slice(events);
-        let mut messages = Vec::new();
         let _ = ui.update(
             &all,
             self.cursor,
             &mut self.renderer,
             &mut clipboard::Null,
-            &mut messages,
+            &mut self.published,
         );
         self.renderer.reset(Rectangle::with_size(self.size));
         ui.draw(
@@ -225,6 +227,266 @@ fn oversized_content_falls_back_inline_at_its_own_position() {
         0,
         "uncacheable content is never rasterised"
     );
+}
+
+/// Content too large for a texture is drawn upright under a rotation (same
+/// centre and area). It has to be culled and clipped by that upright
+/// picture, not by the rotated one it stands in for: a 17 000 × 40 bar at
+/// (20, 20), turned a quarter about its centre (8 520, 40) and moved right,
+/// stands upright at x = 8 520 + `shift` ± 20 — wholly or mostly off this
+/// window — while its fallback lies along y = 20..60 with that same centre,
+/// across most of it.
+#[test]
+fn oversized_turned_content_is_culled_and_clipped_by_what_is_drawn() {
+    use iced_texture_cache::transform::TransformList;
+
+    // Off the window entirely when turned (x from 17 500), and partly on it
+    // (x 16 500..16 540, so the turned clip is a 40 px sliver).
+    for shift in [9_000.0, 8_000.0] {
+        let mut h = Harness::new(Size::new(17_100.0, 100.0));
+        let cache = TextureCache::new();
+        let view = container(
+            cached(
+                cache.clone(),
+                shape().width(17_000.0).height(40.0).fill(RED),
+            )
+            .transform(
+                TransformList::new()
+                    .translate(shift, 0.0)
+                    .rotate(iced::Degrees(90.0)),
+            ),
+        )
+        .padding(20);
+        let rgba = h.frame(view, &[], 1.0);
+        let centre = 8_520 + shift as usize;
+        for x in [10_000, 12_000, centre - 5_000] {
+            assert_eq!(
+                h.pixel(&rgba, x, 40),
+                [255, 0, 0, 255],
+                "shift {shift}: the upright fallback covers x = {x}"
+            );
+        }
+        assert_eq!(
+            h.pixel(&rgba, 10_000, 10),
+            [255, 255, 255, 255],
+            "shift {shift}: and is upright, 40 px tall"
+        );
+        assert_eq!(cache.record_count(), 0);
+    }
+}
+
+/// A morph moves content too large for a texture before the rotation
+/// does, and the upright picture drawn in its place is the closest map to
+/// the two together. The pointer has to go back through that same map: a
+/// 17 000 × 40 button turned a quarter about its centre and morphed 20 px
+/// to the right is drawn 20 px *down* from its layout box, and a press
+/// there must press it.
+#[test]
+fn a_press_on_morphed_oversized_turned_content_lands_where_it_is_drawn() {
+    use iced::mouse::Button;
+    use iced_texture_cache::Morph;
+    use iced_texture_cache::transform::TransformList;
+
+    let mut h = Harness::new(Size::new(17_100.0, 100.0));
+    let cache = TextureCache::new();
+    let view = || {
+        container(
+            cached(
+                cache.clone(),
+                button(space().width(17_000.0).height(40.0))
+                    .padding(0)
+                    .on_press(()),
+            )
+            .transform(TransformList::new().rotate(iced::Degrees(90.0)))
+            // Halfway to a frame of the same size 40 px to the right: the
+            // content moves 20 px right, unscaled and uncropped.
+            .morph(
+                0.5,
+                Morph {
+                    target: Rectangle::new(iced::Point::new(60.0, 20.0), Size::new(17_000.0, 40.0)),
+                    radius: 0.0,
+                    target_radius: 0.0,
+                },
+            ),
+        )
+        .padding(20)
+    };
+
+    let at = iced::Point::new(100.0, 70.0);
+    h.cursor = mouse::Cursor::Available(at);
+    let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
+    let rgba = h.frame(view(), std::slice::from_ref(&moved), 1.0);
+    let _ = h.frame(view(), &[moved], 1.0);
+    // Drawn there: y = 40..80, not the layout box's 20..60.
+    assert_ne!(
+        h.pixel(&rgba, 100, 70),
+        [255, 255, 255, 255],
+        "drawn at (100, 70)"
+    );
+    assert_eq!(
+        h.pixel(&rgba, 100, 30),
+        [255, 255, 255, 255],
+        "and not above"
+    );
+    assert_eq!(cache.record_count(), 0, "too large for a texture");
+
+    let _ = h.frame(
+        view(),
+        &[Event::Mouse(mouse::Event::ButtonPressed(Button::Left))],
+        1.0,
+    );
+    let _ = h.frame(
+        view(),
+        &[Event::Mouse(mouse::Event::ButtonReleased(Button::Left))],
+        1.0,
+    );
+    assert_eq!(h.published, vec![()], "pressed where it is drawn");
+}
+
+/// A skew coefficient of 0.000 09 is tiny as a number and not on screen:
+/// across a 16 000 px tall layer it moves the ends by 0.72 px each way.
+/// Drawn live at rest, the layer must keep it, so the live frame and the
+/// composited one agree — `live_at_rest` is an optimisation, not a change
+/// of picture.
+#[test]
+fn a_small_skew_over_a_tall_layer_is_drawn_live_as_composited() {
+    use iced_texture_cache::transform::{Affine, TransformList};
+
+    let skew = TransformList::new().matrix(Affine::new(1.0, 0.0, 0.000_09, 1.0, 0.0, 0.0));
+    let shot = |live: bool| {
+        let mut h = Harness::new(Size::new(80.0, 16_040.0));
+        let cache = TextureCache::new();
+        let view = || {
+            container(
+                cached(
+                    cache.clone(),
+                    shape().width(40.0).height(16_000.0).fill(RED),
+                )
+                .transform(skew.clone())
+                .live_at_rest(live),
+            )
+            .padding(20)
+        };
+        let _ = h.frame(view(), &[], 1.0);
+        let rgba = h.frame(view(), &[], 1.0);
+        // Near the top, where the skew has moved the left edge 0.72 px
+        // left, and near the bottom, where it has moved it 0.72 px right.
+        [(19, 40), (20, 40), (19, 16_000), (20, 16_000)].map(|(x, y)| h.pixel(&rgba, x, y))
+    };
+    let composited = shot(false);
+    let live = shot(true);
+    assert_ne!(
+        composited[0],
+        [255, 255, 255, 255],
+        "the skew reaches pixel 19 at the top"
+    );
+    assert_eq!(
+        composited[2],
+        [255, 255, 255, 255],
+        "and leaves it at the bottom"
+    );
+    for (c, l) in composited.iter().zip(&live) {
+        assert!(
+            c.iter().zip(l).all(|(a, b)| a.abs_diff(*b) <= 12),
+            "composited {composited:?}, live {live:?}"
+        );
+    }
+}
+
+/// A scale so large its area overflows `f32` has no faithful iced
+/// transformation, and must not be handed to the renderer as one: drawn
+/// live or composited, it draws without panicking.
+#[test]
+fn a_scale_whose_area_overflows_is_never_drawn_live() {
+    use iced_texture_cache::transform::{TransformList, TransformOrigin};
+
+    for live in [false, true] {
+        let mut h = Harness::new(Size::new(80.0, 80.0));
+        let cache = TextureCache::new();
+        let view = || {
+            container(
+                cached(cache.clone(), shape().width(40.0).height(40.0).fill(RED))
+                    .transform(TransformList::new().scale(1e20, 2e20))
+                    .transform_origin(TransformOrigin::TOP_LEFT)
+                    .live_at_rest(live),
+            )
+            .padding(20)
+        };
+        let _ = h.frame(view(), &[], 1.0);
+        let _ = h.frame(view(), &[], 1.0);
+    }
+}
+
+/// Maps with finite coefficients that overflow `f32` somewhere on the way to
+/// the screen — huge scales, translations, skews, mirrors, and maps all but
+/// collapsed — go through the whole draw path, composited, drawn live at
+/// rest, under a pane of frosted glass and, too large for a texture, drawn in
+/// place. None may panic or hand a backend anything non-finite; each draws
+/// what `f32` can place or, documented, nothing. Translated past the window,
+/// there is nothing to see.
+#[test]
+fn extreme_but_finite_maps_never_panic() {
+    use iced::widget::stack;
+    use iced_texture_cache::frosted;
+    use iced_texture_cache::transform::{Affine, TransformList, TransformOrigin};
+
+    let maps = [
+        Affine::with_scale(1e20, 2e20),
+        Affine::with_scale(1e-20, 1e-20),
+        Affine::with_scale(1e20, 1e-20),
+        Affine::with_scale(1.01e-4, 1.01e-4),
+        Affine::with_rotation(iced::Degrees(37.0)) * Affine::with_scale(1e19, 1e19),
+        Affine::new(1.0, 0.0, 1e20, 1.0, 0.0, 0.0),
+        Affine::new(1e20, 1.5e20, 1e20, 1e20, 0.0, 0.0),
+        Affine::new(3e38, 3e38, 3e38, 3e38, 0.0, 0.0),
+        Affine::new(3e38, 0.0, 0.0, 3e38, 0.0, 0.0),
+        Affine::with_translation(iced::Vector::new(1e30, -1e30)),
+        Affine::with_translation(iced::Vector::new(3e38, 3e38)),
+    ];
+    let away = |map: &Affine| map.translation().x.abs() >= 1e30;
+
+    for map in &maps {
+        for origin in [TransformOrigin::CENTRE, TransformOrigin::TOP_LEFT] {
+            for live in [false, true] {
+                let mut h = Harness::new(Size::new(80.0, 80.0));
+                let source = TextureCache::new();
+                let view = || {
+                    stack![
+                        container(
+                            cached(source.clone(), shape().width(40.0).height(40.0).fill(RED),)
+                                .transform(TransformList::new().matrix(*map))
+                                .transform_origin(origin)
+                                .live_at_rest(live),
+                        )
+                        .padding(20),
+                        frosted(source.clone()).radius(2.0),
+                    ]
+                };
+                let _ = h.frame(view(), &[], 1.0);
+                let rgba = h.frame(view(), &[], 1.0);
+                if away(map) {
+                    assert!(
+                        rgba.chunks(4).all(|px| px == [255, 255, 255, 255]),
+                        "{map:?} is far off screen"
+                    );
+                }
+            }
+        }
+    }
+
+    // Too large for a texture: drawn in place under the closest map.
+    for map in [maps[0], maps[5], maps[7], maps[10]] {
+        let mut h = Harness::new(Size::new(17_100.0, 60.0));
+        let view = container(
+            cached(
+                TextureCache::new(),
+                shape().width(17_000.0).height(20.0).fill(RED),
+            )
+            .transform(TransformList::new().matrix(map)),
+        )
+        .padding(20);
+        let _ = h.frame(view, &[], 1.0);
+    }
 }
 
 #[test]

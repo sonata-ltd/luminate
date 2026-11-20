@@ -16,6 +16,8 @@ mod radial;
 mod reaction;
 mod record;
 mod renderer;
+#[cfg(any(feature = "tiny-skia", test))]
+mod resample;
 #[cfg(all(test, feature = "tiny-skia"))]
 mod test_support;
 mod texture_cache;
@@ -28,6 +30,10 @@ compile_error!(
 );
 
 pub use iced_animate;
+/// 2D transforms: `iced_animate::transform`, re-exported, so a host
+/// compositing through this crate names the same types it places and
+/// hit-tests with.
+pub use iced_animate::transform;
 
 pub use cached::{Cached, PixelSnap, cached};
 pub use compositor::Compositor;
@@ -99,5 +105,13 @@ pub mod testing {
     #[must_use]
     pub fn derived_len(renderer: &crate::Renderer) -> usize {
         crate::renderer::derived_len(renderer)
+    }
+
+    /// Composites the software renderer's store has resampled since it was
+    /// created; `0` on wgpu, which resamples on the GPU. Diagnostics only,
+    /// for tests that assert a resting composite is not resampled again.
+    #[must_use]
+    pub fn resample_count(renderer: &crate::Renderer) -> u64 {
+        crate::renderer::resample_count(renderer)
     }
 }

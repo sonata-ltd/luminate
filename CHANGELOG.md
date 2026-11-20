@@ -14,15 +14,89 @@ The first release. What each crate provides:
 
 - Licensed the workspace under LGPL 2.1 or later. The bundled Inter font
   remains under the SIL Open Font License 1.1.
+- `iced_texture_cache::Composite` is `#[non_exhaustive]` and carries the
+  composite's map as a new `transform: Transform` field; build it with
+  `Composite::new(filter)` and the setters `transform`, `opacity`, `filter`,
+  `corners`, `warp`. `TextureRenderer::draw_cached` lost its
+  `transform: Transformation` argument, which now travels in the composite,
+  and draws any 2D affine map on both backends (one path per backend, no
+  separate affine method). A third-party `TextureRenderer` must draw the new
+  field.
+- `iced_texture_cache::TextureRenderer::draw_frosted` takes the pane's
+  placement as a `Transform` instead of a `Transformation`. A pane reads its
+  source through the inverse of the full map the source was composited
+  under, so glass over a rotated, skewed or mirrored `Cached` shows it as
+  drawn rather than upright, and the pane itself may be turned or skewed,
+  its edges and corners cut in its own frame. The software backend now
+  resamples the blurred backdrop at the GPU's exact positions instead of
+  stretching a whole-texel crop into place, so the two backends no longer
+  disagree by up to a derived texel.
+- `iced_texture_cache`: the software backend resamples every composite on
+  the CPU (`resample.rs`) with the wgpu shader's arithmetic and hands
+  `iced_tiny_skia` a raster aligned with the device grid, instead of drawing
+  the texture through its image pipeline. `FilterQuality::CatmullRom` is
+  therefore a true Catmull-Rom on the software backend too, where it used to
+  degrade to bilinear, and the two backends agree to within a few levels per
+  channel on sub-pixel, rotated and rounded composites.
+- `iced_texture_cache`: `Cached::scale` scales about the new
+  `transform_origin` (the centre, as before, unless it is set), and a
+  negative scale mirrors instead of being unsupported.
+- `iced_animate`: `Anim<T>` no longer requires `T: Animatable` to be read.
+  `constant`, `get`, `target`, `map`, `is_animating`, `is_live`,
+  `mark_tier` and `tier` take any `T: Clone + 'static`, and `map` may
+  project into any such type, so a progress can drive a structured value;
+  `From<&Anim<T>>` likewise, so a setter accepts `&handle` of a
+  `TransformList` as it accepts a clone.
+- `iced_animate` depends on `arc-swap` (MIT OR Apache-2.0) for the
+  lock-free shared ends of `Motion::transition`.
+
+### Removed
+
+- `iced_texture_cache::Composite::plain`: use `Composite::new`.
 
 ### Added
 
+- 2D affine transforms on composites, the CSS way, on both backends; see
+  the two crate sections below and `docs/design/affine-transforms.md`.
 - `iced_texture_cache::{Radial, RadialGradient, radial_gradient, RadialRenderer}`:
   composable radial paint layers, analytic GPU rendering, bounded software
   fallback, paint-tier animation and a dedicated Luminate overview page.
 
 #### iced_animate
 
+- `transform`: CSS 2D transforms as backend-free arithmetic. `Affine` (CSS
+  `matrix()`: `with_translation`, `with_scale`, `with_rotation`,
+  `with_skew`, `then`, `around`, `inverse`, `map_point`, `bounds_of`,
+  `to_local` and `hits` for hit-testing, `decompose`; `is_translation`,
+  `is_axis_aligned` and `to_transformation`, all exact, and
+  `deviation_from` to measure whether a simpler map is close enough over
+  given content, infinite when a corner overflows; `bounds_of` is NaN when
+  one does);
+  `TransformFunction` and `TransformList` (`<transform-list>`, built with
+  `translate`, `translate_x`, `translate_y`, `scale`, `scale_x`, `scale_y`,
+  `rotate`, `skew`, `skew_x`, `skew_y`, `matrix`, `to_affine`); `Offset`
+  (`px + percentage`, kept unresolved until the box is known);
+  `TransformOrigin`; `Decomposed` (CSS Transforms 1 §11.2 decomposition and
+  interpolation); `Transform`, the placement type composites are drawn
+  under; and `Interpolate`. `TransformList` interpolates by CSS Transforms 1
+  §9: identity padding, function-by-function interpolation of matching
+  pairs and primitives, and a matrix blend of the remainder that keeps its
+  percentages; a singular matrix makes the whole list's animation discrete,
+  as §9 requires. `Affine::determinant` and `Affine::inverse` work in `f64`,
+  so a map whose determinant overflows `f32` still inverts exactly, and an
+  inverse that cannot be held in `f32` is `None` rather than a collapsed
+  map.
+- `Motion::transition(key, curve, value)`: animates an `Interpolate` value
+  (a `TransformList`) through a 0→1 progress, idempotently; a retarget
+  starts from the current pose, and every handle on the key — including one
+  obtained before the retarget — reads the same ends, lock-free. The ends
+  are tagged with the run of the progress they belong to, so a read never
+  pairs new ends with old progress, even on another thread, and concurrent
+  first declarations of a key share one pair of ends. `target()` is where
+  the progress comes to rest — the start again after an even number of
+  alternating runs — not merely the declared end. Reusing a key across
+  `transition` and a plain track (`to`, `play`, `enter`, `retire`, `get`)
+  is reported like a type mismatch.
 - `Motion`: a tree-external animation engine with keyed tracks (`MotionKey`,
   `key!`), `to`, `to_set`, `play`, `enter`, `retire`, `presence`, `get`,
   `end_build`, `collect`, `track_count`.
@@ -105,10 +179,34 @@ The first release. What each crate provides:
   shape moved by an *ancestor* still pays that step — it can see its own
   tracks, but only that its bounds changed, never by how much of a device
   pixel — so `Never` is the answer there.
-- Depends on `iced_core` and `log` only.
+- Depends on `iced_core`, `log` and `arc-swap` only.
 
 #### iced_texture_cache
 
+- `Cached::transform(impl Into<Anim<TransformList>>)` and
+  `Cached::transform_origin(impl Into<Anim<TransformOrigin>>)`: rotate,
+  skew, mirror, scale non-uniformly and apply matrices to a composite, about
+  an origin, at `Tier::Composite`. Both backends resample through the
+  configured `FilterQuality`, anti-alias the quad's edges and corners across
+  one device pixel — a fractional axis-aligned edge included — and map the
+  pointer through the inverse; nested transformed caches compose. Content
+  too large for a texture is drawn upright under a rotation or a skew, and
+  culled and clipped by that upright picture, and the pointer goes back
+  through the same map, morph included. Rounded corners, and a frosted
+  pane's edges, ramp across one device pixel under any stretch or skew, with
+  distances to sides and vertices measured on screen. Whether a map counts
+  as a translation, as axis-aligned or as something iced can draw live is
+  measured in device pixels over the content (1/64 px), not by a
+  coefficient epsilon, so `live_at_rest` no longer drops a slight skew from a
+  large layer; a `Cached::scale` a hair off one is no longer rounded to one.
+  A map with finite coefficients that overflows `f32` on the way to the
+  screen (`scale(1e20, 2e20)`, say) draws what `f32` can place or nothing,
+  never a non-finite value handed to a backend, which panicked on the
+  software backend; and on wgpu a composite larger on screen than the
+  device's texture limit no longer fails validation. `iced_texture_cache::transform` re-exports
+  `iced_animate::transform`.
+- `testing::resample_count`: software resamples run, for tests.
+- Example `transform`.
 - `Cached` / `cached()`: records a subtree into a texture and composites it
   with animated `translate`, `scale`, `opacity`; `supersample`,
   `supersample_in_motion`, `pixel_snap(PixelSnap::{LayoutOnly, Auto, Always,
@@ -150,8 +248,9 @@ The first release. What each crate provides:
   shadow drawn outside its texture, the same frame. The pointer follows the
   picture.
 - `Frosted` / `frosted()`: a pane that composites a blurred copy of another
-  `Cached`'s texture — the part lying under it — blurred once per
-  rasterisation of the source (`Frost`).
+  `Cached`'s texture — the part lying under it, read through the map the
+  source was drawn under — blurred once per rasterisation of the source
+  (`Frost`).
 - `FilterQuality::{CatmullRom, Bilinear, Snap}`: the reconstruction kernel used
   when a texture is composited between device pixels. Chosen from the graphics
   adapter by default (`CatmullRom` discrete, `Bilinear` integrated, `Snap`

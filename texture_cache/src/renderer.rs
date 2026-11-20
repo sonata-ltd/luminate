@@ -16,6 +16,8 @@ use iced_core::{
 };
 use iced_graphics::{compositor, mesh};
 
+use iced_animate::transform::{Affine, Transform};
+
 use crate::filter::FilterQuality;
 use crate::record::{Composite, Frost, Record, TextureRenderer, normalize_opacity};
 use crate::texture_cache::TextureCache;
@@ -126,6 +128,146 @@ impl Transformations {
     fn clear(&mut self) {
         self.0.clear();
     }
+}
+
+/// Where a composite lands: its map to the root of the renderer and to
+/// device pixels, and the rectangles it is drawn over.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    /// From the texture's layout space to the renderer's root, through
+    /// every inherited transformation.
+    to_root: Affine,
+    /// From device pixels back to the texture's layout space.
+    to_local: Affine,
+    /// The device pixels the quad covers: the bounds of its corners, grown
+    /// by a pixel for the outer half of its edge ramp, which reaches half a
+    /// pixel past an edge whether the edge is slanted or merely falls
+    /// between two pixels.
+    device: Rectangle,
+}
+
+impl Placed {
+    /// `None` when the map, or an inherited one, collapses the quad: a
+    /// collapsed composite has nothing to show (CSS draws nothing under a
+    /// non-invertible matrix either). `None` too when anything here comes
+    /// out non-finite — a map that overflows `f32` on the quad, however
+    /// finite its coefficients — since nothing non-finite may reach a
+    /// backend; such a composite draws nothing.
+    fn new(
+        inherited: &Transformations,
+        scale_factor: f32,
+        transform: Transform,
+        bounds: Rectangle,
+    ) -> Option<Self> {
+        let inherited = Affine::from(inherited.current());
+        let to_root = inherited * transform.to_affine()?;
+        let to_device = Affine::with_scale(scale_factor, scale_factor) * to_root;
+        let to_local = to_device.inverse()?;
+
+        // An axis-aligned edge at x = 20.7 covers pixel 20 by 0.3, but a
+        // primitive over the exact rectangle never rasterises that pixel,
+        // whose centre lies outside it. Under a pixel-aligned map the extra
+        // ring ramps to zero coverage and changes nothing.
+        let device = to_device.bounds_of(bounds).expand(1.0);
+
+        let finite = to_root.is_finite() && crate::geometry::is_finite(device);
+        finite.then_some(Self {
+            to_root,
+            to_local,
+            device,
+        })
+    }
+}
+
+/// Where a pane of frosted glass lands and what it reads: the maps from
+/// device pixels back into the pane's own frame and into its source's
+/// normalised coordinates, and the device rectangle they meet in.
+///
+/// Both maps are inverses of the whole map their side was drawn under, so a
+/// pane reads its source rotated, skewed or mirrored exactly as the source
+/// was composited, and is cut in its own frame however it is turned.
+#[derive(Debug, Clone, Copy)]
+struct Glass {
+    /// From device pixels to the pane's layout space.
+    to_pane: Affine,
+    /// From device pixels to the source's normalised coordinates, `0..1`
+    /// across it.
+    to_source: Affine,
+    /// The device pixels where the pane and its source overlap, grown by a
+    /// pixel for the outer half of both edge ramps.
+    device: Rectangle,
+}
+
+impl Glass {
+    /// The pane at `bounds` under `transform` and every inherited
+    /// transformation, over a source placed on screen by `source` (see
+    /// `record::Source::placement`). `None` when either map collapses, the
+    /// two do not meet, or either overflows `f32` on its quad: nothing
+    /// non-finite may reach a backend.
+    fn new(
+        inherited: &Transformations,
+        scale_factor: f32,
+        transform: Transform,
+        bounds: Rectangle,
+        source: Affine,
+    ) -> Option<Self> {
+        let device_scale = Affine::with_scale(scale_factor, scale_factor);
+        let inherited = Affine::from(inherited.current());
+        let pane_to_device = device_scale * inherited * transform.to_affine()?;
+        let source_to_device = device_scale * source;
+        let unit = Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
+
+        // Both quads must land somewhere finite before they are compared:
+        // `Rectangle::intersection` would drop a NaN.
+        let pane = pane_to_device.bounds_of(bounds);
+        let under = source_to_device.bounds_of(unit);
+        if !(crate::geometry::is_finite(pane) && crate::geometry::is_finite(under)) {
+            return None;
+        }
+        let device = pane.intersection(&under)?.expand(1.0);
+
+        Some(Self {
+            to_pane: pane_to_device.inverse()?,
+            to_source: source_to_device.inverse()?,
+            device,
+        })
+    }
+}
+
+/// The part of the device rectangle `device` that `clip` (in the renderer's
+/// current space) lets through, in device pixels and back in that space:
+/// what a wgpu primitive is drawn over.
+///
+/// Not the whole quad: `iced_wgpu` sets the render pass's viewport to a
+/// primitive's bounds, and wgpu refuses a viewport larger than the device's
+/// texture limit, which a composite scaled up, or flung far by a huge map,
+/// exceeds on finite numbers. The projection and the mask are built for this
+/// rectangle, so the pixels it covers are drawn exactly as before. `None`
+/// when nothing of the quad is visible, or nothing finite results.
+#[cfg(feature = "wgpu")]
+fn visible(
+    inherited: &Transformations,
+    scale_factor: f32,
+    device: Rectangle,
+    clip: Rectangle,
+) -> Option<(Rectangle, Rectangle)> {
+    let to_device =
+        Affine::with_scale(scale_factor, scale_factor) * Affine::from(inherited.current());
+    let clip = to_device.bounds_of(clip);
+    if !crate::geometry::is_finite(clip) {
+        return None;
+    }
+    let device = device.intersection(&clip)?;
+    let drawn = to_device.inverse()?.bounds_of(device);
+    crate::geometry::is_finite(drawn).then_some((device, drawn))
+}
+
+/// `rect` grown outwards to whole pixels.
+#[cfg(feature = "tiny-skia")]
+fn whole_pixels(rect: Rectangle) -> Rectangle {
+    let (left, top) = (rect.x.floor(), rect.y.floor());
+    let (right, bottom) = ((rect.x + rect.width).ceil(), (rect.y + rect.height).ceil());
+    Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
 }
 
 macro_rules! half {
@@ -470,7 +612,6 @@ impl TextureRenderer for WgpuRenderer {
         bounds: Rectangle,
         content: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
         composite: Composite,
     ) {
         use iced_wgpu::primitive::Renderer as _;
@@ -478,55 +619,75 @@ impl TextureRenderer for WgpuRenderer {
         let Some(opacity) = normalize_opacity(composite.opacity) else {
             return;
         };
+        // Nothing non-finite reaches a backend: a NaN clip would pass
+        // `Rectangle::intersection`, whose `f32::max` drops it.
+        if !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let Some(placed) = Placed::new(
+            &self.transformations,
+            self.scale_factor,
+            composite.transform,
+            bounds,
+        ) else {
+            return;
+        };
         let Some(view) = self.store.view(cache.id()) else {
             return;
         };
-        self.store.note_composited(
-            cache.id(),
-            bounds,
-            self.transformations.current() * transform,
-        );
+        self.store
+            .note_composited(cache.id(), bounds, placed.to_root);
 
         // At rest the texture is cut to the content's own corners, measured
         // on the content inside the padding. The warp is defined on the same
         // content, and its own mask rounds those corners in real pixels.
         let inside = crate::geometry::content_shape(bounds, content);
+        // The genie measures the content in device pixels. Under a stretch
+        // or a skew the two axes differ, and the narrower scale is kept.
+        // The rectangle's own mask needs no such compromise: it ramps along
+        // its distance's direction through `Mask::from_device`.
+        let (across_x, across_y) = crate::geometry::edge_scale(placed.to_local);
+        let ramp = across_x.min(across_y);
+        let frame = crate::composite::Frame::new(bounds, content, composite.corners, ramp);
+        let Some((device, drawn)) = visible(
+            &self.transformations,
+            self.scale_factor,
+            placed.device,
+            clip,
+        ) else {
+            return;
+        };
+        let projection = crate::composite::Projection::new(placed.to_local, bounds, device);
         let mask = crate::composite::Mask {
             corners: composite.corners,
-            // The quad starts at the padded origin, before the content.
-            shape: Rectangle {
-                x: -inside.x,
-                y: -inside.y,
-                ..inside
-            },
-            ..crate::composite::Mask::whole(bounds.size(), composite.corners)
+            size: inside.size(),
+            // Through the texture's uv, stretched over its bounds, and from
+            // the padded origin to the content's.
+            to_shape: Affine::with_translation(iced_core::Vector::new(-inside.x, -inside.y))
+                * Affine::with_scale(bounds.width, bounds.height)
+                * projection.affine(),
+            from_device: placed.to_local,
+            edges: false,
         };
-        // Device pixels per unit of the quad *as drawn*: the masks ramp
-        // across one device pixel on screen, and a composite scaled down by
-        // its transform would otherwise ramp across a fraction of one and
-        // step its edges. The units change together, so the shapes do not.
-        let drawn = (self.transformations.current() * transform).scale_factor();
-        let scale = if drawn.is_finite() && drawn > 0.0 {
-            self.scale_factor() * drawn
-        } else {
-            self.scale_factor()
-        };
-        let frame = crate::composite::Frame::new(bounds, content, composite.corners, scale);
+        // `snaps` composites with one tap, which is also what a rotated or
+        // skewed `Snap` needs: see `resample::Kernel::for_filter`.
+        let filter = composite.filter;
+
+        let primitive = crate::composite::CompositePrimitive::new(
+            view,
+            opacity,
+            filter,
+            mask,
+            composite.warp,
+            frame,
+            projection,
+        );
+        if !primitive.is_finite() {
+            return;
+        }
 
         self.with_layer(clip, |renderer| {
-            renderer.with_transformation(transform, |renderer| {
-                renderer.inner.draw_primitive(
-                    bounds,
-                    crate::composite::CompositePrimitive::new(
-                        view,
-                        opacity,
-                        composite.filter,
-                        mask,
-                        composite.warp,
-                        frame,
-                    ),
-                );
-            });
+            renderer.inner.draw_primitive(drawn, primitive);
         });
     }
 
@@ -535,7 +696,7 @@ impl TextureRenderer for WgpuRenderer {
         source: &TextureCache,
         bounds: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
+        transform: Transform,
         opacity: f32,
         frost: Frost,
     ) {
@@ -544,59 +705,69 @@ impl TextureRenderer for WgpuRenderer {
         let Some(opacity) = normalize_opacity(opacity) else {
             return;
         };
+        if !crate::geometry::is_finite(clip) {
+            return;
+        }
         // `frost` is handed over unresolved: the radius is in logical
         // pixels and the blur runs in the pixels of the *source* texture,
         // whose recorded scale (`scale` times that widget's supersample)
         // only the store knows. Resolving it here against this renderer's
         // own scale factor would halve the sigma of a supersampled source.
-        // Both the pane and the source placement it is matched against are
-        // on screen, through every inherited transformation.
-        let inherited = self.transformations.current();
-        let pane = bounds * (inherited * transform);
-        let Some((view, uv, visible)) = self.store.frosted(source.id(), frost, pane) else {
+        let Some((view, placement)) = self.store.frosted(source.id(), frost) else {
+            return;
+        };
+        let Some(glass) = Glass::new(
+            &self.transformations,
+            self.scale_factor,
+            transform,
+            bounds,
+            placement,
+        ) else {
             return;
         };
 
-        // The corners belong to the whole pane, but only `visible` is drawn,
-        // so the coverage is sampled in the pane's own coordinates — which
-        // matters exactly when a pane overhangs its source.
-        let shape = Rectangle {
-            x: visible.x - pane.x,
-            y: visible.y - pane.y,
-            width: pane.width,
-            height: pane.height,
+        // The derived view spans the source's normalised coordinates, so
+        // the projection runs straight into them, and its edge ramp cuts
+        // the backdrop where the source ends. The pane is cut in its own
+        // frame, straight edges and corners alike, ramping across one
+        // device pixel as drawn.
+        let unit = Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
+        let Some((device, drawn)) =
+            visible(&self.transformations, self.scale_factor, glass.device, clip)
+        else {
+            return;
         };
-        // Glass does not warp: the frame is only there to fill the uniform.
-        let frame = crate::composite::Frame::new(
-            visible,
-            visible,
-            iced_core::border::Radius::default(),
-            self.scale_factor(),
-        );
+        let projection = crate::composite::Projection::new(glass.to_source, unit, device);
+        let from_uv = Affine::with_translation(iced_core::Vector::new(device.x, device.y))
+            * Affine::with_scale(device.width, device.height);
+        let mask = crate::composite::Mask {
+            corners: frost.corners,
+            size: bounds.size(),
+            to_shape: Affine::with_translation(iced_core::Vector::new(-bounds.x, -bounds.y))
+                * glass.to_pane
+                * from_uv,
+            from_device: glass.to_pane,
+            edges: true,
+        };
+        // Glass does not warp: the frame only fills the uniform.
+        let frame =
+            crate::composite::Frame::new(bounds, bounds, iced_core::border::Radius::default(), 1.0);
 
-        // `visible` is already in screen space: the store intersected the
-        // transformed bounds with the source's placement, so the primitive
-        // is drawn without the transform, and with the inherited ones the
-        // backend is about to apply undone.
-        let drawn = visible * inherited.inverse();
+        let primitive = crate::composite::CompositePrimitive::new(
+            view,
+            opacity,
+            FilterQuality::Bilinear,
+            mask,
+            crate::warp::Warp::None,
+            frame,
+            projection,
+        );
+        if !primitive.is_finite() {
+            return;
+        }
 
         self.with_layer(clip, |renderer| {
-            renderer.inner.draw_primitive(
-                drawn,
-                crate::composite::CompositePrimitive::new(
-                    view,
-                    opacity,
-                    FilterQuality::Bilinear,
-                    crate::composite::Mask {
-                        uv,
-                        corners: frost.corners,
-                        shape,
-                        drawn: visible.size(),
-                    },
-                    crate::warp::Warp::None,
-                    frame,
-                ),
-            );
+            renderer.inner.draw_primitive(drawn, primitive);
         });
     }
 }
@@ -669,25 +840,18 @@ impl TextureRenderer for TinySkiaRenderer {
         bounds: Rectangle,
         content: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
         composite: Composite,
     ) {
+        use crate::resample::{Corners, Kernel, Resample};
+
         let Some(opacity) = normalize_opacity(composite.opacity) else {
             return;
         };
-        // Cut to shape here rather than through `image::Image::border_radius`:
-        // `iced_tiny_skia` destructures that field away and never reads it.
-        // The corners are cut on the content, not on the padding around it.
-        // The rounded texture is kept until the corners, the content's place
-        // in the texture or the recording change.
-        let shape = crate::geometry::content_shape(bounds, content);
-        let Some(handle) = self
-            .store
-            .handle_rounded(cache.id(), composite.corners, shape)
-        else {
+        // Nothing non-finite reaches a backend: a NaN clip would pass
+        // `Rectangle::intersection`, whose `f32::max` drops it.
+        if !crate::geometry::is_finite(clip) {
             return;
-        };
-
+        }
         // No shaders here, so the genie's neck cannot be drawn. A scale
         // about the same anchor, at the same progress, keeps the motion and
         // its timing; see `Warp::affine_fallback`. The anchor is a corner
@@ -696,35 +860,106 @@ impl TextureRenderer for TinySkiaRenderer {
         let Some(fallback) = composite.warp.affine_transform(content) else {
             return;
         };
-        let transform = transform * fallback;
-        self.store.note_composited(
-            cache.id(),
-            bounds,
-            self.transformations.current() * transform,
-        );
+        let Some(affine) = composite.transform.to_affine() else {
+            return;
+        };
+        let transform = Transform::from(affine * Affine::from(fallback));
+        let Some(placed) = Placed::new(&self.transformations, self.scale_factor, transform, bounds)
+        else {
+            return;
+        };
+        self.store
+            .note_composited(cache.id(), bounds, placed.to_root);
 
-        // There is no bicubic kernel in iced's raster path, so `CatmullRom`
-        // degrades to the same bilinear tap as `Bilinear`. `Snap` composites
-        // on the pixel grid, where nearest is exact and cheapest; the caller
-        // has already snapped the transform.
-        let snap = composite.filter.snaps();
+        // The raster covers the device pixels of the quad that the clip
+        // lets through, on whole pixels: drawn one texel per device pixel,
+        // `iced_tiny_skia` places it exactly.
+        let clip_device = Affine::with_scale(self.scale_factor, self.scale_factor)
+            * Affine::from(self.transformations.current());
+        let Some(raster) = placed
+            .device
+            .intersection(&clip_device.bounds_of(clip))
+            .map(whole_pixels)
+        else {
+            return;
+        };
+        let size = Size::new(raster.width as u32, raster.height as u32);
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if !crate::record::fits_cpu(size) {
+            log::warn!(
+                "{} composited over {}x{} device pixels exceeds the software texture limit; \
+                 it is not drawn",
+                cache.id(),
+                size.width,
+                size.height
+            );
+            return;
+        }
+
+        // Cut to shape here rather than through `image::Image::border_radius`:
+        // `iced_tiny_skia` destructures that field away and never reads it.
+        // The corners are cut on the content, not on the padding around it,
+        // and ramp across one device pixel as the shader's mask does.
+        let corners = <[f32; 4]>::from(composite.corners);
+        let corners = corners.iter().any(|radius| *radius > 0.0).then(|| Corners {
+            shape: content,
+            radii: crate::geometry::clamp_radii(content.size(), corners),
+        });
+        let resample = Resample {
+            to_local: placed.to_local,
+            bounds,
+            // Nearest is exact only on a grid that lands on the device's;
+            // one turned or skewed by a negligible fraction of a pixel across
+            // the texture still does.
+            kernel: Kernel::for_filter(
+                composite.filter,
+                crate::geometry::nearly_axis_aligned(
+                    Affine::with_scale(self.scale_factor, self.scale_factor) * placed.to_root,
+                    bounds,
+                    1.0,
+                ),
+            ),
+            edge: crate::geometry::edge_scale(placed.to_local),
+            corners,
+            pane: None,
+        };
+        let origin = (raster.x as i32, raster.y as i32);
+        let Some(handle) = self
+            .store
+            .handle_resampled(cache.id(), &resample, origin, size)
+        else {
+            return;
+        };
+
+        // Back into the renderer's current space, which `iced_tiny_skia`
+        // maps to device pixels again. It places a raster at
+        // `(x / texel size) as i32`, truncating towards zero, so the origin
+        // is nudged a quarter pixel away from zero: the round trip through
+        // logical pixels can land a hair short of the integer it started
+        // from, and truncation would then drop a whole pixel.
+        let Some(back) = clip_device.inverse() else {
+            return;
+        };
+        let nudge = |value: f32| value + 0.25_f32.copysign(value);
+        let device = Rectangle::new(Point::new(nudge(raster.x), nudge(raster.y)), raster.size());
+        let drawn = back.bounds_of(device);
+        if !crate::geometry::is_finite(drawn) {
+            return;
+        }
+
         let image = image::Image {
             handle,
-            filter_method: if snap {
-                image::FilterMethod::Nearest
-            } else {
-                image::FilterMethod::Linear
-            },
+            filter_method: image::FilterMethod::Nearest,
             rotation: iced_core::Radians(0.0),
             border_radius: iced_core::border::Radius::default(),
             opacity,
-            snap,
+            snap: false,
         };
 
         self.with_layer(clip, |renderer| {
-            renderer.with_transformation(transform, |renderer| {
-                image::Renderer::draw_image(&mut renderer.inner, image, bounds, bounds);
-            });
+            image::Renderer::draw_image(&mut renderer.inner, image, drawn, drawn);
         });
     }
 
@@ -733,31 +968,91 @@ impl TextureRenderer for TinySkiaRenderer {
         source: &TextureCache,
         bounds: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
+        transform: Transform,
         opacity: f32,
         frost: Frost,
     ) {
+        use crate::resample::{Kernel, Pane, Resample};
+
         let Some(opacity) = normalize_opacity(opacity) else {
             return;
         };
-        // See the wgpu implementation: the store resolves `frost`, because
-        // the scale that matters is the one the source was recorded at.
-        // Matched on screen, through every inherited transformation, and
-        // drawn back through them: see the wgpu implementation.
-        let inherited = self.transformations.current();
-        let Some((handle, visible)) =
-            self.store
-                .frosted(source.id(), frost, bounds * (inherited * transform))
-        else {
+        if !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let clip_device = Affine::with_scale(self.scale_factor, self.scale_factor)
+            * Affine::from(self.transformations.current());
+        let Some(back) = clip_device.inverse() else {
             return;
         };
-        let drawn = visible * inherited.inverse();
 
-        // Always linear: the derived texture is upscaled back from
-        // 1/downscale, and nearest would show its blocks.
+        // See the wgpu implementation: the store resolves `frost`, because
+        // the scale that matters is the one the source was recorded at, and
+        // only it knows where the source was placed. The backdrop is
+        // resampled through the inverse of that placement into a raster of
+        // the device pixels the pane covers over the source, cut to the
+        // pane in its own frame: the shader's arithmetic, so the two
+        // backends read the same texels.
+        let mut raster = None;
+        let handle = self.store.frosted(source.id(), frost, |placement| {
+            let glass = Glass::new(
+                &self.transformations,
+                self.scale_factor,
+                transform,
+                bounds,
+                placement,
+            )?;
+            let device = glass
+                .device
+                .intersection(&clip_device.bounds_of(clip))
+                .map(whole_pixels)?;
+            let size = Size::new(device.width as u32, device.height as u32);
+            if size.width == 0 || size.height == 0 {
+                return None;
+            }
+            if !crate::record::fits_cpu(size) {
+                log::warn!(
+                    "{} as glass over {}x{} device pixels exceeds the software texture limit; \
+                     it is not drawn",
+                    source.id(),
+                    size.width,
+                    size.height
+                );
+                return None;
+            }
+            raster = Some(device);
+            let resample = Resample {
+                to_local: glass.to_source,
+                bounds: Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0)),
+                // Sharpening what was just blurred would ring: see
+                // `TextureRenderer::draw_frosted`.
+                kernel: Kernel::Bilinear,
+                edge: crate::geometry::edge_scale(glass.to_source),
+                corners: None,
+                pane: Some(Pane {
+                    to_shape: glass.to_pane,
+                    shape: bounds,
+                    radii: crate::geometry::clamp_radii(bounds.size(), frost.corners.into()),
+                }),
+            };
+            Some((resample, (device.x as i32, device.y as i32), size))
+        });
+        let (Some(handle), Some(raster)) = (handle, raster) else {
+            return;
+        };
+
+        // Placed one texel per device pixel, nudged as `draw_cached` nudges
+        // its raster against `iced_tiny_skia`'s truncation.
+        let nudge = |value: f32| value + 0.25_f32.copysign(value);
+        let device = Rectangle::new(Point::new(nudge(raster.x), nudge(raster.y)), raster.size());
+        let drawn = back.bounds_of(device);
+        if !crate::geometry::is_finite(drawn) {
+            return;
+        }
+
         let image = image::Image {
             handle,
-            filter_method: image::FilterMethod::Linear,
+            filter_method: image::FilterMethod::Nearest,
             rotation: iced_core::Radians(0.0),
             border_radius: iced_core::border::Radius::default(),
             opacity,
@@ -765,22 +1060,6 @@ impl TextureRenderer for TinySkiaRenderer {
         };
 
         self.with_layer(clip, |renderer| {
-            // The handle covers a little more than `visible` — the crop was
-            // grown outwards to whole derived texels — and is stretched
-            // back into it rather than drawn at the texels' own screen
-            // positions. That is not a choice: `iced_tiny_skia`'s raster
-            // pipeline places a pixmap at an integer multiple of its own
-            // texel size (`raster.rs`: `(bounds.x / width_scale) as i32`,
-            // truncating towards zero, after any layer transformation has
-            // been folded in), so the exact position is not expressible.
-            // Stretching keeps some point inside the pane registered — the
-            // centre only when the crop grew by the same amount on both
-            // sides — and spreads the error to the edges, where it stays
-            // under one derived texel; truncating to the whole texel below
-            // instead would offset the whole backdrop by up to a full one,
-            // which is what `the_same_sigma_survives_every_downscale`
-            // measures. See `TinySkiaCacheStore::frosted` for the whole
-            // account.
             image::Renderer::draw_image(&mut renderer.inner, image, drawn, drawn);
         });
     }
@@ -861,15 +1140,14 @@ impl TextureRenderer for Renderer {
         bounds: Rectangle,
         content: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
         composite: Composite,
     ) {
         match self {
             Self::Primary(renderer) => {
-                renderer.draw_cached(cache, bounds, content, clip, transform, composite);
+                renderer.draw_cached(cache, bounds, content, clip, composite);
             }
             Self::Secondary(renderer) => {
-                renderer.draw_cached(cache, bounds, content, clip, transform, composite);
+                renderer.draw_cached(cache, bounds, content, clip, composite);
             }
         }
     }
@@ -879,7 +1157,7 @@ impl TextureRenderer for Renderer {
         source: &TextureCache,
         bounds: Rectangle,
         clip: Rectangle,
-        transform: Transformation,
+        transform: Transform,
         opacity: f32,
         frost: Frost,
     ) {
@@ -921,6 +1199,27 @@ pub(crate) fn blur_count(renderer: &Renderer) -> u64 {
     #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
     {
         renderer.store.blur_count()
+    }
+}
+
+/// Software resamples run by this renderer's store; `0` on wgpu.
+/// Diagnostics only.
+pub(crate) fn resample_count(renderer: &Renderer) -> u64 {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(_) => 0,
+            Renderer::Secondary(renderer) => renderer.store.resample_count(),
+        }
+    }
+    #[cfg(all(feature = "tiny-skia", not(feature = "wgpu")))]
+    {
+        renderer.store.resample_count()
+    }
+    #[cfg(all(feature = "wgpu", not(feature = "tiny-skia")))]
+    {
+        let _ = renderer;
+        0
     }
 }
 
@@ -1048,5 +1347,101 @@ mod tests {
     #[test]
     fn an_unknown_backend_yields_no_renderer() {
         assert!(headless(Some("nonsense")).is_none());
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    /// A source 4 px square at the origin, placed by the map from its
+    /// normalised coordinates.
+    fn source_at(map: Affine) -> Affine {
+        map * Affine::with_scale(4.0, 4.0)
+    }
+
+    /// A primitive is drawn over what the clip lets through, never over a
+    /// quad flung far past any texture limit, and back in the renderer's
+    /// own space.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn a_primitive_covers_only_what_the_clip_lets_through() {
+        let mut inherited = Transformations::default();
+        inherited.push(Transformation::translate(10.0, 0.0));
+        let flung = Rectangle::new(Point::new(-4e21, -8e21), Size::new(8e21, 1.6e22));
+        let clip = Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0));
+        let (device, drawn) = visible(&inherited, 2.0, flung, clip).expect("it covers the clip");
+        assert_eq!(
+            device,
+            Rectangle::new(Point::new(20.0, 0.0), Size::new(160.0, 160.0))
+        );
+        assert_eq!(drawn, clip);
+
+        let away = Rectangle::new(Point::new(1e30, 0.0), Size::new(10.0, 10.0));
+        assert!(visible(&inherited, 2.0, away, clip).is_none());
+    }
+
+    /// Glass hanging off a source's right-hand edge covers only where the
+    /// two overlap, grown by a pixel for the edge ramps.
+    #[test]
+    fn glass_covers_where_it_overlaps_its_source() {
+        let overhang = Rectangle::new(Point::new(2.0, 0.0), Size::new(8.0, 4.0));
+        let glass = Glass::new(
+            &Transformations::default(),
+            1.0,
+            Transform::IDENTITY,
+            overhang,
+            source_at(Affine::IDENTITY),
+        )
+        .expect("they overlap");
+        assert_eq!(
+            glass.device,
+            Rectangle::new(Point::new(1.0, -1.0), Size::new(4.0, 6.0))
+        );
+
+        let away = Rectangle::new(Point::new(50.0, 50.0), Size::new(4.0, 4.0));
+        assert!(
+            Glass::new(
+                &Transformations::default(),
+                1.0,
+                Transform::IDENTITY,
+                away,
+                source_at(Affine::IDENTITY),
+            )
+            .is_none()
+        );
+    }
+
+    /// The glass reads its source through the inverse of the source's own
+    /// map, and is cut through the inverse of its own, at the device scale
+    /// and under every inherited transformation.
+    #[test]
+    fn glass_maps_device_pixels_back_through_both_sides() {
+        let quarter = Affine::with_rotation(iced_core::Degrees(90.0)).around(Point::new(2.0, 2.0));
+        let mut inherited = Transformations::default();
+        inherited.push(Transformation::translate(10.0, 0.0));
+        let pane = Rectangle::new(Point::ORIGIN, Size::new(4.0, 4.0));
+        let glass = Glass::new(
+            &inherited,
+            2.0,
+            Transform::IDENTITY,
+            pane,
+            // On screen, where the inherited translation put it.
+            Affine::with_translation(iced_core::Vector::new(10.0, 0.0)) * source_at(quarter),
+        )
+        .expect("they overlap");
+
+        // The source's top-left corner, turned a quarter clockwise about
+        // its centre, lands at its top-right: (14, 0) on screen, (28, 0)
+        // in device pixels.
+        assert!(close(
+            glass.to_source.map_point(Point::new(28.0, 0.0)),
+            Point::ORIGIN
+        ));
+        assert!(close(
+            glass.to_pane.map_point(Point::new(28.0, 0.0)),
+            Point::new(4.0, 0.0)
+        ));
+        // Where the pane and its source overlap, grown by a device pixel.
+        assert!(close(glass.device.position(), Point::new(19.0, -1.0)));
     }
 }

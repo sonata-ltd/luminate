@@ -261,8 +261,7 @@ fn gpu_keeps_multiple_instances_clips_and_cached_layers_independent() {
         bounds,
         bounds,
         bounds,
-        iced_core::Transformation::IDENTITY,
-        Composite::plain(FilterQuality::Bilinear),
+        Composite::new(FilterQuality::Bilinear),
     );
     let recorded = renderer.screenshot(size, 1.0, Color::WHITE);
     for (a, b) in shot.iter().zip(&recorded) {

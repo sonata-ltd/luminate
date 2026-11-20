@@ -4,9 +4,10 @@
 // Offsets, which must match `composite.rs::Params` field for field — the
 // naga test parses this file but cannot compare the two layouts, so a
 // mismatch would only ever show as garbage on a GPU:
-//   opacity 0, mode 4, scale 8, warp_stretch 12, radius 16, size 32,
-//   origin 40, drawn 48, warp_squash 56, warp_target_width 60, uv 64,
-//   warp_radius 80, then twelve scalars from 96 to 144.
+//   opacity 0, mode 4, mask_edges 8, warp_stretch 12, radius 16, size 32,
+//   warp_squash 40, warp_target_width 44, mask_u 48, mask_v 64,
+//   warp_radius 80, then twelve scalars from 96 to 144, project_u 144,
+//   project_v 160, mask_j 176; 192 in all.
 // Scalars packed around the vectors rather than vec4s (whose lanes would
 // have to be unpacked) keep every vector naturally aligned without `@align`.
 struct Params {
@@ -15,9 +16,10 @@ struct Params {
     // `FilterQuality::Snap` shares the single-tap value; its crispness comes
     // from the snapped geometry, not from here.
     mode: f32,
-    // Device pixels per logical pixel. The corner masks ramp across one
-    // device pixel, so an arc is as crisp on a 2x display as on a 1x one.
-    scale: f32,
+    // 1 when the mask cuts the shape's straight edges as well as its
+    // corners — a pane of frosted glass, whose quad is not its source's — and
+    // 0 when only the corners are.
+    mask_edges: f32,
     // How far the genie's stretch has run. 0.0, with `warp_squash` at 0.0,
     // means no warp and takes the fast path below.
     warp_stretch: f32,
@@ -29,22 +31,18 @@ struct Params {
     // The size of the shape being cut, in logical pixels: the space
     // `radius` is measured in.
     size: vec2<f32>,
-    // Where this quad starts inside that shape, and how big it is. Usually
-    // (0, 0) and `size` — a pane of frosted glass overhanging its source is
-    // the exception, drawing only the part over the source while its corners
-    // belong to the whole pane.
-    origin: vec2<f32>,
-    drawn: vec2<f32>,
     // How far the genie's squash has run: the travel along the axis.
     warp_squash: f32,
     // The width of the band the rows converge on, as a fraction of the
     // content's own width.
     warp_target_width: f32,
-    // The window on the texture this instance samples: x, y, width, height
-    // in normalised coordinates. A plain composite passes 0, 0, 1, 1. See
-    // `composite.rs::Params::uv` for what moves this rectangle and why
-    // nothing else needs to change when it does.
-    uv: vec4<f32>,
+    // Where a fragment lies in that shape: `xyz` of each row map the
+    // primitive's own uv to a point in logical pixels from the shape's
+    // top-left, x then y. For a composite the shape is its content, in the
+    // texture's own frame; for a pane of frosted glass it is the pane, in
+    // the pane's, which need not be its source's. `w` is unused.
+    mask_u: vec4<f32>,
+    mask_v: vec4<f32>,
     // The content's corner radii in device pixels, reordered into anchor
     // space (top-left there is the anchor corner) so the genie's mask does
     // not have to undo the flips. Real pixels, not `uv`: a radius in `uv`
@@ -75,6 +73,22 @@ struct Params {
     warp_inset_y: f32,
     warp_span_x: f32,
     warp_span_y: f32,
+    // Where this fragment reads the texture: `xyz` of each row map the
+    // primitive's own uv (0..1 over the rectangle it is drawn into) to the
+    // texture's (0..1 over its bounds), `u` then `v`. A rotated or skewed
+    // composite is drawn over its quad's bounding rectangle and finds its
+    // texel through the inverse map; `composite.rs::Projection` builds it,
+    // and `resample.rs` is the same arithmetic on the CPU. `w` is how many
+    // device pixels one unit of `u` (or `v`) spans across the quad's edges,
+    // which ramp across one device pixel.
+    project_u: vec4<f32>,
+    project_v: vec4<f32>,
+    // The linear part of the map from device pixels to points of the mask's
+    // shape: x' = x·mask_j.x + y·mask_j.z, y' = x·mask_j.y + y·mask_j.w.
+    // `coverage` turns its distance into device pixels along the distance's
+    // own direction through it, so the ramp is one device pixel wide on
+    // every side however the shape is stretched, skewed or turned.
+    mask_j: vec4<f32>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -105,34 +119,65 @@ fn samp(uv: vec2<f32>) -> vec4<f32> {
 // The texture holds premultiplied colour, so scaling every channel of the
 // reconstructed sample by the group opacity keeps it premultiplied.
 //
-// `in.uv` covers 0..1 over this primitive's own quad. The warp, if any, maps
-// it to the point of the texture it shows; mapping that into `params.uv`'s
-// window before handing it to `reconstruct` is the entire backdrop-sampling
-// feature. `reconstruct` itself is unchanged: its clamp to
-// texel centres already keeps a window that overhangs the texture edge from
-// reading past it, which is the clamp-to-edge this needs.
+// `in.uv` covers 0..1 over this primitive's own quad. The projection maps it
+// to the point of the texture it shows — for a pane of frosted glass, the
+// point of the blurred source drawn under it, through the inverse of the
+// source's own map — and the warp, if any, moves that point.
+// `reconstruct`'s clamp to texel centres keeps a point past the texture edge
+// from reading beyond it, which is the clamp-to-edge this needs.
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let source = warp_source(in.uv);
+    // Into the texture's own uv, through the inverse of the composite's
+    // map, and the quad's own anti-aliased edge there.
+    let local = project(in.uv);
+    let edge = edge_coverage(local);
+    if (edge <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+
+    let source = warp_source(local);
     // `z` is coverage: zero where the collapsed shape does not reach, and
     // fractional inside a rounded corner.
     if (source.z <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let uv = params.uv.xy + source.xy * params.uv.zw;
+    let uv = source.xy;
 
     // A warped composite has already been rounded by the genie, against its
     // own curved edges; the rectangle's mask below would cut the collapsing
     // shape along the quad it no longer fills.
     var alpha = source.z;
     if (!warping()) {
-        alpha = coverage(params.origin + in.uv * params.drawn);
+        alpha = coverage(shape_point(in.uv));
     }
 
     // Premultiplied throughout, so scaling every channel by the coverage
     // keeps it premultiplied — the same reason the opacity can be a plain
     // multiply.
-    return reconstruct(uv) * params.opacity * alpha;
+    return reconstruct(uv) * params.opacity * alpha * edge;
+}
+
+// The texture uv this fragment shows: the projection's affine map.
+fn project(uv: vec2<f32>) -> vec2<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    return vec2<f32>(dot(params.project_u.xyz, p), dot(params.project_v.xyz, p));
+}
+
+// Where the primitive's `uv` lies in the shape `coverage` cuts: the mask's
+// affine map.
+fn shape_point(uv: vec2<f32>) -> vec2<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    return vec2<f32>(dot(params.mask_u.xyz, p), dot(params.mask_v.xyz, p));
+}
+
+// Coverage of the quad at `local`, the texture's uv: 1 inside, a ramp one
+// device pixel wide across each edge, 0 past it. `resample.rs`'s
+// `edge_coverage` is the same; keep the two in step.
+fn edge_coverage(local: vec2<f32>) -> f32 {
+    let inside = min(local, vec2<f32>(1.0) - local)
+        * vec2<f32>(params.project_u.w, params.project_v.w);
+    let ramp = clamp(vec2<f32>(0.5) + inside, vec2<f32>(0.0), vec2<f32>(1.0));
+    return ramp.x * ramp.y;
 }
 
 // Whether a genie is running: fully open is exactly identity.
@@ -140,21 +185,47 @@ fn warping() -> bool {
     return params.warp_stretch > 0.0 || params.warp_squash > 0.0;
 }
 
-// Coverage of the rounded rectangle at `point`, in logical pixels: 1 well
+// Coverage of the rounded rectangle at `point`, in the shape's units: 1 well
 // inside, 0 well outside, a ramp one device pixel wide across the edge.
-// Mirrors `geometry::rounded_coverage`; a hard test would stair-step every
-// arc, and a ramp a logical pixel wide would blur it on a dense display.
+// Every distance is measured on screen through the Jacobian `mask_j`:
+// inside, the largest of the four sides' signed distances, each along its
+// own normal; outside, the distance on screen to the nearest side or vertex;
+// an arc's along its own normal. Mirrors `geometry::rounded_coverage`, which
+// explains why; keep the two in step. A square shape whose edges are not cut
+// is the whole quad.
 fn coverage(point: vec2<f32>) -> f32 {
-    if (all(params.radius == vec4<f32>(0.0))) {
+    if (all(params.radius == vec4<f32>(0.0)) && params.mask_edges == 0.0) {
         return 1.0;
     }
 
     let size = params.size;
     let r = params.radius;
+    // x' = j.x·x + j.z·y, y' = j.y·x + j.w·y, device to shape.
+    let j = params.mask_j;
+    let determinant = j.x * j.w - j.y * j.z;
+    // Zero, infinite or NaN: no shape on screen to measure. WGSL has no
+    // `isinf`; a comparison with the largest finite value fails for both.
+    if (determinant == 0.0 || !(abs(determinant) <= 3.4028235e38)) {
+        return 0.0;
+    }
 
-    // Distance to the plain box, negative inside.
-    let q = abs(point - size * 0.5) - size * 0.5;
-    var distance = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0)));
+    // Shape units per device pixel across a vertical side and a horizontal
+    // one.
+    let across = vec2<f32>(length(j.xz), length(j.yw));
+    let sides = max(-point, point - size) / across;
+    var distance = max(sides.x, sides.y);
+    if (distance > 0.0) {
+        distance = min(
+            min(
+                side_distance(point, vec2<f32>(0.0), vec2<f32>(size.x, 0.0), j, determinant),
+                side_distance(point, vec2<f32>(size.x, 0.0), size, j, determinant),
+            ),
+            min(
+                side_distance(point, size, vec2<f32>(0.0, size.y), j, determinant),
+                side_distance(point, vec2<f32>(0.0, size.y), vec2<f32>(0.0), j, determinant),
+            ),
+        );
+    }
 
     // Each arc cuts only the square between its corner and its centre,
     // across its full extent rather than the quadrant it names, so a
@@ -162,22 +233,58 @@ fn coverage(point: vec2<f32>) -> f32 {
     // overlap along one side: the farthest distance is every cut at once.
     let top_left = vec2<f32>(r.x, r.x);
     if (r.x > 0.0 && point.x < top_left.x && point.y < top_left.y) {
-        distance = max(distance, length(point - top_left) - r.x);
+        distance = max(distance, arc_distance(point, top_left, r.x, j));
     }
     let top_right = vec2<f32>(size.x - r.y, r.y);
     if (r.y > 0.0 && point.x > top_right.x && point.y < top_right.y) {
-        distance = max(distance, length(point - top_right) - r.y);
+        distance = max(distance, arc_distance(point, top_right, r.y, j));
     }
     let bottom_right = size - vec2<f32>(r.z);
     if (r.z > 0.0 && point.x > bottom_right.x && point.y > bottom_right.y) {
-        distance = max(distance, length(point - bottom_right) - r.z);
+        distance = max(distance, arc_distance(point, bottom_right, r.z, j));
     }
     let bottom_left = vec2<f32>(r.w, size.y - r.w);
     if (r.w > 0.0 && point.x < bottom_left.x && point.y > bottom_left.y) {
-        distance = max(distance, length(point - bottom_left) - r.w);
+        distance = max(distance, arc_distance(point, bottom_left, r.w, j));
     }
 
-    return clamp(0.5 - distance * params.scale, 0.0, 1.0);
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
+// A vector in the shape's units, on screen: through the inverse of `j`.
+fn on_screen(v: vec2<f32>, j: vec4<f32>, determinant: f32) -> vec2<f32> {
+    return vec2<f32>(j.w * v.x - j.z * v.y, -j.y * v.x + j.x * v.y) / determinant;
+}
+
+// The distance on screen from `point` to the side from `start` to `end`.
+fn side_distance(
+    point: vec2<f32>,
+    start: vec2<f32>,
+    end: vec2<f32>,
+    j: vec4<f32>,
+    determinant: f32,
+) -> f32 {
+    let side = on_screen(end - start, j, determinant);
+    let away = on_screen(point - start, j, determinant);
+    let squared = dot(side, side);
+    var along = 0.0;
+    if (squared > 0.0) {
+        along = clamp(dot(away, side) / squared, 0.0, 1.0);
+    }
+    return length(away - along * side);
+}
+
+// How far outside the arc of `radius` about `centre` the point is, in device
+// pixels along the arc's normal.
+fn arc_distance(point: vec2<f32>, centre: vec2<f32>, radius: f32, j: vec4<f32>) -> f32 {
+    let away = point - centre;
+    let reach = length(away);
+    if (reach <= 0.0) {
+        return -1.0e9;
+    }
+    let n = away / reach;
+    let per_pixel = length(vec2<f32>(j.x * n.x + j.y * n.y, j.z * n.x + j.w * n.y));
+    return (reach - radius) / per_pixel;
 }
 
 // How much of this pixel survives the corner mask: `1` away from a corner,

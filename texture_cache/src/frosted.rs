@@ -3,10 +3,11 @@
 
 use std::marker::PhantomData;
 
+use iced_animate::transform::Transform;
 use iced_animate::{Anim, Tier};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Tree, Widget};
-use iced_core::{Element, Length, Rectangle, Size, Transformation, border, mouse, renderer};
+use iced_core::{Element, Length, Rectangle, Size, border, mouse, renderer};
 
 use crate::record::TextureRenderer;
 use crate::texture_cache::TextureCache;
@@ -22,14 +23,17 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 /// `Frosted` records nothing. It reads the texture some other
 /// [`Cached`](crate::Cached) wrote and composites a blurred copy of the
 /// part of it that lies **under the pane's own bounds on screen** — the
-/// backdrop, not the source stretched across the pane. It has no content
-/// and no children: it is a leaf that draws a backdrop.
+/// backdrop, not the source stretched across the pane, read through the map
+/// the source was drawn under, so a source turned or skewed by
+/// [`Cached::transform`](crate::Cached::transform) shows through it as
+/// drawn. It has no content and no children: it is a leaf that draws a
+/// backdrop.
 ///
 /// # What costs what
 ///
 /// The blur runs once per rasterisation of the source, at a reduced
 /// resolution, and is kept until the source is re-recorded. Moving the
-/// pane, resizing it, clipping it and fading it cost nothing but a
+/// pane, resizing it, clipping it and fading it cost no blur, only the
 /// composite — which is what makes a sidebar over a page affordable.
 /// Changing the radius or the downscale is a re-blur.
 ///
@@ -255,7 +259,7 @@ where
             &self.source,
             bounds,
             clip,
-            Transformation::IDENTITY,
+            Transform::IDENTITY,
             opacity.min(1.0),
             crate::Frost {
                 radius: self.radius,

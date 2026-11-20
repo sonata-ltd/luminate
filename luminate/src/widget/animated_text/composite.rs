@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use iced::advanced::graphics::text as raw_text;
 use iced::advanced::text::{Alignment, Wrapping};
-use iced::{Color, Point, Rectangle, Size, Transformation, Vector};
-use iced_texture_cache::{Backend, Composite, Record, TextureCache, TextureRenderer};
+use iced::{Color, Point, Rectangle, Size, Vector};
+use iced_texture_cache::{Composite, Record, TextureCache, TextureRenderer};
 
 use super::shaped::Shaped;
 use super::step::{MAX_WEIGHT, MIN_SIZE, MIN_WEIGHT};
@@ -240,34 +240,6 @@ fn on_device_grid(quad: Rectangle, scale_factor: f32) -> Rectangle {
     Rectangle {
         x: snap(quad.x),
         y: snap(quad.y),
-        ..quad
-    }
-}
-
-/// `quad` moved to the nearest whole texel of its own grid.
-///
-/// For the software backend, which places an image by truncating its origin
-/// to a whole texel (`iced_tiny_skia`: `(bounds.y / height_scale) as i32`):
-/// truncated, a scaled texture lands up to a texel short of where it should
-/// be, a whole pixel above the live text at a scale near 1:1; rounded here
-/// first, it lands within half a texel, and the nudge keeps the truncation
-/// from undoing it.
-fn on_texel_grid(quad: Rectangle, physical: Size<u32>) -> Rectangle {
-    let snap = |origin: f32, extent: f32, texels: u32| {
-        let per = extent / texels as f32;
-
-        if per > 0.0 && per.is_finite() {
-            let texel = (origin / per).round();
-
-            (texel + GRID_NUDGE.copysign(texel)) * per
-        } else {
-            origin
-        }
-    };
-
-    Rectangle {
-        x: snap(quad.x, quad.width, physical.width),
-        y: snap(quad.y, quad.height, physical.height),
         ..quad
     }
 }
@@ -489,8 +461,6 @@ impl End {
                 );
                 let quad = if identity {
                     on_device_grid(quad, scale_factor)
-                } else if renderer.backend() == Backend::TinySkia {
-                    on_texel_grid(quad, physical)
                 } else {
                     quad
                 };
@@ -500,11 +470,7 @@ impl End {
                     quad,
                     line,
                     *viewport,
-                    Transformation::IDENTITY,
-                    Composite {
-                        opacity,
-                        ..Composite::plain(filter)
-                    },
+                    Composite::new(filter).opacity(opacity),
                 );
             }
             Record::Uncacheable => {
@@ -772,28 +738,6 @@ mod tests {
             );
             let landed = top * scale_factor + recorded * 1.25;
             assert!((landed - landed.round()).abs() < 1e-3);
-        }
-    }
-
-    /// A scaled origin must survive a backend that truncates it to a texel:
-    /// it lands on the nearest one, not on the one below.
-    #[test]
-    fn a_scaled_quad_truncates_to_its_nearest_texel() {
-        let physical = Size::new(100, 30);
-        for (origin, per) in [(21.968_f32, 1.0007_f32), (-3.4, 0.8), (7.51, 1.25)] {
-            let quad = Rectangle::new(
-                Point::new(origin, origin),
-                Size::new(per * 100.0, per * 30.0),
-            );
-            let snapped = on_texel_grid(quad, physical);
-
-            let meant = (origin / per).round() as i32;
-            assert_eq!(
-                (snapped.x / per) as i32,
-                meant,
-                "{origin} at {per} per texel"
-            );
-            assert_eq!((snapped.y / per) as i32, meant);
         }
     }
 

@@ -3,15 +3,62 @@
 //! cursor mapping and the per-frame record decisions. Nothing here touches a
 //! renderer, so every rule has a unit test below.
 
+use iced_animate::transform::{Affine, TransformList, TransformOrigin};
 use iced_core::{Point, Rectangle, Size, Transformation, Vector, mouse};
 
 use crate::cached::PixelSnap;
 use crate::filter::FilterQuality;
 
-/// Scales closer to 1 than this are treated as exactly 1; scales closer to
-/// 0 than this are treated as 0 (no inverse). One constant so the
-/// "translation only" and "cursor mapping" decisions cannot disagree.
+/// Scales closer to 0 than this are treated as 0: a morph frame that small
+/// shows nothing.
 pub(crate) const SCALE_EPS: f32 = 1e-4;
+
+/// How far, in device pixels, a map may stray anywhere over the content it
+/// places from a simpler map and still be treated as that map — drawn live
+/// through iced's own transformations, snapped, sampled with the nearest
+/// texel, or opened an overlay at its translation.
+///
+/// A tolerance on the *coefficients* would be wrong: a skew of 0.000 09 is
+/// tiny as a number and moves the bottom of a 16 000 px layer by 1.44 px.
+/// Measured over the content, in pixels, it is a picture that cannot be told
+/// apart: a sixty-fourth of a pixel moves no edge by a level of 8-bit
+/// coverage that rounds differently more than rarely.
+const NEGLIGIBLE: f32 = 1.0 / 64.0;
+
+/// Whether `simpler` can stand in for `map` over `extent` at `scale` device
+/// pixels per unit: see [`NEGLIGIBLE`].
+fn negligibly_different(map: Affine, simpler: Affine, extent: Rectangle, scale: f32) -> bool {
+    // An infinite deviation (maps that cannot be compared), or a NaN product,
+    // compares false: never close.
+    map.deviation_from(simpler, extent) * scale <= NEGLIGIBLE
+}
+
+/// Whether `map` keeps the content's edges horizontal and vertical to within
+/// [`NEGLIGIBLE`] over `extent`: its cross terms dropped about the extent's
+/// centre move nothing visibly.
+pub(crate) fn nearly_axis_aligned(map: Affine, extent: Rectangle, scale: f32) -> bool {
+    let [a, _, _, d, _, _] = map.to_array();
+    let centre = extent.center();
+    let moved = map.map_point(centre) - centre;
+    let aligned = Affine::with_translation(moved) * Affine::with_scale(a, d).around(centre);
+    negligibly_different(map, aligned, extent, scale)
+}
+
+/// Whether `map` only moves the content, to within [`NEGLIGIBLE`] over
+/// `extent`.
+pub(crate) fn nearly_translation(map: Affine, extent: Rectangle, scale: f32) -> bool {
+    let centre = extent.center();
+    let moved = Affine::with_translation(map.map_point(centre) - centre);
+    negligibly_different(map, moved, extent, scale)
+}
+
+/// The iced transformation that draws `map` over `extent` to within
+/// [`NEGLIGIBLE`], or `None` when the closest one it can express
+/// ([`closest_transformation`]) is visibly different.
+pub(crate) fn expressible(map: Affine, extent: Rectangle, scale: f32) -> Option<Transformation> {
+    let closest = closest_transformation(map, extent)?;
+    negligibly_different(map, Affine::from(closest), extent, scale).then_some(closest)
+}
 
 /// Rounds a logical coordinate onto the device-pixel grid of `scale`.
 pub(crate) fn snap_to_grid(value: f32, scale: f32) -> f32 {
@@ -23,92 +70,161 @@ pub(crate) fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
 }
 
-/// Composes a translation and a scale about the centre of `bounds`. A raw
-/// `Transformation::scale` is relative to the window origin and would slide
-/// the image toward the top-left corner.
+/// The map a `Cached` composites under: its translation, then its scale
+/// and its transform list about the transform origin.
+///
+/// This is CSS's current transformation matrix with the `translate` and
+/// `scale` properties in front of `transform`: `translate · T(origin) ·
+/// scale · list · T(−origin)`, the origin resolved against `bounds` and the
+/// list's percentages against its size. A raw scale would be relative to
+/// the window origin and slide the image toward the top-left corner. With
+/// no list and the default origin this is a translation and a scale about
+/// the centre of `bounds`.
 pub(crate) fn effective_transform(
     offset: Vector,
     factor: f32,
+    list: &TransformList,
+    origin: TransformOrigin,
     bounds: Rectangle,
-) -> Transformation {
-    let mut transform = Transformation::IDENTITY;
+) -> Affine {
+    let translation = Affine::with_translation(offset);
+    // Exactly one, not nearly: a scale a hair off one is still a scale, and
+    // whether it is visible is for the callers to measure over the content.
+    let scaled = factor != 1.0;
 
-    if offset != Vector::ZERO {
-        transform = transform * Transformation::translate(offset.x, offset.y);
+    if !scaled && list.is_none() {
+        return translation;
     }
 
-    if (factor - 1.0).abs() < SCALE_EPS {
-        return transform;
-    }
+    let scale = if scaled {
+        Affine::with_scale(factor, factor)
+    } else {
+        Affine::IDENTITY
+    };
+    let local = scale * list.to_affine(bounds.size());
 
-    let centre_x = bounds.x + bounds.width * 0.5;
-    let centre_y = bounds.y + bounds.height * 0.5;
-
-    // Right-most applies first: shift the centre to the origin, scale, shift back.
-    transform
-        * Transformation::translate(centre_x, centre_y)
-        * Transformation::scale(factor)
-        * Transformation::translate(-centre_x, -centre_y)
-}
-
-/// `true` if `transform` is a pure 2D translation (identity linear part):
-/// the case in which snapping the origin to the device grid is lossless.
-pub(crate) fn is_translation_only(transform: &Transformation) -> bool {
-    let matrix: &[f32; 16] = transform.as_ref();
-    (matrix[0] - 1.0).abs() < SCALE_EPS
-        && (matrix[5] - 1.0).abs() < SCALE_EPS
-        && matrix[1].abs() < SCALE_EPS
-        && matrix[4].abs() < SCALE_EPS
+    translation * local.around(origin.resolve(bounds))
 }
 
 /// Adjusts `user_transform` so that `origin` (the texture's top-left in
-/// layout space) lands on an integer device pixel, keeping the transform's
-/// scale. The whole texel grid then sits on the device grid and the resting
-/// frame samples at integer phase.
-pub(crate) fn snap_transform(
-    user_transform: Transformation,
-    origin: Point,
-    scale: f32,
-) -> Transformation {
-    let factor = user_transform.scale_factor();
-    let translation = user_transform.translation();
-    let device_x = (factor * origin.x + translation.x) * scale;
-    let device_y = (factor * origin.y + translation.y) * scale;
-    let snapped_x = device_x.round() / scale - factor * origin.x;
-    let snapped_y = device_y.round() / scale - factor * origin.y;
-    Transformation::translate(snapped_x, snapped_y) * Transformation::scale(factor)
+/// layout space) lands on an integer device pixel, keeping its linear part.
+/// The whole texel grid then sits on the device grid and the resting frame
+/// samples at integer phase — when the linear part is a positive scale.
+/// Under a rotation or a skew no translation puts the grid on the device's;
+/// callers do not snap those.
+pub(crate) fn snap_transform(user_transform: Affine, origin: Point, scale: f32) -> Affine {
+    let moved = user_transform.map_point(origin);
+    let snapped = Vector::new(
+        snap_to_grid(moved.x, scale) - moved.x,
+        snap_to_grid(moved.y, scale) - moved.y,
+    );
+    Affine::with_translation(snapped) * user_transform
 }
 
 /// Maps a cursor from the enclosing layout space into the content's
-/// untransformed space. A scale too close to zero has no inverse: the
-/// cursor becomes [`mouse::Cursor::Unavailable`] rather than NaN.
-pub(crate) fn translate_cursor(cursor: mouse::Cursor, transform: Transformation) -> mouse::Cursor {
-    let translation = transform.translation();
-    let scale = transform.scale_factor();
-
-    if scale.abs() < SCALE_EPS {
+/// untransformed space, through the inverse of `transform`. A map with no
+/// inverse — a scale too close to zero, a skew that flattens the content —
+/// leaves nothing to point at: the cursor becomes
+/// [`mouse::Cursor::Unavailable`] rather than NaN.
+pub(crate) fn map_cursor(cursor: mouse::Cursor, transform: Affine) -> mouse::Cursor {
+    let Some(inverse) = transform.inverse() else {
         return mouse::Cursor::Unavailable;
-    }
-
-    let map_point =
-        |p: Point| Point::new((p.x - translation.x) / scale, (p.y - translation.y) / scale);
+    };
 
     match cursor {
-        mouse::Cursor::Available(p) => mouse::Cursor::Available(map_point(p)),
-        mouse::Cursor::Levitating(p) => mouse::Cursor::Levitating(map_point(p)),
+        mouse::Cursor::Available(p) => mouse::Cursor::Available(inverse.map_point(p)),
+        mouse::Cursor::Levitating(p) => mouse::Cursor::Levitating(inverse.map_point(p)),
         mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
     }
 }
 
-/// Coverage of a rounded rectangle at `point`, in the rectangle's own
-/// pixels: `1` well inside, `0` well outside, and a one-pixel ramp across
-/// the edge.
+/// The closest map iced's own [`Transformation`] can express to
+/// `transform`, about `bounds`: the same image of the centre of `bounds`
+/// and the same area, so a uniform scale of `sqrt(|det|)`. Exact for a
+/// translation and a positive uniform scale; for anything else it is the
+/// stand-in content too large for a texture is drawn under.
+///
+/// Computed in `f64`: the area of `scale(1e20, 2e20)` overflows `f32` though
+/// its root does not. `None` when no finite transformation results — the
+/// map, or where it puts the centre, is past what `f32` holds — since
+/// nothing non-finite may reach a renderer.
+pub(crate) fn closest_transformation(
+    transform: Affine,
+    bounds: Rectangle,
+) -> Option<Transformation> {
+    if let Some(exact) = transform.to_transformation() {
+        return Some(exact);
+    }
+    let [xx, yx, xy, yy, _, _] = transform.to_array().map(f64::from);
+    let factor = (xx * yy - yx * xy).abs().sqrt();
+    let centre = bounds.center();
+    let target = transform.map_point(centre);
+    let offset = |to: f32, from: f32| (f64::from(to) - factor * f64::from(from)) as f32;
+    let (factor, x, y) = (
+        factor as f32,
+        offset(target.x, centre.x),
+        offset(target.y, centre.y),
+    );
+
+    [factor, x, y]
+        .iter()
+        .all(|value| value.is_finite())
+        .then(|| Transformation::translate(x, y) * Transformation::scale(factor))
+}
+
+/// Whether every field of `rect` is a finite number: what a renderer is
+/// handed must be.
+pub(crate) fn is_finite(rect: Rectangle) -> bool {
+    [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|value| value.is_finite())
+}
+
+/// Device pixels per local unit across a vertical edge and across a
+/// horizontal one, for `to_local`, a map from device pixels to the local
+/// units a composite's content is laid out in.
+///
+/// The local x coordinate changes by `|row 0|` per device pixel along its
+/// steepest direction, which is the direction across a vertical edge; its
+/// reciprocal is how many device pixels one local unit spans there. Both
+/// backends ramp a composite's edges and corners across one device pixel by
+/// these, under any rotation, skew or scale.
+pub(crate) fn edge_scale(to_local: Affine) -> (f32, f32) {
+    let [a, b, c, d, _, _] = to_local.to_array();
+    let across = |x: f32, y: f32| {
+        let length = x.hypot(y);
+        if length > 0.0 { 1.0 / length } else { 0.0 }
+    };
+    (across(a, c), across(b, d))
+}
+
+/// Coverage of a rounded rectangle at `point`: `1` well inside, `0` well
+/// outside, and a ramp one **device** pixel wide across the edge.
+///
+/// `point`, `size` and `radii` are in the rectangle's own units, and
+/// `from_device` maps device pixels into them; only its linear part, the
+/// Jacobian `J`, is read. Every distance is measured **on screen**, so the
+/// ramp is one device pixel wide on every side, at every vertex and around
+/// every arc, however the shape is stretched, skewed or turned:
+///
+/// * inside, the distance is the largest of the four sides' signed
+///   distances, each turned into device pixels along its own normal —
+///   exact for any affine map, where choosing the side nearest in the
+///   shape's own units would pick the wrong one under a stretch;
+/// * outside, it is the distance on screen to the nearest point of the
+///   box, a side or a vertex, measured through `J⁻¹`;
+/// * an arc's distance is turned into device pixels along the arc's own
+///   normal, `d / |Jᵀn|`: exact for the circle a uniform map keeps, and
+///   first order for the ellipse a stretch makes of it.
+///
+/// Only the Jacobian at the pixel is needed, so the same arithmetic holds
+/// per pixel under a projective map.
 ///
 /// The ramp is the point. A hard inside/outside test would stair-step every
-/// arc, and the two backends would stair-step it differently — the GPU per
-/// device pixel, the software path per pixel of a texture that may be a
-/// quarter the size. Signed distance gives an edge that reads the same on
-/// both and survives being scaled up.
+/// arc, and the two backends would stair-step it differently. Signed
+/// distance gives an edge that reads the same on both and survives being
+/// scaled up. The shader's `coverage` is the same arithmetic; keep the two
+/// in step.
 ///
 /// `radii` is iced's own corner order: top-left, top-right, bottom-right,
 /// bottom-left. Each corner is cut across its own full extent, not just
@@ -119,17 +235,58 @@ pub(crate) fn translate_cursor(cursor: mouse::Cursor, transform: Transformation)
 /// rather than folding inside out.
 /// Only the software path computes coverage in Rust: the wgpu composite
 /// masks in its own shader, so a wgpu-only build has no caller for this.
-/// Gated the same way `blur::Crop` is, rather than allowed as dead code.
 #[cfg(any(feature = "tiny-skia", test))]
-pub(crate) fn rounded_coverage(point: Point, size: Size, radii: [f32; 4]) -> f32 {
+pub(crate) fn rounded_coverage(
+    point: Point,
+    size: Size,
+    radii: [f32; 4],
+    from_device: Affine,
+) -> f32 {
     let (width, height) = (size.width, size.height);
     let [top_left, top_right, bottom_right, bottom_left] = clamp_radii(size, radii);
     let (x, y) = (point.x, point.y);
+    // x' = xx·x + xy·y, y' = yx·x + yy·y, device to shape.
+    let [xx, yx, xy, yy, _, _] = from_device.to_array();
+    let determinant = xx * yy - yx * xy;
+    if determinant == 0.0 || !determinant.is_finite() {
+        return 0.0;
+    }
 
-    // Distance to the plain box, negative inside.
-    let qx = (x - width / 2.0).abs() - width / 2.0;
-    let qy = (y - height / 2.0).abs() - height / 2.0;
-    let mut distance = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0));
+    // Shape units per device pixel across a vertical side and across a
+    // horizontal one: the length of `Jᵀ` times each side's normal.
+    let across_x = xx.hypot(xy);
+    let across_y = yx.hypot(yy);
+    let inside = (-x / across_x)
+        .max((x - width) / across_x)
+        .max(-y / across_y)
+        .max((y - height) / across_y);
+
+    let mut distance = if inside <= 0.0 {
+        inside
+    } else {
+        // A vector in the shape's units, on screen.
+        let on_screen = |dx: f32, dy: f32| {
+            (
+                (yy * dx - xy * dy) / determinant,
+                (-yx * dx + xx * dy) / determinant,
+            )
+        };
+        let corners = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)];
+        (0..4)
+            .map(|i| {
+                let (from, to) = (corners[i], corners[(i + 1) % 4]);
+                let side = on_screen(to.0 - from.0, to.1 - from.1);
+                let away = on_screen(x - from.0, y - from.1);
+                let length = side.0 * side.0 + side.1 * side.1;
+                let along = if length > 0.0 {
+                    ((away.0 * side.0 + away.1 * side.1) / length).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (away.0 - along * side.0).hypot(away.1 - along * side.1)
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
 
     // Each arc cuts only the square between its corner and its centre;
     // there the rounded shape's edge is the circle. Clamped radii never
@@ -159,7 +316,13 @@ pub(crate) fn rounded_coverage(point: Point, size: Size, radii: [f32; 4]) -> f32
 
     for (radius, centre_x, centre_y, within) in corners {
         if radius > 0.0 && within {
-            distance = distance.max((x - centre_x).hypot(y - centre_y) - radius);
+            let (away_x, away_y) = (x - centre_x, y - centre_y);
+            let reach = away_x.hypot(away_y);
+            if reach > 0.0 {
+                let (nx, ny) = (away_x / reach, away_y / reach);
+                let per_pixel = (xx * nx + yx * ny).hypot(xy * nx + yy * ny);
+                distance = distance.max((reach - radius) / per_pixel);
+            }
         }
     }
 
@@ -175,6 +338,9 @@ pub(crate) fn rounded_coverage(point: Point, size: Size, radii: [f32; 4]) -> f32
 /// outwards, which passes up to `padding` outside the content's corner and
 /// keeps pixels the requested radius should remove. The padding is only
 /// margin for the filter, so masking it away costs nothing visible.
+/// Only the wgpu composite masks by it; the software resample cuts on the
+/// content rectangle itself.
+#[cfg(feature = "wgpu")]
 pub(crate) fn content_shape(bounds: Rectangle, content: Rectangle) -> Rectangle {
     Rectangle {
         x: content.x - bounds.x,
@@ -398,20 +564,135 @@ pub(crate) fn record_supersample(base: f32, supersample_in_motion: bool, at_rest
     }
 }
 
-/// The rectangle (in the enclosing layout space) a composite may paint: its
-/// transformed bounds intersected with the parent's clip. `None` when
-/// nothing is visible.
+/// The rectangle (in the enclosing layout space) a composite may paint: the
+/// bounds of its transformed quad intersected with the parent's clip.
+/// `None` when nothing is visible.
+///
+/// A rotated or skewed quad's edges are anti-aliased across one device
+/// pixel on either side, so its bounds are grown by a logical pixel to
+/// leave room for the outer half of that ramp. Any slant at all counts,
+/// exactly: growing a clip costs nothing, cutting a ramp short shows.
+/// `None` too when the map overflows `f32` on the quad: a non-finite clip
+/// would pass `Rectangle::intersection`, whose `f32::max` drops a NaN.
 pub(crate) fn composite_clip(
     cache_bounds: Rectangle,
-    transform: Transformation,
+    transform: Affine,
     viewport: &Rectangle,
 ) -> Option<Rectangle> {
-    (cache_bounds * transform).intersection(viewport)
+    let bounds = transform.bounds_of(cache_bounds);
+    if !is_finite(bounds) {
+        return None;
+    }
+    let bounds = if transform.is_axis_aligned() {
+        bounds
+    } else {
+        bounds.expand(1.0)
+    };
+    bounds.intersection(viewport)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under any affine map the coverage is half a pixel minus the true
+    /// signed distance on screen: to the nearer edge as drawn inside — not
+    /// the edge nearer in layout units — and to the vertex itself outside a
+    /// corner. Checked on a 4 × 40 box stretched ten times across and
+    /// skewed, against distances measured on its parallelogram on screen.
+    #[test]
+    fn coverage_is_the_distance_on_screen_under_any_affine_map() {
+        let size = Size::new(4.0, 40.0);
+        let to_device = Affine::new(10.0, 0.0, 3.0, 1.0, 0.0, 0.0);
+        let from_device = to_device.inverse().expect("invertible");
+        let coverage = |device: Point| {
+            rounded_coverage(from_device.map_point(device), size, [0.0; 4], from_device)
+        };
+
+        // The parallelogram on screen, and the outward unit normal of an
+        // edge from `a` to `b`.
+        let corner = |x: f32, y: f32| to_device.map_point(Point::new(x, y));
+        let (top_left, top_right, bottom_left) =
+            (corner(0.0, 0.0), corner(4.0, 0.0), corner(0.0, 40.0));
+        let centre = corner(2.0, 20.0);
+        let outward = |a: Point, b: Point| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = dx.hypot(dy);
+            let (nx, ny) = (dy / length, -dx / length);
+            let inward = nx * (centre.x - a.x) + ny * (centre.y - a.y) > 0.0;
+            if inward { (-nx, -ny) } else { (nx, ny) }
+        };
+        let signed = |p: Point, a: Point, normal: (f32, f32)| {
+            normal.0 * (p.x - a.x) + normal.1 * (p.y - a.y)
+        };
+        let top = outward(top_left, top_right);
+        let left = outward(top_left, bottom_left);
+
+        // Just inside the top-left vertex, where the slanted left edge is
+        // far nearer in layout units than on screen.
+        for p in [
+            // Local (0.05, 0.1): the left edge is nearer in layout units,
+            // the top edge on screen.
+            Point::new(0.8, 0.1),
+            Point::new(1.2, 0.3),
+            Point::new(0.9, 0.6),
+            Point::new(3.0, 0.2),
+        ] {
+            let expected =
+                (0.5 - signed(p, top_left, top).max(signed(p, top_left, left))).clamp(0.0, 1.0);
+            assert!(
+                (coverage(p) - expected).abs() < 1e-3,
+                "{p:?}: {} against {expected}",
+                coverage(p)
+            );
+        }
+
+        // Outside the vertex, in the cone between the two normals: the
+        // distance is to the vertex itself.
+        let (bx, by) = (top.0 + left.0, top.1 + left.1);
+        let length = bx.hypot(by);
+        let outside = Point::new(
+            top_left.x + 0.3 * bx / length,
+            top_left.y + 0.3 * by / length,
+        );
+        assert!(
+            (coverage(outside) - 0.2).abs() < 1e-3,
+            "{}",
+            coverage(outside)
+        );
+    }
+
+    /// A shape stretched ten times across ramps over one device pixel at its
+    /// sides as well as at its top and bottom, and so does a skewed arc
+    /// along its own normal.
+    #[test]
+    fn the_ramp_is_one_device_pixel_in_every_direction() {
+        let size = Size::new(4.0, 40.0);
+        // Device pixels to the shape's units: a tenth across, one down.
+        let from_device = Affine::with_scale(0.1, 1.0);
+        let at = |device_x: f32, device_y: f32| {
+            rounded_coverage(
+                from_device.map_point(Point::new(device_x, device_y)),
+                size,
+                [0.0; 4],
+                from_device,
+            )
+        };
+        // One and a half device pixels inside the left edge: solid.
+        assert_eq!(at(1.5, 20.0), 1.0);
+        // Straddling it: half.
+        assert!((at(0.0, 20.0) - 0.5).abs() < 1e-4);
+        assert!((at(20.0, 0.0) - 0.5).abs() < 1e-4);
+        assert_eq!(at(20.0, 1.5), 1.0);
+
+        // A circle of radius 10 drawn squashed to half its height: a quarter
+        // of a device pixel above the top of the arc is half a unit out in
+        // the circle's own units, and a quarter covered.
+        let squash = Affine::with_scale(1.0, 2.0);
+        let above = squash.map_point(Point::new(10.0, -0.25));
+        let coverage = rounded_coverage(above, Size::new(20.0, 20.0), [10.0; 4], squash);
+        assert!((coverage - 0.25).abs() < 1e-4, "{coverage}");
+    }
 
     #[test]
     fn a_live_warp_suppresses_auto_snapping_like_a_live_scale() {
@@ -448,7 +729,11 @@ mod tests {
             Point::new(0.5, 19.5),
             Point::new(20.0, 10.0),
         ] {
-            assert_eq!(rounded_coverage(point, size, [0.0; 4]), 1.0, "at {point:?}");
+            assert_eq!(
+                rounded_coverage(point, size, [0.0; 4], Affine::IDENTITY),
+                1.0,
+                "at {point:?}"
+            );
         }
     }
 
@@ -458,24 +743,57 @@ mod tests {
         let radii = [10.0; 4];
 
         // Well outside the arc, inside the bounding box.
-        assert_eq!(rounded_coverage(Point::new(0.5, 0.5), size, radii), 0.0);
-        assert_eq!(rounded_coverage(Point::new(39.5, 0.5), size, radii), 0.0);
-        assert_eq!(rounded_coverage(Point::new(39.5, 39.5), size, radii), 0.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 39.5), size, radii), 0.0);
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 0.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(39.5, 0.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(39.5, 39.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 39.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
 
-        assert_eq!(rounded_coverage(Point::new(20.0, 20.0), size, radii), 1.0);
+        assert_eq!(
+            rounded_coverage(Point::new(20.0, 20.0), size, radii, Affine::IDENTITY),
+            1.0
+        );
         // The middle of each edge is not cut by any corner.
-        assert_eq!(rounded_coverage(Point::new(20.0, 0.5), size, radii), 1.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 20.0), size, radii), 1.0);
+        assert_eq!(
+            rounded_coverage(Point::new(20.0, 0.5), size, radii, Affine::IDENTITY),
+            1.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 20.0), size, radii, Affine::IDENTITY),
+            1.0
+        );
     }
 
     #[test]
     fn only_the_named_corner_is_rounded() {
         let size = Size::new(40.0, 40.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 0.5), size, CORNERS), 0.0);
-        assert_eq!(rounded_coverage(Point::new(39.5, 0.5), size, CORNERS), 1.0);
-        assert_eq!(rounded_coverage(Point::new(39.5, 39.5), size, CORNERS), 1.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 39.5), size, CORNERS), 1.0);
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 0.5), size, CORNERS, Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(39.5, 0.5), size, CORNERS, Affine::IDENTITY),
+            1.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(39.5, 39.5), size, CORNERS, Affine::IDENTITY),
+            1.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 39.5), size, CORNERS, Affine::IDENTITY),
+            1.0
+        );
     }
 
     /// A corner may reach past the middle of its sides when its
@@ -487,13 +805,22 @@ mod tests {
         let radii = [40.0, 0.0, 0.0, 0.0];
 
         // Right of the midpoint, still under the top-left arc.
-        assert_eq!(rounded_coverage(Point::new(21.5, 0.5), size, radii), 0.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 21.5), size, radii), 0.0);
+        assert_eq!(
+            rounded_coverage(Point::new(21.5, 0.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 21.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
         // The arc meets the square corners' sides at a tangent, so their
         // pixels are all but covered, and the far side is untouched.
-        assert!(rounded_coverage(Point::new(39.5, 0.5), size, radii) > 0.99);
-        assert!(rounded_coverage(Point::new(0.5, 39.5), size, radii) > 0.99);
-        assert_eq!(rounded_coverage(Point::new(30.0, 30.0), size, radii), 1.0);
+        assert!(rounded_coverage(Point::new(39.5, 0.5), size, radii, Affine::IDENTITY) > 0.99);
+        assert!(rounded_coverage(Point::new(0.5, 39.5), size, radii, Affine::IDENTITY) > 0.99);
+        assert_eq!(
+            rounded_coverage(Point::new(30.0, 30.0), size, radii, Affine::IDENTITY),
+            1.0
+        );
     }
 
     #[test]
@@ -506,7 +833,7 @@ mod tests {
             10.0 - 10.0 / std::f32::consts::SQRT_2,
             10.0 - 10.0 / std::f32::consts::SQRT_2,
         );
-        let coverage = rounded_coverage(on_the_arc, size, radii);
+        let coverage = rounded_coverage(on_the_arc, size, radii, Affine::IDENTITY);
         assert!(
             (coverage - 0.5).abs() < 0.2,
             "expected a partial coverage on the arc, got {coverage}"
@@ -519,8 +846,14 @@ mod tests {
         // would overlap and the coverage would fold inside out.
         let size = Size::new(40.0, 20.0);
         let radii = [100.0; 4];
-        assert_eq!(rounded_coverage(Point::new(20.0, 10.0), size, radii), 1.0);
-        assert_eq!(rounded_coverage(Point::new(0.5, 0.5), size, radii), 0.0);
+        assert_eq!(
+            rounded_coverage(Point::new(20.0, 10.0), size, radii, Affine::IDENTITY),
+            1.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 0.5), size, radii, Affine::IDENTITY),
+            0.0
+        );
     }
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
@@ -644,45 +977,137 @@ mod tests {
         );
     }
 
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    fn plain(offset: Vector, factor: f32, bounds: Rectangle) -> Affine {
+        effective_transform(
+            offset,
+            factor,
+            &TransformList::new(),
+            TransformOrigin::CENTRE,
+            bounds,
+        )
+    }
+
     #[test]
     fn scaling_about_a_centre_leaves_that_centre_fixed() {
         let bounds = rect(10.0, 20.0, 40.0, 20.0);
         let centre = Point::new(30.0, 30.0);
-        let transform = effective_transform(Vector::ZERO, 2.0, bounds);
-        let moved = centre * transform;
-        assert!((moved.x - centre.x).abs() < 1e-4 && (moved.y - centre.y).abs() < 1e-4);
-        let corner = Point::new(bounds.x, bounds.y) * transform;
-        assert!((corner.x - (-10.0)).abs() < 1e-4 && (corner.y - 10.0).abs() < 1e-4);
+        let transform = plain(Vector::ZERO, 2.0, bounds);
+        assert!(close(transform.map_point(centre), centre));
+        let corner = transform.map_point(Point::new(bounds.x, bounds.y));
+        assert!(close(corner, Point::new(-10.0, 10.0)));
     }
 
     #[test]
-    fn a_scale_within_epsilon_of_one_is_identity() {
-        let transform = effective_transform(
-            Vector::ZERO,
-            1.0 + SCALE_EPS / 2.0,
-            rect(0.0, 0.0, 10.0, 10.0),
+    fn without_a_list_the_map_is_the_old_translate_and_centred_scale() {
+        // What `Cached` composited before transform lists existed, as iced
+        // builds it, compared on a grid.
+        let bounds = rect(7.0, -3.0, 31.0, 17.0);
+        for (offset, factor) in [
+            (Vector::ZERO, 1.0),
+            (Vector::new(3.5, -2.25), 1.0),
+            (Vector::new(-1.0, 4.0), 1.75),
+            (Vector::ZERO, 0.5),
+        ] {
+            let c = bounds.center();
+            let old = Transformation::translate(offset.x, offset.y)
+                * Transformation::translate(c.x, c.y)
+                * Transformation::scale(factor)
+                * Transformation::translate(-c.x, -c.y);
+            let new = plain(offset, factor, bounds);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let p = Point::new(x as f32 * 11.0, y as f32 * 6.0);
+                    assert!(close(new.map_point(p), p * old), "{offset:?} {factor}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_turns_about_the_origin_after_the_translation() {
+        // A 20x10 bar turned a quarter about its top-left corner, then
+        // moved: the corner stays put relative to the translation.
+        let bounds = rect(100.0, 100.0, 20.0, 10.0);
+        let map = effective_transform(
+            Vector::new(5.0, 0.0),
+            1.0,
+            &TransformList::new().rotate(iced_core::Degrees(90.0)),
+            TransformOrigin::TOP_LEFT,
+            bounds,
         );
-        assert!(is_translation_only(&transform));
+        assert!(close(
+            map.map_point(Point::new(100.0, 100.0)),
+            Point::new(105.0, 100.0)
+        ));
+        assert!(close(
+            map.map_point(Point::new(120.0, 100.0)),
+            Point::new(105.0, 120.0)
+        ));
+    }
+
+    #[test]
+    fn percentages_follow_the_bounds() {
+        let list = TransformList::new()
+            .translate(iced_animate::transform::Offset::with_fraction(-0.5), 0.0);
+        for width in [40.0, 400.0] {
+            let bounds = rect(0.0, 0.0, width, 10.0);
+            let map =
+                effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds);
+            assert_eq!(map.translation(), Vector::new(-width / 2.0, 0.0));
+        }
+    }
+
+    /// A scale a hair off one is kept, and whether it counts as a
+    /// translation is measured in device pixels over the content it moves.
+    #[test]
+    fn a_scale_near_one_is_negligible_only_over_small_content() {
+        let small = rect(0.0, 0.0, 10.0, 10.0);
+        let transform = plain(Vector::ZERO, 1.0 + 5e-5, small);
+        assert!(!transform.is_translation());
+        assert!(nearly_translation(transform, small, 2.0));
+        assert!(nearly_axis_aligned(transform, small, 2.0));
+        assert!(expressible(transform, small, 2.0).is_some());
+
+        // The same scale moves the far edge of a 16 000 px layer by 0.4 px.
+        let tall = rect(0.0, 0.0, 10.0, 16_000.0);
+        let transform = plain(Vector::ZERO, 1.0 + 5e-5, tall);
+        assert!(!nearly_translation(transform, tall, 1.0));
+        assert!(nearly_axis_aligned(transform, tall, 1.0));
+        assert!(
+            expressible(transform, tall, 1.0).is_some(),
+            "a uniform scale"
+        );
+
+        // And a skew of 0.000 09 is neither axis-aligned nor expressible
+        // there, yet is over a small box.
+        let skew = Affine::new(1.0, 0.0, 0.000_09, 1.0, 0.0, 0.0);
+        assert!(!nearly_axis_aligned(skew, tall, 1.0));
+        assert!(expressible(skew, tall, 1.0).is_none());
+        assert!(nearly_axis_aligned(skew, small, 1.0));
     }
 
     #[test]
     fn cursor_maps_through_the_inverse_transform() {
-        let transform = Transformation::translate(10.0, 5.0) * Transformation::scale(2.0);
+        let transform = Affine::with_translation(Vector::new(10.0, 5.0))
+            * Affine::with_rotation(iced_core::Degrees(30.0))
+            * Affine::with_scale(2.0, -1.0);
         let world = Point::new(30.0, 25.0);
-        let mouse::Cursor::Available(p) =
-            translate_cursor(mouse::Cursor::Available(world), transform)
+        let mouse::Cursor::Available(p) = map_cursor(mouse::Cursor::Available(world), transform)
         else {
             panic!("cursor kind changed")
         };
-        let back = p * transform;
-        assert!((back.x - world.x).abs() < 1e-4 && (back.y - world.y).abs() < 1e-4);
+        assert!(close(transform.map_point(p), world));
     }
 
     #[test]
     fn a_levitating_cursor_is_mapped_like_an_available_one() {
-        let transform = Transformation::translate(10.0, 5.0);
+        let transform = Affine::with_translation(Vector::new(10.0, 5.0));
         let mouse::Cursor::Levitating(p) =
-            translate_cursor(mouse::Cursor::Levitating(Point::new(30.0, 25.0)), transform)
+            map_cursor(mouse::Cursor::Levitating(Point::new(30.0, 25.0)), transform)
         else {
             panic!("cursor kind changed")
         };
@@ -690,15 +1115,20 @@ mod tests {
     }
 
     #[test]
-    fn a_near_zero_scale_makes_the_cursor_unavailable() {
-        for scale in [0.0, SCALE_EPS / 10.0, -SCALE_EPS / 10.0] {
-            let transform = Transformation::scale(scale);
+    fn a_singular_transform_makes_the_cursor_unavailable() {
+        for transform in [
+            Affine::with_scale(0.0, 0.0),
+            Affine::with_scale(SCALE_EPS / 10.0, SCALE_EPS / 10.0),
+            Affine::with_scale(-SCALE_EPS / 10.0, -SCALE_EPS / 10.0),
+            Affine::with_scale(1.0, 0.0),
+            Affine::new(1.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+        ] {
             assert!(
                 matches!(
-                    translate_cursor(mouse::Cursor::Available(Point::new(3.0, 4.0)), transform),
+                    map_cursor(mouse::Cursor::Available(Point::new(3.0, 4.0)), transform),
                     mouse::Cursor::Unavailable
                 ),
-                "scale {scale}"
+                "{transform:?}"
             );
         }
     }
@@ -707,9 +1137,9 @@ mod tests {
     fn snapping_lands_the_texture_origin_on_a_device_pixel() {
         let origin = Point::new(8.3, 18.7);
         let scale = 2.0;
-        let user = Transformation::translate(0.37, -0.21);
+        let user = Affine::with_translation(Vector::new(0.37, -0.21));
         let snapped = snap_transform(user, origin, scale);
-        let moved = origin * snapped;
+        let moved = snapped.map_point(origin);
         let device = (moved.x * scale, moved.y * scale);
         assert!(
             (device.0 - device.0.round()).abs() < 1e-3,
@@ -720,7 +1150,7 @@ mod tests {
             "y on the grid: {device:?}"
         );
         // …and the snap moved it by at most half a device pixel.
-        let unsnapped = origin * user;
+        let unsnapped = user.map_point(origin);
         assert!(((unsnapped.x - moved.x) * scale).abs() <= 0.5 + 1e-3);
         assert!(((unsnapped.y - moved.y) * scale).abs() <= 0.5 + 1e-3);
     }
@@ -728,22 +1158,55 @@ mod tests {
     #[test]
     fn snapping_keeps_the_scale_and_lands_on_the_grid_when_scaled() {
         let origin = Point::new(1.3, 2.4);
-        let user = Transformation::translate(1.1, 2.2) * Transformation::scale(2.0);
+        let user = Affine::with_translation(Vector::new(1.1, 2.2)) * Affine::with_scale(2.0, 2.0);
         let snapped = snap_transform(user, origin, 2.0);
-        assert!((snapped.scale_factor() - 2.0).abs() < 1e-6);
-        let moved = origin * snapped;
+        let [a, _, _, d, _, _] = snapped.to_array();
+        assert!((a - 2.0).abs() < 1e-6 && (d - 2.0).abs() < 1e-6);
+        let moved = snapped.map_point(origin);
         assert!(((moved.x * 2.0) - (moved.x * 2.0).round()).abs() < 1e-3);
         assert!(((moved.y * 2.0) - (moved.y * 2.0).round()).abs() < 1e-3);
     }
 
     #[test]
-    fn only_pure_translations_count_as_snappable() {
-        assert!(is_translation_only(&Transformation::translate(3.0, 4.0)));
-        assert!(is_translation_only(&Transformation::IDENTITY));
-        assert!(!is_translation_only(&Transformation::scale(1.5)));
-        assert!(!is_translation_only(
-            &(Transformation::translate(1.0, 1.0) * Transformation::scale(1.5))
+    fn the_closest_transformation_keeps_the_centre_and_the_area() {
+        let bounds = rect(0.0, 0.0, 20.0, 10.0);
+        let turned = Affine::with_rotation(iced_core::Degrees(90.0))
+            .around(bounds.center())
+            .then(Affine::with_scale(2.0, 2.0));
+        let closest = closest_transformation(turned, bounds).expect("finite");
+        assert!(close(
+            bounds.center() * closest,
+            turned.map_point(bounds.center())
         ));
+        assert!((closest.scale_factor() - 2.0).abs() < 1e-5);
+
+        let exact = Affine::with_translation(Vector::new(3.0, 1.0));
+        assert_eq!(
+            closest_transformation(exact, bounds).map(Affine::from),
+            Some(exact)
+        );
+    }
+
+    /// The fallback's scale is the square root of an area that overflows
+    /// `f32` long before the root does: it is computed wide, and a map with
+    /// no finite fallback has none, rather than a non-finite one that
+    /// passes every comparison by being NaN.
+    #[test]
+    fn the_closest_transformation_survives_an_overflowing_area() {
+        let bounds = rect(20.0, 20.0, 40.0, 40.0);
+        let huge = Affine::with_scale(1e20, 2e20).around(bounds.position());
+        let closest = closest_transformation(huge, bounds).expect("a finite fallback");
+        assert!(Affine::from(closest).is_finite());
+        assert!((closest.scale_factor() / 1.414_213_6e20 - 1.0).abs() < 1e-5);
+        // It is no stand-in for the map, and must not be taken for one.
+        assert!(expressible(huge, bounds, 1.0).is_none());
+        assert!(!nearly_axis_aligned(huge, rect(0.0, 0.0, 4e18, 40.0), 1.0));
+
+        // A map with no exact form whose centre lands past `f32::MAX` has
+        // no fallback at all.
+        let past = Affine::with_scale(3e38, 2e38);
+        assert!(closest_transformation(past, rect(0.0, 0.0, 40.0, 40.0)).is_none());
+        assert!(expressible(past, rect(0.0, 0.0, 40.0, 40.0), 1.0).is_none());
     }
 
     #[test]
@@ -1038,7 +1501,7 @@ mod tests {
         let viewport = rect(0.0, 0.0, 200.0, 50.0);
         let clip = composite_clip(
             cache_bounds,
-            Transformation::translate(30.0, 0.0),
+            Affine::with_translation(Vector::new(30.0, 0.0)),
             &viewport,
         )
         .expect("overlaps");
@@ -1046,10 +1509,21 @@ mod tests {
         assert!(
             composite_clip(
                 cache_bounds,
-                Transformation::translate(0.0, 60.0),
+                Affine::with_translation(Vector::new(0.0, 60.0)),
                 &viewport
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_rotated_composite_is_clipped_to_its_bounds_and_their_ramp() {
+        let cache_bounds = rect(0.0, 0.0, 20.0, 20.0);
+        let viewport = rect(-100.0, -100.0, 400.0, 400.0);
+        let turned = Affine::with_rotation(iced_core::Degrees(45.0)).around(Point::new(10.0, 10.0));
+        let clip = composite_clip(cache_bounds, turned, &viewport).expect("visible");
+        let half = 10.0 * std::f32::consts::SQRT_2;
+        assert!((clip.x - (10.0 - half - 1.0)).abs() < 1e-3);
+        assert!((clip.width - (2.0 * half + 2.0)).abs() < 1e-3);
     }
 }

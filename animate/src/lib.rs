@@ -2,6 +2,7 @@
 
 pub mod curves;
 pub mod path;
+pub mod transform;
 pub mod widget;
 
 #[doc(hidden)]

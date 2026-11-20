@@ -11,6 +11,8 @@ use iced_core::{Rectangle, Size, border};
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
 
+use iced_animate::transform::Affine;
+
 use crate::filter::FilterQuality;
 use crate::geometry::clamp_radii;
 use crate::warp::Warp;
@@ -27,9 +29,10 @@ struct Params {
     opacity: f32,
     /// The reconstruction kernel; see [`FilterQuality::shader_mode`].
     mode: f32,
-    /// Device pixels per logical pixel. Both corner masks ramp across one
-    /// device pixel, so an arc is as crisp on a dense display as on a 1x one.
-    scale: f32,
+    /// `1.0` when the mask cuts the shape's straight edges as well as its
+    /// corners ([`Mask::edges`]), else `0.0`: WGSL uniforms carry no
+    /// booleans.
+    mask_edges: f32,
     /// How far the genie's stretch has run. `0.0`, with `warp_squash` at
     /// `0.0`, is no warp and the shader's fast path.
     warp_stretch: f32,
@@ -41,28 +44,17 @@ struct Params {
     /// The size of the **shape** being cut, in logical pixels — the space
     /// the radii are measured in.
     size: [f32; 2],
-    /// Where the drawn quad starts inside that shape, and how big it is.
-    ///
-    /// Usually `(0, 0)` and `size`: the quad is the shape. A pane of frosted
-    /// glass that overhangs its source is the exception — it draws only the
-    /// part that lies over the source, while its corners belong to the whole
-    /// pane, so the coverage has to be sampled in the pane's coordinates
-    /// rather than the drawn quad's.
-    origin: [f32; 2],
-    drawn: [f32; 2],
     /// How far the genie's squash has run: the travel along the axis.
     warp_squash: f32,
     /// The width of the band the rows converge on, as a fraction of the
     /// content's own width.
     warp_target_width: f32,
-    /// The window on the texture this instance samples, in normalised
-    /// coordinates: `[x, y, width, height]`.
-    ///
-    /// A plain composite takes the whole texture. A pane of frosted glass
-    /// takes the part of its source that lies under it on screen, which is
-    /// the whole of the backdrop semantics: moving the glass changes this
-    /// rectangle and nothing else, so nothing is re-blurred.
-    uv: [f32; 4],
+    /// The first row of [`Mask::to_shape`]: the shape's `x` from the
+    /// primitive's `uv` (`[a, c, e]`), then nothing.
+    mask_u: [f32; 4],
+    /// The second row: the shape's `y` from `uv` (`[b, d, f]`), then
+    /// nothing.
+    mask_v: [f32; 4],
     /// The content's corner radii in device pixels, in anchor space (see
     /// [`Genie::anchor_corners`](crate::warp::Genie::anchor_corners)). The
     /// genie's mask needs real pixels: a radius in `uv` would squeeze along
@@ -92,36 +84,129 @@ struct Params {
     warp_inset_y: f32,
     warp_span_x: f32,
     warp_span_y: f32,
+    /// The first row of [`Projection`]: the texture's `u` from the
+    /// primitive's `uv` (`[a, c, e]`), then the device pixels one unit of
+    /// `u` spans across the quad's vertical edges.
+    project_u: [f32; 4],
+    /// The second row: `v` from `uv` (`[b, d, f]`), then the device pixels
+    /// one unit of `v` spans across the horizontal edges.
+    project_v: [f32; 4],
+    /// The linear part of [`Mask::from_device`], `[a, b, c, d]`: the mask's
+    /// distance is turned into device pixels along its own direction, so
+    /// the ramp is one device pixel wide however the shape is stretched.
+    mask_j: [f32; 4],
 }
 
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 144, "the WGSL `Params` struct is 144 bytes");
+const _: () = assert!(PARAMS_SIZE == 192, "the WGSL `Params` struct is 192 bytes");
 
-/// Where an instance reads its texture and the rounded rectangle it cuts
-/// out of its quad.
+/// An edge ramp so wide it never shows: the quad's edges are not
+/// anti-aliased by an identity projection, whose quad is the primitive.
+#[cfg(test)]
+const NO_EDGE: f32 = 1.0e6;
+
+/// Where each fragment of a composite's primitive reads its texture: the
+/// map from the primitive's own `uv` (0..1 over the rectangle it is drawn
+/// into) to the texture's (0..1 over the texture's bounds), and how wide the
+/// quad's anti-aliased edge is.
+///
+/// A rotated or skewed composite is drawn as a primitive over the bounding
+/// rectangle of its quad, and each fragment finds its texel through the
+/// inverse map — the same arithmetic as the software backend's
+/// `resample::Resample`, so the two agree. An axis-aligned one is drawn over
+/// its quad grown by a pixel, where the map is a plain stretch. A pane of
+/// frosted glass reads its blurred source the same way, through the inverse
+/// of the map the source was drawn under.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Projection {
+    u: [f32; 4],
+    v: [f32; 4],
+}
+
+impl Projection {
+    /// The primitive is the texture: `uv` reads it unchanged, and the edges
+    /// are not ramped.
+    #[cfg(test)]
+    pub(crate) const IDENTITY: Self = Self {
+        u: [1.0, 0.0, 0.0, NO_EDGE],
+        v: [0.0, 1.0, 0.0, NO_EDGE],
+    };
+
+    /// The projection of a texture laid out at `bounds` (local units),
+    /// drawn through `to_local` (device pixels to local units) into a
+    /// primitive covering the device rectangle `drawn`.
+    pub(crate) fn new(to_local: Affine, bounds: Rectangle, drawn: Rectangle) -> Self {
+        // uv -> device pixel -> local -> texture uv, right-most first.
+        let from_uv = Affine::with_translation(iced_core::Vector::new(drawn.x, drawn.y))
+            * Affine::with_scale(drawn.width, drawn.height);
+        let to_uv = Affine::with_scale(1.0 / bounds.width, 1.0 / bounds.height)
+            * Affine::with_translation(iced_core::Vector::new(-bounds.x, -bounds.y));
+        // `[a, b, c, d, e, f]`: `u` is the first row, `a·x + c·y + e`.
+        let m = (to_uv * to_local * from_uv).to_array();
+        let (across_x, across_y) = crate::geometry::edge_scale(to_local);
+
+        Self {
+            u: [m[0], m[2], m[4], across_x * bounds.width],
+            v: [m[1], m[3], m[5], across_y * bounds.height],
+        }
+    }
+
+    /// The map itself, primitive `uv` to texture `uv`.
+    pub(crate) fn affine(self) -> Affine {
+        Affine::new(
+            self.u[0], self.v[0], self.u[1], self.v[1], self.u[2], self.v[2],
+        )
+    }
+
+    /// The texture `uv` a primitive `uv` reads. The shader's `project`.
+    #[cfg(test)]
+    fn map(self, uv: iced_core::Point) -> iced_core::Point {
+        iced_core::Point::new(
+            self.u[0] * uv.x + self.u[1] * uv.y + self.u[2],
+            self.v[0] * uv.x + self.v[1] * uv.y + self.v[2],
+        )
+    }
+}
+
+/// The rounded rectangle an instance cuts out of its quad, and where each of
+/// the primitive's fragments lies in it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Mask {
-    /// The window on the texture this instance samples, in normalised
-    /// coordinates. A plain composite passes the whole texture; a pane of
-    /// frosted glass passes the part of its source that lies under it.
-    pub(crate) uv: Rectangle,
-    /// Corners of `shape`, in logical pixels.
+    /// Corners of the shape, in logical pixels.
     pub(crate) corners: border::Radius,
-    /// The shape `corners` is measured in, as an offset and a size relative
-    /// to the drawn quad's own origin.
-    pub(crate) shape: Rectangle,
-    /// The drawn quad's size in logical pixels.
-    pub(crate) drawn: Size,
+    /// The shape's size, in logical pixels: the space `corners` are
+    /// measured in.
+    pub(crate) size: Size,
+    /// The primitive's `uv` to a point of the shape, in logical pixels from
+    /// its top-left.
+    ///
+    /// A composite's shape is its content, laid out in the texture's own
+    /// frame, so this is the [`Projection`] followed by the texture's
+    /// stretch and the padding around the content. A pane of frosted glass
+    /// is cut in its own frame instead, which turns with the pane rather
+    /// than with its source.
+    pub(crate) to_shape: Affine,
+    /// Device pixels to points of the shape; only its linear part is read,
+    /// to ramp the mask across one device pixel in every direction.
+    pub(crate) from_device: Affine,
+    /// Whether the shape's straight edges are cut as well as its corners.
+    /// A composite's quad is its texture's and is already cut by the
+    /// projection's edge ramp; a pane's is not, since it is drawn over its
+    /// source's texture.
+    pub(crate) edges: bool,
 }
 
 impl Mask {
-    /// The whole texture, drawn over a quad of `size` that is its own shape.
+    /// The whole texture, drawn over a quad of `size` that is its own shape,
+    /// under the identity projection.
+    #[cfg(test)]
     pub(crate) fn whole(size: Size, corners: border::Radius) -> Self {
         Self {
-            uv: Rectangle::new(iced_core::Point::ORIGIN, Size::UNIT),
             corners,
-            shape: Rectangle::with_size(size),
-            drawn: size,
+            size,
+            to_shape: Affine::with_scale(size.width, size.height),
+            from_device: Affine::IDENTITY,
+            edges: false,
         }
     }
 }
@@ -215,7 +300,14 @@ impl Default for WarpParams {
 }
 
 impl Params {
-    fn new(opacity: f32, filter: FilterQuality, mask: Mask, warp: Warp, frame: Frame) -> Self {
+    fn new(
+        opacity: f32,
+        filter: FilterQuality,
+        mask: Mask,
+        warp: Warp,
+        frame: Frame,
+        projection: Projection,
+    ) -> Self {
         let warp = match warp {
             Warp::None => WarpParams::default(),
             Warp::Genie(genie) => {
@@ -237,21 +329,23 @@ impl Params {
             }
         };
 
+        let shape = mask.to_shape.to_array();
+        let jacobian = mask.from_device.to_array();
+
         Self {
             opacity,
             mode: filter.shader_mode(),
-            scale: frame.scale,
+            mask_edges: f32::from(u8::from(mask.edges)),
             warp_stretch: warp.stretch,
             // Clamped here as the software backend clamps them: unclamped,
             // a radius past half the shape turns the distance field inside
             // out and the whole composite vanishes on the GPU alone.
-            radius: clamp_radii(mask.shape.size(), mask.corners.into()),
-            size: [mask.shape.width, mask.shape.height],
-            origin: [mask.shape.x, mask.shape.y],
-            drawn: [mask.drawn.width, mask.drawn.height],
+            radius: clamp_radii(mask.size, mask.corners.into()),
+            size: [mask.size.width, mask.size.height],
             warp_squash: warp.squash,
             warp_target_width: warp.target_width,
-            uv: [mask.uv.x, mask.uv.y, mask.uv.width, mask.uv.height],
+            mask_u: [shape[0], shape[2], shape[4], 0.0],
+            mask_v: [shape[1], shape[3], shape[5], 0.0],
             warp_radius: warp.radius,
             warp_stretch_power: warp.stretch_power,
             warp_curve_in: warp.curve_in,
@@ -265,6 +359,9 @@ impl Params {
             warp_inset_y: frame.inset.1,
             warp_span_x: frame.span.0,
             warp_span_y: frame.span.1,
+            project_u: projection.u,
+            project_v: projection.v,
+            mask_j: [jacobian[0], jacobian[1], jacobian[2], jacobian[3]],
         }
     }
 }
@@ -279,9 +376,9 @@ pub(crate) struct CompositePrimitive {
     /// The reconstruction kernel this composite uses. Per instance, not per
     /// pipeline: two widgets sharing a texture may ask for different tiers.
     filter: FilterQuality,
-    /// The window on the texture and the shape cut out of the quad. Per
-    /// instance for the same reason `filter` is: two widgets sharing a
-    /// texture may want different shapes.
+    /// The shape cut out of the quad. Per instance for the same reason
+    /// `filter` is: two widgets sharing a texture may want different
+    /// shapes.
     mask: Mask,
     /// The warp this composite applies. Per instance, like `opacity` and
     /// `filter`: two widgets may share a texture and warp differently.
@@ -291,6 +388,8 @@ pub(crate) struct CompositePrimitive {
     /// real pixels rather than in `uv`, and where it sits inside the padded
     /// texture.
     frame: Frame,
+    /// Where each fragment reads the texture, and the quad's edge ramp.
+    projection: Projection,
     /// The instance `prepare` assigned, read back by `draw`. Stored on the
     /// primitive so `draw` does not depend on being called in preparation
     /// order.
@@ -305,6 +404,7 @@ impl CompositePrimitive {
         mask: Mask,
         warp: Warp,
         frame: Frame,
+        projection: Projection,
     ) -> Self {
         debug_assert!(
             (0.0..=1.0).contains(&opacity),
@@ -318,8 +418,32 @@ impl CompositePrimitive {
             mask,
             warp,
             frame,
+            projection,
             instance: AtomicU32::new(0),
         }
+    }
+}
+
+impl CompositePrimitive {
+    /// Whether every number this instance would upload is finite.
+    ///
+    /// A non-finite uniform does not fail on the GPU; it draws garbage, or
+    /// nothing, depending on the driver. The renderer checks this before
+    /// handing an instance over and draws nothing otherwise — which only a
+    /// degenerate composite reaches, such as one of zero size, whose
+    /// projection divides by it.
+    pub(crate) fn is_finite(&self) -> bool {
+        let params = Params::new(
+            self.opacity,
+            self.filter,
+            self.mask,
+            self.warp,
+            self.frame,
+            self.projection,
+        );
+        bytemuck::cast_slice::<Params, f32>(std::slice::from_ref(&params))
+            .iter()
+            .all(|value| value.is_finite())
     }
 }
 
@@ -353,8 +477,9 @@ fn assign_instance(
     mask: Mask,
     warp: Warp,
     frame: Frame,
+    projection: Projection,
 ) -> u32 {
-    shadow.push(Params::new(opacity, filter, mask, warp, frame));
+    shadow.push(Params::new(opacity, filter, mask, warp, frame, projection));
     u32::try_from(shadow.len() - 1).expect("fewer than u32::MAX composites per frame")
 }
 
@@ -588,6 +713,7 @@ impl Primitive for CompositePrimitive {
             self.mask,
             self.warp,
             self.frame,
+            self.projection,
         );
         queue.write_buffer(
             &binding.params,
@@ -641,7 +767,14 @@ mod tests {
     }
 
     fn params(warp: Warp, frame: Frame) -> Params {
-        Params::new(1.0, FilterQuality::Bilinear, square(), warp, frame)
+        Params::new(
+            1.0,
+            FilterQuality::Bilinear,
+            square(),
+            warp,
+            frame,
+            Projection::IDENTITY,
+        )
     }
 
     #[test]
@@ -685,7 +818,14 @@ mod tests {
         // clamped them, the shader did not, and a pill-shaped radius made
         // the whole composite transparent on the GPU alone.
         let pill = Mask::whole(Size::new(40.0, 20.0), border::Radius::from(1000.0));
-        let uploaded = Params::new(1.0, FilterQuality::Bilinear, pill, Warp::None, RECT);
+        let uploaded = Params::new(
+            1.0,
+            FilterQuality::Bilinear,
+            pill,
+            Warp::None,
+            RECT,
+            Projection::IDENTITY,
+        );
         assert_eq!(uploaded.radius, [10.0; 4]);
 
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(40.0, 20.0));
@@ -694,13 +834,22 @@ mod tests {
     }
 
     #[test]
-    fn the_scale_is_uploaded_for_a_device_pixel_ramp() {
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(10.0, 10.0));
-        let at_2x = params(
+    fn the_map_from_device_pixels_is_uploaded_for_a_device_pixel_ramp() {
+        // Stretched ten times across at 2x: a device pixel is a twentieth
+        // of a unit across and half of one down.
+        let stretched = Mask {
+            from_device: Affine::with_scale(0.05, 0.5),
+            ..square()
+        };
+        let uploaded = Params::new(
+            1.0,
+            FilterQuality::Bilinear,
+            stretched,
             Warp::None,
-            Frame::new(bounds, bounds, border::Radius::default(), 2.0),
+            RECT,
+            Projection::IDENTITY,
         );
-        assert!((at_2x.scale - 2.0).abs() < f32::EPSILON);
+        assert_eq!(uploaded.mask_j, [0.05, 0.0, 0.0, 0.5]);
     }
 
     #[test]
@@ -747,7 +896,15 @@ mod tests {
     }
 
     fn assign(shadow: &mut Vec<Params>, opacity: f32, filter: FilterQuality) -> u32 {
-        assign_instance(shadow, opacity, filter, square(), Warp::None, RECT)
+        assign_instance(
+            shadow,
+            opacity,
+            filter,
+            square(),
+            Warp::None,
+            RECT,
+            Projection::IDENTITY,
+        )
     }
 
     #[test]
@@ -781,32 +938,34 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_carries_its_own_window_on_the_texture() {
-        // A pane of glass reads the part of its source that lies under it;
-        // a plain composite reads the whole texture. Both may be instances
+    fn an_instance_carries_its_own_shape_map() {
+        // A pane of glass is cut in its own frame, edges and all; a plain
+        // composite in its texture's, corners only. Both may be instances
         // of the same texture in one frame.
         let mut shadow = Vec::new();
         let whole = assign(&mut shadow, 1.0, FilterQuality::Bilinear);
-        let window = Mask {
-            uv: Rectangle {
-                x: 0.25,
-                y: 0.5,
-                width: 0.5,
-                height: 0.25,
-            },
+        let pane = Mask {
+            to_shape: Affine::new(0.0, 20.0, -40.0, 0.0, 40.0, 0.0),
+            from_device: Affine::with_rotation(iced_core::Degrees(-90.0)),
+            edges: true,
             ..square()
         };
-        let part = assign_instance(
+        let turned = assign_instance(
             &mut shadow,
             1.0,
             FilterQuality::Bilinear,
-            window,
+            pane,
             Warp::None,
             RECT,
+            Projection::IDENTITY,
         );
 
-        assert_eq!(shadow[whole as usize].uv, [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(shadow[part as usize].uv, [0.25, 0.5, 0.5, 0.25]);
+        assert_eq!(shadow[whole as usize].mask_u, [10.0, 0.0, 0.0, 0.0]);
+        assert_eq!(shadow[whole as usize].mask_v, [0.0, 10.0, 0.0, 0.0]);
+        assert_eq!(shadow[whole as usize].mask_edges, 0.0);
+        assert_eq!(shadow[turned as usize].mask_u, [0.0, -40.0, 40.0, 0.0]);
+        assert_eq!(shadow[turned as usize].mask_v, [20.0, 0.0, 0.0, 0.0]);
+        assert_eq!(shadow[turned as usize].mask_edges, 1.0);
     }
 
     #[test]
@@ -819,6 +978,60 @@ mod tests {
         let first_again = Arc::clone(&first);
         assert_ne!(texture_key(&first), texture_key(&second));
         assert_eq!(texture_key(&first), texture_key(&first_again));
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
+    }
+
+    #[test]
+    fn an_axis_aligned_projection_is_the_identity_with_a_device_pixel_ramp() {
+        // A 40x20 texture at (10, 5), drawn at 2x over exactly its quad.
+        let bounds = Rectangle::new(Point::new(10.0, 5.0), Size::new(40.0, 20.0));
+        let device = Affine::with_scale(2.0, 2.0);
+        let drawn = device.bounds_of(bounds);
+        let projection = Projection::new(device.inverse().expect("invertible"), bounds, drawn);
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 0.25)] {
+            assert!(close(projection.map(Point::new(x, y)), Point::new(x, y)));
+        }
+        // One unit of u spans the texture's 80 device pixels.
+        assert!((projection.u[3] - 80.0).abs() < 1e-3);
+        assert!((projection.v[3] - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_rotated_projection_reads_the_texture_through_the_inverse() {
+        // A 20x10 texture turned a quarter about its centre, at 1x: drawn
+        // over its 10x20 bounding rectangle.
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 10.0));
+        let device = Affine::with_rotation(iced_core::Degrees(90.0)).around(bounds.center());
+        let drawn = device.bounds_of(bounds);
+        let projection = Projection::new(device.inverse().expect("invertible"), bounds, drawn);
+
+        // The primitive's centre is the texture's.
+        assert!(close(
+            projection.map(Point::new(0.5, 0.5)),
+            Point::new(0.5, 0.5)
+        ));
+        // A quarter turn clockwise brings the texture's top-left corner to
+        // the primitive's top-right.
+        assert!(close(
+            projection.map(Point::new(1.0, 0.0)),
+            Point::new(0.0, 0.0)
+        ));
+        assert!(close(
+            projection.map(Point::new(0.0, 1.0)),
+            Point::new(1.0, 1.0)
+        ));
+        assert!((projection.u[3] - 20.0).abs() < 1e-3);
+        assert!((projection.v[3] - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_plain_instance_uploads_the_identity_projection() {
+        let uploaded = params(Warp::None, RECT);
+        assert_eq!(uploaded.project_u, [1.0, 0.0, 0.0, NO_EDGE]);
+        assert_eq!(uploaded.project_v, [0.0, 1.0, 0.0, NO_EDGE]);
     }
 
     #[test]
@@ -855,15 +1068,14 @@ mod tests {
         let rust = [
             ("opacity", offset_of!(Params, opacity)),
             ("mode", offset_of!(Params, mode)),
-            ("scale", offset_of!(Params, scale)),
+            ("mask_edges", offset_of!(Params, mask_edges)),
             ("warp_stretch", offset_of!(Params, warp_stretch)),
             ("radius", offset_of!(Params, radius)),
             ("size", offset_of!(Params, size)),
-            ("origin", offset_of!(Params, origin)),
-            ("drawn", offset_of!(Params, drawn)),
             ("warp_squash", offset_of!(Params, warp_squash)),
             ("warp_target_width", offset_of!(Params, warp_target_width)),
-            ("uv", offset_of!(Params, uv)),
+            ("mask_u", offset_of!(Params, mask_u)),
+            ("mask_v", offset_of!(Params, mask_v)),
             ("warp_radius", offset_of!(Params, warp_radius)),
             ("warp_stretch_power", offset_of!(Params, warp_stretch_power)),
             ("warp_curve_in", offset_of!(Params, warp_curve_in)),
@@ -877,6 +1089,9 @@ mod tests {
             ("warp_inset_y", offset_of!(Params, warp_inset_y)),
             ("warp_span_x", offset_of!(Params, warp_span_x)),
             ("warp_span_y", offset_of!(Params, warp_span_y)),
+            ("project_u", offset_of!(Params, project_u)),
+            ("project_v", offset_of!(Params, project_v)),
+            ("mask_j", offset_of!(Params, mask_j)),
         ];
 
         assert_eq!(members.len(), rust.len(), "the same number of fields");

@@ -1,0 +1,536 @@
+//! The software backend's composite: a cached texture resampled under a full
+//! affine map into a raster aligned with the device-pixel grid.
+//!
+//! `iced_tiny_skia` cannot draw this itself. Its image path drops every
+//! cross term of a transformation, has no bicubic kernel and draws pixmaps
+//! without anti-aliasing, so a rotated, skewed or mirrored composite, or a
+//! Catmull-Rom one, is resampled here and handed to it as an image that
+//! lands one texel per device pixel. The arithmetic is the composite
+//! shader's (`shader/composite.wgsl`) in Rust — the same kernels, the same
+//! clamping, the same edge and corner ramps — so the two backends agree;
+//! keep them in step.
+//!
+//! Nothing here touches a renderer: the kernels and the raster loop are
+//! plain functions over byte slices, tested below.
+
+use iced_animate::transform::Affine;
+use iced_core::{Point, Rectangle, Size};
+
+use crate::filter::FilterQuality;
+
+/// The reconstruction kernel a resample runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kernel {
+    /// The texel the point falls in.
+    Nearest,
+    /// One bilinear tap, as a GPU sampler's.
+    Bilinear,
+    /// Catmull-Rom (B = 0, C = ½), as `reconstruct` in the shader.
+    CatmullRom,
+}
+
+impl Kernel {
+    /// The kernel `filter` composites with under a map whose linear part is
+    /// `axis_aligned` or not.
+    ///
+    /// [`FilterQuality::Snap`] promises a composite on the pixel grid, where
+    /// the nearest texel is exact. A rotated or skewed grid never lands on
+    /// the device's, and nearest would stair-step every edge, so there it
+    /// takes the single bilinear tap the GPU's `Snap` already uses.
+    pub(crate) fn for_filter(filter: FilterQuality, axis_aligned: bool) -> Self {
+        match filter {
+            FilterQuality::CatmullRom => Self::CatmullRom,
+            FilterQuality::Snap if axis_aligned => Self::Nearest,
+            FilterQuality::Bilinear | FilterQuality::Snap => Self::Bilinear,
+        }
+    }
+}
+
+/// A texture to read: premultiplied, four bytes per texel, rows packed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Texels<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) size: Size<u32>,
+}
+
+impl Texels<'_> {
+    fn texel(&self, x: i64, y: i64) -> [f32; 4] {
+        let x = x.clamp(0, i64::from(self.size.width) - 1) as usize;
+        let y = y.clamp(0, i64::from(self.size.height) - 1) as usize;
+        let at = (y * self.size.width as usize + x) * 4;
+        let px = &self.bytes[at..at + 4];
+        [
+            f32::from(px[0]),
+            f32::from(px[1]),
+            f32::from(px[2]),
+            f32::from(px[3]),
+        ]
+    }
+
+    /// The texture reconstructed at `(x, y)`, in texels from its top-left
+    /// corner: texel centres sit at half-integers, as on the GPU. Points
+    /// past the edge read the edge, as a clamp-to-edge sampler does.
+    pub(crate) fn sample(&self, kernel: Kernel, x: f32, y: f32) -> [f32; 4] {
+        if self.size.width == 0 || self.size.height == 0 {
+            return [0.0; 4];
+        }
+        match kernel {
+            Kernel::Nearest => self.texel(x.floor() as i64, y.floor() as i64),
+            Kernel::Bilinear => {
+                // Clamped to the texel centres, as the shader clamps its one
+                // tap, so the tap never blends past the edge.
+                let (w, h) = (self.size.width as f32, self.size.height as f32);
+                let x = x.clamp(0.5, w - 0.5) - 0.5;
+                let y = y.clamp(0.5, h - 0.5) - 0.5;
+                let (x0, y0) = (x.floor(), y.floor());
+                let (fx, fy) = (x - x0, y - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                let rows = [(y0, 1.0 - fy), (y0 + 1, fy)];
+                let columns = [(x0, 1.0 - fx), (x0 + 1, fx)];
+                self.blend(&columns, &rows)
+            }
+            Kernel::CatmullRom => {
+                let (cx, near_x) = phase(x);
+                let (cy, near_y) = phase(y);
+                // At integer phase on both axes one texel is exact, and is
+                // what the shader's own fast path returns.
+                if near_x && near_y {
+                    return self.texel(cx.round() as i64, cy.round() as i64);
+                }
+                let columns = weights(cx, near_x);
+                let rows = weights(cy, near_y);
+                self.blend(&columns, &rows)
+            }
+        }
+    }
+
+    fn blend(&self, columns: &[(i64, f32)], rows: &[(i64, f32)]) -> [f32; 4] {
+        let mut out = [0.0; 4];
+        for &(y, wy) in rows {
+            if wy == 0.0 {
+                continue;
+            }
+            for &(x, wx) in columns {
+                let weight = wx * wy;
+                if weight == 0.0 {
+                    continue;
+                }
+                let texel = self.texel(x, y);
+                for (channel, value) in out.iter_mut().zip(texel) {
+                    *channel += value * weight;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The continuous texel coordinate of `position` (centres at integers) and
+/// whether it is within the shader's integer-phase tolerance.
+fn phase(position: f32) -> (f32, bool) {
+    let coord = position - 0.5;
+    let fraction = coord - coord.floor();
+    (coord, !(0.01..=0.99).contains(&fraction))
+}
+
+/// The Catmull-Rom weights of the four texels around `coord`, as
+/// `reconstruct` computes them.
+///
+/// Near integer phase the shader keeps only its folded central pair — one
+/// bilinear tap between the two middle texels — so this keeps the same two,
+/// renormalised, and drops the outer ones it drops.
+pub(crate) fn weights(coord: f32, near: bool) -> [(i64, f32); 4] {
+    let base = coord.floor();
+    let f = coord - base;
+    let base = base as i64;
+
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+
+    if near {
+        let w12 = w1 + w2;
+        return [
+            (base - 1, 0.0),
+            (base, w1 / w12),
+            (base + 1, w2 / w12),
+            (base + 2, 0.0),
+        ];
+    }
+
+    [(base - 1, w0), (base, w1), (base + 1, w2), (base + 2, w3)]
+}
+
+/// The rounded rectangle a composite is cut to, in the content's local
+/// units: its edge ramps across one device pixel in every direction, as the
+/// shader's `coverage` does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Corners {
+    pub(crate) shape: Rectangle,
+    pub(crate) radii: [f32; 4],
+}
+
+/// A pane a raster is also cut to, laid out in a space of its own: the pane
+/// of frosted glass a backdrop is drawn through, which need not share its
+/// source's orientation. Its straight edges are cut as well as its corners,
+/// both ramping across one device pixel, as the shader's `coverage` does
+/// for glass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pane {
+    /// Device pixel to the pane's own units.
+    pub(crate) to_shape: Affine,
+    /// The pane in those units.
+    pub(crate) shape: Rectangle,
+    /// Its corners, in those units, iced's order.
+    pub(crate) radii: [f32; 4],
+}
+
+impl Pane {
+    /// How much of the device pixel centred on `device` the pane covers.
+    fn coverage(&self, device: Point) -> f32 {
+        let local = self.to_shape.map_point(device);
+        let shape = self.shape;
+        crate::geometry::rounded_coverage(
+            Point::new(local.x - shape.x, local.y - shape.y),
+            shape.size(),
+            self.radii,
+            self.to_shape,
+        )
+    }
+}
+
+/// What one resample of a texture into a device raster needs to know.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resample {
+    /// Device pixel to the content's local units: the inverse of everything
+    /// the composite is drawn under, device scale included.
+    pub(crate) to_local: Affine,
+    /// The texture's rectangle in local units.
+    pub(crate) bounds: Rectangle,
+    /// The kernel.
+    pub(crate) kernel: Kernel,
+    /// Device pixels per local unit across the texture's vertical edges and
+    /// across its horizontal ones; the quad's edge ramps across one device
+    /// pixel by these.
+    pub(crate) edge: (f32, f32),
+    /// The rounded mask, if the composite has corners.
+    pub(crate) corners: Option<Corners>,
+    /// The pane the raster is drawn through, for a backdrop.
+    pub(crate) pane: Option<Pane>,
+}
+
+impl Resample {
+    /// The texture resampled into the device rectangle `origin` (its
+    /// top-left pixel) by `size`, as straight-alpha RGBA ready for an
+    /// `image::Handle`.
+    pub(crate) fn run(&self, texels: Texels<'_>, origin: (i32, i32), size: Size<u32>) -> Vec<u8> {
+        let mut out = vec![0u8; size.width as usize * size.height as usize * 4];
+        let texels_per_unit = (
+            texels.size.width as f32 / self.bounds.width,
+            texels.size.height as f32 / self.bounds.height,
+        );
+        if !(texels_per_unit.0.is_finite() && texels_per_unit.1.is_finite()) {
+            return out;
+        }
+
+        for row in 0..size.height {
+            for column in 0..size.width {
+                let device = Point::new(
+                    origin.0 as f32 + column as f32 + 0.5,
+                    origin.1 as f32 + row as f32 + 0.5,
+                );
+                let local = self.to_local.map_point(device);
+
+                let coverage = self.edge_coverage(local)
+                    * self.corner_coverage(local)
+                    * self.pane.map_or(1.0, |pane| pane.coverage(device));
+                if coverage <= 0.0 {
+                    continue;
+                }
+
+                let colour = texels.sample(
+                    self.kernel,
+                    (local.x - self.bounds.x) * texels_per_unit.0,
+                    (local.y - self.bounds.y) * texels_per_unit.1,
+                );
+                let at = (row as usize * size.width as usize + column as usize) * 4;
+                write_straight(&mut out[at..at + 4], colour, coverage);
+            }
+        }
+
+        out
+    }
+
+    /// The quad's own coverage: one inside, a ramp one device pixel wide
+    /// across each edge, zero past it.
+    fn edge_coverage(&self, local: Point) -> f32 {
+        let b = self.bounds;
+        let inside_x = (local.x - b.x).min(b.x + b.width - local.x) * self.edge.0;
+        let inside_y = (local.y - b.y).min(b.y + b.height - local.y) * self.edge.1;
+        (0.5 + inside_x).clamp(0.0, 1.0) * (0.5 + inside_y).clamp(0.0, 1.0)
+    }
+
+    fn corner_coverage(&self, local: Point) -> f32 {
+        let Some(corners) = self.corners else {
+            return 1.0;
+        };
+        let shape = corners.shape;
+        crate::geometry::rounded_coverage(
+            Point::new(local.x - shape.x, local.y - shape.y),
+            shape.size(),
+            corners.radii,
+            self.to_local,
+        )
+    }
+}
+
+/// Writes a premultiplied BGRA sample, scaled by `coverage`, as the
+/// straight-alpha RGBA an `image::Handle` takes (see `pixmap_to_rgba`).
+fn write_straight(out: &mut [u8], premultiplied_bgra: [f32; 4], coverage: f32) {
+    let [b, g, r, a] = premultiplied_bgra.map(|channel| channel * coverage);
+    // A Catmull-Rom lobe can ring below zero or above full; clamp as the
+    // GPU's unorm target does.
+    let alpha = a.clamp(0.0, 255.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let straight = |channel: f32| (channel.clamp(0.0, alpha) * 255.0 / alpha).round() as u8;
+    out.copy_from_slice(&[straight(r), straight(g), straight(b), alpha.round() as u8]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::edge_scale;
+    use iced_core::{Degrees, Vector};
+
+    /// A 4×1 strip of grey ramps, opaque, as premultiplied BGRA bytes.
+    fn strip() -> Vec<u8> {
+        [0u8, 85, 170, 255]
+            .iter()
+            .flat_map(|&v| [v, v, v, 255])
+            .collect()
+    }
+
+    fn texels(bytes: &[u8], width: u32, height: u32) -> Texels<'_> {
+        Texels {
+            bytes,
+            size: Size::new(width, height),
+        }
+    }
+
+    #[test]
+    fn catmull_rom_weights_sum_to_one_and_interpolate() {
+        for step in 0..=20 {
+            let f = step as f32 / 20.0;
+            let sum: f32 = weights(10.0 + f, false).iter().map(|(_, w)| w).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "partition of unity at {f}");
+        }
+        // At integer phase the kernel passes through the texel.
+        let at_zero = weights(3.0, false);
+        assert_eq!(at_zero[1], (3, 1.0));
+        assert!(at_zero[0].1.abs() < 1e-6 && at_zero[2].1.abs() < 1e-6);
+        // The outer lobes are negative mid-way: the sharpening.
+        let half = weights(3.5, false);
+        assert!(half[0].1 < 0.0 && half[3].1 < 0.0);
+        assert!((half[1].1 - 0.5625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_shaders_fast_paths_are_reproduced() {
+        let bytes = strip();
+        let strip = texels(&bytes, 4, 1);
+        // Exactly on a texel centre: that texel, unblended.
+        assert_eq!(
+            strip.sample(Kernel::CatmullRom, 1.5, 0.5),
+            [85.0, 85.0, 85.0, 255.0]
+        );
+        // Within the tolerance of a centre: still one texel on both axes.
+        assert_eq!(
+            strip.sample(Kernel::CatmullRom, 1.505, 0.5),
+            [85.0, 85.0, 85.0, 255.0]
+        );
+    }
+
+    #[test]
+    fn catmull_rom_is_sharper_than_bilinear_on_a_step() {
+        // A hard step from black to white, sampled a quarter texel past the
+        // last black texel: Catmull-Rom undershoots, bilinear does not.
+        let bytes: Vec<u8> = [0u8, 0, 0, 255, 255, 255]
+            .iter()
+            .flat_map(|&v| [v, v, v, 255])
+            .collect();
+        let step = texels(&bytes, 6, 1);
+        let bilinear = step.sample(Kernel::Bilinear, 2.75, 0.5)[0];
+        let cubic = step.sample(Kernel::CatmullRom, 2.75, 0.5)[0];
+        assert!((bilinear - 63.75).abs() < 1e-3);
+        assert!(cubic < bilinear, "{cubic} vs {bilinear}");
+    }
+
+    #[test]
+    fn bilinear_clamps_to_the_edge_texels() {
+        let bytes = strip();
+        let strip = texels(&bytes, 4, 1);
+        assert_eq!(strip.sample(Kernel::Bilinear, -3.0, 0.5)[0], 0.0);
+        assert_eq!(strip.sample(Kernel::Bilinear, 9.0, 0.5)[0], 255.0);
+        assert!((strip.sample(Kernel::Bilinear, 1.0, 0.5)[0] - 42.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn snap_turns_bilinear_off_the_grid() {
+        assert_eq!(
+            Kernel::for_filter(FilterQuality::Snap, true),
+            Kernel::Nearest
+        );
+        assert_eq!(
+            Kernel::for_filter(FilterQuality::Snap, false),
+            Kernel::Bilinear
+        );
+        assert_eq!(
+            Kernel::for_filter(FilterQuality::CatmullRom, false),
+            Kernel::CatmullRom
+        );
+    }
+
+    #[test]
+    fn the_edge_scale_of_a_rotation_is_its_scale() {
+        let map = (Affine::with_rotation(Degrees(30.0)) * Affine::with_scale(2.0, 2.0))
+            .inverse()
+            .expect("invertible");
+        let (x, y) = edge_scale(map);
+        assert!((x - 2.0).abs() < 1e-4 && (y - 2.0).abs() < 1e-4);
+    }
+
+    fn opaque(width: u32, height: u32) -> Vec<u8> {
+        vec![255; (width * height * 4) as usize]
+    }
+
+    fn alpha(raster: &[u8], width: u32, x: u32, y: u32) -> u8 {
+        raster[((y * width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn an_identity_resample_copies_the_texture() {
+        let bytes = strip();
+        let resample = Resample {
+            to_local: Affine::IDENTITY,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
+            kernel: Kernel::CatmullRom,
+            edge: (1.0, 1.0),
+            corners: None,
+            pane: None,
+        };
+        let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(4, 1));
+        let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();
+        assert_eq!(reds, [0, 85, 170, 255]);
+        assert!(out.chunks(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn a_rotated_edge_is_a_ramp_not_a_step() {
+        // An opaque 20×20 texture turned by 30 degrees about its centre, at
+        // 1:1: its edge pixels are partly covered.
+        let bytes = opaque(20, 20);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+        let map = Affine::with_rotation(Degrees(30.0)).around(Point::new(10.0, 10.0));
+        let to_local = map.inverse().expect("invertible");
+        let resample = Resample {
+            to_local,
+            bounds,
+            kernel: Kernel::Bilinear,
+            edge: edge_scale(to_local),
+            corners: None,
+            pane: None,
+        };
+        let raster = resample.run(texels(&bytes, 20, 20), (-5, -5), Size::new(30, 30));
+        let partial = raster
+            .chunks(4)
+            .filter(|px| px[3] > 0 && px[3] < 255)
+            .count();
+        assert!(partial > 40, "{partial} partly covered pixels");
+        // The centre is fully covered and a far corner of the raster empty.
+        assert_eq!(alpha(&raster, 30, 15, 15), 255);
+        assert_eq!(alpha(&raster, 30, 0, 0), 0);
+    }
+
+    #[test]
+    fn corners_are_cut_in_device_pixels() {
+        let bytes = opaque(40, 40);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+        // Drawn at 2x: one local unit is two device pixels.
+        let to_local = Affine::with_scale(0.5, 0.5);
+        let resample = Resample {
+            to_local,
+            bounds,
+            kernel: Kernel::Bilinear,
+            edge: edge_scale(to_local),
+            corners: Some(Corners {
+                shape: bounds,
+                radii: [5.0; 4],
+            }),
+            pane: None,
+        };
+        let raster = resample.run(texels(&bytes, 40, 40), (0, 0), Size::new(40, 40));
+        assert_eq!(alpha(&raster, 40, 0, 0), 0, "outside the arc");
+        assert_eq!(alpha(&raster, 40, 20, 20), 255, "the middle");
+        assert_eq!(alpha(&raster, 40, 20, 0), 255, "the middle of an edge");
+    }
+
+    /// A pane is cut in its own frame: turned an eighth of a turn about the
+    /// raster's centre, a square pane leaves the raster's corners clear and
+    /// reaches the middle of each of its edges, whatever the source does.
+    #[test]
+    fn a_pane_is_cut_in_its_own_frame() {
+        let bytes = opaque(20, 20);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+        let eighth = Affine::with_rotation(Degrees(45.0)).around(Point::new(10.0, 10.0));
+        // A pane whose diagonal is the raster's side.
+        let side = 20.0 / std::f32::consts::SQRT_2;
+        let offset = (20.0 - side) / 2.0;
+        let resample = Resample {
+            to_local: Affine::IDENTITY,
+            bounds,
+            kernel: Kernel::Bilinear,
+            edge: (1.0, 1.0),
+            corners: None,
+            pane: Some(Pane {
+                to_shape: eighth.inverse().expect("invertible"),
+                shape: Rectangle::new(Point::new(offset, offset), Size::new(side, side)),
+                radii: [0.0; 4],
+            }),
+        };
+        let raster = resample.run(texels(&bytes, 20, 20), (0, 0), Size::new(20, 20));
+        for (x, y) in [(0, 0), (19, 0), (19, 19), (0, 19), (3, 3)] {
+            assert_eq!(alpha(&raster, 20, x, y), 0, "({x}, {y}) is outside");
+        }
+        for (x, y) in [(10, 10), (10, 1), (1, 10), (10, 18), (18, 10)] {
+            assert_eq!(alpha(&raster, 20, x, y), 255, "({x}, {y}) is inside");
+        }
+        // The slanted edges ramp rather than step.
+        let partial = (0..20)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| (1..255).contains(&alpha(&raster, 20, x, y)))
+            .count();
+        assert!(partial >= 40, "{partial} partly covered pixels");
+    }
+
+    #[test]
+    fn a_translation_by_a_texel_moves_the_picture_by_a_pixel() {
+        let bytes = strip();
+        let map = Affine::with_translation(Vector::new(1.0, 0.0));
+        let to_local = map.inverse().expect("invertible");
+        let resample = Resample {
+            to_local,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
+            kernel: Kernel::Nearest,
+            edge: edge_scale(to_local),
+            corners: None,
+            pane: None,
+        };
+        let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(5, 1));
+        let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();
+        assert_eq!(reds, [0, 0, 85, 170, 255]);
+        assert_eq!(out[3], 0, "nothing left of the moved strip");
+    }
+}

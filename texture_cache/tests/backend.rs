@@ -8,9 +8,10 @@
 
 use iced_core::Renderer as _;
 use iced_core::renderer::{Headless, Quad};
-use iced_core::{Color, Point, Rectangle, Size, Transformation, Vector};
+use iced_core::{Color, Point, Rectangle, Size, Vector};
+use iced_texture_cache::transform::{Affine, Transform};
 use iced_texture_cache::{
-    Backend, Composite, FilterQuality, Frost, Record, Renderer, TextureCache, TextureRenderer, Warp,
+    Backend, Composite, FilterQuality, Frost, Record, Renderer, TextureCache, TextureRenderer,
 };
 
 const CANVAS: Size<u32> = Size {
@@ -67,13 +68,7 @@ fn composite_with(
         bounds,
         bounds,
         canvas(),
-        Transformation::IDENTITY,
-        Composite {
-            opacity,
-            filter,
-            corners: iced::border::Radius::default(),
-            warp: Warp::None,
-        },
+        Composite::new(filter).opacity(opacity),
     );
     renderer.screenshot(CANVAS, 1.0, Color::WHITE)
 }
@@ -91,13 +86,7 @@ fn composite_pill(renderer: &mut Renderer, cache: &TextureCache) -> Vec<u8> {
         bounds,
         bounds,
         canvas(),
-        Transformation::IDENTITY,
-        Composite {
-            opacity: 1.0,
-            filter: FilterQuality::Bilinear,
-            corners: iced::border::Radius::from(1000.0),
-            warp: Warp::None,
-        },
+        Composite::new(FilterQuality::Bilinear).corners(iced::border::Radius::from(1000.0)),
     );
     renderer.screenshot(CANVAS, 1.0, Color::WHITE)
 }
@@ -152,12 +141,7 @@ fn record_padded_red(renderer: &mut Renderer, cache: &TextureCache, side: f32, i
 }
 
 fn plain() -> Composite {
-    Composite {
-        opacity: 1.0,
-        filter: FilterQuality::Bilinear,
-        corners: iced::border::Radius::default(),
-        warp: Warp::None,
-    }
+    Composite::new(FilterQuality::Bilinear)
 }
 
 fn glass(corners: f32) -> Frost {
@@ -181,11 +165,7 @@ fn assert_corner_cut_on_the_content(renderer: &mut Renderer) {
         Rectangle::new(Point::new(8.0, 8.0), Size::new(44.0, 44.0)),
         Rectangle::new(Point::new(10.0, 10.0), Size::new(40.0, 40.0)),
         wide(),
-        Transformation::IDENTITY,
-        Composite {
-            corners: 4.0.into(),
-            ..plain()
-        },
+        plain().corners(4.0),
     );
     let shot = renderer.screenshot(WIDE, 1.0, Color::WHITE);
 
@@ -206,21 +186,14 @@ fn assert_an_overhanging_pane_is_recut(renderer: &mut Renderer) {
     record_padded_red(renderer, &cache, 40.0, 0.0);
     let source = Rectangle::with_size(Size::new(40.0, 40.0));
     renderer.reset(wide());
-    renderer.draw_cached(
-        &cache,
-        source,
-        source,
-        wide(),
-        Transformation::IDENTITY,
-        plain(),
-    );
+    renderer.draw_cached(&cache, source, source, wide(), plain());
 
     renderer.reset(wide());
     renderer.draw_frosted(
         &cache,
         source,
         wide(),
-        Transformation::IDENTITY,
+        Transform::IDENTITY,
         1.0,
         glass(12.0),
     );
@@ -231,7 +204,7 @@ fn assert_an_overhanging_pane_is_recut(renderer: &mut Renderer) {
         &cache,
         Rectangle::new(Point::new(-20.0, -20.0), Size::new(80.0, 80.0)),
         wide(),
-        Transformation::IDENTITY,
+        Transform::IDENTITY,
         1.0,
         glass(12.0),
     );
@@ -247,14 +220,7 @@ fn assert_glass_finds_a_translated_source(renderer: &mut Renderer) {
     let source = Rectangle::with_size(Size::new(40.0, 40.0));
     renderer.reset(wide());
     renderer.with_translation(Vector::new(30.0, 0.0), |r| {
-        r.draw_cached(
-            &cache,
-            source,
-            source,
-            wide(),
-            Transformation::IDENTITY,
-            plain(),
-        );
+        r.draw_cached(&cache, source, source, wide(), plain());
     });
 
     // Only the glass is drawn, so only the backdrop can colour the pixel.
@@ -263,7 +229,7 @@ fn assert_glass_finds_a_translated_source(renderer: &mut Renderer) {
         &cache,
         Rectangle::new(Point::new(45.0, 10.0), Size::new(10.0, 10.0)),
         wide(),
-        Transformation::IDENTITY,
+        Transform::IDENTITY,
         1.0,
         glass(0.0),
     );
@@ -279,14 +245,7 @@ fn assert_translated_glass_is_drawn_once_translated(renderer: &mut Renderer) {
     let source = Rectangle::with_size(Size::new(40.0, 40.0));
     renderer.reset(wide());
     renderer.with_translation(Vector::new(30.0, 0.0), |r| {
-        r.draw_cached(
-            &cache,
-            source,
-            source,
-            wide(),
-            Transformation::IDENTITY,
-            plain(),
-        );
+        r.draw_cached(&cache, source, source, wide(), plain());
     });
 
     renderer.reset(wide());
@@ -295,7 +254,7 @@ fn assert_translated_glass_is_drawn_once_translated(renderer: &mut Renderer) {
             &cache,
             Rectangle::new(Point::new(10.0, 10.0), Size::new(10.0, 10.0)),
             wide(),
-            Transformation::IDENTITY,
+            Transform::IDENTITY,
             1.0,
             glass(0.0),
         );
@@ -314,23 +273,9 @@ fn glass_over_a_source_drawn_at(
 ) -> Vec<u8> {
     let bounds = Rectangle::with_size(Size::new(side, side));
     renderer.reset(wide());
-    renderer.draw_cached(
-        cache,
-        bounds,
-        bounds,
-        wide(),
-        Transformation::IDENTITY,
-        plain(),
-    );
+    renderer.draw_cached(cache, bounds, bounds, wide(), plain());
     renderer.reset(wide());
-    renderer.draw_frosted(
-        cache,
-        bounds,
-        wide(),
-        Transformation::IDENTITY,
-        1.0,
-        glass(12.0),
-    );
+    renderer.draw_frosted(cache, bounds, wide(), Transform::IDENTITY, 1.0, glass(12.0));
     renderer.screenshot(WIDE, 1.0, Color::WHITE)
 }
 
@@ -363,20 +308,364 @@ fn assert_a_corner_is_cut_across_its_full_extent(renderer: &mut Renderer) {
         bounds,
         bounds,
         wide(),
-        Transformation::IDENTITY,
-        Composite {
-            corners: iced::border::Radius {
-                top_left: 40.0,
-                ..iced::border::Radius::default()
-            },
-            ..plain()
-        },
+        plain().corners(iced::border::Radius {
+            top_left: 40.0,
+            ..iced::border::Radius::default()
+        }),
     );
     let shot = renderer.screenshot(WIDE, 1.0, Color::WHITE);
 
     // The arc is centred on (40, 40): (21.5, 0.5) is 43.6 px from it.
     assert_eq!(wide_pixel(&shot, 21, 0), WHITE, "cut past the midpoint");
     assert_red(wide_pixel(&shot, 30, 30));
+}
+
+/// A 40 px opaque red texture with no padding, composited at the fractional
+/// position (20.7, 20.7): its edges cross pixel 20 on both axes, which it
+/// covers by 0.3, and the backend has to draw that coverage there rather
+/// than stop at the first pixel whose centre the quad contains.
+fn composite_at_a_fractional_position(renderer: &mut Renderer) -> Vec<u8> {
+    let cache = TextureCache::new();
+    record_padded_red(renderer, &cache, 40.0, 0.0);
+    renderer.reset(wide());
+    let bounds = Rectangle::new(Point::new(20.7, 20.7), Size::new(40.0, 40.0));
+    renderer.draw_cached(&cache, bounds, bounds, wide(), plain());
+    renderer.screenshot(WIDE, 1.0, Color::WHITE)
+}
+
+/// The pixels the fractional edges cross are a mix of red into white: 30 %
+/// on the near edges (green 179 in sRGB, with `web-colors`, and lighter in
+/// linear light without) and 70 % on the far ones, which end at 60.7 (76,
+/// or about 150 in linear light). The pixels inside are solid and the ones
+/// outside untouched.
+fn assert_a_fractional_edge_keeps_its_coverage(shot: &[u8]) {
+    let partly = |(x, y): (u32, u32), green: std::ops::RangeInclusive<u8>| {
+        let px = wide_pixel(shot, x, y);
+        assert!(
+            px[0] >= 250 && green.contains(&px[1]) && px[1].abs_diff(px[2]) <= 2,
+            "({x}, {y}) is partly covered: {px:?}"
+        );
+    };
+    for at in [(20, 40), (40, 20)] {
+        partly(at, 150..=235);
+    }
+    for at in [(60, 40), (40, 60)] {
+        partly(at, 50..=165);
+    }
+    assert_red(wide_pixel(shot, 21, 40));
+    assert_red(wide_pixel(shot, 40, 21));
+    assert_eq!(wide_pixel(shot, 19, 40), WHITE);
+    assert_eq!(wide_pixel(shot, 61, 40), WHITE);
+}
+
+/// Records `cache` as a 40 px square, red on the left and blue on the right.
+fn record_halves(renderer: &mut Renderer, cache: &TextureCache) {
+    let _ = renderer.record(cache, Size::new(40, 40), 1.0, |r| {
+        r.fill_quad(
+            Quad {
+                bounds: Rectangle::new(Point::ORIGIN, Size::new(20.0, 40.0)),
+                ..Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        r.fill_quad(
+            Quad {
+                bounds: Rectangle::new(Point::new(20.0, 0.0), Size::new(20.0, 40.0)),
+                ..Quad::default()
+            },
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+    });
+}
+
+/// Glass over a source turned by `degrees`, clockwise on screen, about its
+/// centre, with only the glass drawn: only the backdrop colours the pixels.
+fn glass_over_a_turned_source(renderer: &mut Renderer, degrees: f32, corners: f32) -> Vec<u8> {
+    let cache = TextureCache::new();
+    record_halves(renderer, &cache);
+    let bounds = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+    let turn = Affine::with_rotation(iced_core::Degrees(degrees)).around(bounds.center());
+    renderer.reset(wide());
+    renderer.draw_cached(&cache, bounds, bounds, wide(), plain().transform(turn));
+
+    renderer.reset(wide());
+    renderer.draw_frosted(
+        &cache,
+        bounds,
+        wide(),
+        Transform::IDENTITY,
+        1.0,
+        glass(corners),
+    );
+    renderer.screenshot(WIDE, 1.0, Color::WHITE)
+}
+
+/// A quarter turn: what was the source's left (red) is now its top, its
+/// right (blue) its bottom, and the backdrop has to read it that way round.
+fn assert_glass_follows_a_turned_source(renderer: &mut Renderer) {
+    let shot = glass_over_a_turned_source(renderer, 90.0, 0.0);
+
+    let red = |px: [u8; 4]| px[0] >= 200 && px[2] <= 55;
+    let blue = |px: [u8; 4]| px[2] >= 200 && px[0] <= 55;
+    for (x, y) in [(30, 26), (50, 26)] {
+        let px = wide_pixel(&shot, x, y);
+        assert!(red(px), "({x}, {y}) is on the turned top, red: {px:?}");
+    }
+    for (x, y) in [(30, 54), (50, 54)] {
+        let px = wide_pixel(&shot, x, y);
+        assert!(blue(px), "({x}, {y}) is on the turned bottom, blue: {px:?}");
+    }
+}
+
+/// Glass turned with its source reads the source's own orientation back:
+/// a pane under the same quarter turn, over the same footprint, shows red
+/// on its left and blue on its right in its own frame, which is the top and
+/// bottom on screen. Its rounded corners turn with it.
+fn assert_turned_glass_reads_its_turned_source(renderer: &mut Renderer) {
+    let cache = TextureCache::new();
+    record_halves(renderer, &cache);
+    let bounds = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+    let quarter = Affine::with_rotation(iced_core::Degrees(90.0)).around(bounds.center());
+    renderer.reset(wide());
+    renderer.draw_cached(&cache, bounds, bounds, wide(), plain().transform(quarter));
+
+    // A pane over the source's left half only, in the source's own frame.
+    let left = Rectangle::new(Point::new(20.0, 20.0), Size::new(20.0, 40.0));
+    renderer.reset(wide());
+    renderer.draw_frosted(
+        &cache,
+        left,
+        wide(),
+        Transform::from(quarter),
+        1.0,
+        glass(0.0),
+    );
+    let shot = renderer.screenshot(WIDE, 1.0, Color::WHITE);
+
+    // Turned, that half covers y = 20..40 across x = 20..60, and is red.
+    let px = wide_pixel(&shot, 40, 30);
+    assert!(
+        px[0] >= 200 && px[2] <= 55,
+        "the turned pane is red: {px:?}"
+    );
+    // The other half of the source is not under the pane.
+    assert_eq!(wide_pixel(&shot, 40, 50), WHITE);
+}
+
+/// A 4 × 40 rectangle stretched ten times across, `scale(10, 1)` about its
+/// top-left corner at (20, 20): 40 device pixels square. Its left and right
+/// edges must still ramp across one *device* pixel, not one local unit,
+/// which is ten of them.
+fn stretched() -> (Rectangle, Affine) {
+    let bounds = Rectangle::new(Point::new(20.0, 20.0), Size::new(4.0, 40.0));
+    let map = Affine::with_scale(10.0, 1.0).around(bounds.position());
+    (bounds, map)
+}
+
+/// Every pixel at least one device pixel inside the stretched shape is
+/// solid red, and the ramp is one pixel wide: the pixel straddling the
+/// edge is partly covered, the one outside is untouched. Along the left and
+/// right edges at mid-height, away from any corner.
+fn assert_a_stretched_mask_ramps_across_one_device_pixel(shot: &[u8]) {
+    for x in [21, 22, 25, 54, 58, 59] {
+        assert_red(wide_pixel(shot, x, 40));
+    }
+    // The edges are at x = 20.5 and 60.5: pixels 20 and 60 straddle them.
+    for x in [20, 60] {
+        let px = wide_pixel(shot, x, 40);
+        assert!(
+            px[0] >= 250 && px[1] > 30 && px[1] < 225,
+            "({x}, 40) ramps: {px:?}"
+        );
+    }
+    for x in [18, 61] {
+        assert_eq!(wide_pixel(shot, x, 40), WHITE, "({x}, 40) is outside");
+    }
+}
+
+/// A rounded composite stretched by `stretched`: its corner mask, which cuts
+/// the straight edges too, must ramp across one device pixel in every
+/// direction.
+fn stretched_rounded_composite(renderer: &mut Renderer) -> Vec<u8> {
+    let cache = TextureCache::new();
+    let _ = renderer.record(&cache, Size::new(4, 40), 1.0, |r| {
+        r.fill_quad(
+            Quad {
+                bounds: Rectangle::with_size(Size::new(4.0, 40.0)),
+                ..Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+    });
+    let (bounds, map) = stretched();
+    // The edges sit half a device pixel off the grid, so the ramp shows.
+    let map = Affine::with_translation(Vector::new(0.5, 0.0)) * map;
+    renderer.reset(wide());
+    renderer.draw_cached(
+        &cache,
+        bounds,
+        bounds,
+        wide(),
+        plain().corners(1.0).transform(map),
+    );
+    renderer.screenshot(WIDE, 1.0, Color::WHITE)
+}
+
+/// A square pane of glass, stretched by `stretched`, over an opaque red
+/// source larger than it: only the pane's own edges cut the backdrop.
+fn stretched_glass(renderer: &mut Renderer) -> Vec<u8> {
+    let cache = TextureCache::new();
+    record_padded_red(renderer, &cache, 80.0, 0.0);
+    let source = wide();
+    renderer.reset(wide());
+    renderer.draw_cached(&cache, source, source, wide(), plain());
+
+    let (bounds, map) = stretched();
+    let map = Affine::with_translation(Vector::new(0.5, 0.0)) * map;
+    renderer.reset(wide());
+    renderer.draw_frosted(
+        &cache,
+        bounds,
+        wide(),
+        Transform::from(map),
+        1.0,
+        glass(0.0),
+    );
+    renderer.screenshot(WIDE, 1.0, Color::WHITE)
+}
+
+/// Two panes of glass over an opaque red source that land on the same
+/// screen rectangle, (20, 20.4) by 40 × 40: one laid out that size, one
+/// laid out 4 × 40 and stretched ten times across. Their pictures must be
+/// the same pixel for pixel, corners included: which edge a pixel is
+/// nearest is a question about the screen, not about the layout.
+fn equivalent_panes(renderer: &mut Renderer) -> (Vec<u8>, Vec<u8>) {
+    let cache = TextureCache::new();
+    record_padded_red(renderer, &cache, 80.0, 0.0);
+    renderer.reset(wide());
+    renderer.draw_cached(&cache, wide(), wide(), wide(), plain());
+
+    let mut pane = |bounds: Rectangle, transform: Transform| {
+        renderer.reset(wide());
+        renderer.draw_frosted(&cache, bounds, wide(), transform, 1.0, glass(0.0));
+        renderer.screenshot(WIDE, 1.0, Color::WHITE)
+    };
+    let origin = Point::new(20.0, 20.4);
+    let square = pane(
+        Rectangle::new(origin, Size::new(40.0, 40.0)),
+        Transform::IDENTITY,
+    );
+    let stretched = pane(
+        Rectangle::new(origin, Size::new(4.0, 40.0)),
+        Transform::from(Affine::with_scale(10.0, 1.0).around(origin)),
+    );
+    (square, stretched)
+}
+
+fn assert_equivalent_panes_agree(renderer: &mut Renderer) {
+    let (square, stretched) = equivalent_panes(renderer);
+    // The corner pixel the reviewer measured, then every pixel.
+    assert_eq!(
+        wide_pixel(&stretched, 20, 20),
+        wide_pixel(&square, 20, 20),
+        "the top-left corner pixel"
+    );
+    let worst = square
+        .iter()
+        .zip(&stretched)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(worst <= 2, "the panes differ by {worst}");
+}
+
+/// Composites and panes of glass under maps with finite coefficients that
+/// overflow `f32` on the way to the screen, at zero size, and through a
+/// non-finite clip. Nothing may panic, and nothing non-finite may reach the
+/// backend: each draws what `f32` can place, or nothing. Far off screen,
+/// nothing shows.
+fn assert_extreme_maps_draw_safely(renderer: &mut Renderer) {
+    let cache = TextureCache::new();
+    record_padded_red(renderer, &cache, 40.0, 0.0);
+    let bounds = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+    let maps = [
+        Affine::with_scale(1e20, 2e20),
+        Affine::with_scale(1e20, 1e-20),
+        Affine::with_scale(1.01e-4, 1.01e-4),
+        Affine::new(1.0, 0.0, 1e20, 1.0, 0.0, 0.0),
+        Affine::new(1e20, 1.5e20, 1e20, 1e20, 0.0, 0.0),
+        Affine::new(3e38, 0.0, 0.0, 3e38, 0.0, 0.0),
+        Affine::with_translation(Vector::new(1e30, -1e30)),
+        Affine::with_translation(Vector::new(3e38, 3e38)),
+    ];
+    for map in maps {
+        for around in [bounds.position(), bounds.center()] {
+            let map = map.around(around);
+            renderer.reset(wide());
+            renderer.draw_cached(
+                &cache,
+                bounds,
+                bounds,
+                wide(),
+                plain().corners(4.0).transform(map),
+            );
+            renderer.draw_frosted(
+                &cache,
+                bounds,
+                wide(),
+                Transform::from(map),
+                1.0,
+                glass(4.0),
+            );
+            let shot = renderer.screenshot(WIDE, 1.0, Color::WHITE);
+            if map.translation().x.abs() >= 1e30 {
+                assert!(
+                    shot.chunks(4).all(|px| px == WHITE),
+                    "{map:?} is far off screen"
+                );
+            }
+        }
+    }
+
+    // Zero size: a projection would divide by it.
+    let empty = Rectangle::new(Point::new(20.0, 20.0), Size::new(0.0, 40.0));
+    renderer.reset(wide());
+    renderer.draw_cached(&cache, empty, empty, wide(), plain());
+    renderer.draw_frosted(&cache, empty, wide(), Transform::IDENTITY, 1.0, glass(4.0));
+    // A clip that is not a number.
+    let nowhere = Rectangle::new(Point::new(f32::NAN, 0.0), Size::new(80.0, 80.0));
+    renderer.draw_cached(&cache, bounds, bounds, nowhere, plain());
+    renderer.draw_frosted(
+        &cache,
+        bounds,
+        nowhere,
+        Transform::IDENTITY,
+        1.0,
+        glass(4.0),
+    );
+    let _ = renderer.screenshot(WIDE, 1.0, Color::WHITE);
+}
+
+/// Records a 4 x 4 px texture with a hard interior edge: the left half red,
+/// the right half black. A uniform texture would reconstruct identically under
+/// every kernel (they all sum to 1), so a filtering test needs structure.
+fn record_edge(renderer: &mut Renderer, cache: &TextureCache) -> Record {
+    renderer.record(cache, TEXTURE, 1.0, |r| {
+        r.fill_quad(
+            Quad {
+                bounds: Rectangle::new(Point::new(0.0, 0.0), Size::new(2.0, 4.0)),
+                ..Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        r.fill_quad(
+            Quad {
+                bounds: Rectangle::new(Point::new(2.0, 0.0), Size::new(2.0, 4.0)),
+                ..Quad::default()
+            },
+            Color::BLACK,
+        );
+    })
 }
 
 #[cfg(feature = "tiny-skia")]
@@ -396,6 +685,56 @@ mod tiny_skia {
             "half white: {px:?}"
         );
         assert_eq!(px[3], 255, "opaque canvas: {px:?}");
+    }
+
+    /// The software backend runs the shader's Catmull-Rom: a quarter-pixel
+    /// offset sharpens the edge past the single bilinear tap, and `Snap`
+    /// (composited where it is told) matches that tap. It used to degrade
+    /// to bilinear here.
+    #[test]
+    fn the_filter_tiers_reconstruct_a_sub_pixel_offset_differently() {
+        const OFFSET: f32 = 0.25;
+        const EDGE: (u32, u32) = (4, 4);
+
+        let mut renderer = headless_tiny_skia();
+        let cache = TextureCache::new();
+        assert_eq!(record_edge(&mut renderer, &cache), Record::Fresh);
+
+        let aligned = composite_with(&mut renderer, &cache, 1.0, FilterQuality::Bilinear, 0.0);
+        let bilinear = composite_with(&mut renderer, &cache, 1.0, FilterQuality::Bilinear, OFFSET);
+        let catmull_rom = composite_with(
+            &mut renderer,
+            &cache,
+            1.0,
+            FilterQuality::CatmullRom,
+            OFFSET,
+        );
+
+        let blend = pixel(&bilinear, EDGE.0, EDGE.1);
+        assert!(
+            blend[0] > 0 && blend[0] < 255,
+            "no sub-pixel phase: {blend:?}"
+        );
+        assert_ne!(bilinear, aligned);
+        let sharp = pixel(&catmull_rom, EDGE.0, EDGE.1);
+        assert!(
+            sharp[0] < blend[0],
+            "Catmull-Rom did not sharpen the edge: {sharp:?} vs {blend:?}"
+        );
+    }
+
+    /// At integer phase every tier is one exact tap.
+    #[test]
+    fn an_aligned_composite_is_identical_across_the_tiers() {
+        let mut renderer = headless_tiny_skia();
+        let cache = TextureCache::new();
+        assert_eq!(record_edge(&mut renderer, &cache), Record::Fresh);
+
+        let bilinear = composite_with(&mut renderer, &cache, 1.0, FilterQuality::Bilinear, 0.0);
+        for filter in [FilterQuality::CatmullRom, FilterQuality::Snap] {
+            let shot = composite_with(&mut renderer, &cache, 1.0, filter, 0.0);
+            assert_eq!(shot, bilinear, "{filter:?} changed a pixel-aligned frame");
+        }
     }
 
     #[test]
@@ -514,13 +853,7 @@ mod tiny_skia {
                 quad,
                 quad,
                 quad,
-                Transformation::IDENTITY,
-                Composite {
-                    opacity: 1.0,
-                    filter: FilterQuality::Bilinear,
-                    corners: iced::border::Radius::default(),
-                    warp: Warp::None,
-                },
+                Composite::new(FilterQuality::Bilinear),
             );
         });
         assert_eq!(record, Record::Fresh);
@@ -594,34 +927,61 @@ mod tiny_skia {
     fn a_corner_past_the_midpoint_is_cut_along_its_whole_arc() {
         assert_a_corner_is_cut_across_its_full_extent(&mut headless_tiny_skia());
     }
+
+    #[test]
+    fn a_fractional_edge_keeps_its_coverage() {
+        assert_a_fractional_edge_keeps_its_coverage(&composite_at_a_fractional_position(
+            &mut headless_tiny_skia(),
+        ));
+    }
+
+    /// A rotated source was placed by its bounding rectangle, so the glass
+    /// stretched it upright and showed it in its original orientation.
+    #[test]
+    fn glass_follows_a_turned_source() {
+        assert_glass_follows_a_turned_source(&mut headless_tiny_skia());
+    }
+
+    #[test]
+    fn turned_glass_reads_its_turned_source() {
+        assert_turned_glass_reads_its_turned_source(&mut headless_tiny_skia());
+    }
+
+    /// The masks scaled their distance by the smaller of the two axes'
+    /// scales, so a mask stretched ten times across ramped over ten device
+    /// pixels at its sides.
+    #[test]
+    fn a_stretched_corner_mask_ramps_across_one_device_pixel() {
+        assert_a_stretched_mask_ramps_across_one_device_pixel(&stretched_rounded_composite(
+            &mut headless_tiny_skia(),
+        ));
+    }
+
+    #[test]
+    fn stretched_glass_ramps_across_one_device_pixel() {
+        assert_a_stretched_mask_ramps_across_one_device_pixel(&stretched_glass(
+            &mut headless_tiny_skia(),
+        ));
+    }
+
+    /// The nearest edge was chosen by distance in layout units, so at a
+    /// stretched pane's corner the side edge won where the top edge is
+    /// nearer on screen.
+    #[test]
+    fn equivalent_panes_agree_at_their_corners() {
+        assert_equivalent_panes_agree(&mut headless_tiny_skia());
+    }
+
+    #[test]
+    fn extreme_maps_draw_safely() {
+        assert_extreme_maps_draw_safely(&mut headless_tiny_skia());
+    }
 }
 
 #[cfg(feature = "wgpu")]
 mod wgpu {
     use super::*;
     use iced_core::{Font, Pixels};
-
-    /// Records a 4 x 4 px texture with a hard interior edge: the left half red,
-    /// the right half black. A uniform texture would reconstruct identically under
-    /// every kernel (they all sum to 1), so a filtering test needs structure.
-    fn record_edge(renderer: &mut Renderer, cache: &TextureCache) -> Record {
-        renderer.record(cache, TEXTURE, 1.0, |r| {
-            r.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(0.0, 0.0), Size::new(2.0, 4.0)),
-                    ..Quad::default()
-                },
-                Color::from_rgb(1.0, 0.0, 0.0),
-            );
-            r.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(2.0, 0.0), Size::new(2.0, 4.0)),
-                    ..Quad::default()
-                },
-                Color::BLACK,
-            );
-        })
-    }
 
     fn headless_wgpu() -> Renderer {
         iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
@@ -688,13 +1048,7 @@ mod wgpu {
                 quad,
                 quad,
                 quad,
-                Transformation::IDENTITY,
-                Composite {
-                    opacity: 1.0,
-                    filter: FilterQuality::Bilinear,
-                    corners: iced::border::Radius::default(),
-                    warp: Warp::None,
-                },
+                Composite::new(FilterQuality::Bilinear),
             );
         });
         assert_eq!(record, Record::Fresh);
@@ -718,13 +1072,7 @@ mod wgpu {
             bounds,
             bounds,
             canvas(),
-            Transformation::IDENTITY,
-            Composite {
-                opacity: 1.0,
-                filter: FilterQuality::Bilinear,
-                corners: iced::border::Radius::default(),
-                warp: Warp::None,
-            },
+            Composite::new(FilterQuality::Bilinear),
         );
 
         // Same cache, new size: a new texture, blue this time.
@@ -744,13 +1092,7 @@ mod wgpu {
             bounds,
             bounds,
             canvas(),
-            Transformation::IDENTITY,
-            Composite {
-                opacity: 1.0,
-                filter: FilterQuality::Bilinear,
-                corners: iced::border::Radius::default(),
-                warp: Warp::None,
-            },
+            Composite::new(FilterQuality::Bilinear),
         );
 
         let shot = renderer.screenshot(CANVAS, 1.0, Color::WHITE);
@@ -765,7 +1107,7 @@ mod wgpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_genie_draws_nothing_past_its_anchor() {
-        use iced_texture_cache::{Genie, GenieShape};
+        use iced_texture_cache::{Genie, GenieShape, Warp};
 
         // The 4 x 4 texture stands for a 2 x 2 content with a pixel of
         // bleed on every side, composited at (2, 2): the content's top-left
@@ -784,13 +1126,9 @@ mod wgpu {
                 bounds,
                 content,
                 canvas(),
-                Transformation::IDENTITY,
-                Composite {
-                    opacity: 1.0,
-                    filter: FilterQuality::Bilinear,
-                    corners: corner_radius.into(),
-                    warp: Warp::Genie(Genie::new(progress, GenieShape::default())),
-                },
+                Composite::new(FilterQuality::Bilinear)
+                    .corners(corner_radius)
+                    .warp(Warp::Genie(Genie::new(progress, GenieShape::default()))),
             );
             renderer.screenshot(CANVAS, 1.0, Color::WHITE)
         };
@@ -834,15 +1172,13 @@ mod wgpu {
             bounds,
             crop,
             canvas(),
-            Transformation::translate(2.0, 0.0)
-                * Transformation::scale(2.0)
-                * Transformation::translate(-1.0, 0.0),
-            Composite {
-                opacity: 1.0,
-                filter: FilterQuality::Bilinear,
-                corners: 0.5.into(),
-                warp: Warp::None,
-            },
+            Composite::new(FilterQuality::Bilinear)
+                .corners(0.5)
+                .transform(
+                    iced_core::Transformation::translate(2.0, 0.0)
+                        * iced_core::Transformation::scale(2.0)
+                        * iced_core::Transformation::translate(-1.0, 0.0),
+                ),
         );
         let shot = renderer.screenshot(CANVAS, 1.0, Color::WHITE);
 
@@ -1005,5 +1341,124 @@ mod wgpu {
     #[ignore = "needs a GPU adapter"]
     fn a_corner_past_the_midpoint_is_cut_along_its_whole_arc() {
         assert_a_corner_is_cut_across_its_full_extent(&mut headless_wgpu());
+    }
+
+    /// The primitive was drawn over the quad's exact device rectangle when
+    /// the map kept it axis-aligned, so the outer half of the shader's edge
+    /// ramp — the pixel a fractional edge only partly covers — was never
+    /// rasterised, and that pixel stayed white where the software backend
+    /// drew 30 % red.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_fractional_edge_keeps_its_coverage() {
+        assert_a_fractional_edge_keeps_its_coverage(&composite_at_a_fractional_position(
+            &mut headless_wgpu(),
+        ));
+    }
+
+    /// A rotated source was placed by its bounding rectangle, so the glass
+    /// stretched it upright and showed it in its original orientation.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn glass_follows_a_turned_source() {
+        assert_glass_follows_a_turned_source(&mut headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn turned_glass_reads_its_turned_source() {
+        assert_turned_glass_reads_its_turned_source(&mut headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_stretched_corner_mask_ramps_across_one_device_pixel() {
+        assert_a_stretched_mask_ramps_across_one_device_pixel(&stretched_rounded_composite(
+            &mut headless_wgpu(),
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn stretched_glass_ramps_across_one_device_pixel() {
+        assert_a_stretched_mask_ramps_across_one_device_pixel(&stretched_glass(
+            &mut headless_wgpu(),
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn equivalent_panes_agree_at_their_corners() {
+        assert_equivalent_panes_agree(&mut headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn extreme_maps_draw_safely() {
+        assert_extreme_maps_draw_safely(&mut headless_wgpu());
+    }
+
+    /// And the backends agree on both.
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_backends_agree_on_stretched_masks() {
+        let software = iced_texture_cache::testing::headless_tiny_skia;
+        for draw in [stretched_rounded_composite, stretched_glass] {
+            let worst = draw(&mut software())
+                .iter()
+                .zip(&draw(&mut headless_wgpu()))
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(worst <= 8, "channels differ by {worst}");
+        }
+    }
+
+    /// The backends read a turned source's backdrop through the same
+    /// inverse map, with the same edge ramps and pane corners: measured at
+    /// 5/255 at worst when this was written (the two blur kernels differ a
+    /// little); the bound leaves room for other drivers.
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_backends_agree_on_glass_over_a_turned_source() {
+        for (degrees, corners) in [(90.0, 0.0), (30.0, 0.0), (30.0, 10.0), (0.0, 10.0)] {
+            let software = glass_over_a_turned_source(
+                &mut iced_texture_cache::testing::headless_tiny_skia(),
+                degrees,
+                corners,
+            );
+            let hardware = glass_over_a_turned_source(&mut headless_wgpu(), degrees, corners);
+            let worst = software
+                .iter()
+                .zip(&hardware)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                worst <= 8,
+                "{degrees} degrees, radius {corners}: channels differ by {worst}"
+            );
+        }
+    }
+
+    /// And it matches the software backend's to within the GPU's bilinear
+    /// quantisation.
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_fractional_edge_matches_the_software_backend() {
+        let software = composite_at_a_fractional_position(
+            &mut iced_texture_cache::testing::headless_tiny_skia(),
+        );
+        let hardware = composite_at_a_fractional_position(&mut headless_wgpu());
+        let worst = software
+            .iter()
+            .zip(&hardware)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 6, "channels differ by {worst}");
     }
 }

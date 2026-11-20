@@ -1,4 +1,4 @@
-//! The software blur chain: box-average downsample, three box passes, crop.
+//! The software blur chain: box-average downsample, then three box passes.
 //!
 //! `tiny_skia` is a rasteriser and has no blur of its own, so the chain
 //! runs over the pixel buffer directly — over the pixmap's own
@@ -15,8 +15,6 @@
 //! nothing.
 
 use iced_core::Size;
-
-use super::Crop;
 
 /// Averages `factor` x `factor` blocks. `factor` is a power of two in
 /// `1..=8`; the partial blocks at the right and bottom edges average the
@@ -138,21 +136,6 @@ pub(crate) fn blur(buf: &mut [u8], size: Size<u32>, sigma: f32) {
         box_pass_horizontal(buf, &mut scratch, size, radius);
         box_pass_vertical(&scratch, buf, size, radius);
     }
-}
-
-/// Copies `crop` out of a `size` buffer into a tight one.
-pub(crate) fn crop_out(src: &[u8], size: Size<u32>, crop: Crop) -> Vec<u8> {
-    let stride = size.width as usize * 4;
-    let out_stride = crop.width as usize * 4;
-    let mut out = vec![0u8; out_stride * crop.height as usize];
-
-    for row in 0..crop.height as usize {
-        let from = (crop.y as usize + row) * stride + crop.x as usize * 4;
-        let to = row * out_stride;
-        out[to..to + out_stride].copy_from_slice(&src[from..from + out_stride]);
-    }
-
-    out
 }
 
 /// One horizontal box pass with a running sum.
@@ -438,23 +421,5 @@ mod tests {
         let (same, same_size) = downsample(&src, odd, 1);
         assert_eq!(same_size, odd);
         assert_eq!(same, src);
-    }
-
-    #[test]
-    fn a_crop_lifts_exactly_its_rectangle() {
-        let size = Size::new(4, 4);
-        let src = buffer(size, |x, y| [x as u8, y as u8, 0, OPAQUE]);
-        let window = Crop {
-            x: 1,
-            y: 2,
-            width: 2,
-            height: 2,
-        };
-
-        let out = crop_out(&src, size, window);
-        let out_size = Size::new(2, 2);
-        assert_eq!(out.len(), 16);
-        assert_eq!(pixel(&out, out_size, 0, 0), [1, 2, 0, OPAQUE]);
-        assert_eq!(pixel(&out, out_size, 1, 1), [2, 3, 0, OPAQUE]);
     }
 }
