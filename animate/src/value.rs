@@ -6,46 +6,54 @@ use iced_core::{Color, Padding, Pixels, Point, Radians, Rectangle, Size, Vector,
 
 use crate::track::{Tier, Track};
 
-/// Maximum number of scalar components an [`Animatable`] may decompose into.
+/// How many scalar components an engine track stores inline.
 ///
-/// Four covers every type this crate animates (a colour, a padding, a corner
-/// radius, a rectangle); a track stores exactly this many slots inline, so it
-/// never allocates. An implementation declaring more fails to compile at its
-/// first use with the engine.
-pub const MAX_COMPONENTS: usize = 4;
+/// Four covers most types this crate animates (a colour, a padding, a corner
+/// radius, a rectangle): such a value's track allocates nothing. A value with
+/// more components — a 3D [`TransformOrigin`](crate::transform::TransformOrigin),
+/// say — is still one track, with one timeline, phase and repeat cycle and a
+/// spring (and so a velocity) per component; its components are stored on
+/// the heap.
+pub const INLINE_COMPONENTS: usize = crate::slots::INLINE;
+
+/// Components read on the stack: a read of a value up to this size
+/// allocates nothing.
+const STACK_COMPONENTS: usize = 16;
 
 /// A value the motion engine can interpolate.
 ///
-/// Implementors decompose into at most [`MAX_COMPONENTS`] scalars that share
-/// a single curve, so the parts of a colour or a padding move together.
+/// Implementors decompose into [`COMPONENTS`] scalars that share a single
+/// curve, so the parts of a colour or a padding move together. Any number
+/// is allowed; up to [`INLINE_COMPONENTS`] are stored with no allocation.
 /// Components are interpolated without range knowledge: a bouncy spring can
 /// overshoot a colour channel past `1.0` or a length below `0.0`, so
 /// consumers clamp where the type demands it.
 ///
-/// Implementations write and read only their first [`COMPONENTS`] slots;
-/// the rest are ignored.
+/// `write` is handed exactly [`COMPONENTS`] slots, or more, and fills the
+/// first [`COMPONENTS`]; `read` reads them back from at least that many.
 ///
 /// [`COMPONENTS`]: Self::COMPONENTS
 pub trait Animatable: Copy + 'static {
-    /// How many scalars this type occupies; at most [`MAX_COMPONENTS`].
+    /// How many scalars this type occupies.
     const COMPONENTS: usize;
 
     /// Writes this value's scalars into the first [`Self::COMPONENTS`] slots
-    /// of `out`.
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]);
+    /// of `out`, which holds at least that many.
+    fn write(self, out: &mut [f32]);
 
-    /// Rebuilds a value from the first [`Self::COMPONENTS`] slots of `src`.
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self;
+    /// Rebuilds a value from the first [`Self::COMPONENTS`] slots of `src`,
+    /// which holds at least that many.
+    fn read(src: &[f32]) -> Self;
 }
 
 impl Animatable for f32 {
     const COMPONENTS: usize = 1;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         src[0]
     }
 }
@@ -53,11 +61,11 @@ impl Animatable for f32 {
 impl Animatable for Pixels {
     const COMPONENTS: usize = 1;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.0;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Pixels(src[0])
     }
 }
@@ -65,12 +73,12 @@ impl Animatable for Pixels {
 impl Animatable for Vector {
     const COMPONENTS: usize = 2;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.x;
         out[1] = self.y;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Vector::new(src[0], src[1])
     }
 }
@@ -78,12 +86,12 @@ impl Animatable for Vector {
 impl Animatable for Size {
     const COMPONENTS: usize = 2;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.width;
         out[1] = self.height;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Size::new(src[0], src[1])
     }
 }
@@ -91,14 +99,14 @@ impl Animatable for Size {
 impl Animatable for Color {
     const COMPONENTS: usize = 4;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.r;
         out[1] = self.g;
         out[2] = self.b;
         out[3] = self.a;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Color {
             r: src[0],
             g: src[1],
@@ -111,14 +119,14 @@ impl Animatable for Color {
 impl Animatable for Padding {
     const COMPONENTS: usize = 4;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.top;
         out[1] = self.right;
         out[2] = self.bottom;
         out[3] = self.left;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Padding {
             top: src[0],
             right: src[1],
@@ -131,14 +139,14 @@ impl Animatable for Padding {
 impl Animatable for Radius {
     const COMPONENTS: usize = 4;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.top_left;
         out[1] = self.top_right;
         out[2] = self.bottom_right;
         out[3] = self.bottom_left;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Radius {
             top_left: src[0],
             top_right: src[1],
@@ -151,12 +159,12 @@ impl Animatable for Radius {
 impl Animatable for Point {
     const COMPONENTS: usize = 2;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.x;
         out[1] = self.y;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Point::new(src[0], src[1])
     }
 }
@@ -164,14 +172,14 @@ impl Animatable for Point {
 impl Animatable for Rectangle {
     const COMPONENTS: usize = 4;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.x;
         out[1] = self.y;
         out[2] = self.width;
         out[3] = self.height;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Rectangle {
             x: src[0],
             y: src[1],
@@ -184,11 +192,11 @@ impl Animatable for Rectangle {
 impl Animatable for Radians {
     const COMPONENTS: usize = 1;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.0;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Radians(src[0])
     }
 }
@@ -242,12 +250,23 @@ pub(crate) enum Reading {
 }
 
 impl Reading {
-    /// The slots of `track` this reading reads.
-    pub(crate) fn slots(self, track: &Track) -> [f32; MAX_COMPONENTS] {
+    /// Reads `track` through `read`, its components gathered on the stack
+    /// (on the heap only past [`STACK_COMPONENTS`]).
+    pub(crate) fn read<T>(self, track: &Track, read: fn(&[f32]) -> T) -> T {
+        let components = track.components();
+        let mut stack = [0.0; STACK_COMPONENTS];
+        let mut heap = Vec::new();
+        let slots: &mut [f32] = if components <= STACK_COMPONENTS {
+            &mut stack[..components]
+        } else {
+            heap.resize(components, 0.0);
+            &mut heap
+        };
         match self {
-            Self::Value => track.value(),
-            Self::Target => track.target(),
+            Self::Value => track.value_into(slots),
+            Self::Target => track.target_into(slots),
         }
+        read(slots)
     }
 }
 
@@ -265,7 +284,7 @@ enum Inner<T> {
     /// A track read as `T`: the projection is the type's own
     /// [`Animatable::read`], kept as a plain function pointer so that the
     /// variant needs no bound on `T` and allocates nothing.
-    Live(Arc<Track>, fn(&[f32; MAX_COMPONENTS]) -> T),
+    Live(Arc<Track>, fn(&[f32]) -> T),
     /// A value computed from another track's, every time it is read: a point
     /// on a path from a progress, say. See [`Anim::map`].
     Derived(Arc<Track>, Project<T>),
@@ -370,7 +389,7 @@ impl<T: Clone + 'static> Anim<T> {
                 Anim {
                     inner: Inner::Derived(
                         Arc::clone(track),
-                        Arc::new(move |track, reading| f(read(&reading.slots(track)))),
+                        Arc::new(move |track, reading| f(reading.read(track, read))),
                     ),
                 }
             }
@@ -404,7 +423,7 @@ impl<T: Clone + 'static> Anim<T> {
             Inner::Const(value) => value.clone(),
             Inner::Live(track, read) => {
                 track.touch();
-                read(&track.value())
+                Reading::Value.read(track, *read)
             }
             Inner::Derived(track, project) => {
                 track.touch();
@@ -429,7 +448,7 @@ impl<T: Clone + 'static> Anim<T> {
             Inner::Const(value) => value.clone(),
             Inner::Live(track, read) => {
                 track.touch();
-                read(&track.target())
+                Reading::Target.read(track, *read)
             }
             Inner::Derived(track, project) => {
                 track.touch();
@@ -461,8 +480,9 @@ impl<T: Clone + 'static> Anim<T> {
     /// knows whether it reads the value in `layout`, in `draw`, or hands it
     /// to the compositor.
     pub fn mark_tier(&self, tier: Tier) {
-        if let Inner::Live(track, _) | Inner::Derived(track, _) = &self.inner {
-            track.mark_tier(tier);
+        match &self.inner {
+            Inner::Const(_) => {}
+            Inner::Live(track, _) | Inner::Derived(track, _) => track.mark_tier(tier),
         }
     }
 
@@ -522,7 +542,7 @@ mod borrowed_conversion {
 mod tests {
     use iced_core::{Point, Radians, Rectangle};
 
-    use super::{Animatable, MAX_COMPONENTS};
+    use super::{Animatable, INLINE_COMPONENTS};
     use std::time::Duration;
 
     use iced::Color;
@@ -531,7 +551,7 @@ mod tests {
     use crate::{Anim, Curve, Motion, SpringParams, Tier, key};
 
     fn round_trip<T: Animatable + PartialEq + std::fmt::Debug>(value: T) {
-        let mut slots = [f32::NAN; MAX_COMPONENTS];
+        let mut slots = [f32::NAN; INLINE_COMPONENTS];
         value.write(&mut slots);
         assert!(
             slots[..T::COMPONENTS].iter().all(|v| v.is_finite()),
@@ -563,9 +583,309 @@ mod tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)] // pins the public constant
-    fn the_limit_is_public_and_four() {
-        assert_eq!(MAX_COMPONENTS, 4);
-        assert!(<Rectangle as Animatable>::COMPONENTS <= MAX_COMPONENTS);
+    fn the_inline_size_is_public_and_four() {
+        assert_eq!(INLINE_COMPONENTS, 4);
+        assert!(<Rectangle as Animatable>::COMPONENTS <= INLINE_COMPONENTS);
+    }
+
+    /// Six numbers: more than a track stores inline.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Six([f32; 6]);
+
+    impl Animatable for Six {
+        const COMPONENTS: usize = 6;
+
+        fn write(self, out: &mut [f32]) {
+            out[..6].copy_from_slice(&self.0);
+        }
+
+        fn read(src: &[f32]) -> Self {
+            Self(std::array::from_fn(|i| src[i]))
+        }
+    }
+
+    #[test]
+    fn a_value_stored_on_the_heap_animates_every_component() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let _ = m.to(k, FAST, Six([0.0; 6]));
+        let value = m.to(k, FAST, Six([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        assert!(value.is_animating());
+        assert_eq!(value.target(), Six([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        let _ = clock.run(3);
+        let mid = value.get().0;
+        assert!(
+            mid.iter()
+                .zip(1..=6)
+                .all(|(v, end)| *v > 0.0 && *v < end as f32),
+            "{mid:?}"
+        );
+        // The components move together under one curve: every one has come
+        // the same share of its way.
+        assert!((mid[5] / 6.0 - mid[0]).abs() < 1e-4, "{mid:?}");
+        let _ = clock.run_until_settled();
+        assert_eq!(value.get(), Six([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        assert!(!value.is_animating());
+        value.mark_tier(Tier::Composite);
+        assert_eq!(value.tier(), Some(Tier::Composite));
+        assert_eq!(value.map(|six| six.0[5]).get(), 6.0);
+    }
+
+    /// A retarget keeps every component's velocity, a heap-stored one's too: a
+    /// spring sent back mid-flight carries on forward for a moment.
+    #[test]
+    fn a_retarget_keeps_the_velocity_of_every_component() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let _ = m.to(k, FAST, Six([0.0; 6]));
+        let _ = m.to(k, FAST, Six([10.0; 6]));
+        let _ = clock.run(3);
+        let before = m.get::<Six>(k).expect("declared").get().0;
+        let value = m.to(k, FAST, Six([0.0; 6]));
+        let _ = clock.run(1);
+        let after = value.get().0;
+        for i in 0..6 {
+            assert!(
+                after[i] > before[i],
+                "component {i} kept moving on: {before:?} {after:?}"
+            );
+        }
+    }
+
+    /// Review finding 3: a wide value's exit is over only when every component
+    /// has settled; so is its entrance.
+    #[test]
+    fn presence_waits_for_every_component() {
+        use crate::Presence;
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let leaving = key!();
+        let _ = m.to(leaving, FAST, Six([0.0; 6]));
+        let value = m.retire(leaving, FAST, Six([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]));
+        assert!(value.is_animating());
+        assert_eq!(
+            m.presence(leaving),
+            Presence::Exiting,
+            "the last components still move"
+        );
+
+        let entering = key!();
+        let entered = m.enter(
+            entering,
+            FAST,
+            Six([0.0; 6]),
+            Six([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+        );
+        assert!(entered.is_animating());
+        assert_eq!(m.presence(entering), Presence::Entering);
+
+        let _ = clock.run_until_settled();
+        assert_eq!(m.presence(leaving), Presence::Gone);
+        assert_eq!(m.presence(entering), Presence::Present);
+    }
+
+    /// No part of a wide value is collected while another still moves:
+    /// re-declaring the key later must find all of it where it was.
+    #[test]
+    fn a_wide_value_is_collected_whole() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        // Only the last components move; nothing holds or re-declares the
+        // value.
+        let _ = m.to(k, FAST, Six([0.0; 6]));
+        drop(m.to(k, FAST, Six([0.0, 0.0, 0.0, 0.0, 9.0, 9.0])));
+        for _ in 0..=crate::engine::GC_IDLE_BUILDS + 1 {
+            m.end_build();
+            let _ = clock.run(1);
+            m.collect();
+        }
+        // The first components settled long ago; the last are still moving,
+        // so the value is still there, all of it.
+        let found = m
+            .get::<Six>(k)
+            .expect("nothing collected while part of it moves");
+        assert!(found.is_animating());
+    }
+
+    /// Review 2, finding 2: retargeting one component of a wide value retimes the
+    /// whole value, so components with the same history and target stay
+    /// together.
+    #[test]
+    fn a_partial_retarget_keeps_the_components_in_step() {
+        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let _ = m.to(k, linear, Six([0.0; 6]));
+        let _ = m.to(k, linear, Six([10.0; 6]));
+        let _ = clock.run(3);
+        let value = m.to(k, linear, Six([10.0, 10.0, 10.0, 10.0, 10.0, 20.0]));
+        let _ = clock.run(1);
+        let now = value.get().0;
+        assert_eq!(now[0], now[4], "{now:?}");
+        assert_eq!(now[3], now[4], "{now:?}");
+    }
+
+    /// Review 3, finding 2: a wide entrance is still an entrance while any
+    /// component of it moves.
+    #[test]
+    fn a_wide_entrance_is_entering_until_it_has_finished() {
+        use crate::Presence;
+        let spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)));
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let value = m.enter(
+            k,
+            spring,
+            Six([0.0; 6]),
+            Six([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+        );
+        let _ = clock.run(3);
+        assert!(value.is_animating());
+        assert_eq!(m.presence(k), Presence::Entering);
+    }
+
+    /// Review 3, finding 3: a repeating wide value turns round as one, so
+    /// components with the same history and target stay identical however
+    /// long another component takes to settle.
+    #[test]
+    fn a_repeating_wide_value_turns_round_as_one() {
+        let spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)))
+            .repeat(crate::Repeat::times(3).alternate());
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let value = m.play(
+            key!(),
+            spring,
+            Six([0.0; 6]),
+            Six([0.1, 0.1, 0.1, 0.1, 0.1, 1000.0]),
+        );
+        for frame in 0..200 {
+            let now = value.get().0;
+            assert!(
+                now[..5].iter().all(|v| v.to_bits() == now[0].to_bits()),
+                "frame {frame}: {now:?}"
+            );
+            let _ = clock.run(1);
+        }
+    }
+
+    /// Randomised wide-value histories: entrances, exits, retargets of some
+    /// components or all, one-shot plays with alternating repeats, eases and
+    /// springs, delays. Components 0 to 4 are always given the same values,
+    /// component 5 others; at every frame the five must be identical, and an
+    /// entrance or exit must be reported exactly while the value moves.
+    #[test]
+    fn wide_values_move_as_one_whatever_happens_to_them() {
+        use crate::{Easing, Presence, Repeat};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Phase {
+            Present,
+            Entering,
+            Exiting,
+        }
+
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for scenario in 0..40 {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!(scenario);
+            // The phase the engine's documented rules give: an entrance on
+            // a new key enters; one on an existing key cancels an exit and
+            // otherwise keeps its phase; an exit exits; `to` and `play` are
+            // present.
+            let mut phase: Option<Phase> = None;
+            for step in 0..12 {
+                let shared = next(5) as f32;
+                let last = next(5) as f32 * 3.0;
+                let goal = Six([shared, shared, shared, shared, shared, last]);
+                let from = Six([last, last, last, last, last, shared]);
+                let base = if next(2) == 0 {
+                    Curve::spring(SpringParams::new(
+                        0.0,
+                        Duration::from_millis(100 + 100 * u64::from(next(3))),
+                    ))
+                } else {
+                    Curve::ease(
+                        Easing::EaseInOut,
+                        Duration::from_millis(50 + 50 * u64::from(next(4))),
+                    )
+                };
+                let curve = base.delayed(Duration::from_millis(16 * u64::from(next(3))));
+                let value = match next(5) {
+                    0 => {
+                        phase = Some(match phase {
+                            None => Phase::Entering,
+                            Some(Phase::Exiting) => Phase::Present,
+                            Some(other) => other,
+                        });
+                        m.enter(k, curve, from, goal)
+                    }
+                    1 => {
+                        phase = Some(Phase::Exiting);
+                        m.retire(k, curve, goal)
+                    }
+                    2 => {
+                        phase = Some(Phase::Present);
+                        let repeat = Repeat::times(1 + next(3)).alternate();
+                        m.play(k, curve.repeat(repeat), from, goal)
+                    }
+                    _ => {
+                        phase = Some(Phase::Present);
+                        m.to(k, curve, goal)
+                    }
+                };
+                for _ in 0..next(8) {
+                    let _ = clock.run(1);
+                    let now = value.get().0;
+                    assert!(
+                        now[..5].iter().all(|v| v.to_bits() == now[0].to_bits()),
+                        "scenario {scenario}, step {step}: {now:?}"
+                    );
+                    // An entrance ends when it settles, so the model's
+                    // entering phase becomes present then, as the engine's
+                    // does.
+                    let animating = value.is_animating();
+                    if phase == Some(Phase::Entering) && !animating {
+                        phase = Some(Phase::Present);
+                    }
+                    let expected = match (phase, animating) {
+                        (Some(Phase::Exiting), false) => Presence::Gone,
+                        (Some(Phase::Exiting), true) => Presence::Exiting,
+                        (Some(Phase::Entering), _) => Presence::Entering,
+                        _ => Presence::Present,
+                    };
+                    assert_eq!(
+                        m.presence(k),
+                        expected,
+                        "scenario {scenario}, step {step}: animating = {animating}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn play_enter_and_retire_take_wide_values_too() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let played = m.play(key!(), FAST, Six([0.0; 6]), Six([6.0; 6]));
+        let entered = m.enter(key!(), FAST, Six([6.0; 6]), Six([0.0; 6]));
+        let retired = m.retire(key!(), FAST, Six([2.0; 6]));
+        let _ = clock.run_until_settled();
+        assert_eq!(played.get(), Six([6.0; 6]));
+        assert_eq!(entered.get(), Six([0.0; 6]));
+        assert_eq!(retired.get(), Six([2.0; 6]));
     }
 
     /// A fast spring for tests; not the shipped `curves::SMOOTH`.

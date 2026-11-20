@@ -167,37 +167,47 @@ widget needs the `geometry` feature and a renderer with iced's `canvas`.
 
 ### Transforms
 
-`iced_animate::transform` is CSS's 2D transform model as plain arithmetic on
-`iced_core` types, with no renderer behind it. `TransformList` is a
-`<transform-list>` built with `translate`, `rotate`, `scale`, `skew`,
-`skew_x`, `skew_y` and `matrix`; percentages are kept as `Offset`s until the
-box is known; `TransformOrigin` is `transform-origin`. `Affine` is the map
-itself, with composition, inverse, `around(origin)`, `bounds_of`, and the
-hit test a host needs: `to_local(rect, point)` and `hits(rect, point)`.
+`iced_animate::transform` is CSS's transform model, 2D and 3D, as plain
+arithmetic on `iced_core` types, with no renderer behind it. `TransformList`
+is a `<transform-list>` built with `translate`, `rotate`, `scale`, `skew`,
+`matrix` and their 3D counterparts (`translate_z`, `rotate_x`, `rotate_y`,
+`rotate_3d`, `scale_3d`, `perspective`, `matrix_3d`…); percentages are kept
+as `Offset`s until the box is known; `TransformOrigin` is
+`transform-origin`. `Affine` (2D) and `Matrix3d` (4×4) are the maps, with
+composition, inverse and `around(origin)`; `Transform` places a box and
+hit-tests it through perspective: `to_local(rect, point)` and
+`hits(rect, point)`.
 
 ```rust
-use iced_animate::transform::{Affine, Interpolate, TransformList};
+use iced_animate::transform::{Affine, TransformList};
 use iced_core::{Degrees, Point, Rectangle, Size};
 
+let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0));
 let from = TransformList::new().rotate(Degrees(0.0));
 let to = TransformList::new().rotate(Degrees(270.0));
 // Matching functions interpolate one by one: halfway is 135°, not a blend
-// of two matrices that would lose the turn.
-let half = from.interpolate(&to, 0.5);
+// of two matrices that would lose the turn. A remainder that must blend as
+// a matrix is resolved against the box given here.
+let half = from.interpolate_at(&to, 0.5, bounds.size());
 
-let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0));
-let map: Affine = half.to_affine(bounds.size()).around(bounds.center());
+let map: Affine = half
+    .to_affine(bounds.size())
+    .expect("a 2D list")
+    .around(bounds.center());
 assert!(map.hits(bounds, map.map_point(Point::new(90.0, 10.0))));
 ```
 
-Interpolation follows CSS Transforms 1 §9: the shorter list is padded with
-identity functions, pairs are interpolated while they share a name or a
-primitive, and the remainder is blended by 2D matrix decomposition (§11.2),
-with percentages carried through. A track holds at most four numbers, so a
-list is animated through a progress instead: `Motion::transition` drives
-0→1 and the list blends its two ends (`Interpolate`). Every handle on the key
-shares the ends behind a lock-free `ArcSwap`, so a handle kept from before a
-retarget follows the new transition without a jump.
+Interpolation follows CSS Transforms 1 §9 and Transforms 2 §13–14: the
+shorter list is padded with identity functions, pairs are interpolated while
+they share a name or a primitive, and the remainder is blended by matrix
+decomposition — 2D, or 3D with a quaternion slerp. `Motion::transform`
+animates a list through a progress from 0 to 1; its handle yields a
+`TransformPose`, which the widget that knows the box resolves. An
+interrupted transition starts from its resolved pose at interruption; its
+new authored target continues to resolve against the current reference
+box. Every handle on the key shares the ends behind a lock-free `ArcSwap`,
+so a handle kept from before a retarget follows the new transition without
+a jump.
 
 ## Feature flags
 

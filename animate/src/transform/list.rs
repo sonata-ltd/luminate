@@ -1,13 +1,13 @@
 //! [`TransformList`]: a CSS `<transform-list>` and its interpolation (CSS
-//! Transforms 1 §9).
+//! Transforms 1 §9, Transforms 2 §13–14).
 
 use std::sync::Arc;
 
-use iced_core::{Radians, Size, Vector};
+use iced_core::{Radians, Size};
 
-use super::Interpolate;
 use super::affine::Affine;
-use super::function::{Offset, TransformFunction};
+use super::function::{Offset, Pairing, TransformFunction};
+use super::matrix3d::Matrix3d;
 
 /// A CSS `<transform-list>`: transform functions applied in order, the
 /// first outermost. Empty is `none`.
@@ -19,172 +19,41 @@ use super::function::{Offset, TransformFunction};
 /// use iced_animate::transform::{Offset, TransformList};
 /// use iced_core::Degrees;
 ///
-/// // transform: translate(-50%, 10px) rotate(30deg) scale(2, 1)
+/// // transform: perspective(600px) translate(-50%, 10px) rotateY(30deg)
 /// let list = TransformList::new()
+///     .perspective(600.0)
 ///     .translate(Offset::with_fraction(-0.5), 10.0)
-///     .rotate(Degrees(30.0))
-///     .scale(2.0, 1.0);
+///     .rotate_y(Degrees(30.0));
 /// assert_eq!(list.len(), 3);
+/// assert!(!list.is_2d());
 /// ```
 ///
-/// Percentages stay unresolved until [`to_affine`] is given the size of the
-/// box, so a list keeps its meaning while that box changes size.
+/// A list is the *authored* value: percentages stay unresolved until
+/// [`to_matrix`] is given the size of the box, so a list keeps its meaning
+/// while that box changes size.
 ///
 /// # Interpolation
 ///
-/// [`Interpolate`] follows CSS Transforms 1 §9. The shorter list is padded
-/// with identity functions matching the longer one; pairs at the same
-/// position are interpolated function by function while they share a name
-/// or a primitive (§10); from the first pair that does not, the rest of
-/// each list is multiplied into one matrix and the two are interpolated by
-/// decomposition (§11.2), which loses whole turns. When any matrix to be
-/// decomposed is singular the whole animation is discrete, as §9 requires:
-/// the first list, every function of it, below `t = 0.5`, and the second
-/// from there on.
-///
-/// The blended matrix keeps its percentages: a translation's share of the
-/// box's width and height is interpolated alongside its pixels, which gives
-/// exactly what decomposing the two matrices resolved against any box would
-/// (rotations, scales and skews do not depend on the box, and the
-/// translation interpolates linearly). Blending a list that already holds
-/// such a matrix — an interrupted transition — yields one matrix again, so
-/// retargeting never deepens the list.
+/// [`interpolate_at`] follows CSS Transforms 1 §9 and Transforms 2 §14.
+/// The shorter list is padded with identity functions matching the longer
+/// one. Pairs at the same position blend function by function while they
+/// share a name or a primitive (keeping their percentages, and whole turns
+/// of a rotation); a pair of matrices (`matrix`, `matrix3d`,
+/// `perspective`, or `rotate3d` about two axes) blends by decomposition and
+/// matching goes on; from the first pair that does not match, the rest of
+/// each list is multiplied into one matrix, resolved against the reference
+/// box, and the two blend by decomposition — 2D (Transforms 1 §11.2) when
+/// both are 2D matrices, 3D (Transforms 2 §13) otherwise — into one
+/// `matrix()` or `matrix3d()`. When any matrix to be decomposed has no
+/// inverse the whole animation is discrete, as §9 requires: the first list
+/// below `t = 0.5`, the second from there on.
 ///
 /// [`with_functions`]: Self::with_functions
-/// [`to_affine`]: Self::to_affine
+/// [`to_matrix`]: Self::to_matrix
+/// [`interpolate_at`]: Self::interpolate_at
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TransformList {
-    items: Arc<[Item]>,
-}
-
-/// One entry of a list: a function as given, or the matrix a mismatched
-/// interpolation produced.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Item {
-    Function(TransformFunction),
-    Blend(Relative),
-}
-
-/// An affine map whose translation may depend on the reference box:
-/// `x' = L·x + px + F·(width, height)`.
-///
-/// Closed under composition, since a translation's dependence on the box
-/// is linear and the linear part never depends on it, so any run of
-/// functions — percentages and all — multiplies into one of these.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Relative {
-    /// The linear part, with no translation.
-    linear: Affine,
-    /// The translation's absolute part.
-    px: Vector,
-    /// The translation's relative part, `[a, b, c, d]` of a 2×2 matrix
-    /// applied to the box's size, in the same layout as [`Affine`]'s.
-    per_size: [f32; 4],
-}
-
-#[allow(clippy::many_single_char_names)] // CSS's `matrix(a, b, c, d, e, f)`
-impl Relative {
-    const IDENTITY: Self = Self {
-        linear: Affine::IDENTITY,
-        px: Vector::ZERO,
-        per_size: [0.0; 4],
-    };
-
-    fn of(function: TransformFunction) -> Self {
-        match function {
-            TransformFunction::Translate(..)
-            | TransformFunction::TranslateX(_)
-            | TransformFunction::TranslateY(_) => {
-                let (x, y) = function.translation();
-                Self {
-                    linear: Affine::IDENTITY,
-                    px: Vector::new(x.px, y.px),
-                    per_size: [x.fraction, 0.0, 0.0, y.fraction],
-                }
-            }
-            other => {
-                let map = other.to_affine(Size::ZERO);
-                let [a, b, c, d, e, f] = map.to_array();
-                Self {
-                    linear: Affine::new(a, b, c, d, 0.0, 0.0),
-                    px: Vector::new(e, f),
-                    per_size: [0.0; 4],
-                }
-            }
-        }
-    }
-
-    /// `inner` first, then `self`.
-    fn compose(self, inner: Self) -> Self {
-        let map_fractions = |m: [f32; 4]| {
-            let column = |x: f32, y: f32| self.linear.map_vector(Vector::new(x, y));
-            let (first, second) = (column(m[0], m[1]), column(m[2], m[3]));
-            [first.x, first.y, second.x, second.y]
-        };
-        let carried = map_fractions(inner.per_size);
-        Self {
-            linear: self.linear * inner.linear,
-            px: self.px + self.linear.map_vector(inner.px),
-            per_size: [0, 1, 2, 3].map(|i| self.per_size[i] + carried[i]),
-        }
-    }
-
-    fn resolve(self, reference: Size) -> Affine {
-        let [a, b, c, d] = self.per_size;
-        let relative = Vector::new(
-            a * reference.width + c * reference.height,
-            b * reference.width + d * reference.height,
-        );
-        let translation = self.px + relative;
-        let [la, lb, lc, ld, _, _] = self.linear.to_array();
-        Affine::new(la, lb, lc, ld, translation.x, translation.y)
-    }
-
-    /// §11.2 on the linear parts and a straight blend of the translations;
-    /// `None` when either side is singular and has no decomposition, which
-    /// makes the whole list's animation discrete (see the list's
-    /// [`Interpolate`] impl).
-    fn interpolate(self, to: Self, t: f32) -> Option<Self> {
-        if self.linear.is_singular() || to.linear.is_singular() {
-            return None;
-        }
-        let linear = self
-            .linear
-            .decompose()
-            .interpolate(to.linear.decompose(), t)
-            .recompose();
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        Some(Self {
-            linear,
-            px: Vector::new(lerp(self.px.x, to.px.x), lerp(self.px.y, to.px.y)),
-            per_size: [0, 1, 2, 3].map(|i| lerp(self.per_size[i], to.per_size[i])),
-        })
-    }
-}
-
-impl Item {
-    fn relative(self) -> Relative {
-        match self {
-            Self::Function(function) => Relative::of(function),
-            Self::Blend(blend) => blend,
-        }
-    }
-
-    fn identity(self) -> Self {
-        match self {
-            Self::Function(function) => Self::Function(function.identity()),
-            Self::Blend(_) => Self::Blend(Relative::IDENTITY),
-        }
-    }
-
-    /// A matrix, given or blended: §9 pairs two of these by decomposition
-    /// and carries on with the next pair.
-    fn is_matrix(self) -> bool {
-        matches!(
-            self,
-            Self::Blend(_) | Self::Function(TransformFunction::Matrix(_))
-        )
-    }
+    functions: Arc<[TransformFunction]>,
 }
 
 // Emptiness is asked as `is_none`, CSS's name for an empty list.
@@ -203,11 +72,7 @@ impl TransformList {
     #[must_use]
     pub fn with_functions(functions: impl IntoIterator<Item = TransformFunction>) -> Self {
         Self {
-            items: functions
-                .into_iter()
-                .filter(|function| accept(*function))
-                .map(Item::Function)
-                .collect(),
+            functions: functions.into_iter().filter(|f| accept(*f)).collect(),
         }
     }
 
@@ -219,11 +84,11 @@ impl TransformList {
             return self;
         }
         Self {
-            items: self
-                .items
+            functions: self
+                .functions
                 .iter()
                 .copied()
-                .chain(std::iter::once(Item::Function(function)))
+                .chain(std::iter::once(function))
                 .collect(),
         }
     }
@@ -246,6 +111,18 @@ impl TransformList {
         self.function(TransformFunction::TranslateY(y.into()))
     }
 
+    /// Appends `translateZ(z)`, towards the viewer for a positive `z`.
+    #[must_use]
+    pub fn translate_z(self, z: f32) -> Self {
+        self.function(TransformFunction::TranslateZ(z))
+    }
+
+    /// Appends `translate3d(x, y, z)`.
+    #[must_use]
+    pub fn translate_3d(self, x: impl Into<Offset>, y: impl Into<Offset>, z: f32) -> Self {
+        self.function(TransformFunction::Translate3d(x.into(), y.into(), z))
+    }
+
     /// Appends `scale(x, y)`. Negative factors mirror.
     #[must_use]
     pub fn scale(self, x: f32, y: f32) -> Self {
@@ -264,10 +141,46 @@ impl TransformList {
         self.function(TransformFunction::ScaleY(y))
     }
 
+    /// Appends `scaleZ(z)`.
+    #[must_use]
+    pub fn scale_z(self, z: f32) -> Self {
+        self.function(TransformFunction::ScaleZ(z))
+    }
+
+    /// Appends `scale3d(x, y, z)`.
+    #[must_use]
+    pub fn scale_3d(self, x: f32, y: f32, z: f32) -> Self {
+        self.function(TransformFunction::Scale3d(x, y, z))
+    }
+
     /// Appends `rotate(angle)`, clockwise on screen.
     #[must_use]
     pub fn rotate(self, angle: impl Into<Radians>) -> Self {
         self.function(TransformFunction::Rotate(angle.into()))
+    }
+
+    /// Appends `rotateX(angle)`.
+    #[must_use]
+    pub fn rotate_x(self, angle: impl Into<Radians>) -> Self {
+        self.function(TransformFunction::RotateX(angle.into()))
+    }
+
+    /// Appends `rotateY(angle)`.
+    #[must_use]
+    pub fn rotate_y(self, angle: impl Into<Radians>) -> Self {
+        self.function(TransformFunction::RotateY(angle.into()))
+    }
+
+    /// Appends `rotateZ(angle)`.
+    #[must_use]
+    pub fn rotate_z(self, angle: impl Into<Radians>) -> Self {
+        self.function(TransformFunction::RotateZ(angle.into()))
+    }
+
+    /// Appends `rotate3d(x, y, z, angle)`.
+    #[must_use]
+    pub fn rotate_3d(self, axis: [f32; 3], angle: impl Into<Radians>) -> Self {
+        self.function(TransformFunction::Rotate3d(axis, angle.into()))
     }
 
     /// Appends `skew(x, y)`.
@@ -288,48 +201,185 @@ impl TransformList {
         self.function(TransformFunction::SkewY(angle.into()))
     }
 
+    /// Appends `perspective(distance)`, in logical pixels.
+    #[must_use]
+    pub fn perspective(self, distance: f32) -> Self {
+        self.function(TransformFunction::Perspective(Some(distance)))
+    }
+
     /// Appends `matrix(a, b, c, d, e, f)`.
     #[must_use]
     pub fn matrix(self, matrix: Affine) -> Self {
         self.function(TransformFunction::Matrix(matrix))
     }
 
+    /// Appends `matrix3d(…)`.
+    #[must_use]
+    pub fn matrix_3d(self, matrix: Matrix3d) -> Self {
+        self.function(TransformFunction::Matrix3d(matrix))
+    }
+
     /// Whether this is `none`.
     #[must_use]
     pub fn is_none(&self) -> bool {
-        self.items.is_empty()
+        self.functions.is_empty()
     }
 
-    /// How many functions the list holds. A matrix that interpolation
-    /// produced counts as one; `0` is `none`.
+    /// How many functions the list holds; `0` is `none`.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.functions.len()
     }
 
-    /// The functions as given, in order; `None` once the list holds a
-    /// matrix that interpolation blended, which no single CSS function
-    /// names (it keeps its percentages, which `matrix()` cannot).
+    /// The functions, in order. A list that interpolation produced holds
+    /// its blended remainder as one `matrix` or `matrix3d`.
     #[must_use]
-    pub fn functions(&self) -> Option<Vec<TransformFunction>> {
-        self.items
-            .iter()
-            .map(|item| match item {
-                Item::Function(function) => Some(*function),
-                Item::Blend(_) => None,
-            })
-            .collect()
+    pub fn functions(&self) -> &[TransformFunction] {
+        &self.functions
     }
 
-    /// The whole list as one map, its percentages resolved against a box
+    /// Whether every function is a 2D one.
+    #[must_use]
+    pub fn is_2d(&self) -> bool {
+        self.functions.iter().all(|f| f.is_2d())
+    }
+
+    /// Whether any function's matrix depends on the box's size.
+    fn depends_on_size(functions: &[TransformFunction]) -> bool {
+        functions.iter().any(|f| f.depends_on_size())
+    }
+
+    /// The whole list as one matrix, its percentages resolved against a box
     /// of `reference` size: the product of its functions, the first
     /// outermost. The identity for `none`.
     #[must_use]
-    pub fn to_affine(&self, reference: Size) -> Affine {
-        self.items.iter().fold(Affine::IDENTITY, |product, item| {
-            product * item.relative().resolve(reference)
+    pub fn to_matrix(&self, reference: Size) -> Matrix3d {
+        product(&self.functions, reference)
+    }
+
+    /// The whole list as one 2D map, when it is exactly one: `None`
+    /// whenever depth or perspective would be lost. A list that collapses
+    /// the plane is still a map; invertibility is a separate question.
+    #[must_use]
+    pub fn to_affine(&self, reference: Size) -> Option<Affine> {
+        self.to_matrix(reference).to_affine()
+    }
+
+    /// The list `t` of the way to `to`, the CSS way (see the type's docs),
+    /// with every percentage a blended remainder needs resolved against a
+    /// box of `reference` size.
+    ///
+    /// The result keeps whatever could be kept authored: functions that
+    /// blended as functions keep their percentages, so the result still
+    /// follows the box; only the remainder that had to blend as one matrix
+    /// is resolved. At exactly `t = 0` and `t = 1` the ends come back
+    /// unchanged. `t` outside `0..=1` extrapolates.
+    #[must_use]
+    pub fn interpolate_at(&self, to: &Self, t: f32, reference: Size) -> Self {
+        self.try_interpolate(to, t, Some(reference))
+            .unwrap_or_else(|| unreachable!("a reference box was given"))
+    }
+
+    /// [`interpolate_at`](Self::interpolate_at), with the box optional:
+    /// `None` when the blend needs a box (a remainder blended as a matrix
+    /// holds a percentage) and none was given.
+    pub(crate) fn try_interpolate(
+        &self,
+        to: &Self,
+        t: f32,
+        reference: Option<Size>,
+    ) -> Option<Self> {
+        if t == 0.0 {
+            return Some(self.clone());
+        }
+        if t == 1.0 {
+            return Some(to.clone());
+        }
+        if self.is_none() && to.is_none() {
+            return Some(Self::new());
+        }
+
+        let length = self.len().max(to.len());
+        let pad = |items: &[TransformFunction], other: &[TransformFunction], i: usize| {
+            items.get(i).copied().unwrap_or_else(|| other[i].identity())
+        };
+        let from: Vec<_> = (0..length)
+            .map(|i| pad(&self.functions, &to.functions, i))
+            .collect();
+        let goal: Vec<_> = (0..length)
+            .map(|i| pad(&to.functions, &self.functions, i))
+            .collect();
+
+        // A matrix with no inverse cannot be decomposed, and CSS then
+        // animates the whole property discretely (Transforms 1 §9).
+        let discrete = || Some(if t < 0.5 { self.clone() } else { to.clone() });
+
+        let mut result = Vec::with_capacity(length);
+        for index in 0..length {
+            let (a, b) = (from[index], goal[index]);
+            match a.pair(b, t) {
+                Pairing::Function(function) => result.push(function),
+                Pairing::Matrices => {
+                    // Matrices, perspective and rotations take no
+                    // percentage: any box resolves them.
+                    let blend = blend_matrices(a.to_matrix(Size::ZERO), b.to_matrix(Size::ZERO), t);
+                    let Some(blend) = blend else {
+                        return discrete();
+                    };
+                    result.push(blend);
+                }
+                Pairing::Mismatch => {
+                    let (rest_a, rest_b) = (&from[index..], &goal[index..]);
+                    let needs_box = Self::depends_on_size(rest_a) || Self::depends_on_size(rest_b);
+                    let reference = match reference {
+                        Some(reference) => reference,
+                        None if needs_box => return None,
+                        None => Size::ZERO,
+                    };
+                    let blend =
+                        blend_matrices(product(rest_a, reference), product(rest_b, reference), t);
+                    let Some(blend) = blend else {
+                        return discrete();
+                    };
+                    result.push(blend);
+                    break;
+                }
+            }
+        }
+
+        Some(Self {
+            functions: result.into(),
         })
     }
+}
+
+/// The product of `functions`, the first outermost.
+fn product(functions: &[TransformFunction], reference: Size) -> Matrix3d {
+    functions
+        .iter()
+        .fold(Matrix3d::IDENTITY, |product, function| {
+            product * function.to_matrix(reference)
+        })
+}
+
+/// Two matrices blended by decomposition: in 2D (Transforms 1 §11.2) when
+/// both are 2D matrices, in 3D (Transforms 2 §13) otherwise. `None` when
+/// either has no inverse, which makes the animation discrete.
+fn blend_matrices(a: Matrix3d, b: Matrix3d, t: f32) -> Option<TransformFunction> {
+    if let (Some(a), Some(b)) = (a.to_affine(), b.to_affine()) {
+        if a.is_singular() || b.is_singular() {
+            return None;
+        }
+        let blend = a.decompose().interpolate(b.decompose(), t).recompose();
+        return Some(TransformFunction::Matrix(blend));
+    }
+    if a.inverse().is_none() || b.inverse().is_none() {
+        return None;
+    }
+    let blend = a.decompose()?.interpolate(b.decompose()?, t).recompose();
+    blend
+        .is_finite()
+        .then_some(TransformFunction::Matrix3d(blend))
 }
 
 /// Whether `function` may enter a list: a non-finite parameter is a
@@ -346,100 +396,20 @@ fn accept(function: TransformFunction) -> bool {
     finite
 }
 
-impl From<TransformList> for crate::Anim<TransformList> {
-    fn from(list: TransformList) -> Self {
-        Self::constant(list)
-    }
-}
-
-impl Default for crate::Anim<TransformList> {
-    fn default() -> Self {
-        Self::constant(TransformList::new())
-    }
-}
-
-impl Interpolate for TransformList {
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
-        // The ends are the lists themselves, not a recomputation of them.
-        if t == 0.0 {
-            return self.clone();
-        }
-        if t == 1.0 {
-            return to.clone();
-        }
-        if self.is_none() && to.is_none() {
-            return Self::new();
-        }
-
-        let length = self.items.len().max(to.items.len());
-        let pad = |items: &[Item], other: &[Item], index: usize| {
-            items
-                .get(index)
-                .copied()
-                .unwrap_or_else(|| other[index].identity())
-        };
-        let from: Vec<Item> = (0..length)
-            .map(|i| pad(&self.items, &to.items, i))
-            .collect();
-        let goal: Vec<Item> = (0..length)
-            .map(|i| pad(&to.items, &self.items, i))
-            .collect();
-
-        // A matrix with no decomposition cannot be interpolated, and CSS
-        // then animates the whole property discretely (Transforms 1 §9),
-        // not just that pair: every function before it flips with it.
-        let discrete = || if t < 0.5 { self.clone() } else { to.clone() };
-
-        let mut result = Vec::with_capacity(length);
-        for index in 0..length {
-            let (a, b) = (from[index], goal[index]);
-
-            if a.is_matrix() && b.is_matrix() {
-                let Some(blend) = a.relative().interpolate(b.relative(), t) else {
-                    return discrete();
-                };
-                result.push(Item::Blend(blend));
-                continue;
-            }
-
-            let pair = match (a, b) {
-                (Item::Function(a), Item::Function(b)) => a.interpolate(b, t),
-                _ => None,
-            };
-            if let Some(function) = pair {
-                result.push(Item::Function(function));
-                continue;
-            }
-
-            // The first mismatch: the rest of each list becomes one matrix.
-            let product = |items: &[Item]| {
-                items.iter().rev().fold(Relative::IDENTITY, |inner, item| {
-                    item.relative().compose(inner)
-                })
-            };
-            let Some(blend) = product(&from[index..]).interpolate(product(&goal[index..]), t)
-            else {
-                return discrete();
-            };
-            result.push(Item::Blend(blend));
-            break;
-        }
-
-        Self {
-            items: result.into(),
-        }
-    }
-}
-
 #[cfg(test)]
+#[allow(clippy::many_single_char_names)] // points, matrices and their coordinates
 mod tests {
     use super::*;
-    use iced_core::{Degrees, Point};
+    use iced_core::{Degrees, Point, Vector};
 
     const BOX: Size = Size {
         width: 200.0,
         height: 100.0,
     };
+
+    fn affine(list: &TransformList, reference: Size) -> Affine {
+        list.to_affine(reference).expect("a 2D list")
+    }
 
     fn close(a: Affine, b: Affine) -> bool {
         a.to_array()
@@ -448,19 +418,42 @@ mod tests {
             .all(|(x, y)| (x - y).abs() < 1e-3)
     }
 
+    fn close3(a: Matrix3d, b: Matrix3d) -> bool {
+        let (a, b) = (a.to_array(), b.to_array());
+        a.iter()
+            .zip(b)
+            .all(|(x, y)| (x / a[15] - y / b[15]).abs() < 1e-3)
+    }
+
     #[test]
     fn functions_compose_in_list_order() {
         // translate(10px) rotate(90deg): the rotation applies first.
         let list = TransformList::new()
             .translate(10.0, 0.0)
             .rotate(Degrees(90.0));
-        let map = list.to_affine(BOX);
-        let p = map.map_point(Point::new(1.0, 0.0));
+        let p = affine(&list, BOX).map_point(Point::new(1.0, 0.0));
         assert!(
             (p.x - 10.0).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-5,
             "{p:?}"
         );
-        assert_eq!(TransformList::new().to_affine(BOX), Affine::IDENTITY);
+        assert_eq!(TransformList::new().to_affine(BOX), Some(Affine::IDENTITY));
+    }
+
+    #[test]
+    fn a_3d_list_has_no_affine_but_a_matrix() {
+        let list = TransformList::new()
+            .perspective(500.0)
+            .rotate_y(Degrees(30.0));
+        assert_eq!(list.to_affine(BOX), None);
+        let expected =
+            Matrix3d::with_perspective(Some(500.0)) * Matrix3d::with_rotation_y(Degrees(30.0));
+        assert!(close3(list.to_matrix(BOX), expected));
+        // translateZ resolves no percentage; translate3d's x and y do.
+        let moved = TransformList::new().translate_3d(Offset::with_fraction(0.5), 0.0, 7.0);
+        assert_eq!(
+            moved.to_matrix(BOX),
+            Matrix3d::with_translation(100.0, 0.0, 7.0)
+        );
     }
 
     #[test]
@@ -479,43 +472,35 @@ mod tests {
         // CSS's own case: rotate(0) to rotate(270deg) keeps the turn.
         let from = TransformList::new().rotate(Radians(0.0));
         let to = TransformList::new().rotate(Degrees(270.0));
-        let half = from.interpolate(&to, 0.5);
+        let half = from.interpolate_at(&to, 0.5, BOX);
         assert_eq!(
             half.functions(),
-            Some(vec![TransformFunction::Rotate(Radians(
-                135_f32.to_radians()
-            ))])
+            &[TransformFunction::Rotate(Radians(135_f32.to_radians()))]
         );
     }
 
     #[test]
     fn none_pads_with_identity_functions() {
-        // scale(2) against none is scale(2) against scale(1).
         let from = TransformList::new().scale(2.0, 2.0);
-        let half = from.interpolate(&TransformList::new(), 0.5);
+        let half = from.interpolate_at(&TransformList::new(), 0.5, BOX);
+        assert_eq!(half.functions(), &[TransformFunction::Scale(1.5, 1.5)]);
         assert_eq!(
-            half.functions(),
-            Some(vec![TransformFunction::Scale(1.5, 1.5)])
-        );
-        assert_eq!(
-            TransformList::new().interpolate(&TransformList::new(), 0.5),
+            TransformList::new().interpolate_at(&TransformList::new(), 0.5, BOX),
             TransformList::new()
         );
     }
 
     #[test]
     fn the_shorter_list_is_padded_with_the_longer_ones_identities() {
-        // scale(1) against scale(2) rotate(50deg) is as if the first were
-        // scale(1) rotate(0).
         let from = TransformList::new().scale(1.0, 1.0);
         let to = TransformList::new().scale(2.0, 2.0).rotate(Degrees(50.0));
-        let half = from.interpolate(&to, 0.5);
+        let half = from.interpolate_at(&to, 0.5, BOX);
         assert_eq!(
             half.functions(),
-            Some(vec![
+            &[
                 TransformFunction::Scale(1.5, 1.5),
                 TransformFunction::Rotate(Radians(25_f32.to_radians())),
-            ])
+            ]
         );
     }
 
@@ -531,9 +516,9 @@ mod tests {
             .rotate(Degrees(270.0))
             .translate(10.0, 0.0)
             .scale(2.0, 2.0);
-        let half = from.interpolate(&to, 0.5);
+        let half = from.interpolate_at(&to, 0.5, BOX);
         assert_eq!(half.len(), 2, "the rotation, then one matrix");
-        assert_eq!(half.functions(), None);
+        assert!(matches!(half.functions()[1], TransformFunction::Matrix(_)));
 
         let remainder_from = Affine::with_translation(Vector::new(20.0, 0.0));
         let remainder_to =
@@ -543,7 +528,7 @@ mod tests {
             .interpolate(remainder_to.decompose(), 0.5)
             .recompose();
         let expected = Affine::with_rotation(Degrees(135.0)) * blended;
-        assert!(close(half.to_affine(BOX), expected));
+        assert!(close(affine(&half, BOX), expected));
     }
 
     #[test]
@@ -553,12 +538,14 @@ mod tests {
             .rotate(Degrees(30.0));
         let to = TransformList::new().skew_x(Degrees(20.0)).scale(2.0, 1.0);
         for t in [0.25, 0.5, 0.75] {
-            let expected = from
-                .to_affine(BOX)
+            let expected = affine(&from, BOX)
                 .decompose()
-                .interpolate(to.to_affine(BOX).decompose(), t)
+                .interpolate(affine(&to, BOX).decompose(), t)
                 .recompose();
-            assert!(close(from.interpolate(&to, t).to_affine(BOX), expected));
+            assert!(close(
+                affine(&from.interpolate_at(&to, t, BOX), BOX),
+                expected
+            ));
         }
     }
 
@@ -569,45 +556,54 @@ mod tests {
             .matrix(Affine::IDENTITY)
             .rotate(Radians(0.0));
         let to = TransformList::new().matrix(m).rotate(Degrees(270.0));
-        let half = from.interpolate(&to, 0.5);
+        let half = from.interpolate_at(&to, 0.5, BOX);
         assert_eq!(half.len(), 2);
         let expected = Affine::with_scale(1.5, 1.5) * Affine::with_rotation(Degrees(135.0));
-        assert!(close(half.to_affine(BOX), expected));
+        assert!(close(affine(&half, BOX), expected));
     }
 
+    /// A remainder blended as a matrix is resolved against the box it is
+    /// interpolated at: exactly what decomposing the two resolved lists
+    /// would give, at any box.
     #[test]
-    fn a_blended_matrix_keeps_its_percentages() {
-        // translate(50%) rotate(90deg) against scale(2): mismatched at once.
+    fn a_blended_remainder_resolves_its_percentages_at_the_box() {
         let from = TransformList::new()
             .translate(Offset::with_fraction(0.5), 0.0)
             .rotate(Degrees(90.0));
         let to = TransformList::new().scale(2.0, 2.0);
-        let half = from.interpolate(&to, 0.5);
-
         for reference in [BOX, Size::new(40.0, 400.0)] {
-            let expected = from
-                .to_affine(reference)
+            let half = from.interpolate_at(&to, 0.5, reference);
+            let expected = affine(&from, reference)
                 .decompose()
-                .interpolate(to.to_affine(reference).decompose(), 0.5)
+                .interpolate(affine(&to, reference).decompose(), 0.5)
                 .recompose();
             assert!(
-                close(half.to_affine(reference), expected),
+                close(affine(&half, reference), expected),
                 "at {reference:?}"
             );
         }
+        // Without a box, such a blend cannot be made.
+        assert_eq!(from.try_interpolate(&to, 0.5, None), None);
+        // Matching functions keep their percentages and need no box.
+        let shifted = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
+        let half = from.try_interpolate(&shifted.clone().rotate(Degrees(0.0)), 0.5, None);
+        assert_eq!(
+            half.expect("no matrix remainder").functions()[0],
+            TransformFunction::Translate(Offset::with_fraction(0.75), Offset::ZERO)
+        );
     }
 
     #[test]
     fn interpolated_offsets_stay_exact() {
         let from = TransformList::new().translate(Offset::new(10.0, 0.0), 0.0);
         let to = TransformList::new().translate(Offset::new(0.0, 1.0), 0.0);
-        let half = from.interpolate(&to, 0.5);
+        let half = from.interpolate_at(&to, 0.5, BOX);
         assert_eq!(
             half.functions(),
-            Some(vec![TransformFunction::Translate(
+            &[TransformFunction::Translate(
                 Offset::new(5.0, 0.5),
                 Offset::ZERO
-            )])
+            )]
         );
     }
 
@@ -615,15 +611,12 @@ mod tests {
     fn a_singular_remainder_interpolates_discretely() {
         let from = TransformList::new().rotate(Degrees(10.0));
         let to = TransformList::new().scale(0.0, 1.0).skew_x(Degrees(5.0));
-        let before = from.interpolate(&to, 0.4).to_affine(BOX);
-        let after = from.interpolate(&to, 0.6).to_affine(BOX);
-        assert!(close(before, from.to_affine(BOX)));
-        assert!(close(after, to.to_affine(BOX)));
+        assert_eq!(from.interpolate_at(&to, 0.4, BOX), from);
+        assert_eq!(from.interpolate_at(&to, 0.6, BOX), to);
     }
 
     /// A singular matrix pair makes the *whole* animation discrete (CSS
-    /// Transforms 1 §9): the translations before it must not go on
-    /// interpolating while the matrix flips.
+    /// Transforms 1 §9).
     #[test]
     fn a_singular_matrix_pair_switches_the_whole_list() {
         let from = TransformList::new()
@@ -632,45 +625,63 @@ mod tests {
         let to = TransformList::new()
             .translate_x(100.0)
             .matrix(Affine::IDENTITY);
-        assert_eq!(from.interpolate(&to, 0.25), from);
-        assert_eq!(from.interpolate(&to, 0.75), to);
-        // Overshooting a spring past either end stays discrete too.
-        assert_eq!(from.interpolate(&to, -0.2), from);
-        assert_eq!(from.interpolate(&to, 1.3), to);
-    }
-
-    /// The same for a singular remainder after a matching prefix.
-    #[test]
-    fn a_singular_remainder_switches_the_matching_prefix_too() {
-        let from = TransformList::new().translate_x(0.0).rotate(Degrees(10.0));
-        let to = TransformList::new().translate_x(100.0).scale(0.0, 1.0);
-        assert_eq!(from.interpolate(&to, 0.75), to);
-        assert_eq!(from.interpolate(&to, 0.25), from);
+        assert_eq!(from.interpolate_at(&to, 0.25, BOX), from);
+        assert_eq!(from.interpolate_at(&to, 0.75, BOX), to);
+        assert_eq!(from.interpolate_at(&to, -0.2, BOX), from);
+        assert_eq!(from.interpolate_at(&to, 1.3, BOX), to);
+        // A 3D matrix with no inverse too.
+        let flat = TransformList::new().matrix_3d(Matrix3d::with_scale(1.0, 1.0, 0.0));
+        let deep = TransformList::new().matrix_3d(Matrix3d::with_translation(0.0, 0.0, 9.0));
+        assert_eq!(flat.interpolate_at(&deep, 0.25, BOX), flat);
     }
 
     #[test]
-    fn the_ends_are_exact_and_retargeting_never_deepens_the_list() {
+    fn the_ends_are_exact_and_extrapolation_overshoots_finitely() {
         let a = TransformList::new().rotate(Degrees(10.0));
         let b = TransformList::new().skew_x(Degrees(30.0));
-        assert_eq!(a.interpolate(&b, 0.0), a);
-        assert_eq!(a.interpolate(&b, 1.0), b);
-
-        // Interrupt a mismatched blend again and again.
-        let mut current = a.interpolate(&b, 0.5);
-        for _ in 0..20 {
-            current = current.interpolate(&a, 0.3);
-            assert_eq!(current.len(), 1);
-        }
-        assert!(current.to_affine(BOX).is_finite());
-    }
-
-    #[test]
-    fn extrapolation_overshoots_finitely() {
+        assert_eq!(a.interpolate_at(&b, 0.0, BOX), a);
+        assert_eq!(a.interpolate_at(&b, 1.0, BOX), b);
         let from = TransformList::new().scale(1.0, 1.0);
         let to = TransformList::new().scale(2.0, 2.0);
         assert_eq!(
-            from.interpolate(&to, 1.5).functions(),
-            Some(vec![TransformFunction::Scale(2.5, 2.5)])
+            from.interpolate_at(&to, 1.5, BOX).functions(),
+            &[TransformFunction::Scale(2.5, 2.5)]
         );
+    }
+
+    /// A 3D remainder blends by the 3D decomposition: halfway from none to
+    /// rotateX(90deg) rotateY(90deg) (no common primitive past the padding)
+    /// is a single finite matrix3d whose ends are exact.
+    #[test]
+    fn a_3d_remainder_blends_by_3d_decomposition() {
+        let from = TransformList::new().skew_x(Degrees(0.0));
+        let to = TransformList::new()
+            .perspective(400.0)
+            .rotate_x(Degrees(90.0));
+        let half = from.interpolate_at(&to, 0.5, BOX);
+        assert_eq!(half.len(), 1);
+        let TransformFunction::Matrix3d(m) = half.functions()[0] else {
+            panic!("a 3D blend is a matrix3d: {half:?}");
+        };
+        let expected = Matrix3d::IDENTITY
+            .decompose()
+            .unwrap()
+            .interpolate(to.to_matrix(BOX).decompose().unwrap(), 0.5)
+            .recompose();
+        assert!(close3(m, expected));
+        assert!(m.is_finite());
+    }
+
+    /// rotateY(0) to rotateY(360deg) keeps the full turn: matching rotation
+    /// functions never go through a matrix.
+    #[test]
+    fn matching_3d_rotations_keep_their_turns() {
+        let from = TransformList::new().rotate_y(Radians(0.0));
+        let to = TransformList::new().rotate_y(Degrees(360.0));
+        let half = from.interpolate_at(&to, 0.5, BOX);
+        assert!(close3(
+            half.to_matrix(BOX),
+            Matrix3d::with_rotation_y(Degrees(180.0))
+        ));
     }
 }

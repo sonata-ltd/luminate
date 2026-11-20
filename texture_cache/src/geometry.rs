@@ -3,7 +3,9 @@
 //! cursor mapping and the per-frame record decisions. Nothing here touches a
 //! renderer, so every rule has a unit test below.
 
-use iced_animate::transform::{Affine, TransformList, TransformOrigin};
+use iced_animate::transform::{
+    Affine, Homography, Matrix3d, Transform, TransformList, TransformOrigin,
+};
 use iced_core::{Point, Rectangle, Size, Transformation, Vector, mouse};
 
 use crate::cached::PixelSnap;
@@ -60,6 +62,67 @@ pub(crate) fn expressible(map: Affine, extent: Rectangle, scale: f32) -> Option<
     negligibly_different(map, Affine::from(closest), extent, scale).then_some(closest)
 }
 
+/// The affine map `map` can be drawn as over `extent` at `scale` device
+/// pixels per unit: itself when it is affine; under perspective, its affine
+/// approximation when that strays by at most [`NEGLIGIBLE`] anywhere over
+/// the content (by a rigorous bound, so a borderline map keeps the exact
+/// projective path); otherwise `None`, and the composite is drawn
+/// projectively.
+pub(crate) fn nearly_affine(map: Homography, extent: Rectangle, scale: f32) -> Option<Affine> {
+    if let Some(affine) = map.to_affine() {
+        return Some(affine);
+    }
+    let (affine, bound) = map.affine_approximation(extent);
+    // An infinite or NaN bound compares false: never close.
+    (bound * scale <= NEGLIGIBLE).then_some(affine)
+}
+
+/// The linear map a small neighbourhood of `point` goes through under
+/// `map`, as an [`Affine`] with no translation: what every
+/// one-device-pixel ramp is measured with per pixel under perspective.
+pub(crate) fn jacobian(map: Homography, point: Point) -> Affine {
+    let [a, b, c, d] = map.jacobian_at(point);
+    Affine::new(a, b, c, d, 0.0, 0.0)
+}
+
+/// [`map_cursor`] through a map that may need perspective: back through its
+/// inverse, and [`mouse::Cursor::Unavailable`] where the point under the
+/// cursor lies behind the eye, as where the map has no inverse. An affine
+/// map takes [`map_cursor`] itself.
+pub(crate) fn map_cursor_through(cursor: mouse::Cursor, map: Homography) -> mouse::Cursor {
+    if let Some(affine) = map.to_affine() {
+        return map_cursor(cursor, affine);
+    }
+    let Some(inverse) = map.inverse() else {
+        return mouse::Cursor::Unavailable;
+    };
+    let back = |point| inverse.map_point(point);
+    match cursor {
+        mouse::Cursor::Available(p) => {
+            back(p).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
+        }
+        mouse::Cursor::Levitating(p) => {
+            back(p).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Levitating)
+        }
+        mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+    }
+}
+
+/// [`composite_clip`] for a quad drawn through perspective: the bounds of
+/// the part in front of the eye, grown for the edge ramp, within
+/// `viewport`. `None` when nothing finite is in front of the eye.
+pub(crate) fn projective_clip(
+    map: Homography,
+    rect: Rectangle,
+    viewport: &Rectangle,
+) -> Option<Rectangle> {
+    let bounds = map.bounds_of(rect);
+    if !is_finite(bounds) {
+        return None;
+    }
+    bounds.expand(1.0).intersection(viewport)
+}
+
 /// Rounds a logical coordinate onto the device-pixel grid of `scale`.
 pub(crate) fn snap_to_grid(value: f32, scale: f32) -> f32 {
     (value * scale).round() / scale
@@ -86,24 +149,29 @@ pub(crate) fn effective_transform(
     list: &TransformList,
     origin: TransformOrigin,
     bounds: Rectangle,
-) -> Affine {
+) -> Transform {
     let translation = Affine::with_translation(offset);
     // Exactly one, not nearly: a scale a hair off one is still a scale, and
     // whether it is visible is for the callers to measure over the content.
     let scaled = factor != 1.0;
 
     if !scaled && list.is_none() {
-        return translation;
+        return translation.into();
     }
 
-    let scale = if scaled {
-        Affine::with_scale(factor, factor)
-    } else {
-        Affine::IDENTITY
-    };
-    let local = scale * list.to_affine(bounds.size());
-
-    translation * local.around(origin.resolve(bounds))
+    let centre = origin.resolve(bounds);
+    // A 2D list keeps 2D arithmetic, exactly as before 3D existed. The
+    // origin's depth cancels there: a 2D map leaves depth alone.
+    if let Some(list) = list.to_affine(bounds.size()) {
+        let scale = if scaled {
+            Affine::with_scale(factor, factor)
+        } else {
+            Affine::IDENTITY
+        };
+        return (translation * (scale * list).around(centre)).into();
+    }
+    let local = Matrix3d::with_scale(factor, factor, 1.0) * list.to_matrix(bounds.size());
+    (Matrix3d::from(translation) * local.around([centre.x, centre.y, origin.z])).into()
 }
 
 /// Adjusts `user_transform` so that `origin` (the texture's top-left in
@@ -989,6 +1057,8 @@ mod tests {
             TransformOrigin::CENTRE,
             bounds,
         )
+        .to_affine()
+        .expect("2D")
     }
 
     #[test]
@@ -1038,7 +1108,9 @@ mod tests {
             &TransformList::new().rotate(iced_core::Degrees(90.0)),
             TransformOrigin::TOP_LEFT,
             bounds,
-        );
+        )
+        .to_affine()
+        .expect("2D");
         assert!(close(
             map.map_point(Point::new(100.0, 100.0)),
             Point::new(105.0, 100.0)
@@ -1056,9 +1128,84 @@ mod tests {
         for width in [40.0, 400.0] {
             let bounds = rect(0.0, 0.0, width, 10.0);
             let map =
-                effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds);
+                effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds)
+                    .to_affine()
+                    .expect("2D");
             assert_eq!(map.translation(), Vector::new(-width / 2.0, 0.0));
         }
+    }
+
+    /// A 3D list turns about the origin too, and draws through the
+    /// perspective it holds.
+    #[test]
+    fn a_3d_list_turns_about_the_origin() {
+        let bounds = rect(0.0, 0.0, 100.0, 40.0);
+        let list = TransformList::new()
+            .perspective(200.0)
+            .rotate_y(iced_core::Degrees(30.0));
+        let map = effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds);
+        assert_eq!(map.to_affine(), None);
+        // The origin stays put; the near (left, for a positive turn) edge
+        // grows and the far one shrinks.
+        let centre = map.map_point(bounds.center()).expect("in front");
+        assert!(close(centre, bounds.center()));
+        let left = map.map_point(Point::new(0.0, 0.0)).expect("in front");
+        let right = map.map_point(Point::new(100.0, 0.0)).expect("in front");
+        assert!(left.y < right.y, "{left:?} {right:?}");
+
+        // An origin in depth turns the card about a point in front of it.
+        let deep = TransformOrigin::CENTRE.z(50.0);
+        let turned = TransformList::new().rotate_y(iced_core::Degrees(90.0));
+        let map = effective_transform(Vector::ZERO, 1.0, &turned, deep, bounds).to_matrix();
+        let [x, _, z, w] = map.map_point([50.0, 20.0, 0.0]);
+        assert!(
+            (x / w - 0.0).abs() < 1e-3 && (z / w - 50.0).abs() < 1e-3,
+            "{x} {z}"
+        );
+    }
+
+    #[test]
+    fn a_distant_eye_draws_affine_and_a_near_one_does_not() {
+        let extent = rect(0.0, 0.0, 100.0, 100.0);
+        let turn = Matrix3d::with_rotation_y(iced_core::Degrees(2.0)).around([50.0, 50.0, 0.0]);
+        let far = (Matrix3d::with_perspective(Some(1e7)) * turn).flatten();
+        assert!(nearly_affine(far, extent, 1.0).is_some());
+        let near = (Matrix3d::with_perspective(Some(200.0)) * turn).flatten();
+        assert!(nearly_affine(near, extent, 1.0).is_none());
+        // Exactly affine is itself.
+        let affine = Affine::with_rotation(iced_core::Degrees(10.0));
+        assert_eq!(nearly_affine(affine.into(), extent, 1.0), Some(affine));
+    }
+
+    #[test]
+    fn a_cursor_over_a_point_behind_the_eye_points_at_nothing() {
+        let map = (Matrix3d::with_perspective(Some(50.0))
+            * Matrix3d::with_rotation_y(iced_core::Degrees(-45.0)))
+        .flatten();
+        // In front of the eye, the cursor finds its point again.
+        let drawn = map.map_point(Point::new(-20.0, 5.0)).expect("in front");
+        let mouse::Cursor::Available(found) =
+            map_cursor_through(mouse::Cursor::Available(drawn), map)
+        else {
+            panic!("the point is in front of the eye");
+        };
+        assert!((found.x + 20.0).abs() < 1e-2 && (found.y - 5.0).abs() < 1e-2);
+        // A point of the screen whose preimage is behind the eye.
+        let behind = Homography::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.02, 0.0, 1.0]);
+        assert_eq!(
+            map_cursor_through(mouse::Cursor::Available(Point::new(-100.0, 0.0)), behind),
+            mouse::Cursor::Unavailable
+        );
+        assert_eq!(
+            projective_clip(
+                (Matrix3d::with_perspective(Some(50.0))
+                    * Matrix3d::with_translation(0.0, 0.0, 100.0))
+                .flatten(),
+                rect(0.0, 0.0, 10.0, 10.0),
+                &rect(-100.0, -100.0, 200.0, 200.0)
+            ),
+            None
+        );
     }
 
     /// A scale a hair off one is kept, and whether it counts as a

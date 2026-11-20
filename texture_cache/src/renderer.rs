@@ -16,7 +16,7 @@ use iced_core::{
 };
 use iced_graphics::{compositor, mesh};
 
-use iced_animate::transform::{Affine, Transform};
+use iced_animate::transform::{Affine, Homography, Transform};
 
 use crate::filter::FilterQuality;
 use crate::record::{Composite, Frost, Record, TextureRenderer, normalize_opacity};
@@ -135,15 +135,34 @@ impl Transformations {
 #[derive(Debug, Clone, Copy)]
 struct Placed {
     /// From the texture's layout space to the renderer's root, through
-    /// every inherited transformation.
-    to_root: Affine,
+    /// every inherited transformation. Projective under perspective.
+    to_root: Homography,
     /// From device pixels back to the texture's layout space.
-    to_local: Affine,
-    /// The device pixels the quad covers: the bounds of its corners, grown
-    /// by a pixel for the outer half of its edge ramp, which reaches half a
-    /// pixel past an edge whether the edge is slanted or merely falls
-    /// between two pixels.
+    to_local: Homography,
+    /// The device pixels the quad covers: the bounds of its corners (of the
+    /// part in front of the eye, under perspective), grown by a pixel for
+    /// the outer half of its edge ramp, which reaches half a pixel past an
+    /// edge whether the edge is slanted or merely falls between two pixels.
     device: Rectangle,
+    /// Under perspective, the largest `w` of `to_local` at a drawn device
+    /// pixel: see [`w_limit`]. `0` for an affine map.
+    w_limit: f32,
+}
+
+/// The largest `w` that `to_device`'s inverse may have at a device pixel for
+/// that pixel to be drawn: the reciprocal of the cut in front of the eye
+/// that clipping, bounds and hit testing make on `rect`
+/// (`Homography::near_cut`). The inverse's `w` at a pixel is `1 / w` of the
+/// point it finds, so a backend that draws only pixels where `0 < w ≤ limit`
+/// draws exactly the clipped quad — the polygon the hit test finds points
+/// in — whatever rectangle its primitive covers. `0` (no limit) for an
+/// affine map, where `w` is one everywhere; never infinite, since nothing
+/// non-finite reaches a backend.
+fn w_limit(to_device: Homography, rect: Rectangle) -> f32 {
+    if to_device.to_affine().is_some() {
+        return 0.0;
+    }
+    (1.0 / to_device.near_cut(rect)).min(f32::MAX)
 }
 
 impl Placed {
@@ -151,8 +170,9 @@ impl Placed {
     /// collapsed composite has nothing to show (CSS draws nothing under a
     /// non-invertible matrix either). `None` too when anything here comes
     /// out non-finite — a map that overflows `f32` on the quad, however
-    /// finite its coefficients — since nothing non-finite may reach a
-    /// backend; such a composite draws nothing.
+    /// finite its coefficients — or when the whole quad is behind the eye,
+    /// since nothing non-finite may reach a backend; such a composite draws
+    /// nothing.
     fn new(
         inherited: &Transformations,
         scale_factor: f32,
@@ -160,22 +180,53 @@ impl Placed {
         bounds: Rectangle,
     ) -> Option<Self> {
         let inherited = Affine::from(inherited.current());
-        let to_root = inherited * transform.to_affine()?;
-        let to_device = Affine::with_scale(scale_factor, scale_factor) * to_root;
+        let flat = transform.flatten();
+
+        if let Some(affine) = flat.to_affine() {
+            // The 2D arithmetic, exactly as it has always been.
+            let to_root = inherited * affine;
+            let to_device = Affine::with_scale(scale_factor, scale_factor) * to_root;
+            let to_local = to_device.inverse()?;
+
+            // An axis-aligned edge at x = 20.7 covers pixel 20 by 0.3, but a
+            // primitive over the exact rectangle never rasterises that pixel,
+            // whose centre lies outside it. Under a pixel-aligned map the
+            // extra ring ramps to zero coverage and changes nothing.
+            let device = to_device.bounds_of(bounds).expand(1.0);
+
+            let finite = to_root.is_finite() && crate::geometry::is_finite(device);
+            return finite.then_some(Self {
+                to_root: to_root.into(),
+                to_local: to_local.into(),
+                device,
+                w_limit: 0.0,
+            });
+        }
+
+        let to_root = Homography::from(inherited) * flat;
+        let to_device = Homography::from(Affine::with_scale(scale_factor, scale_factor)) * to_root;
         let to_local = to_device.inverse()?;
-
-        // An axis-aligned edge at x = 20.7 covers pixel 20 by 0.3, but a
-        // primitive over the exact rectangle never rasterises that pixel,
-        // whose centre lies outside it. Under a pixel-aligned map the extra
-        // ring ramps to zero coverage and changes nothing.
+        // The part of the quad in front of the eye; a cut at the eye's plane
+        // reaches very far out, and the clip is applied before anything is
+        // sized from this.
         let device = to_device.bounds_of(bounds).expand(1.0);
-
         let finite = to_root.is_finite() && crate::geometry::is_finite(device);
         finite.then_some(Self {
             to_root,
             to_local,
             device,
+            w_limit: w_limit(to_device, bounds),
         })
+    }
+
+    /// The map from device pixels to the layout space as an affine one: the
+    /// map itself, or under perspective its Jacobian at the centre of the
+    /// covered device rectangle — what a measure that cannot vary per pixel
+    /// (the genie's frame) takes.
+    fn local_affine(&self) -> Affine {
+        self.to_local
+            .to_affine()
+            .unwrap_or_else(|| crate::geometry::jacobian(self.to_local, self.device.center()))
     }
 }
 
@@ -184,18 +235,23 @@ impl Placed {
 /// normalised coordinates, and the device rectangle they meet in.
 ///
 /// Both maps are inverses of the whole map their side was drawn under, so a
-/// pane reads its source rotated, skewed or mirrored exactly as the source
-/// was composited, and is cut in its own frame however it is turned.
+/// pane reads its source rotated, skewed, mirrored or seen through
+/// perspective exactly as the source was composited, and is cut in its own
+/// frame however it is turned.
 #[derive(Debug, Clone, Copy)]
 struct Glass {
     /// From device pixels to the pane's layout space.
-    to_pane: Affine,
+    to_pane: Homography,
     /// From device pixels to the source's normalised coordinates, `0..1`
     /// across it.
-    to_source: Affine,
+    to_source: Homography,
     /// The device pixels where the pane and its source overlap, grown by a
     /// pixel for the outer half of both edge ramps.
     device: Rectangle,
+    /// The [`w_limit`] of `to_pane` and of `to_source`: the pane ends at its
+    /// own cut in front of the eye, and reads only what its source drew.
+    pane_limit: f32,
+    source_limit: f32,
 }
 
 impl Glass {
@@ -209,29 +265,61 @@ impl Glass {
         scale_factor: f32,
         transform: Transform,
         bounds: Rectangle,
-        source: Affine,
+        source: Homography,
     ) -> Option<Self> {
         let device_scale = Affine::with_scale(scale_factor, scale_factor);
         let inherited = Affine::from(inherited.current());
-        let pane_to_device = device_scale * inherited * transform.to_affine()?;
-        let source_to_device = device_scale * source;
         let unit = Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
 
         // Both quads must land somewhere finite before they are compared:
         // `Rectangle::intersection` would drop a NaN.
-        let pane = pane_to_device.bounds_of(bounds);
-        let under = source_to_device.bounds_of(unit);
-        if !(crate::geometry::is_finite(pane) && crate::geometry::is_finite(under)) {
-            return None;
-        }
-        let device = pane.intersection(&under)?.expand(1.0);
+        let meet = |pane: Rectangle, under: Rectangle| {
+            if !(crate::geometry::is_finite(pane) && crate::geometry::is_finite(under)) {
+                return None;
+            }
+            Some(pane.intersection(&under)?.expand(1.0))
+        };
 
+        if let (Some(pane), Some(source)) = (transform.flatten().to_affine(), source.to_affine()) {
+            // The 2D arithmetic, exactly as it has always been.
+            let pane_to_device = device_scale * inherited * pane;
+            let source_to_device = device_scale * source;
+            let device = meet(
+                pane_to_device.bounds_of(bounds),
+                source_to_device.bounds_of(unit),
+            )?;
+            return Some(Self {
+                to_pane: pane_to_device.inverse()?.into(),
+                to_source: source_to_device.inverse()?.into(),
+                device,
+                pane_limit: 0.0,
+                source_limit: 0.0,
+            });
+        }
+
+        let device_scale = Homography::from(device_scale);
+        let pane_to_device = device_scale * Homography::from(inherited) * transform.flatten();
+        let source_to_device = device_scale * source;
+        let device = meet(
+            pane_to_device.bounds_of(bounds),
+            source_to_device.bounds_of(unit),
+        )?;
         Some(Self {
             to_pane: pane_to_device.inverse()?,
             to_source: source_to_device.inverse()?,
             device,
+            pane_limit: w_limit(pane_to_device, bounds),
+            source_limit: w_limit(source_to_device, unit),
         })
     }
+}
+
+/// The map from device pixels to a shape as an affine one: itself, or under
+/// perspective its Jacobian at `at` — only ever read where a backend cannot
+/// measure per pixel.
+fn affine_or_jacobian(map: Homography, at: Point) -> Affine {
+    map.to_affine()
+        .unwrap_or_else(|| crate::geometry::jacobian(map, at))
 }
 
 /// The part of the device rectangle `device` that `clip` (in the renderer's
@@ -646,7 +734,7 @@ impl TextureRenderer for WgpuRenderer {
         // or a skew the two axes differ, and the narrower scale is kept.
         // The rectangle's own mask needs no such compromise: it ramps along
         // its distance's direction through `Mask::from_device`.
-        let (across_x, across_y) = crate::geometry::edge_scale(placed.to_local);
+        let (across_x, across_y) = crate::geometry::edge_scale(placed.local_affine());
         let ramp = across_x.min(across_y);
         let frame = crate::composite::Frame::new(bounds, content, composite.corners, ramp);
         let Some((device, drawn)) = visible(
@@ -657,16 +745,20 @@ impl TextureRenderer for WgpuRenderer {
         ) else {
             return;
         };
-        let projection = crate::composite::Projection::new(placed.to_local, bounds, device);
+        let projection =
+            crate::composite::Projection::new(placed.to_local, bounds, device, placed.w_limit);
         let mask = crate::composite::Mask {
+            // The projection's cut already ends the composite.
+            w_limit: 0.0,
             corners: composite.corners,
             size: inside.size(),
             // Through the texture's uv, stretched over its bounds, and from
             // the padded origin to the content's.
-            to_shape: Affine::with_translation(iced_core::Vector::new(-inside.x, -inside.y))
-                * Affine::with_scale(bounds.width, bounds.height)
-                * projection.affine(),
-            from_device: placed.to_local,
+            to_shape: Homography::from(
+                Affine::with_translation(iced_core::Vector::new(-inside.x, -inside.y))
+                    * Affine::with_scale(bounds.width, bounds.height),
+            ) * projection.homography(),
+            from_device: placed.local_affine(),
             edges: false,
         };
         // `snaps` composites with one tap, which is also what a rotated or
@@ -737,16 +829,20 @@ impl TextureRenderer for WgpuRenderer {
         else {
             return;
         };
-        let projection = crate::composite::Projection::new(glass.to_source, unit, device);
+        let projection =
+            crate::composite::Projection::new(glass.to_source, unit, device, glass.source_limit);
         let from_uv = Affine::with_translation(iced_core::Vector::new(device.x, device.y))
             * Affine::with_scale(device.width, device.height);
         let mask = crate::composite::Mask {
+            // The affine maps on either side leave `to_pane`'s `w` as it is.
+            w_limit: glass.pane_limit,
             corners: frost.corners,
             size: bounds.size(),
-            to_shape: Affine::with_translation(iced_core::Vector::new(-bounds.x, -bounds.y))
-                * glass.to_pane
-                * from_uv,
-            from_device: glass.to_pane,
+            to_shape: Homography::from(Affine::with_translation(iced_core::Vector::new(
+                -bounds.x, -bounds.y,
+            ))) * glass.to_pane
+                * Homography::from(from_uv),
+            from_device: affine_or_jacobian(glass.to_pane, device.center()),
             edges: true,
         };
         // Glass does not warp: the frame only fills the uniform.
@@ -860,10 +956,13 @@ impl TextureRenderer for TinySkiaRenderer {
         let Some(fallback) = composite.warp.affine_transform(content) else {
             return;
         };
-        let Some(affine) = composite.transform.to_affine() else {
-            return;
+        let fallback = Affine::from(fallback);
+        let transform = match composite.transform.to_affine() {
+            Some(affine) => Transform::from(affine * fallback),
+            None => Transform::from(
+                composite.transform.to_matrix() * iced_animate::transform::Matrix3d::from(fallback),
+            ),
         };
-        let transform = Transform::from(affine * Affine::from(fallback));
         let Some(placed) = Placed::new(&self.transformations, self.scale_factor, transform, bounds)
         else {
             return;
@@ -908,20 +1007,24 @@ impl TextureRenderer for TinySkiaRenderer {
             radii: crate::geometry::clamp_radii(content.size(), corners),
         });
         let resample = Resample {
+            w_limit: placed.w_limit,
             to_local: placed.to_local,
             bounds,
             // Nearest is exact only on a grid that lands on the device's;
             // one turned or skewed by a negligible fraction of a pixel across
             // the texture still does.
+            // Under perspective no grid lands on the device's.
             kernel: Kernel::for_filter(
                 composite.filter,
-                crate::geometry::nearly_axis_aligned(
-                    Affine::with_scale(self.scale_factor, self.scale_factor) * placed.to_root,
-                    bounds,
-                    1.0,
-                ),
+                placed.to_root.to_affine().is_some_and(|to_root| {
+                    crate::geometry::nearly_axis_aligned(
+                        Affine::with_scale(self.scale_factor, self.scale_factor) * to_root,
+                        bounds,
+                        1.0,
+                    )
+                }),
             ),
-            edge: crate::geometry::edge_scale(placed.to_local),
+            edge: crate::geometry::edge_scale(placed.local_affine()),
             corners,
             pane: None,
         };
@@ -1022,14 +1125,19 @@ impl TextureRenderer for TinySkiaRenderer {
             }
             raster = Some(device);
             let resample = Resample {
+                w_limit: glass.source_limit,
                 to_local: glass.to_source,
                 bounds: Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0)),
                 // Sharpening what was just blurred would ring: see
                 // `TextureRenderer::draw_frosted`.
                 kernel: Kernel::Bilinear,
-                edge: crate::geometry::edge_scale(glass.to_source),
+                edge: crate::geometry::edge_scale(affine_or_jacobian(
+                    glass.to_source,
+                    device.center(),
+                )),
                 corners: None,
                 pane: Some(Pane {
+                    w_limit: glass.pane_limit,
                     to_shape: glass.to_pane,
                     shape: bounds,
                     radii: crate::geometry::clamp_radii(bounds.size(), frost.corners.into()),
@@ -1390,7 +1498,7 @@ mod tests {
             1.0,
             Transform::IDENTITY,
             overhang,
-            source_at(Affine::IDENTITY),
+            source_at(Affine::IDENTITY).into(),
         )
         .expect("they overlap");
         assert_eq!(
@@ -1405,7 +1513,7 @@ mod tests {
                 1.0,
                 Transform::IDENTITY,
                 away,
-                source_at(Affine::IDENTITY),
+                source_at(Affine::IDENTITY).into(),
             )
             .is_none()
         );
@@ -1426,7 +1534,8 @@ mod tests {
             Transform::IDENTITY,
             pane,
             // On screen, where the inherited translation put it.
-            Affine::with_translation(iced_core::Vector::new(10.0, 0.0)) * source_at(quarter),
+            (Affine::with_translation(iced_core::Vector::new(10.0, 0.0)) * source_at(quarter))
+                .into(),
         )
         .expect("they overlap");
 
@@ -1434,14 +1543,50 @@ mod tests {
         // its centre, lands at its top-right: (14, 0) on screen, (28, 0)
         // in device pixels.
         assert!(close(
-            glass.to_source.map_point(Point::new(28.0, 0.0)),
+            glass
+                .to_source
+                .map_point(Point::new(28.0, 0.0))
+                .expect("in front"),
             Point::ORIGIN
         ));
         assert!(close(
-            glass.to_pane.map_point(Point::new(28.0, 0.0)),
+            glass
+                .to_pane
+                .map_point(Point::new(28.0, 0.0))
+                .expect("in front"),
             Point::new(4.0, 0.0)
         ));
         // Where the pane and its source overlap, grown by a device pixel.
         assert!(close(glass.device.position(), Point::new(19.0, -1.0)));
+    }
+
+    /// A source composited under perspective is read back through the inverse
+    /// of the homography it was drawn under: the pane finds, at each device
+    /// pixel, the point of the source drawn there.
+    #[test]
+    fn glass_reads_a_source_seen_through_perspective() {
+        use iced_animate::transform::Matrix3d;
+        let turned = Matrix3d::with_perspective(Some(200.0))
+            * Matrix3d::with_rotation_y(iced_core::Degrees(40.0)).around([20.0, 20.0, 0.0]);
+        let unit_to_source = Homography::from(Affine::with_scale(40.0, 40.0));
+        let placement = turned.flatten() * unit_to_source;
+        let pane = Rectangle::new(Point::ORIGIN, Size::new(40.0, 40.0));
+        let glass = Glass::new(
+            &Transformations::default(),
+            1.0,
+            Transform::IDENTITY,
+            pane,
+            placement,
+        )
+        .expect("the pane and the source meet");
+        assert!(glass.to_source.to_affine().is_none(), "read projectively");
+        for (u, v) in [(0.25, 0.5), (0.75, 0.25), (0.5, 0.9)] {
+            let drawn = placement.map_point(Point::new(u, v)).expect("in front");
+            let read = glass.to_source.map_point(drawn).expect("in front");
+            assert!(
+                (read.x - u).abs() < 1e-4 && (read.y - v).abs() < 1e-4,
+                "{read:?}"
+            );
+        }
     }
 }

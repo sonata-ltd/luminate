@@ -17,7 +17,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Degrees, Length, Subscription};
 use iced_texture_cache::iced_animate::curves::SMOOTH;
 use iced_texture_cache::iced_animate::{Anim, Motion, key};
-use iced_texture_cache::transform::{Offset, TransformList, TransformOrigin};
+use iced_texture_cache::transform::{Offset, TransformList, TransformOrigin, TransformPose};
 use iced_texture_cache::{Element, FilterQuality, TextureCache, cached};
 use luminate_examples_support::{Autoplay, CellStyle, MUTED, cell};
 
@@ -47,7 +47,7 @@ enum Message {
 struct App {
     motion: Motion,
     on: bool,
-    caches: [TextureCache; 5],
+    caches: [TextureCache; 6],
     autoplay: Autoplay,
     clicks: u32,
 }
@@ -86,10 +86,10 @@ impl App {
 
     /// The five cards' transforms, each a CSS transition between its two
     /// poses: rotate, mismatched, skew, mirror, the button.
-    fn transforms(&self) -> [Anim<TransformList>; 5] {
+    fn transforms(&self) -> [Anim<TransformPose>; 6] {
         let m = &self.motion;
 
-        let rotate = m.transition(
+        let rotate = m.transform(
             key!(),
             SMOOTH,
             self.pick(
@@ -97,7 +97,7 @@ impl App {
                 TransformList::new().rotate(Degrees(360.0 + 25.0)),
             ),
         );
-        let skew = m.transition(
+        let skew = m.transform(
             key!(),
             SMOOTH,
             self.pick(
@@ -105,7 +105,7 @@ impl App {
                 TransformList::new().skew_x(Degrees(-20.0)),
             ),
         );
-        let mirror = m.transition(
+        let mirror = m.transform(
             key!(),
             SMOOTH,
             self.pick(
@@ -115,7 +115,7 @@ impl App {
         );
         // The two lists share no function: the blend is a matrix one, and
         // the full turn of the target is lost, as CSS specifies.
-        let mismatched = m.transition(
+        let mismatched = m.transform(
             key!(),
             SMOOTH,
             self.pick(
@@ -123,7 +123,7 @@ impl App {
                 TransformList::new().rotate(Degrees(360.0 + 25.0)),
             ),
         );
-        let pressable = m.transition(
+        let pressable = m.transform(
             key!(),
             SMOOTH,
             self.pick(
@@ -132,11 +132,26 @@ impl App {
             ),
         );
 
-        [rotate, mismatched, skew, mirror, pressable]
+        // 3D: a card flipped about its vertical axis under perspective,
+        // its near edge growing and its far edge shrinking as it turns.
+        let flip = m.transform(
+            key!(),
+            SMOOTH,
+            self.pick(
+                TransformList::new()
+                    .perspective(500.0)
+                    .rotate_y(Degrees(0.0)),
+                TransformList::new()
+                    .perspective(500.0)
+                    .rotate_y(Degrees(-55.0)),
+            ),
+        );
+
+        [rotate, mismatched, skew, mirror, pressable, flip]
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let [rotate, mismatched, skew, mirror, pressable] = self.transforms();
+        let [rotate, mismatched, skew, mirror, pressable, flip] = self.transforms();
 
         let cells = column![
             row![
@@ -183,17 +198,31 @@ impl App {
                 ),
             ]
             .spacing(16),
-            cell(
-                "hit-testing",
-                "// pressed where it is drawn",
-                cached(
-                    self.caches[4].clone(),
-                    button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
-                )
-                .transform(pressable)
-                .into(),
-                STYLE,
-            ),
+            row![
+                cell(
+                    "hit-testing",
+                    "// pressed where it is drawn",
+                    cached(
+                        self.caches[4].clone(),
+                        button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
+                    )
+                    .transform(pressable)
+                    .into(),
+                    STYLE,
+                ),
+                cell(
+                    "3D: perspective",
+                    "transition(perspective(500px) rotateY(0)\n  → perspective(500px) rotateY(-55deg))",
+                    cached(
+                        self.caches[5].clone(),
+                        button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
+                    )
+                    .transform(flip)
+                    .into(),
+                    STYLE,
+                ),
+            ]
+            .spacing(16),
         ]
         .spacing(16);
 

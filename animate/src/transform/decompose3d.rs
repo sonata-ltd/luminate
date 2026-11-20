@@ -1,0 +1,814 @@
+//! The 3D matrix decomposition CSS interpolates through: CSS Transforms 2
+//! §13.1, with its quaternion slerp.
+
+use super::matrix3d::{Matrix3d, determinant4, inverse4, multiply4};
+
+/// A rotation as a unit quaternion `(x, y, z, w)`, laid out as CSS
+/// Transforms 2 §13.1 lays it out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quaternion {
+    /// The vector part's x.
+    pub x: f32,
+    /// The vector part's y.
+    pub y: f32,
+    /// The vector part's z.
+    pub z: f32,
+    /// The scalar part.
+    pub w: f32,
+}
+
+impl Quaternion {
+    /// No rotation.
+    pub const IDENTITY: Self = Self::new(0.0, 0.0, 0.0, 1.0);
+
+    /// The quaternion `(x, y, z, w)`.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+
+    fn wide(self) -> [f64; 4] {
+        [self.x, self.y, self.z, self.w].map(f64::from)
+    }
+
+    fn from_wide(q: [f64; 4]) -> Self {
+        Self::new(q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32)
+    }
+
+    /// Spherical interpolation exactly as CSS Transforms 2 §13.1.2 writes
+    /// it: along the great arc from `self` to `to` as given, *without*
+    /// flipping `to` when the two are more than a quarter turn apart in
+    /// quaternion space. CSS transitions interpolate rotations this way, so
+    /// a matrix blend may turn the long way round; see
+    /// [`slerp_shortest`](Self::slerp_shortest) for the other choice.
+    ///
+    /// Both ends are taken as rotations: normalised first, so a quaternion
+    /// rounded off unit length — or one and its negation — blend as the
+    /// rotations they are. Evaluated in a numerically stable form of the
+    /// same formula, so the arc stays the one the specification defines
+    /// however close the two are to each other or to opposite, and the
+    /// result varies continuously with them; only exactly parallel or
+    /// opposite ends (the specification's `|dot| = 1`) return `self`, as
+    /// the specification does. `t` outside `0..=1` extrapolates along the arc.
+    #[must_use]
+    pub fn slerp(self, to: Self, t: f32) -> Self {
+        // Rotations, not vectors: a quaternion rounded off unit length is
+        // still its rotation, so both are normalised first.
+        let (Some(a), Some(b)) = (unit(self.wide()), unit(to.wide())) else {
+            return self;
+        };
+        // `a·(cos tθ − p·w) + b·w` with `w = sin tθ / sin θ`, as §13.1.2
+        // writes it, is `a·cos tθ + v·sin tθ` where `v` is the unit vector
+        // of `b` orthogonal to `a`. That component is taken as
+        // `Σⱼ aⱼ (aⱼ bᵢ − aᵢ bⱼ)` — `b − (a·b)·a` for a unit `a` — whose
+        // terms cancel exactly when `b` is `a` or `−a`, and which otherwise
+        // is the true orthogonal part however small: no cut-off decides
+        // which directions count as distinct. `θ` comes from both of its
+        // legs, so it is exact near either end.
+        let product = dot(a, b);
+        let perpendicular: [f64; 4] =
+            std::array::from_fn(|i| (0..4).map(|j| a[j] * (a[j] * b[i] - a[i] * b[j])).sum());
+        let length = dot(perpendicular, perpendicular).sqrt();
+        // The specification's own special case, `|product| = 1`: exactly
+        // parallel or opposite quaternions have no arc between them.
+        if length == 0.0 || !length.is_finite() {
+            return self;
+        }
+        let theta = length.atan2(product);
+        let angle = f64::from(t) * theta;
+        let (sin, cos) = angle.sin_cos();
+        Self::from_wide([0, 1, 2, 3].map(|i| a[i] * cos + perpendicular[i] / length * sin))
+    }
+
+    /// Spherical interpolation along the *shorter* arc: `to` is negated
+    /// first when the two are more than a quarter turn apart in quaternion
+    /// space, so the rotation never turns more than half a turn.
+    ///
+    /// The choice for callers who want the short path. CSS does not take it
+    /// — its interpolation of transforms ([`slerp`](Self::slerp),
+    /// [`Decomposed3d::interpolate`]) keeps the specified arc, which between
+    /// two nearly equal half turns can be a whole turn the long way round.
+    #[must_use]
+    pub fn slerp_shortest(self, to: Self, t: f32) -> Self {
+        if dot(self.wide(), to.wide()) < 0.0 {
+            self.slerp(Self::new(-to.x, -to.y, -to.z, -to.w), t)
+        } else {
+            self.slerp(to, t)
+        }
+    }
+}
+
+/// `q` scaled to unit length; `None` for a zero or non-finite one.
+fn unit(q: [f64; 4]) -> Option<[f64; 4]> {
+    let length = dot(q, q).sqrt();
+    (length.is_finite() && length > 0.0).then(|| q.map(|v| v / length))
+}
+
+fn dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// A [`Matrix3d`] taken apart into what CSS Transforms 2 §13.1 interpolates
+/// separately: a perspective, a translation, a rotation, three skews and a
+/// scale per axis.
+///
+/// Made by [`Matrix3d::decompose`] (§13.1.1), blended by
+/// [`interpolate`](Self::interpolate) (§13.1.2) and put back together by
+/// [`recompose`](Self::recompose) (§13.1.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decomposed3d {
+    /// The translation, `x y z`.
+    pub translation: [f32; 3],
+    /// The scale along each axis; all three are negated when the matrix
+    /// mirrors.
+    pub scale: [f32; 3],
+    /// The skew factors `XY`, `XZ` and `YZ`.
+    pub skew: [f32; 3],
+    /// The perspective row, `m14 m24 m34 m44` of the perspective part.
+    pub perspective: [f32; 4],
+    /// The rotation.
+    pub quaternion: Quaternion,
+}
+
+fn length3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn combine(a: [f64; 3], b: [f64; 3], ascl: f64, bscl: f64) -> [f64; 3] {
+    [0, 1, 2].map(|i| ascl * a[i] + bscl * b[i])
+}
+
+fn normalise(v: [f64; 3]) -> [f64; 3] {
+    let length = length3(v);
+    if length > 0.0 {
+        v.map(|x| x / length)
+    } else {
+        v
+    }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+impl Decomposed3d {
+    /// CSS Transforms 2 §13.1.1, transcribed. The specification's
+    /// `matrix[i][j]` is column `i`, row `j` (`translate[i] =
+    /// matrix[3][i]`), which is [`Matrix3d`]'s own layout. Computed in
+    /// `f64`.
+    #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+    pub(super) fn of(matrix: Matrix3d) -> Option<Self> {
+        if !matrix.is_finite() {
+            return None;
+        }
+        let mut m = matrix.to_array().map(f64::from);
+        let at = |m: &[f64; 16], i: usize, j: usize| m[i * 4 + j];
+
+        // Normalise the matrix.
+        let m33 = at(&m, 3, 3);
+        if m33 == 0.0 {
+            return None;
+        }
+        for value in &mut m {
+            *value /= m33;
+        }
+
+        // `perspectiveMatrix` solves for perspective and tests the upper
+        // 3×3 for singularity.
+        let mut perspective_matrix = m;
+        for i in 0..3 {
+            perspective_matrix[i * 4 + 3] = 0.0;
+        }
+        perspective_matrix[15] = 1.0;
+        let det = determinant4(&perspective_matrix);
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+
+        // First, isolate perspective. `perspective = rhs ·
+        // transpose(inverse(perspectiveMatrix))` as a row vector times a
+        // matrix: `p[i] = Σⱼ rhs[j] · inverse[i][j]`.
+        let perspective = if at(&m, 0, 3) != 0.0 || at(&m, 1, 3) != 0.0 || at(&m, 2, 3) != 0.0 {
+            let rhs = [at(&m, 0, 3), at(&m, 1, 3), at(&m, 2, 3), at(&m, 3, 3)];
+            let inverse = inverse4(&perspective_matrix, det);
+            [0, 1, 2, 3].map(|i| (0..4).map(|j| rhs[j] * inverse[i * 4 + j]).sum::<f64>())
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+
+        // Next take care of translation.
+        let translate = [at(&m, 3, 0), at(&m, 3, 1), at(&m, 3, 2)];
+
+        // Now get scale and shear. `row[i]` is `matrix[i][0..3]`.
+        let mut row = [0, 1, 2].map(|i| [at(&m, i, 0), at(&m, i, 1), at(&m, i, 2)]);
+        let mut scale = [0.0; 3];
+        let mut skew = [0.0; 3];
+
+        scale[0] = length3(row[0]);
+        row[0] = normalise(row[0]);
+
+        skew[0] = dot3(row[0], row[1]);
+        row[1] = combine(row[1], row[0], 1.0, -skew[0]);
+
+        scale[1] = length3(row[1]);
+        row[1] = normalise(row[1]);
+        skew[0] /= scale[1];
+
+        skew[1] = dot3(row[0], row[2]);
+        row[2] = combine(row[2], row[0], 1.0, -skew[1]);
+        skew[2] = dot3(row[1], row[2]);
+        row[2] = combine(row[2], row[1], 1.0, -skew[2]);
+
+        scale[2] = length3(row[2]);
+        row[2] = normalise(row[2]);
+        skew[1] /= scale[2];
+        skew[2] /= scale[2];
+
+        // A coordinate system flip negates the matrix and the scales.
+        let pdum3 = cross(row[1], row[2]);
+        if dot3(row[0], pdum3) < 0.0 {
+            for i in 0..3 {
+                scale[i] = -scale[i];
+                row[i] = row[i].map(|v| -v);
+            }
+        }
+
+        // Now, get the rotations out. The specification takes each
+        // component's size from the diagonal and its sign from the
+        // antisymmetric part; at an exact half turn that part is zero, and
+        // every sign is lost — a turn about (1, −1, 0) comes back as one
+        // about (1, 1, 0). Shepperd's extraction is the same quaternion
+        // wherever the specification's is defined, and stable everywhere:
+        // the largest component from the diagonal, the others from sums
+        // and differences of the off-diagonal pairs. The rotation `R` it
+        // reads is the one §13.1.3 builds back (see `recompose`): `R[i][j]`
+        // is `row[j][i]` here.
+        let at = |i: usize, j: usize| row[j][i];
+        let trace = at(0, 0) + at(1, 1) + at(2, 2);
+        let mut q = if trace > 0.0 {
+            let w = 0.5 * (1.0 + trace).sqrt();
+            let k = 0.25 / w;
+            [
+                (at(2, 1) - at(1, 2)) * k,
+                (at(0, 2) - at(2, 0)) * k,
+                (at(1, 0) - at(0, 1)) * k,
+                w,
+            ]
+        } else if at(0, 0) >= at(1, 1) && at(0, 0) >= at(2, 2) {
+            let x = 0.5 * (1.0 + at(0, 0) - at(1, 1) - at(2, 2)).max(0.0).sqrt();
+            let k = 0.25 / x;
+            [
+                x,
+                (at(0, 1) + at(1, 0)) * k,
+                (at(0, 2) + at(2, 0)) * k,
+                (at(2, 1) - at(1, 2)) * k,
+            ]
+        } else if at(1, 1) >= at(2, 2) {
+            let y = 0.5 * (1.0 - at(0, 0) + at(1, 1) - at(2, 2)).max(0.0).sqrt();
+            let k = 0.25 / y;
+            [
+                (at(0, 1) + at(1, 0)) * k,
+                y,
+                (at(1, 2) + at(2, 1)) * k,
+                (at(0, 2) - at(2, 0)) * k,
+            ]
+        } else {
+            let z = 0.5 * (1.0 - at(0, 0) - at(1, 1) + at(2, 2)).max(0.0).sqrt();
+            let k = 0.25 / z;
+            [
+                (at(0, 2) + at(2, 0)) * k,
+                (at(1, 2) + at(2, 1)) * k,
+                z,
+                (at(1, 0) - at(0, 1)) * k,
+            ]
+        };
+        // The specification's quaternion has `w ≥ 0` (a square root), and
+        // the slerp that follows depends on the sign: keep it. At `w = 0` —
+        // a half turn, where either sign is the same rotation — the first
+        // non-zero component is made positive, which is what the
+        // specification gives for a half turn about a positive axis.
+        let flip = if q[3] == 0.0 {
+            q.iter().find(|v| **v != 0.0).is_some_and(|v| *v < 0.0)
+        } else {
+            q[3] < 0.0
+        };
+        if flip {
+            q = q.map(|v| -v);
+        }
+
+        let narrow3 = |v: [f64; 3]| v.map(|x| x as f32);
+        let parts = Self {
+            translation: narrow3(translate),
+            scale: narrow3(scale),
+            skew: narrow3(skew),
+            perspective: perspective.map(|x| x as f32),
+            quaternion: Quaternion::from_wide(q),
+        };
+        parts.is_finite().then_some(parts)
+    }
+
+    fn is_finite(self) -> bool {
+        self.translation
+            .iter()
+            .chain(&self.scale)
+            .chain(&self.skew)
+            .chain(&self.perspective)
+            .chain(&[
+                self.quaternion.x,
+                self.quaternion.y,
+                self.quaternion.z,
+                self.quaternion.w,
+            ])
+            .all(|v| v.is_finite())
+    }
+
+    /// The blend `t` of the way from `self` to `to` (CSS Transforms 2
+    /// §13.1.2): translation, scale, skew and perspective linearly, the
+    /// rotation by [`Quaternion::slerp`], CSS's own slerp. `t` outside
+    /// `0..=1` extrapolates.
+    #[must_use]
+    pub fn interpolate(self, to: Self, t: f32) -> Self {
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let lerp3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| lerp(a[i], b[i]));
+        Self {
+            translation: lerp3(self.translation, to.translation),
+            scale: lerp3(self.scale, to.scale),
+            skew: lerp3(self.skew, to.skew),
+            perspective: [0, 1, 2, 3].map(|i| lerp(self.perspective[i], to.perspective[i])),
+            quaternion: self.quaternion.slerp(to.quaternion, t),
+        }
+    }
+
+    /// The matrix these parts make: CSS Transforms 2 §13.1.3, transcribed,
+    /// in `f64`.
+    #[must_use]
+    #[allow(clippy::many_single_char_names)] // the specification's own names
+    pub fn recompose(self) -> Matrix3d {
+        let mut m = Matrix3d::IDENTITY.to_array().map(f64::from);
+        let perspective = self.perspective.map(f64::from);
+        let translation = self.translation.map(f64::from);
+        let scale = self.scale.map(f64::from);
+        let skew = self.skew.map(f64::from);
+
+        // Apply perspective.
+        for i in 0..4 {
+            m[i * 4 + 3] = perspective[i];
+        }
+        // Apply translation.
+        for i in 0..4 {
+            for j in 0..3 {
+                m[3 * 4 + i] += translation[j] * m[j * 4 + i];
+            }
+        }
+
+        // Apply rotation. §13.1.1 reads its quaternion with
+        // `matrix[i][j]` as column `i`, row `j`; built the same way, the
+        // §13.1.3 rotation matrix is the transpose of the rotation that
+        // quaternion was read from, and recomposing a turn would undo it.
+        // Its `rotationMatrix[i][j]` is therefore read as row `i`, column
+        // `j` — the one reading under which recomposition inverts
+        // decomposition.
+        // §16's rotation matrix assumes a unit quaternion; a rounded or
+        // hand-built one would scale or shear instead of turning.
+        let [x, y, z, w] = unit(self.quaternion.wide()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let mut rotation = Matrix3d::IDENTITY.to_array().map(f64::from);
+        let set = |r: &mut [f64; 16], i: usize, j: usize, v: f64| r[j * 4 + i] = v;
+        set(&mut rotation, 0, 0, 1.0 - 2.0 * (y * y + z * z));
+        set(&mut rotation, 0, 1, 2.0 * (x * y - z * w));
+        set(&mut rotation, 0, 2, 2.0 * (x * z + y * w));
+        set(&mut rotation, 1, 0, 2.0 * (x * y + z * w));
+        set(&mut rotation, 1, 1, 1.0 - 2.0 * (x * x + z * z));
+        set(&mut rotation, 1, 2, 2.0 * (y * z - x * w));
+        set(&mut rotation, 2, 0, 2.0 * (x * z - y * w));
+        set(&mut rotation, 2, 1, 2.0 * (y * z + x * w));
+        set(&mut rotation, 2, 2, 1.0 - 2.0 * (x * x + y * y));
+        m = multiply_spec(&m, &rotation);
+
+        // Apply skew. The specification reuses one temporary matrix and
+        // clears only the entry set by the step before; when a step is
+        // skipped (its skew zero), the entry before it survives and is
+        // applied again. Each step here starts from the identity, which is
+        // what the steps mean.
+        let shear = |column: usize, row: usize, factor: f64| {
+            let mut temp = Matrix3d::IDENTITY.to_array().map(f64::from);
+            temp[column * 4 + row] = factor;
+            temp
+        };
+        if skew[2] != 0.0 {
+            m = multiply_spec(&m, &shear(2, 1, skew[2]));
+        }
+        if skew[1] != 0.0 {
+            m = multiply_spec(&m, &shear(2, 0, skew[1]));
+        }
+        if skew[0] != 0.0 {
+            m = multiply_spec(&m, &shear(1, 0, skew[0]));
+        }
+
+        // Apply scale.
+        for i in 0..3 {
+            for j in 0..4 {
+                m[i * 4 + j] *= scale[i];
+            }
+        }
+
+        Matrix3d::new(m.map(|v| v as f32))
+    }
+}
+
+/// The specification's `multiply(a, b)`: "the 4x4 matrix product of a * b",
+/// with its `matrix[i][j]` read as column `i`, row `j`.
+fn multiply_spec(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    multiply4(a, b)
+}
+
+#[cfg(test)]
+#[allow(clippy::many_single_char_names)] // points, matrices and their coordinates
+mod tests {
+    use super::*;
+    use iced_core::Degrees;
+
+    /// Equal as projective maps: §13.1.1 starts by dividing by `m44`, so a
+    /// matrix comes back normalised, which maps every point the same.
+    fn close(a: Matrix3d, b: Matrix3d, tolerance: f32) -> bool {
+        let normalised = |m: Matrix3d| {
+            let m = m.to_array();
+            m.map(|v| v / m[15])
+        };
+        normalised(a)
+            .iter()
+            .zip(normalised(b))
+            .all(|(x, y)| (x - y).abs() <= tolerance * (1.0 + y.abs()))
+    }
+
+    /// A deterministic spread: rotations about arbitrary axes, skews,
+    /// non-uniform and mirrored scales, translations and perspective.
+    fn samples() -> Vec<Matrix3d> {
+        let mut seed = 99_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut out = vec![
+            Matrix3d::with_rotation_x(Degrees(30.0)),
+            Matrix3d::with_rotation_y(Degrees(-70.0)),
+            Matrix3d::with_rotation_z(Degrees(170.0)),
+            Matrix3d::with_rotation([1.0, 1.0, 1.0], Degrees(120.0)),
+            Matrix3d::with_scale(-1.0, 2.0, 3.0),
+            Matrix3d::with_perspective(Some(400.0)) * Matrix3d::with_rotation_y(Degrees(40.0)),
+        ];
+        for _ in 0..200 {
+            let rotation =
+                Matrix3d::with_rotation([next(), next(), next()], Degrees(next() * 180.0));
+            let scale = Matrix3d::with_scale(1.0 + next(), 1.5 + next(), 1.2 + next() * 0.9);
+            let mut skew = Matrix3d::IDENTITY.to_array();
+            skew[4] = next() * 0.5;
+            skew[8] = next() * 0.5;
+            skew[9] = next() * 0.5;
+            let translation =
+                Matrix3d::with_translation(next() * 100.0, next() * 100.0, next() * 50.0);
+            let perspective = if next() > 0.0 {
+                Matrix3d::with_perspective(Some(300.0 + next() * 200.0))
+            } else {
+                Matrix3d::IDENTITY
+            };
+            out.push(perspective * translation * rotation * Matrix3d::new(skew) * scale);
+        }
+        out
+    }
+
+    #[test]
+    fn decomposition_round_trips() {
+        for matrix in samples() {
+            let parts = matrix.decompose().expect("decomposable");
+            let back = parts.recompose();
+            assert!(
+                close(back, matrix, 1e-4),
+                "{matrix:?}\n came back as\n{back:?}\n via {parts:?}"
+            );
+        }
+    }
+
+    /// Review finding 1: with an XZ skew of zero, the YZ shear left in the
+    /// shared temporary matrix must not be applied a second time with the
+    /// XY one.
+    #[test]
+    fn each_skew_is_applied_once() {
+        let parts = Decomposed3d {
+            translation: [0.0; 3],
+            scale: [1.0; 3],
+            skew: [1.0, 0.0, 1.0],
+            perspective: [0.0, 0.0, 0.0, 1.0],
+            quaternion: Quaternion::IDENTITY,
+        };
+        // `I · Syz · Sxy`: the YZ shear (column 2, row 1), then the XY one
+        // (column 1, row 0), each once.
+        let mut yz = Matrix3d::IDENTITY.to_array();
+        yz[9] = 1.0;
+        let mut xy = Matrix3d::IDENTITY.to_array();
+        xy[4] = 1.0;
+        let expected = Matrix3d::new(yz) * Matrix3d::new(xy);
+        let got = parts.recompose();
+        assert!(close(got, expected, 1e-6), "{got:?}");
+        let back = expected.decompose().expect("decomposable").recompose();
+        assert!(close(back, expected, 1e-5), "{back:?}");
+    }
+
+    /// Review finding 2: at an exact half turn the antisymmetric part of the
+    /// rotation vanishes, so it cannot give the axis' signs; the symmetric
+    /// part must.
+    #[test]
+    fn exact_half_turns_keep_their_axis() {
+        // `2nnᵀ − I`, written out exactly as a `matrix3d()` would state it:
+        // its antisymmetric part is exactly zero.
+        let half_turn = |n: [f32; 3]| {
+            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let n = n.map(|v| v / length);
+            let mut m = Matrix3d::IDENTITY.to_array();
+            for column in 0..3 {
+                for row in 0..3 {
+                    let identity = if row == column { 1.0 } else { 0.0 };
+                    m[column * 4 + row] = 2.0 * n[row] * n[column] - identity;
+                }
+            }
+            Matrix3d::new(m)
+        };
+        for axis in [
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 2.0, 3.0],
+            [0.0, 1.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ] {
+            let m = half_turn(axis);
+            let back = m.decompose().expect("decomposable").recompose();
+            assert!(
+                close(back, m, 1e-5),
+                "{axis:?}: {m:?}\n came back as {back:?}"
+            );
+        }
+    }
+
+    /// Review finding 7: two distinct, nearly opposite quaternions still
+    /// define CSS's arc between them, and the slerp must follow it, without
+    /// switching to the other arc near the antipode.
+    #[test]
+    fn a_nearly_antipodal_slerp_keeps_its_arc() {
+        let a = Quaternion::IDENTITY;
+        // Deltas whose `w` still differs from −1 in `f32`: a distinct,
+        // nearly opposite quaternion, with a defined arc.
+        for delta in [1e-2_f32, 1e-3, 3e-4] {
+            let b = Quaternion::new(delta, 0.0, 0.0, -(1.0 - delta * delta).sqrt());
+            let half = a.slerp(b, 0.5);
+            // The long arc's midpoint is a quarter of the way round the
+            // quaternion sphere: (±1, 0, 0, ~0).
+            assert!(half.x.abs() > 0.99, "δ = {delta}: {half:?}");
+            let length =
+                (half.x * half.x + half.y * half.y + half.z * half.z + half.w * half.w).sqrt();
+            assert!((length - 1.0).abs() < 1e-5);
+        }
+        // Opposite rotations (the specification's `dot = −1`) have no arc:
+        // the first comes back, as the specification returns it. So does an
+        // opposite one rounded off unit length.
+        assert_eq!(a.slerp(Quaternion::new(0.0, 0.0, 0.0, -1.0), 0.5), a);
+        assert_eq!(
+            a.slerp(Quaternion::new(0.0, 0.0, 0.0, -1.000_000_1), 0.5),
+            a
+        );
+    }
+
+    /// Review 2, finding 1: rounded quaternions are not exactly unit, and a
+    /// quaternion and its negation are the same rotation. Blending them must
+    /// stay on that rotation, not collapse towards zero.
+    #[test]
+    fn rounding_never_turns_a_rotation_into_nothing() {
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let q = Quaternion::new(s, s, 0.0, 0.0);
+        let minus = Quaternion::new(-s, -s, 0.0, 0.0);
+        for t in [0.25, 0.5, 0.75] {
+            let r = q.slerp(minus, t);
+            let length = (r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w).sqrt();
+            assert!((length - 1.0).abs() < 1e-5, "t = {t}: {r:?}");
+            let dot = r.x * q.x + r.y * q.y + r.z * q.z + r.w * q.w;
+            assert!(
+                dot.abs() > 0.999_99,
+                "t = {t}: {r:?} is not the rotation of {q:?}"
+            );
+        }
+    }
+
+    /// Review 2's reproduction, as specified behaviour: one half turn built
+    /// exactly and built by `rotate3d`, which `f32` rounding makes a turn of
+    /// π + 8.7e-8 rad. CSS represents the two (§13.1.1, `w ≥ 0`) by
+    /// quaternions just short of opposite, and its slerp (§13.1.2, no
+    /// shortest-arc flip) takes the long arc between them: the blend sweeps
+    /// a whole turn about the axis, through the identity at the midpoint.
+    /// [`Quaternion::slerp_shortest`] is the short path, for callers who want
+    /// it.
+    #[test]
+    fn nearly_equal_half_turns_take_the_specified_long_arc() {
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let axis = [1.0, 1.0, 0.0];
+        let exact = {
+            let n = [s, s, 0.0];
+            let mut m = Matrix3d::IDENTITY.to_array();
+            for column in 0..3 {
+                for row in 0..3 {
+                    let identity = if row == column { 1.0 } else { 0.0 };
+                    m[column * 4 + row] = 2.0 * n[row] * n[column] - identity;
+                }
+            }
+            Matrix3d::new(m)
+        };
+        let built = Matrix3d::with_rotation(axis, Degrees(180.0));
+        let (from, to) = (exact.decompose().unwrap(), built.decompose().unwrap());
+        let quaternion = |q: Quaternion| [q.x, q.y, q.z, q.w].map(f64::from);
+        let unit = |q: [f64; 4]| {
+            let length = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+            q.map(|v| v / length)
+        };
+        let dot = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let (a, b) = (
+            unit(quaternion(from.quaternion)),
+            unit(quaternion(to.quaternion)),
+        );
+        // Just short of opposite: the arc between them is almost a half
+        // circle of quaternions, a whole turn of rotation.
+        let theta = dot(a, b).clamp(-1.0, 1.0).acos();
+        assert!(theta > std::f64::consts::PI - 1e-6, "{theta}");
+        // The ends are the matrices themselves.
+        assert!(close(from.interpolate(to, 0.0).recompose(), exact, 1e-5));
+        assert!(close(from.interpolate(to, 1.0).recompose(), built, 1e-5));
+        for t in [0.25_f32, 0.5, 0.75] {
+            let blend = from.interpolate(to, t);
+            // Along the arc, at the angle `t` of the way: the long arc.
+            let q = unit(quaternion(blend.quaternion));
+            let expected = (f64::from(t) * theta).cos();
+            assert!((dot(q, a) - expected).abs() < 1e-5, "t = {t}: {q:?}");
+        }
+        // Halfway, the blend is a half turn away from both ends: the two
+        // nearly equal half turns are joined by a whole turn.
+        let half = from.interpolate(to, 0.5).recompose().to_array();
+        let start = exact.to_array();
+        let relative_trace: f32 = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|k| start[i * 4 + k] * half[i * 4 + k])
+                    .sum::<f32>()
+            })
+            .sum();
+        assert!((relative_trace + 1.0).abs() < 1e-4, "{relative_trace}");
+        // The short path between the same two quaternions stays put.
+        let short = from.quaternion.slerp_shortest(to.quaternion, 0.5);
+        let dot =
+            short.x * from.quaternion.x + short.y * from.quaternion.y + short.w * from.quaternion.w;
+        assert!(dot.abs() > 0.999_99, "{short:?}");
+    }
+
+    /// Review 3, finding 1: no cut-off. Distinct, representable directions
+    /// keep their arc however close to opposite, and the midpoint varies
+    /// continuously as the end sweeps towards the antipode — the only
+    /// discontinuity left is the specification's own, at exactly opposite
+    /// ends.
+    #[test]
+    fn slerp_is_continuous_up_to_the_exact_antipode() {
+        let a = Quaternion::new(1.0, 0.0, 0.0, 0.0);
+        let near = a.slerp(Quaternion::new(-1.0, 4e-7, 0.0, 0.0), 0.5);
+        let nearer = a.slerp(Quaternion::new(-1.0, 5e-7, 0.0, 0.0), 0.5);
+        for q in [near, nearer] {
+            assert!(q.y > 0.999 && q.x.abs() < 1e-3, "{q:?}");
+        }
+        // Sweep the end towards the antipode, from both sides and along
+        // several directions: the midpoint stays put along each approach.
+        for direction in [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 0.6, 0.0, 0.8],
+        ] {
+            let mut previous: Option<(Quaternion, f32)> = None;
+            for k in 2..24 {
+                let delta = 10_f32.powf(-(k as f32) / 3.0);
+                let end = Quaternion::new(
+                    -1.0,
+                    delta * direction[1],
+                    delta * direction[2],
+                    delta * direction[3],
+                );
+                let mid = a.slerp(end, 0.5);
+                // Continuous: the midpoint moves no faster than the end
+                // does, and so settles as the end nears the antipode.
+                if let Some((p, previous_delta)) = previous {
+                    let p: Quaternion = p;
+                    let step = (mid.x - p.x).abs()
+                        + (mid.y - p.y).abs()
+                        + (mid.z - p.z).abs()
+                        + (mid.w - p.w).abs();
+                    assert!(
+                        step <= 4.0 * (previous_delta - delta) + 1e-6,
+                        "δ = {delta}: {p:?} → {mid:?}"
+                    );
+                }
+                previous = Some((mid, delta));
+            }
+        }
+        // And through a sweep across coincidence.
+        let mut previous: Option<Quaternion> = None;
+        for k in -20_i32..=20 {
+            let delta = k as f32 * 1e-6;
+            let mid = a.slerp(Quaternion::new(1.0, delta, 0.0, 0.0), 0.5);
+            if let Some(p) = previous {
+                assert!((mid.y - p.y).abs() < 1e-6 && (mid.x - p.x).abs() < 1e-6);
+            }
+            previous = Some(mid);
+        }
+    }
+
+    #[test]
+    fn a_rotation_decomposes_into_its_half_angle_quaternion() {
+        let parts = Matrix3d::with_rotation_z(Degrees(90.0))
+            .decompose()
+            .expect("decomposable");
+        let half = std::f32::consts::FRAC_PI_4;
+        assert!((parts.quaternion.z.abs() - half.sin()).abs() < 1e-6);
+        assert!((parts.quaternion.w - half.cos()).abs() < 1e-6);
+        assert!(parts.scale.iter().all(|s| (s - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn an_undecomposable_matrix_is_none() {
+        assert!(Matrix3d::with_scale(1.0, 0.0, 1.0).decompose().is_none());
+        let mut zero_w = Matrix3d::IDENTITY.to_array();
+        zero_w[15] = 0.0;
+        assert!(Matrix3d::new(zero_w).decompose().is_none());
+        let mut broken = Matrix3d::IDENTITY.to_array();
+        broken[0] = f32::INFINITY;
+        assert!(Matrix3d::new(broken).decompose().is_none());
+    }
+
+    #[test]
+    fn the_ends_of_a_blend_are_the_matrices() {
+        let a = Matrix3d::with_rotation_x(Degrees(20.0)) * Matrix3d::with_scale(2.0, 1.0, 1.0);
+        let b = Matrix3d::with_perspective(Some(500.0))
+            * Matrix3d::with_translation(10.0, 0.0, 30.0)
+            * Matrix3d::with_rotation_y(Degrees(80.0));
+        let (da, db) = (a.decompose().unwrap(), b.decompose().unwrap());
+        assert!(close(da.interpolate(db, 0.0).recompose(), a, 1e-4));
+        assert!(close(da.interpolate(db, 1.0).recompose(), b, 1e-4));
+        assert!(da.interpolate(db, 1.3).recompose().is_finite());
+        assert!(da.interpolate(db, -0.4).recompose().is_finite());
+    }
+
+    /// Halfway between no turn and rotateY(90deg) is rotateY(45deg).
+    #[test]
+    fn a_single_axis_blend_turns_about_that_axis() {
+        let from = Matrix3d::IDENTITY.decompose().unwrap();
+        let to = Matrix3d::with_rotation_y(Degrees(90.0))
+            .decompose()
+            .unwrap();
+        let half = from.interpolate(to, 0.5).recompose();
+        assert!(
+            close(half, Matrix3d::with_rotation_y(Degrees(45.0)), 1e-5),
+            "{half:?}"
+        );
+    }
+
+    /// CSS's slerp does not flip a quaternion more than a quarter turn away:
+    /// it keeps the arc it is given.
+    #[test]
+    fn css_slerp_keeps_the_given_arc_and_shortest_flips() {
+        let a = Quaternion::IDENTITY;
+        // A half turn about z, written with a negative scalar part: the same
+        // rotation as (0, 0, -1, 0)… but the arc to it from the identity is
+        // the long one through w < 0.
+        let b = Quaternion::new(0.0, 0.0, 0.6, -0.8);
+        let css = a.slerp(b, 0.5);
+        let shortest = a.slerp_shortest(b, 0.5);
+        assert!(css.w < shortest.w);
+        // Both stay unit length.
+        for q in [css, shortest] {
+            let length = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+            assert!((length - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn slerp_is_finite_at_coincident_and_opposite_quaternions() {
+        let a = Quaternion::new(0.0, 0.6, 0.0, 0.8);
+        let nearly = Quaternion::new(0.0, 0.600_000_1, 0.0, 0.799_999_9);
+        let opposite = Quaternion::new(0.0, -0.6, 0.0, -0.8);
+        for (to, t) in [(a, 0.3), (nearly, 0.5), (opposite, 0.5), (opposite, 1.0)] {
+            let q = a.slerp(to, t);
+            assert!([q.x, q.y, q.z, q.w].iter().all(|v| v.is_finite()), "{q:?}");
+        }
+        // Opposite quaternions are one rotation: the blend stays on it.
+        let q = a.slerp(opposite, 0.5);
+        assert!((q.y.abs() - 0.6).abs() < 1e-5 && (q.w.abs() - 0.8).abs() < 1e-5);
+    }
+}

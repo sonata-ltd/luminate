@@ -22,6 +22,7 @@ mod repeat;
 mod set;
 mod shape;
 mod sized;
+mod slots;
 mod spring;
 mod track;
 mod value;
@@ -35,7 +36,7 @@ pub use repeat::Repeat;
 pub use set::MotionSet;
 pub use spring::{Spring, SpringParams};
 pub use track::{Curve, CurveKind, Easing, Tier};
-pub use value::{Anim, Animatable, MAX_COMPONENTS};
+pub use value::{Anim, Animatable, INLINE_COMPONENTS};
 
 /// Support items the `key!` and `motion_set!` macros expand to.
 ///

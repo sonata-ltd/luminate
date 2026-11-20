@@ -2,7 +2,7 @@
 
 use iced_core::{Point, Radians};
 
-use crate::{Animatable, MAX_COMPONENTS};
+use crate::Animatable;
 
 /// Which part of a path's stroke is drawn, as fractions of its length.
 ///
@@ -70,12 +70,12 @@ fn unit(value: f32) -> f32 {
 impl Animatable for DrawRange {
     const COMPONENTS: usize = 2;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.start;
         out[1] = self.end;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Self::new(src[0], src[1])
     }
 }
@@ -108,13 +108,13 @@ impl Default for Pose {
 impl Animatable for Pose {
     const COMPONENTS: usize = 3;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.position.x;
         out[1] = self.position.y;
         out[2] = self.angle.0;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Self {
             position: Point::new(src[0], src[1]),
             angle: Radians(src[2]),
@@ -239,13 +239,13 @@ impl Default for Perspective {
 impl Animatable for Perspective {
     const COMPONENTS: usize = 3;
 
-    fn write(self, out: &mut [f32; MAX_COMPONENTS]) {
+    fn write(self, out: &mut [f32]) {
         out[0] = self.tilt_x.0;
         out[1] = self.tilt_y.0;
         out[2] = self.distance;
     }
 
-    fn read(src: &[f32; MAX_COMPONENTS]) -> Self {
+    fn read(src: &[f32]) -> Self {
         Self::new(src[0], src[1], src[2])
     }
 }
@@ -255,7 +255,7 @@ mod tests {
     use iced_core::{Point, Radians};
 
     use super::{DrawRange, Pose};
-    use crate::{Animatable, MAX_COMPONENTS};
+    use crate::{Animatable, INLINE_COMPONENTS as MAX_COMPONENTS};
 
     fn round_trip<T: Animatable + PartialEq + std::fmt::Debug>(value: T) {
         let mut slots = [f32::NAN; MAX_COMPONENTS];

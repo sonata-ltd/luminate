@@ -11,7 +11,7 @@ use iced_core::{Rectangle, Size, border};
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
 
-use iced_animate::transform::Affine;
+use iced_animate::transform::{Affine, Homography};
 
 use crate::filter::FilterQuality;
 use crate::geometry::clamp_radii;
@@ -94,11 +94,22 @@ struct Params {
     /// The linear part of [`Mask::from_device`], `[a, b, c, d]`: the mask's
     /// distance is turned into device pixels along its own direction, so
     /// the ramp is one device pixel wide however the shape is stretched.
+    /// Under perspective the shader measures it per pixel instead.
     mask_j: [f32; 4],
+    /// The third row of [`Projection`]: the homogeneous `w` of the texture
+    /// point from `uv` (`[g, h, i]`), then nothing. `(0, 0, 1)` for an
+    /// affine composite, which then divides by exactly one.
+    project_w: [f32; 4],
+    /// The third row of [`Mask::to_shape`], as `project_w` for the mask.
+    mask_w: [f32; 4],
+    /// The primitive's size in device pixels, then `1.0` when the
+    /// projection or the mask is projective, so the edge ramp and the
+    /// mask's Jacobian are measured per pixel, else `0.0`; then nothing.
+    drawn: [f32; 4],
 }
 
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 192, "the WGSL `Params` struct is 192 bytes");
+const _: () = assert!(PARAMS_SIZE == 240, "the WGSL `Params` struct is 240 bytes");
 
 /// An edge ramp so wide it never shows: the quad's edges are not
 /// anti-aliased by an identity projection, whose quad is the primitive.
@@ -117,10 +128,21 @@ const NO_EDGE: f32 = 1.0e6;
 /// its quad grown by a pixel, where the map is a plain stretch. A pane of
 /// frosted glass reads its blurred source the same way, through the inverse
 /// of the map the source was drawn under.
+///
+/// Under perspective the map is projective: three rows, the fragment
+/// divides by the third, and the edge ramp is measured per pixel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Projection {
     u: [f32; 4],
     v: [f32; 4],
+    w: [f32; 4],
+    /// The primitive's size in device pixels: how `uv` changes per device
+    /// pixel, which a per-pixel ramp needs.
+    drawn: (f32, f32),
+    /// The largest `w` (of the uploaded, normalised map) a fragment may
+    /// have to be drawn: the cut in front of the eye. `0` when there is
+    /// none.
+    limit: f32,
 }
 
 impl Projection {
@@ -130,41 +152,89 @@ impl Projection {
     pub(crate) const IDENTITY: Self = Self {
         u: [1.0, 0.0, 0.0, NO_EDGE],
         v: [0.0, 1.0, 0.0, NO_EDGE],
+        w: [0.0, 0.0, 1.0, 0.0],
+        drawn: (1.0, 1.0),
+        limit: 0.0,
     };
 
     /// The projection of a texture laid out at `bounds` (local units),
     /// drawn through `to_local` (device pixels to local units) into a
-    /// primitive covering the device rectangle `drawn`.
-    pub(crate) fn new(to_local: Affine, bounds: Rectangle, drawn: Rectangle) -> Self {
+    /// primitive covering the device rectangle `drawn`. Under perspective,
+    /// `w_limit` is the largest `w` of `to_local` a drawn pixel may have —
+    /// `1 / near_cut` of the map, see `Homography::near_cut` — so the
+    /// composite ends where its hit test does; `0` for none.
+    pub(crate) fn new(
+        to_local: Homography,
+        bounds: Rectangle,
+        drawn: Rectangle,
+        w_limit: f32,
+    ) -> Self {
         // uv -> device pixel -> local -> texture uv, right-most first.
         let from_uv = Affine::with_translation(iced_core::Vector::new(drawn.x, drawn.y))
             * Affine::with_scale(drawn.width, drawn.height);
         let to_uv = Affine::with_scale(1.0 / bounds.width, 1.0 / bounds.height)
             * Affine::with_translation(iced_core::Vector::new(-bounds.x, -bounds.y));
-        // `[a, b, c, d, e, f]`: `u` is the first row, `a·x + c·y + e`.
-        let m = (to_uv * to_local * from_uv).to_array();
-        let (across_x, across_y) = crate::geometry::edge_scale(to_local);
+        let size = (drawn.width, drawn.height);
 
+        if let Some(to_local) = to_local.to_affine() {
+            // `[a, b, c, d, e, f]`: `u` is the first row, `a·x + c·y + e`.
+            let m = (to_uv * to_local * from_uv).to_array();
+            let (across_x, across_y) = crate::geometry::edge_scale(to_local);
+            return Self {
+                u: [m[0], m[2], m[4], across_x * bounds.width],
+                v: [m[1], m[3], m[5], across_y * bounds.height],
+                w: [0.0, 0.0, 1.0, 0.0],
+                drawn: size,
+                limit: 0.0,
+            };
+        }
+
+        // Normalised: the per-pixel gradient squares `w`, which a map that
+        // is merely a large or small multiple of an ordinary one would
+        // overflow or underflow in `f32`. The cut is scaled with it: the
+        // affine maps on either side of `to_local` leave its `w` unchanged.
+        let (map, scale) =
+            normalised_with_scale(Homography::from(to_uv) * to_local * Homography::from(from_uv));
+        let m = map.to_array();
         Self {
-            u: [m[0], m[2], m[4], across_x * bounds.width],
-            v: [m[1], m[3], m[5], across_y * bounds.height],
+            u: [m[0], m[1], m[2], 0.0],
+            v: [m[3], m[4], m[5], 0.0],
+            w: [m[6], m[7], m[8], 0.0],
+            drawn: size,
+            limit: w_limit / scale,
         }
     }
 
-    /// The map itself, primitive `uv` to texture `uv`.
-    pub(crate) fn affine(self) -> Affine {
-        Affine::new(
-            self.u[0], self.v[0], self.u[1], self.v[1], self.u[2], self.v[2],
-        )
+    /// Whether the map divides: a composite under perspective.
+    fn is_projective(self) -> bool {
+        self.w[..3] != [0.0, 0.0, 1.0]
     }
 
-    /// The texture `uv` a primitive `uv` reads. The shader's `project`.
+    /// The map itself, primitive `uv` to texture `uv`.
+    pub(crate) fn homography(self) -> Homography {
+        Homography::new([
+            self.u[0], self.u[1], self.u[2], self.v[0], self.v[1], self.v[2], self.w[0], self.w[1],
+            self.w[2],
+        ])
+    }
+
+    /// The texture `uv` a primitive `uv` reads, `None` behind the eye. The
+    /// shader's `project`.
     #[cfg(test)]
-    fn map(self, uv: iced_core::Point) -> iced_core::Point {
-        iced_core::Point::new(
-            self.u[0] * uv.x + self.u[1] * uv.y + self.u[2],
-            self.v[0] * uv.x + self.v[1] * uv.y + self.v[2],
-        )
+    fn map(self, uv: iced_core::Point) -> Option<iced_core::Point> {
+        self.homography().map_point(uv)
+    }
+}
+
+/// `map` scaled so its `w` row is at most one in size, and the factor it was
+/// divided by: one, exactly, for every affine map.
+fn normalised_with_scale(map: Homography) -> (Homography, f32) {
+    let h = map.to_array();
+    let size = h[6].abs().max(h[7].abs()).max(h[8].abs());
+    if size > 0.0 && size.is_finite() {
+        (map.normalised(), size)
+    } else {
+        (map, 1.0)
     }
 }
 
@@ -178,17 +248,23 @@ pub(crate) struct Mask {
     /// measured in.
     pub(crate) size: Size,
     /// The primitive's `uv` to a point of the shape, in logical pixels from
-    /// its top-left.
+    /// its top-left; projective under perspective.
     ///
     /// A composite's shape is its content, laid out in the texture's own
     /// frame, so this is the [`Projection`] followed by the texture's
     /// stretch and the padding around the content. A pane of frosted glass
     /// is cut in its own frame instead, which turns with the pane rather
     /// than with its source.
-    pub(crate) to_shape: Affine,
+    pub(crate) to_shape: Homography,
     /// Device pixels to points of the shape; only its linear part is read,
-    /// to ramp the mask across one device pixel in every direction.
+    /// to ramp the mask across one device pixel in every direction. Unused
+    /// when `to_shape` is projective: the shader then measures the ramp per
+    /// pixel.
     pub(crate) from_device: Affine,
+    /// The largest `w` of `to_shape` a drawn fragment may have — the cut in
+    /// front of the eye of a pane drawn under perspective — as for the
+    /// projection; `0` for none.
+    pub(crate) w_limit: f32,
     /// Whether the shape's straight edges are cut as well as its corners.
     /// A composite's quad is its texture's and is already cut by the
     /// projection's edge ramp; a pane's is not, since it is drawn over its
@@ -204,9 +280,10 @@ impl Mask {
         Self {
             corners,
             size,
-            to_shape: Affine::with_scale(size.width, size.height),
+            to_shape: Affine::with_scale(size.width, size.height).into(),
             from_device: Affine::IDENTITY,
             edges: false,
+            w_limit: 0.0,
         }
     }
 }
@@ -329,7 +406,9 @@ impl Params {
             }
         };
 
-        let shape = mask.to_shape.to_array();
+        // Normalised as the projection is: unchanged for an affine mask.
+        let (shape, mask_scale) = normalised_with_scale(mask.to_shape);
+        let shape = shape.to_array();
         let jacobian = mask.from_device.to_array();
 
         Self {
@@ -344,8 +423,8 @@ impl Params {
             size: [mask.size.width, mask.size.height],
             warp_squash: warp.squash,
             warp_target_width: warp.target_width,
-            mask_u: [shape[0], shape[2], shape[4], 0.0],
-            mask_v: [shape[1], shape[3], shape[5], 0.0],
+            mask_u: [shape[0], shape[1], shape[2], mask.w_limit / mask_scale],
+            mask_v: [shape[3], shape[4], shape[5], 0.0],
             warp_radius: warp.radius,
             warp_stretch_power: warp.stretch_power,
             warp_curve_in: warp.curve_in,
@@ -362,6 +441,16 @@ impl Params {
             project_u: projection.u,
             project_v: projection.v,
             mask_j: [jacobian[0], jacobian[1], jacobian[2], jacobian[3]],
+            project_w: projection.w,
+            mask_w: [shape[6], shape[7], shape[8], 0.0],
+            drawn: [
+                projection.drawn.0,
+                projection.drawn.1,
+                f32::from(u8::from(
+                    projection.is_projective() || mask.to_shape.to_affine().is_none(),
+                )),
+                projection.limit,
+            ],
         }
     }
 }
@@ -838,6 +927,7 @@ mod tests {
         // Stretched ten times across at 2x: a device pixel is a twentieth
         // of a unit across and half of one down.
         let stretched = Mask {
+            w_limit: 0.0,
             from_device: Affine::with_scale(0.05, 0.5),
             ..square()
         };
@@ -945,7 +1035,8 @@ mod tests {
         let mut shadow = Vec::new();
         let whole = assign(&mut shadow, 1.0, FilterQuality::Bilinear);
         let pane = Mask {
-            to_shape: Affine::new(0.0, 20.0, -40.0, 0.0, 40.0, 0.0),
+            w_limit: 0.0,
+            to_shape: Affine::new(0.0, 20.0, -40.0, 0.0, 40.0, 0.0).into(),
             from_device: Affine::with_rotation(iced_core::Degrees(-90.0)),
             edges: true,
             ..square()
@@ -990,9 +1081,17 @@ mod tests {
         let bounds = Rectangle::new(Point::new(10.0, 5.0), Size::new(40.0, 20.0));
         let device = Affine::with_scale(2.0, 2.0);
         let drawn = device.bounds_of(bounds);
-        let projection = Projection::new(device.inverse().expect("invertible"), bounds, drawn);
+        let projection = Projection::new(
+            device.inverse().expect("invertible").into(),
+            bounds,
+            drawn,
+            0.0,
+        );
         for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 0.25)] {
-            assert!(close(projection.map(Point::new(x, y)), Point::new(x, y)));
+            assert!(close(
+                projection.map(Point::new(x, y)).expect("in front"),
+                Point::new(x, y)
+            ));
         }
         // One unit of u spans the texture's 80 device pixels.
         assert!((projection.u[3] - 80.0).abs() < 1e-3);
@@ -1006,21 +1105,26 @@ mod tests {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 10.0));
         let device = Affine::with_rotation(iced_core::Degrees(90.0)).around(bounds.center());
         let drawn = device.bounds_of(bounds);
-        let projection = Projection::new(device.inverse().expect("invertible"), bounds, drawn);
+        let projection = Projection::new(
+            device.inverse().expect("invertible").into(),
+            bounds,
+            drawn,
+            0.0,
+        );
 
         // The primitive's centre is the texture's.
         assert!(close(
-            projection.map(Point::new(0.5, 0.5)),
+            projection.map(Point::new(0.5, 0.5)).expect("in front"),
             Point::new(0.5, 0.5)
         ));
         // A quarter turn clockwise brings the texture's top-left corner to
         // the primitive's top-right.
         assert!(close(
-            projection.map(Point::new(1.0, 0.0)),
+            projection.map(Point::new(1.0, 0.0)).expect("in front"),
             Point::new(0.0, 0.0)
         ));
         assert!(close(
-            projection.map(Point::new(0.0, 1.0)),
+            projection.map(Point::new(0.0, 1.0)).expect("in front"),
             Point::new(1.0, 1.0)
         ));
         assert!((projection.u[3] - 20.0).abs() < 1e-3);
@@ -1092,6 +1196,9 @@ mod tests {
             ("project_u", offset_of!(Params, project_u)),
             ("project_v", offset_of!(Params, project_v)),
             ("mask_j", offset_of!(Params, mask_j)),
+            ("project_w", offset_of!(Params, project_w)),
+            ("mask_w", offset_of!(Params, mask_w)),
+            ("drawn", offset_of!(Params, drawn)),
         ];
 
         assert_eq!(members.len(), rust.len(), "the same number of fields");

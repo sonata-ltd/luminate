@@ -129,9 +129,27 @@ let tilt = TransformList::new()
 assert_eq!(tilt.len(), 3);
 ```
 
-Animate a list with `Motion::transition(key, curve, list)`, which
-interpolates the CSS way: matching functions one by one, the rest by matrix
-decomposition. The texture is recorded upright and resampled under the
+3D functions work too — `perspective`, `rotate_x`, `rotate_y`,
+`rotate_3d`, `translate_z`, `scale_3d`, `matrix_3d` — with
+`TransformOrigin::z` for the origin's depth. The box's plane is drawn flat
+into the space it is laid out in, as CSS draws a 3D-transformed element
+outside a 3D rendering context: both backends sample it
+perspective-correctly per pixel, cut away whatever passes behind the eye,
+and ramp its edges across one device pixel measured where they are drawn. A
+turn without perspective (`rotateX` alone) draws through the 2D path.
+
+```rust
+use iced::Degrees;
+use iced_texture_cache::transform::TransformList;
+
+let card = TransformList::new().perspective(600.0).rotate_y(Degrees(35.0));
+assert!(!card.is_2d());
+```
+
+Animate a list with `Motion::transform(key, curve, list)`, which
+interpolates the CSS way — matching functions one by one, the rest by matrix
+decomposition, 2D or 3D — against the layout box, which this widget
+supplies. The texture is recorded upright and resampled under the
 whole map every frame, so animating a transform never re-records or
 relays out (`Tier::Composite`). Both backends resample through the same
 `FilterQuality` kernel and anti-alias the rotated quad's edges and its
@@ -140,9 +158,9 @@ rounded corners across one device pixel.
 The pointer follows the picture: the cursor handed to the content is mapped
 through the inverse, so a rotated button is pressed where it is drawn. A
 host that hit-tests without rendering through this crate can ask the same
-maps directly — `TransformList::to_affine`, `Affine::around`,
-`Affine::to_local` and `Affine::hits` are plain arithmetic in
-`iced_animate`. Nested transformed caches compose: the inner one is baked,
+maps directly — `TransformList::to_matrix`, `Matrix3d::around`,
+`Transform::to_local` and `Transform::hits` (through perspective) are plain
+arithmetic in `iced_animate`. Nested transformed caches compose: the inner one is baked,
 turned, into the outer texture, and the pointer is mapped back through both.
 
 A transform that collapses the content (`scale(0)`, a 90° skew) draws

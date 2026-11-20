@@ -7,7 +7,8 @@
 //   opacity 0, mode 4, mask_edges 8, warp_stretch 12, radius 16, size 32,
 //   warp_squash 40, warp_target_width 44, mask_u 48, mask_v 64,
 //   warp_radius 80, then twelve scalars from 96 to 144, project_u 144,
-//   project_v 160, mask_j 176; 192 in all.
+//   project_v 160, mask_j 176, project_w 192, mask_w 208, drawn 224; 240
+//   in all.
 // Scalars packed around the vectors rather than vec4s (whose lanes would
 // have to be unpacked) keep every vector naturally aligned without `@align`.
 struct Params {
@@ -40,7 +41,10 @@ struct Params {
     // primitive's own uv to a point in logical pixels from the shape's
     // top-left, x then y. For a composite the shape is its content, in the
     // texture's own frame; for a pane of frosted glass it is the pane, in
-    // the pane's, which need not be its source's. `w` is unused.
+    // the pane's, which need not be its source's. `mask_u.w` is the largest
+    // `w` of the mask's map a drawn fragment may have (the cut in front of
+    // the eye of a pane under perspective), 0 for none; `mask_v.w` is
+    // unused.
     mask_u: vec4<f32>,
     mask_v: vec4<f32>,
     // The content's corner radii in device pixels, reordered into anchor
@@ -89,6 +93,19 @@ struct Params {
     // own direction through it, so the ramp is one device pixel wide on
     // every side however the shape is stretched, skewed or turned.
     mask_j: vec4<f32>,
+    // The third rows of the projection and of the mask's map: the
+    // homogeneous `w` each divides by. `(0, 0, 1)` for an affine composite,
+    // which then divides by exactly one. A composite under perspective
+    // shows nothing where `w <= 0`: the point it would read is behind the
+    // eye.
+    project_w: vec4<f32>,
+    mask_w: vec4<f32>,
+    // The primitive's size in device pixels, then 1 when either map is
+    // projective — the edge ramp and the mask's Jacobian are then measured
+    // per pixel, through these — else 0, then the largest `w` of the
+    // projection a drawn fragment may have: the cut in front of the eye, 0
+    // for none.
+    drawn: vec4<f32>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -129,8 +146,12 @@ fn samp(uv: vec2<f32>) -> vec4<f32> {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Into the texture's own uv, through the inverse of the composite's
     // map, and the quad's own anti-aliased edge there.
-    let local = project(in.uv);
-    let edge = edge_coverage(local);
+    let projected = project(in.uv);
+    if (!within_cut(projected.z, params.drawn.w)) {
+        return vec4<f32>(0.0);
+    }
+    let local = projected.xy;
+    let edge = edge_coverage(local, in.uv);
     if (edge <= 0.0) {
         return vec4<f32>(0.0);
     }
@@ -148,7 +169,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // shape along the quad it no longer fills.
     var alpha = source.z;
     if (!warping()) {
-        alpha = coverage(shape_point(in.uv));
+        let shape = shape_point(in.uv);
+        if (!within_cut(shape.z, params.mask_u.w)) {
+            return vec4<f32>(0.0);
+        }
+        alpha = coverage(shape.xy, mask_jacobian(in.uv));
     }
 
     // Premultiplied throughout, so scaling every channel by the coverage
@@ -157,25 +182,77 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return reconstruct(uv) * params.opacity * alpha * edge;
 }
 
-// The texture uv this fragment shows: the projection's affine map.
-fn project(uv: vec2<f32>) -> vec2<f32> {
-    let p = vec3<f32>(uv, 1.0);
-    return vec2<f32>(dot(params.project_u.xyz, p), dot(params.project_v.xyz, p));
+// Whether a fragment whose map divides by `w` shows a point in front of the
+// cut: `w` positive, and at most `limit` when there is one (non-zero). The
+// cut is the hit test's (`Homography::near_cut`), so what is drawn is what
+// is hit. `resample.rs`'s `within_cut` is the same; keep the two in step.
+fn within_cut(w: f32, limit: f32) -> bool {
+    return w > 0.0 && (limit <= 0.0 || w <= limit);
 }
 
-// Where the primitive's `uv` lies in the shape `coverage` cuts: the mask's
-// affine map.
-fn shape_point(uv: vec2<f32>) -> vec2<f32> {
+// Whether the projection or the mask divides: a composite under
+// perspective.
+fn projective() -> bool {
+    return params.drawn.z > 0.5;
+}
+
+// The texture uv this fragment shows, and the `w` it was divided by: the
+// projection's map, perspective-correct by construction since it is solved
+// per fragment. `w` is exactly one for an affine composite.
+fn project(uv: vec2<f32>) -> vec3<f32> {
     let p = vec3<f32>(uv, 1.0);
-    return vec2<f32>(dot(params.mask_u.xyz, p), dot(params.mask_v.xyz, p));
+    let w = dot(params.project_w.xyz, p);
+    return vec3<f32>(
+        vec2<f32>(dot(params.project_u.xyz, p), dot(params.project_v.xyz, p)) / w,
+        w,
+    );
+}
+
+// Where the primitive's `uv` lies in the shape `coverage` cuts, and the `w`
+// it was divided by: the mask's map.
+fn shape_point(uv: vec2<f32>) -> vec3<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    let w = dot(params.mask_w.xyz, p);
+    return vec3<f32>(
+        vec2<f32>(dot(params.mask_u.xyz, p), dot(params.mask_v.xyz, p)) / w,
+        w,
+    );
+}
+
+// The gradient, per device pixel, of the coordinate `row · p / w · p` at
+// `uv`: the quotient rule, then uv's own change per device pixel.
+fn gradient(row: vec3<f32>, w_row: vec3<f32>, uv: vec2<f32>) -> vec2<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    let top = dot(row, p);
+    let w = dot(w_row, p);
+    return (row.xy * w - top * w_row.xy) / (w * w) / params.drawn.xy;
+}
+
+// The Jacobian from device pixels to the mask's shape at this fragment, in
+// `mask_j`'s layout: the uniform one for an affine mask, measured here under
+// perspective, where it changes from pixel to pixel.
+fn mask_jacobian(uv: vec2<f32>) -> vec4<f32> {
+    if (!projective()) {
+        return params.mask_j;
+    }
+    let x = gradient(params.mask_u.xyz, params.mask_w.xyz, uv);
+    let y = gradient(params.mask_v.xyz, params.mask_w.xyz, uv);
+    return vec4<f32>(x.x, y.x, x.y, y.y);
 }
 
 // Coverage of the quad at `local`, the texture's uv: 1 inside, a ramp one
 // device pixel wide across each edge, 0 past it. `resample.rs`'s
 // `edge_coverage` is the same; keep the two in step.
-fn edge_coverage(local: vec2<f32>) -> f32 {
-    let inside = min(local, vec2<f32>(1.0) - local)
-        * vec2<f32>(params.project_u.w, params.project_v.w);
+fn edge_coverage(local: vec2<f32>, uv: vec2<f32>) -> f32 {
+    // Device pixels one unit of `u` (and of `v`) spans across the edges:
+    // uniform for an affine composite, measured here under perspective.
+    var across = vec2<f32>(params.project_u.w, params.project_v.w);
+    if (projective()) {
+        let u = gradient(params.project_u.xyz, params.project_w.xyz, uv);
+        let v = gradient(params.project_v.xyz, params.project_w.xyz, uv);
+        across = vec2<f32>(1.0 / length(u), 1.0 / length(v));
+    }
+    let inside = min(local, vec2<f32>(1.0) - local) * across;
     let ramp = clamp(vec2<f32>(0.5) + inside, vec2<f32>(0.0), vec2<f32>(1.0));
     return ramp.x * ramp.y;
 }
@@ -193,7 +270,7 @@ fn warping() -> bool {
 // an arc's along its own normal. Mirrors `geometry::rounded_coverage`, which
 // explains why; keep the two in step. A square shape whose edges are not cut
 // is the whole quad.
-fn coverage(point: vec2<f32>) -> f32 {
+fn coverage(point: vec2<f32>, j: vec4<f32>) -> f32 {
     if (all(params.radius == vec4<f32>(0.0)) && params.mask_edges == 0.0) {
         return 1.0;
     }
@@ -201,7 +278,6 @@ fn coverage(point: vec2<f32>) -> f32 {
     let size = params.size;
     let r = params.radius;
     // x' = j.x·x + j.z·y, y' = j.y·x + j.w·y, device to shape.
-    let j = params.mask_j;
     let determinant = j.x * j.w - j.y * j.z;
     // Zero, infinite or NaN: no shape on screen to measure. WGSL has no
     // `isinf`; a comparison with the largest finite value fails for both.

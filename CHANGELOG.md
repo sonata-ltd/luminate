@@ -49,15 +49,106 @@ The first release. What each crate provides:
   `TransformList` as it accepts a clone.
 - `iced_animate` depends on `arc-swap` (MIT OR Apache-2.0) for the
   lock-free shared ends of `Motion::transition`.
+- `iced_animate::Animatable` takes slices: `write(self, out: &mut [f32])`
+  and `read(src: &[f32]) -> Self`, and `COMPONENTS` has no cap. Every
+  value is one engine track — one timeline, phase and repeat cycle, a
+  spring and velocity per component — stored inline up to
+  `INLINE_COMPONENTS` (4) and on the heap beyond. `MAX_COMPONENTS` is gone
+  (see **Removed**).
+- `iced_animate::transform::TransformOrigin` gains a depth, `z` (CSS's
+  third `transform-origin` value), set with the `z(f32)` setter; it is now
+  five components and still animates component by component.
+- `iced_animate::transform::TransformList` is the authored value only:
+  `to_affine(Size)` and `TransformFunction::to_affine(Size)` return
+  `Option<Affine>` — `Some` only when the list is exactly a 2D map, never
+  dropping depth or perspective — beside the new, always exact
+  `to_matrix(Size) -> Matrix3d`; `functions()` returns `&[TransformFunction]`
+  (a blended remainder is now a `matrix`/`matrix3d` function, not a hidden
+  item). It no longer implements `Interpolate`: interpolate with
+  `interpolate_at(&to, t, reference: Size)`, which resolves a remainder that
+  must blend as a matrix against an explicit box, and animate with
+  `Motion::transform` (see **Added**).
+- `iced_texture_cache::Cached::transform` takes `impl Into<Anim<TransformPose>>`
+  (a `TransformList` still converts) and resolves it against the layout box
+  every frame. 3D lists are accepted and drawn on both backends: the box's
+  plane is flattened into the space it is laid out in, sampled
+  perspective-correctly, cut where it passes behind the eye, and hit-tested
+  through perspective.
+- `iced_texture_cache`: the composite shader's `Params` are 240 bytes (a
+  projective row for the projection and the mask, and the primitive's device
+  size); a third-party copy of the shader must follow. Frosted glass reads a
+  source through the homography it was last drawn under.
+- `iced_animate::transform::Transform` may hold a 3D matrix: `to_affine` is
+  `None` for one (lossless), `map_point`, `bounds_of`, `to_local` and `hits`
+  work through perspective.
 
 ### Removed
 
 - `iced_texture_cache::Composite::plain`: use `Composite::new`.
+- `iced_animate::MAX_COMPONENTS`: an `Animatable` may have any number of
+  components; `INLINE_COMPONENTS` is how many a track stores inline.
+- `Interpolate for TransformList`: use `TransformList::interpolate_at` and
+  `Motion::transform`.
 
 ### Added
 
 - 2D affine transforms on composites, the CSS way, on both backends; see
   the two crate sections below and `docs/design/affine-transforms.md`.
+- 3D transform arithmetic, the CSS way (CSS Transforms 2), backend-free in
+  `iced_animate::transform`; see `docs/design/3d-transforms.md`:
+  `Matrix3d` (`matrix3d()`, `with_translation`, `with_scale`,
+  `with_rotation_x/_y/_z`, `with_rotation` (`rotate3d`), `with_perspective`,
+  `then`, `around`, `inverse` in `f64`, `is_2d`, `to_affine`, `flatten`,
+  `flattened`, `is_backface_visible`, `decompose`); `Homography`, a box's
+  plane as drawn (`map_point` with points behind the eye having no image,
+  `inverse`, `jacobian_at`, `clip_quad` — the §4.2 cut at the eye's plane —
+  `bounds_of`, `to_local`, `hits`, `affine_approximation` with a rigorous
+  error bound covering `f32` cancellation), `normalised` (a homography
+  scaled so its `w` row is at most one, which `Matrix3d::flatten` returns);
+  `Decomposed3d` and `Quaternion` (§13: unmatrix, CSS's slerp
+  as written, numerically robust, and a separately named
+  `slerp_shortest`, the explicit choice for the short path; both normalise
+  their ends, so rounded quaternions and `q` against `−q` blend as
+  rotations, and CSS's slerp keeps the specified arc with no cut-off — two
+  nearly equal half turns are joined the long way, a whole turn, as §13.1
+  prescribes; three documented deviations from the
+  §13.1 pseudocode
+  where it fails to round-trip: the rotation matrix's reading, a skew
+  applied twice, and the signs of an exact half turn); the 3D
+  `TransformFunction`s and their `TransformList`
+  setters (`translate_z`, `translate_3d`, `scale_z`, `scale_3d`,
+  `rotate_x`, `rotate_y`, `rotate_z`, `rotate_3d`, `perspective`,
+  `matrix_3d`) interpolated by §14's rules; `TransformPose` and
+  `Motion::transform` / `Motion::transform_in`, transform transitions
+  resolved against an explicit reference box, whose interruption starts
+  from the resolved pose and discards the history before it; and
+  `transform::scene` (`Plane` with `is_shown` and `draws`, `order`,
+  `front_most`, `Fragment` with `contains`, `THINNEST`, `Edge`,
+  `BackfaceVisibility`, `TransformStyle`): a 3D rendering context's exact,
+  intersection-aware drawing order and its hit test, which is that order's
+  answer by construction. `order` and `front_most` take the device scale
+  factor. A plane that cannot draw — a hidden back facing the viewer,
+  wholly behind the eye, past `f32` on screen, or thinner than 1/64 of a
+  device pixel (of no size, or seen edge on) — never enters the ordering,
+  as content or as a cut through other planes, and is never hit; every
+  piece of a plane that draws is kept, however thin, so the pieces tile it
+  exactly. The hit test passes over a fragment whose plane cannot invert
+  the point.
+- `Homography::{near_cut, is_in_front}`: the one near-plane condition.
+  Clipping, bounds, `to_local`, the `Cached` pointer and both renderers'
+  samplers all cut at it, judged on the screen's side, so under
+  perspective a pixel is drawn exactly when the hit test finds a point
+  under it (previously the renderers drew the whole rectangle round the
+  clipped quad, and the pointer ignored the cut).
+- `iced_animate::Motion`: a key reused with a value of another type, or
+  with another meaning — across a transition and a plain track, or across
+  transitions of different end types (`transition` of one `Interpolate`
+  type and another, `transition` and `transform`) — is reported (debug
+  assertion, error log) and, in release, given a fresh track, by one check
+  and one code path for every mismatch; `get` of the other type returns
+  `None`; nothing is mutated before the check, so no later frame can find
+  a track holding a value that does not fit it, and a handle on the old
+  track never observes a value of the new meaning.
 - `iced_texture_cache::{Radial, RadialGradient, radial_gradient, RadialRenderer}`:
   composable radial paint layers, analytic GPU rendering, bounded software
   fallback, paint-tier animation and a dedicated Luminate overview page.

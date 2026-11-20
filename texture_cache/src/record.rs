@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
-use iced_animate::transform::{Affine as TransformAffine, Transform};
+use iced_animate::transform::{Affine as TransformAffine, Homography, Transform};
 use iced_core::{Rectangle, Size, border};
 
 use crate::filter::FilterQuality;
@@ -386,7 +386,7 @@ enum Entry<T> {
 
 /// The placement of a texture that has never been composited: it collapses
 /// the texture to a point, so no pane of glass finds anything under it.
-const UNPLACED: TransformAffine = TransformAffine::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+const UNPLACED: Homography = Homography::new([0.0; 9]);
 
 /// What a pane of glass needs to know about the texture it reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -396,9 +396,9 @@ pub(crate) struct Source {
     epoch: u64,
     /// Where that texture was last composited: the map from its own
     /// normalised coordinates (`0..1` across it) to the screen, rotated,
-    /// skewed or mirrored as it was drawn. [`UNPLACED`] until the first
-    /// composite.
-    pub(crate) placement: TransformAffine,
+    /// skewed, mirrored or seen through perspective as it was drawn.
+    /// [`UNPLACED`] until the first composite.
+    pub(crate) placement: Homography,
     /// Its size in physical pixels — the buffer the blur chain runs over.
     size: Size<u32>,
     /// The scale it was recorded at: the device scale times the widget's
@@ -420,7 +420,7 @@ trait Texture {
     fn source(&self) -> Source;
     /// Adopts a new screen placement after a composite: see
     /// [`Source::placement`].
-    fn note_composited(&mut self, placement: TransformAffine);
+    fn note_composited(&mut self, placement: Homography);
 }
 
 impl<T: Texture> Entry<T> {
@@ -446,7 +446,7 @@ struct Entries<T> {
 struct Nested {
     id: Id,
     size: Size,
-    to_parent: TransformAffine,
+    to_parent: Homography,
 }
 
 /// Which textures were composited into which recording.
@@ -546,12 +546,14 @@ impl<T: Texture> Entries<T> {
     ///
     /// Whatever was composited into the texture of `id` is placed again
     /// through this composite; see [`Nesting`].
-    fn note_composited(&self, id: Id, bounds: Rectangle, transform: TransformAffine) {
+    fn note_composited(&self, id: Id, bounds: Rectangle, transform: Homography) {
         let nested = Nested {
             id,
             size: bounds.size(),
             to_parent: transform
-                * TransformAffine::with_translation(iced_core::Vector::new(bounds.x, bounds.y)),
+                * Homography::from(TransformAffine::with_translation(iced_core::Vector::new(
+                    bounds.x, bounds.y,
+                ))),
         };
 
         let mut nesting = self.nesting();
@@ -657,7 +659,9 @@ fn place<T: Texture>(
     let Some(Entry::Recorded(texture)) = map.get_mut(&id) else {
         return;
     };
-    texture.note_composited(to_parent * TransformAffine::with_scale(size.width, size.height));
+    texture.note_composited(
+        to_parent * Homography::from(TransformAffine::with_scale(size.width, size.height)),
+    );
 
     let (recorded, scale) = texture.recorded();
     let logical = Size::new(
@@ -668,7 +672,8 @@ fn place<T: Texture>(
     if !(stretch.width.is_finite() && stretch.height.is_finite()) {
         return;
     }
-    let texture_to_parent = to_parent * TransformAffine::with_scale(stretch.width, stretch.height);
+    let texture_to_parent =
+        to_parent * Homography::from(TransformAffine::with_scale(stretch.width, stretch.height));
 
     path.push(id);
     for child in children.get(&id).into_iter().flatten() {
@@ -698,8 +703,7 @@ mod gpu {
     use iced_graphics::Viewport;
 
     use super::{
-        Entries, Entry, Pool, Record, Source, Texture, TransformAffine, clamp_size, fits,
-        needs_record,
+        Entries, Entry, Homography, Pool, Record, Source, Texture, clamp_size, fits, needs_record,
     };
     use crate::blur::gpu::{BlurPipelines, TargetPool};
     use crate::filter::FilterQuality;
@@ -735,7 +739,7 @@ mod gpu {
         /// Where this texture was last composited: see
         /// [`Source::placement`]. [`UNPLACED`](super::UNPLACED), which no
         /// pane of glass can read through, until the first composite.
-        placement: TransformAffine,
+        placement: Homography,
     }
 
     impl Texture for WgpuTexture {
@@ -756,7 +760,7 @@ mod gpu {
             }
         }
 
-        fn note_composited(&mut self, placement: TransformAffine) {
+        fn note_composited(&mut self, placement: Homography) {
             self.placement = placement;
         }
     }
@@ -961,7 +965,7 @@ mod gpu {
             &self,
             id: Id,
             bounds: Rectangle,
-            transform: impl Into<TransformAffine>,
+            transform: impl Into<Homography>,
         ) {
             self.entries.note_composited(id, bounds, transform.into());
         }
@@ -984,7 +988,7 @@ mod gpu {
             &self,
             id: Id,
             frost: super::Frost,
-        ) -> Option<(Arc<wgpu::TextureView>, TransformAffine)> {
+        ) -> Option<(Arc<wgpu::TextureView>, Homography)> {
             // The source's size is read here and the view itself only after
             // `derived` is taken, so a re-record landing between the two
             // would pair a size with a texture of a different one. The
@@ -1073,8 +1077,8 @@ mod cpu {
     use iced_graphics::Viewport;
 
     use super::{
-        CPU_MAX_BYTES, CPU_MAX_DIMENSION, Entries, Entry, Pool, Record, Source, Texture,
-        TransformAffine, clamp_size, fits_cpu, needs_record,
+        CPU_MAX_BYTES, CPU_MAX_DIMENSION, Entries, Entry, Homography, Pool, Record, Source,
+        Texture, clamp_size, fits_cpu, needs_record,
     };
     use crate::resample::{Resample, Texels};
     use crate::texture_cache::{Inner, TextureCache, TextureCacheId as Id};
@@ -1102,7 +1106,7 @@ mod cpu {
         /// Where this texture was last composited: see
         /// [`Source::placement`]. [`UNPLACED`](super::UNPLACED), which no
         /// pane of glass can read through, until the first composite.
-        placement: TransformAffine,
+        placement: Homography,
     }
 
     impl Texture for TinySkiaTexture {
@@ -1123,7 +1127,7 @@ mod cpu {
             }
         }
 
-        fn note_composited(&mut self, placement: TransformAffine) {
+        fn note_composited(&mut self, placement: Homography) {
             self.placement = placement;
         }
     }
@@ -1182,7 +1186,7 @@ mod cpu {
         kernel: crate::resample::Kernel,
         origin: (i32, i32),
         size: Size<u32>,
-        numbers: [f32; 32],
+        numbers: [f32; 38],
     }
 
     impl ResampleKey {
@@ -1196,7 +1200,7 @@ mod cpu {
                 });
             let (to_pane, pane, pane_radii) = resample
                 .pane
-                .map_or(([0.0; 6], Rectangle::default(), [0.0; 4]), |pane| {
+                .map_or(([0.0; 9], Rectangle::default(), [0.0; 4]), |pane| {
                     (pane.to_shape.to_array(), pane.shape, pane.radii)
                 });
             Self {
@@ -1211,6 +1215,9 @@ mod cpu {
                     m[3],
                     m[4],
                     m[5],
+                    m[6],
+                    m[7],
+                    m[8],
                     bounds.x,
                     bounds.y,
                     bounds.width,
@@ -1229,6 +1236,9 @@ mod cpu {
                     to_pane[3],
                     to_pane[4],
                     to_pane[5],
+                    to_pane[6],
+                    to_pane[7],
+                    to_pane[8],
                     pane.x,
                     pane.y,
                     pane.width,
@@ -1459,7 +1469,7 @@ mod cpu {
             &self,
             id: Id,
             bounds: Rectangle,
-            transform: impl Into<TransformAffine>,
+            transform: impl Into<Homography>,
         ) {
             self.entries.note_composited(id, bounds, transform.into());
         }
@@ -1494,7 +1504,7 @@ mod cpu {
             &self,
             id: Id,
             frost: super::Frost,
-            raster: impl FnOnce(TransformAffine) -> Option<(Resample, (i32, i32), Size<u32>)>,
+            raster: impl FnOnce(Homography) -> Option<(Resample, (i32, i32), Size<u32>)>,
         ) -> Option<image::Handle> {
             let source = self.entries.source(id)?;
             let blur = crate::blur::Blur::resolve(frost.radius, source.scale, frost.downscale)?;
@@ -1984,9 +1994,10 @@ mod store_tests {
         assert_eq!(store.record(&cache, SIZE, 1.0, empty), Record::Fresh);
 
         let bounds = screen_bounds(&store, &cache);
-        assert_eq!(
-            bounds.size(),
-            Size::new(0.0, 0.0),
+        // The unplaced map has no point in front of the eye: no bounds
+        // that anything could be drawn over or found under.
+        assert!(
+            !crate::geometry::is_finite(bounds),
             "a texture that was never composited claims no place on screen"
         );
 
@@ -2037,8 +2048,7 @@ mod store_tests {
         // composited — unlike a re-record, there is no placement to carry.
         assert_eq!(store.record(&cache, SIZE, 1.0, empty), Record::Fresh);
         let bounds = screen_bounds(&store, &cache);
-        assert_eq!(bounds.width, 0.0);
-        assert_eq!(bounds.height, 0.0);
+        assert!(!crate::geometry::is_finite(bounds), "{bounds:?}");
     }
 
     use iced_core::Rectangle;
@@ -2096,13 +2106,15 @@ mod store_tests {
                 (device.y + device.height).ceil() as u32 - origin.1 as u32,
             );
             let resample = Resample {
+                w_limit: 0.0,
                 to_local: to_source,
                 bounds: UNIT,
                 kernel: Kernel::Bilinear,
-                edge: crate::geometry::edge_scale(to_source),
+                edge: crate::geometry::edge_scale(to_source.to_affine()?),
                 corners: None,
                 pane: Some(Pane {
-                    to_shape: TransformAffine::IDENTITY,
+                    w_limit: 0.0,
+                    to_shape: Homography::IDENTITY,
                     shape: glass,
                     radii: [0.0; 4],
                 }),

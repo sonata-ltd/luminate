@@ -1,5 +1,6 @@
 //! The software backend's composite: a cached texture resampled under a full
-//! affine map into a raster aligned with the device-pixel grid.
+//! affine or projective map into a raster aligned with the device-pixel
+//! grid.
 //!
 //! `iced_tiny_skia` cannot draw this itself. Its image path drops every
 //! cross term of a transformation, has no bicubic kernel and draws pixmaps
@@ -13,7 +14,7 @@
 //! Nothing here touches a renderer: the kernels and the raster loop are
 //! plain functions over byte slices, tested below.
 
-use iced_animate::transform::Affine;
+use iced_animate::transform::{Affine, Homography};
 use iced_core::{Point, Rectangle, Size};
 
 use crate::filter::FilterQuality;
@@ -178,24 +179,40 @@ pub(crate) struct Corners {
 /// for glass.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Pane {
-    /// Device pixel to the pane's own units.
-    pub(crate) to_shape: Affine,
+    /// Device pixel to the pane's own units; projective for a pane drawn
+    /// under perspective.
+    pub(crate) to_shape: Homography,
     /// The pane in those units.
     pub(crate) shape: Rectangle,
     /// Its corners, in those units, iced's order.
     pub(crate) radii: [f32; 4],
+    /// For a pane drawn under perspective, the largest `w` of `to_shape` at
+    /// a device pixel the pane covers: `1 / near_cut` of the pane's map
+    /// (see `Homography::near_cut`), so the pane ends where its hit test
+    /// does, at the cut in front of the eye. `0` when there is none.
+    pub(crate) w_limit: f32,
 }
 
 impl Pane {
     /// How much of the device pixel centred on `device` the pane covers.
     fn coverage(&self, device: Point) -> f32 {
-        let local = self.to_shape.map_point(device);
+        let (local, jacobian) = if let Some(affine) = self.to_shape.to_affine() {
+            (affine.map_point(device), affine)
+        } else {
+            if !within_cut(self.to_shape, device, self.w_limit) {
+                return 0.0;
+            }
+            let Some(local) = self.to_shape.map_point(device) else {
+                return 0.0;
+            };
+            (local, crate::geometry::jacobian(self.to_shape, device))
+        };
         let shape = self.shape;
         crate::geometry::rounded_coverage(
             Point::new(local.x - shape.x, local.y - shape.y),
             shape.size(),
             self.radii,
-            self.to_shape,
+            jacobian,
         )
     }
 }
@@ -204,20 +221,28 @@ impl Pane {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Resample {
     /// Device pixel to the content's local units: the inverse of everything
-    /// the composite is drawn under, device scale included.
-    pub(crate) to_local: Affine,
+    /// the composite is drawn under, device scale included. Projective under
+    /// perspective, where a device pixel whose point lies behind the eye
+    /// shows nothing.
+    pub(crate) to_local: Homography,
     /// The texture's rectangle in local units.
     pub(crate) bounds: Rectangle,
     /// The kernel.
     pub(crate) kernel: Kernel,
     /// Device pixels per local unit across the texture's vertical edges and
     /// across its horizontal ones; the quad's edge ramps across one device
-    /// pixel by these.
+    /// pixel by these. Under perspective they change from pixel to pixel
+    /// and are measured there instead; this is then unused.
     pub(crate) edge: (f32, f32),
     /// The rounded mask, if the composite has corners.
     pub(crate) corners: Option<Corners>,
     /// The pane the raster is drawn through, for a backdrop.
     pub(crate) pane: Option<Pane>,
+    /// Under perspective, the largest `w` of `to_local` at a device pixel
+    /// the composite covers: `1 / near_cut` of the map it is drawn under, so
+    /// it is drawn exactly where it is hit, never past the cut in front of
+    /// the eye. `0` when there is none (an affine map).
+    pub(crate) w_limit: f32,
 }
 
 impl Resample {
@@ -234,16 +259,30 @@ impl Resample {
             return out;
         }
 
+        // An affine map takes the arithmetic it always has; only a map
+        // under perspective divides and measures its ramps per pixel.
+        let affine = self.to_local.to_affine();
         for row in 0..size.height {
             for column in 0..size.width {
                 let device = Point::new(
                     origin.0 as f32 + column as f32 + 0.5,
                     origin.1 as f32 + row as f32 + 0.5,
                 );
-                let local = self.to_local.map_point(device);
+                let (local, edge, jacobian) = if let Some(affine) = affine {
+                    (affine.map_point(device), self.edge, affine)
+                } else {
+                    if !within_cut(self.to_local, device, self.w_limit) {
+                        continue;
+                    }
+                    let Some(local) = self.to_local.map_point(device) else {
+                        continue;
+                    };
+                    let jacobian = crate::geometry::jacobian(self.to_local, device);
+                    (local, crate::geometry::edge_scale(jacobian), jacobian)
+                };
 
-                let coverage = self.edge_coverage(local)
-                    * self.corner_coverage(local)
+                let coverage = self.edge_coverage(local, edge)
+                    * self.corner_coverage(local, jacobian)
                     * self.pane.map_or(1.0, |pane| pane.coverage(device));
                 if coverage <= 0.0 {
                     continue;
@@ -264,14 +303,16 @@ impl Resample {
 
     /// The quad's own coverage: one inside, a ramp one device pixel wide
     /// across each edge, zero past it.
-    fn edge_coverage(&self, local: Point) -> f32 {
+    fn edge_coverage(&self, local: Point, edge: (f32, f32)) -> f32 {
         let b = self.bounds;
-        let inside_x = (local.x - b.x).min(b.x + b.width - local.x) * self.edge.0;
-        let inside_y = (local.y - b.y).min(b.y + b.height - local.y) * self.edge.1;
+        let inside_x = (local.x - b.x).min(b.x + b.width - local.x) * edge.0;
+        let inside_y = (local.y - b.y).min(b.y + b.height - local.y) * edge.1;
         (0.5 + inside_x).clamp(0.0, 1.0) * (0.5 + inside_y).clamp(0.0, 1.0)
     }
 
-    fn corner_coverage(&self, local: Point) -> f32 {
+    /// The rounded mask at `local`, ramped through `jacobian`, the map from
+    /// device pixels to local units there.
+    fn corner_coverage(&self, local: Point, jacobian: Affine) -> f32 {
         let Some(corners) = self.corners else {
             return 1.0;
         };
@@ -280,9 +321,17 @@ impl Resample {
             Point::new(local.x - shape.x, local.y - shape.y),
             shape.size(),
             corners.radii,
-            self.to_local,
+            jacobian,
         )
     }
+}
+
+/// Whether the device pixel centred on `device` shows a point in front of
+/// the cut: `to_local`'s `w` there is positive and at most `limit` (none when
+/// `limit` is `0`). The shader's `within_cut`; keep the two in step.
+fn within_cut(to_local: Homography, device: Point, limit: f32) -> bool {
+    let w = to_local.w_at(device);
+    w > 0.0 && (limit <= 0.0 || w <= limit)
 }
 
 /// Writes a premultiplied BGRA sample, scaled by `coverage`, as the
@@ -410,11 +459,41 @@ mod tests {
         raster[((y * width + x) * 4 + 3) as usize]
     }
 
+    /// Under perspective each pixel divides: a device pixel whose point lies
+    /// behind the eye shows nothing, and the texture is read at the
+    /// perspective-correct point, not interpolated linearly across the quad.
+    #[test]
+    fn a_projective_resample_divides_per_pixel() {
+        use iced_animate::transform::Homography;
+        // Device to local: u = x / (1 − x/40), v = y / (1 − x/40). Past
+        // x = 40 the point is behind the eye.
+        let to_local = Homography::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0 / 40.0, 0.0, 1.0]);
+        let bytes = strip();
+        let resample = Resample {
+            w_limit: 0.0,
+            to_local,
+            bounds: Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0)),
+            kernel: Kernel::Nearest,
+            edge: (0.0, 0.0),
+            corners: None,
+            pane: None,
+        };
+        let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(60, 2));
+        // x = 20.5: u = 20.5 / 0.4875 ≈ 42.05 of 400, texel 0 of 4.
+        assert_eq!(alpha(&out, 60, 20, 1), 255);
+        // x = 45.5 is behind the eye.
+        assert_eq!(alpha(&out, 60, 45, 1), 0);
+        // x = 35.5: u ≈ 315.6, the last texel; linearly it would be
+        // 35.5 / 60 of the way, texel 2.
+        assert_eq!(out[(60 + 35) * 4], 255);
+    }
+
     #[test]
     fn an_identity_resample_copies_the_texture() {
         let bytes = strip();
         let resample = Resample {
-            to_local: Affine::IDENTITY,
+            w_limit: 0.0,
+            to_local: Affine::IDENTITY.into(),
             bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             kernel: Kernel::CatmullRom,
             edge: (1.0, 1.0),
@@ -436,7 +515,8 @@ mod tests {
         let map = Affine::with_rotation(Degrees(30.0)).around(Point::new(10.0, 10.0));
         let to_local = map.inverse().expect("invertible");
         let resample = Resample {
-            to_local,
+            w_limit: 0.0,
+            to_local: to_local.into(),
             bounds,
             kernel: Kernel::Bilinear,
             edge: edge_scale(to_local),
@@ -461,7 +541,8 @@ mod tests {
         // Drawn at 2x: one local unit is two device pixels.
         let to_local = Affine::with_scale(0.5, 0.5);
         let resample = Resample {
-            to_local,
+            w_limit: 0.0,
+            to_local: to_local.into(),
             bounds,
             kernel: Kernel::Bilinear,
             edge: edge_scale(to_local),
@@ -489,13 +570,15 @@ mod tests {
         let side = 20.0 / std::f32::consts::SQRT_2;
         let offset = (20.0 - side) / 2.0;
         let resample = Resample {
-            to_local: Affine::IDENTITY,
+            w_limit: 0.0,
+            to_local: Affine::IDENTITY.into(),
             bounds,
             kernel: Kernel::Bilinear,
             edge: (1.0, 1.0),
             corners: None,
             pane: Some(Pane {
-                to_shape: eighth.inverse().expect("invertible"),
+                w_limit: 0.0,
+                to_shape: eighth.inverse().expect("invertible").into(),
                 shape: Rectangle::new(Point::new(offset, offset), Size::new(side, side)),
                 radii: [0.0; 4],
             }),
@@ -521,7 +604,8 @@ mod tests {
         let map = Affine::with_translation(Vector::new(1.0, 0.0));
         let to_local = map.inverse().expect("invertible");
         let resample = Resample {
-            to_local,
+            w_limit: 0.0,
+            to_local: to_local.into(),
             bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             kernel: Kernel::Nearest,
             edge: edge_scale(to_local),

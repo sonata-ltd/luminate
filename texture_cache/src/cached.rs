@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use std::cell::Cell;
 
-use iced_animate::transform::{Affine, TransformList, TransformOrigin};
+use iced_animate::transform::{
+    Affine, Homography, Matrix3d, Transform, TransformList, TransformOrigin, TransformPose,
+};
 use iced_animate::{Anim, Tier};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Operation, Tree, Widget, tree};
@@ -46,6 +48,18 @@ fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Ra
     } else {
         border::Radius::from(SQUARE)
     }
+}
+
+/// The affine map content too large for a texture is drawn in place under
+/// for `map`: `map` itself when affine, otherwise its affine approximation
+/// over `bounds` (iced draws no perspective); `None` when even that is not
+/// finite, part of the box being behind the eye.
+fn stand_in(map: Homography, bounds: Rectangle) -> Option<Affine> {
+    if let Some(affine) = map.to_affine() {
+        return Some(affine);
+    }
+    let (affine, bound) = map.affine_approximation(bounds);
+    bound.is_finite().then_some(affine)
 }
 
 /// Whether `corners` round anything at all.
@@ -192,7 +206,7 @@ where
     translate: Anim<Vector>,
     scale: Anim<f32>,
     /// See [`Cached::transform`].
-    transform: Anim<TransformList>,
+    transform: Anim<TransformPose>,
     /// See [`Cached::transform_origin`].
     origin: Anim<TransformOrigin>,
     opacity: Anim<f32>,
@@ -270,7 +284,7 @@ where
             supersample: 1.0,
             translate: Anim::constant(Vector::ZERO),
             scale: Anim::constant(1.0),
-            transform: Anim::constant(TransformList::new()),
+            transform: Anim::constant(TransformList::new().into()),
             origin: Anim::constant(TransformOrigin::CENTRE),
             opacity: Anim::constant(1.0),
             auto_invalidate: true,
@@ -466,9 +480,13 @@ where
     /// Percentages in the list are of the layout box, resolved as it is
     /// laid out, so they follow it when it changes size.
     ///
-    /// Animate it with [`Motion::transition`](iced_animate::Motion::transition),
-    /// which interpolates lists the CSS way (see
-    /// [`TransformList`]). Both backends resample through the
+    /// 3D functions (`rotateY`, `translateZ`, `perspective`, `matrix3d`…)
+    /// are accepted; the box's plane is drawn flattened into the space it
+    /// is laid out in.
+    ///
+    /// Animate it with [`Motion::transform`](iced_animate::Motion::transform),
+    /// which interpolates lists the CSS way (see [`TransformList`]) and is
+    /// resolved here against the layout box. Both backends resample through the
     /// [`FilterQuality`] and anti-alias the rotated quad's edges; a map that
     /// collapses the content draws nothing.
     ///
@@ -493,7 +511,7 @@ where
     ///     .into();
     /// ```
     #[must_use]
-    pub fn transform(mut self, transform: impl Into<Anim<TransformList>>) -> Self {
+    pub fn transform(mut self, transform: impl Into<Anim<TransformPose>>) -> Self {
         self.transform = transform.into();
         self.transform.mark_tier(Tier::Composite);
         self
@@ -661,7 +679,9 @@ where
             // those to within a negligible fraction of a device pixel
             // anywhere over the content, or live and composited frames
             // would differ.
-            && geometry::expressible(self.affine(bounds), bounds, scale).is_some()
+            && self
+                .affine(bounds, scale)
+                .is_some_and(|affine| geometry::expressible(affine, bounds, scale).is_some())
     }
 
     /// Draws the content in place for [`Cached::live_at_rest`]: like the
@@ -680,7 +700,10 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let affine = self.affine(bounds);
+        // `draws_live` admits only maps that draw as affine ones.
+        let Some(affine) = self.affine(bounds, renderer.scale_factor()) else {
+            return;
+        };
         let Some(clip) = geometry::composite_clip(bounds.expand(BLEED as f32), affine, viewport)
         else {
             return;
@@ -690,7 +713,13 @@ where
         let Some(transform) = geometry::expressible(affine, bounds, renderer.scale_factor()) else {
             return;
         };
-        let cursor = self.content_cursor(cursor, bounds, Affine::from(transform), renderer);
+        let cursor = self.content_cursor(
+            cursor,
+            bounds,
+            Affine::from(transform).into(),
+            tree.state.downcast_ref::<State>(),
+            renderer,
+        );
         let content_viewport = clip * transform.inverse();
         renderer.with_layer(clip, |r| {
             r.with_transformation(transform, |r| {
@@ -765,7 +794,13 @@ where
 
         let warp = self.warp();
 
-        let user_transform = self.affine(bounds);
+        let flat = self.flat_map(bounds, scale);
+        let Some(user_transform) = flat.to_affine() else {
+            self.draw_projective(
+                tree, renderer, theme, style, layout, cursor, viewport, flat, opacity,
+            );
+            return;
+        };
         // A collapsed map shows nothing and has no inverse to hit-test by.
         if user_transform.is_singular() {
             return;
@@ -827,7 +862,13 @@ where
             return;
         }
 
-        let cursor = self.content_cursor(cursor, bounds, user_transform, renderer);
+        let cursor = self.content_cursor(
+            cursor,
+            bounds,
+            user_transform.into(),
+            tree.state.downcast_ref::<State>(),
+            renderer,
+        );
         let record = self.record(tree, renderer, theme, style, layout, cursor, &composite);
 
         match (record, morph, clip) {
@@ -852,6 +893,110 @@ where
                     clip,
                     Composite::new(filter)
                         .transform(transform)
+                        .opacity(opacity)
+                        .corners(self.corners)
+                        .warp(warp),
+                );
+            }
+            (Record::Uncacheable, ..) => {
+                if let Some(in_place) = in_place() {
+                    self.draw_in_place(
+                        state, in_place, tree, renderer, theme, style, layout, cursor,
+                    );
+                }
+            }
+        }
+    }
+
+    /// [`draw_composited`](Self::draw_composited) for content drawn through
+    /// perspective: the placement's plane is projective, so nothing snaps
+    /// and nothing is drawn live; the texture is resampled per pixel under
+    /// the whole map, cut where it passes behind the eye.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_projective(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        flat: Homography,
+        opacity: f32,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        let bounds = layout.bounds();
+        let scale = renderer.scale_factor();
+        let warp = self.warp();
+
+        // No grid lands on the device's under perspective: `Snap` takes the
+        // single bilinear tap, as it does under a rotation.
+        let filter = {
+            let filter = self.filter.unwrap_or_else(|| renderer.filter_quality());
+            let minifies = warp.is_live() || self.is_morphing();
+            if filter.snaps() || minifies {
+                FilterQuality::Bilinear
+            } else {
+                filter
+            }
+        };
+        let composite = self.projective_geometry(state, bounds, scale);
+
+        let morph = self.morph_frame(composite.content_bounds);
+        if morph.is_some_and(MorphFrame::is_empty) {
+            return;
+        }
+        let placement = self.placement(bounds).to_matrix();
+        let (drawn_map, crop) = match morph {
+            Some(morph) => (
+                placement * Matrix3d::from(Affine::from(morph.transform())),
+                morph.crop,
+            ),
+            None => (placement, composite.cache_bounds),
+        };
+        let clip = geometry::projective_clip(drawn_map.flatten(), crop, viewport);
+        let in_place = || {
+            let transform = stand_in(flat, bounds)?;
+            InPlace::new(transform, morph, warp, bounds, &composite, viewport, scale)
+        };
+        if clip.is_none() && in_place().is_none() {
+            return;
+        }
+
+        let cursor = self.content_cursor(cursor, bounds, flat, state, renderer);
+        let record = self.record(tree, renderer, theme, style, layout, cursor, &composite);
+
+        match (record, morph, clip) {
+            (Record::Fresh | Record::Reused, _, None) => {}
+            (Record::Fresh | Record::Reused, Some(morph), Some(clip)) => {
+                // Off the axes the crop is left to the mask, as under a
+                // rotation: a square frame is cut by a hair of a radius.
+                let corners = morph.corners();
+                let corners = if has_corners(corners) {
+                    corners
+                } else {
+                    border::Radius::from(1e-3)
+                };
+                renderer.draw_cached(
+                    &self.cache,
+                    composite.cache_bounds,
+                    morph.crop,
+                    clip,
+                    Composite::new(filter)
+                        .transform(drawn_map)
+                        .opacity(opacity)
+                        .corners(corners),
+                );
+            }
+            (Record::Fresh | Record::Reused, None, Some(clip)) => {
+                renderer.draw_cached(
+                    &self.cache,
+                    composite.cache_bounds,
+                    composite.content_bounds,
+                    clip,
+                    Composite::new(filter)
+                        .transform(drawn_map)
                         .opacity(opacity)
                         .corners(self.corners)
                         .warp(warp),
@@ -975,16 +1120,81 @@ where
         }
     }
 
-    /// The map composited this frame, before any snapping, for content laid
-    /// out at `bounds`.
-    fn affine(&self, bounds: Rectangle) -> Affine {
+    /// The placement composited this frame, before any snapping, for
+    /// content laid out at `bounds`, its transform resolved against that
+    /// box.
+    fn placement(&self, bounds: Rectangle) -> Transform {
         geometry::effective_transform(
             self.translate.get(),
             self.scale.get(),
-            &self.transform.get(),
+            &self.transform.get().resolve(bounds.size()),
             self.origin.get(),
             bounds,
         )
+    }
+
+    /// The map the content is drawn under this frame, before any snapping:
+    /// the placement's plane drawn flat, taken as the affine map it is to
+    /// within a negligible fraction of a device pixel (see
+    /// [`geometry::nearly_affine`]) over everything it draws — so drawing,
+    /// the pointer, rest and overlays all see the same map.
+    /// The texture's geometry as [`draw_projective`](Self::draw_projective)
+    /// lays it out.
+    fn projective_geometry(
+        &self,
+        state: &State,
+        bounds: Rectangle,
+        scale: f32,
+    ) -> geometry::CompositeGeometry {
+        let supersample = geometry::record_supersample(
+            self.supersample,
+            self.supersample_in_motion,
+            state.at_rest,
+        );
+        let layout_anchor = (self.pixel_snap == PixelSnap::LayoutOnly)
+            .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
+        geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor)
+    }
+
+    /// The quad drawn under perspective, in the space `bounds` is laid out
+    /// in: the padded texture, carried by a morph's frame when there is
+    /// one. The cut at the eye's plane is made on it, by the renderer that
+    /// draws it and by the pointer alike.
+    fn drawn_quad(&self, state: &State, bounds: Rectangle, scale: f32) -> Rectangle {
+        let composite = self.projective_geometry(state, bounds, scale);
+        match self.morph_frame(composite.content_bounds) {
+            // A uniform scale and a translation: the image of a rectangle is
+            // the rectangle its corners span.
+            Some(morph) => Affine::from(morph.transform()).bounds_of(composite.cache_bounds),
+            None => composite.cache_bounds,
+        }
+    }
+
+    fn flat_map(&self, bounds: Rectangle, scale: f32) -> Homography {
+        let flat = self.placement(bounds).flatten();
+        geometry::nearly_affine(flat, self.drawn_extent(bounds), scale)
+            .map_or(flat, Homography::from)
+    }
+
+    /// Where, in the space `bounds` is laid out in, the placement is
+    /// applied to anything drawn: the padded texture, and a morph's frame,
+    /// which may reach far outside the layout box. A pixel more covers the
+    /// layout snap, which moves the texture by up to half of one. Whether
+    /// perspective may be drawn as an affine map is judged over all of it:
+    /// judged over the layout box alone, a morph that grows the picture
+    /// would be drawn unforeshortened where the box never reached.
+    fn drawn_extent(&self, bounds: Rectangle) -> Rectangle {
+        let padded = bounds.expand(BLEED as f32 + 1.0);
+        match self.morph_frame(bounds) {
+            Some(morph) if !morph.is_empty() => padded.union(&morph.frame.expand(1.0)),
+            _ => padded,
+        }
+    }
+
+    /// [`flat_map`](Self::flat_map) as a 2D affine map; `None` when the
+    /// content is drawn through perspective.
+    fn affine(&self, bounds: Rectangle, scale: f32) -> Option<Affine> {
+        self.flat_map(bounds, scale).to_affine()
     }
 
     /// The cursor as the content sees it: back through the affine
@@ -997,7 +1207,8 @@ where
         &self,
         cursor: mouse::Cursor,
         bounds: Rectangle,
-        transform: Affine,
+        transform: Homography,
+        state: &State,
         renderer: &Renderer,
     ) -> mouse::Cursor {
         // Content too large for a texture is drawn under the closest map
@@ -1008,6 +1219,9 @@ where
         if self.cache.is_uncacheable() {
             let morph = self.morph_frame(bounds);
             let warp = self.warp();
+            let Some(transform) = stand_in(transform, bounds) else {
+                return mouse::Cursor::Unavailable;
+            };
             let Some(map) = InPlace::map(transform, morph, warp, bounds) else {
                 return mouse::Cursor::Unavailable;
             };
@@ -1028,7 +1242,23 @@ where
             };
         }
 
-        let cursor = geometry::map_cursor(cursor, transform);
+        // Under perspective the pointer finds only what is drawn: the part of
+        // the drawn quad in front of the cut at the eye's plane, the one
+        // condition both renderers draw by (see `Homography::is_in_front`).
+        let cursor = if transform.to_affine().is_some() {
+            cursor
+        } else {
+            let drawn = self.drawn_quad(state, bounds, renderer.scale_factor());
+            match cursor {
+                mouse::Cursor::Available(point) | mouse::Cursor::Levitating(point)
+                    if !transform.is_in_front(drawn, point) =>
+                {
+                    mouse::Cursor::Unavailable
+                }
+                cursor => cursor,
+            }
+        };
+        let cursor = geometry::map_cursor_through(cursor, transform);
 
         if let Some(morph) = self.morph_frame(bounds) {
             let map = |point| morph.source_point(point);
@@ -1122,7 +1352,7 @@ struct State {
     /// that moved, not the cursor, so the cache must be re-recorded.
     last_interaction: mouse::Interaction,
     /// The effective transform seen on the previous `RedrawRequested`.
-    last_transform: Option<Affine>,
+    last_transform: Option<Homography>,
     /// The layout bounds seen on the previous `RedrawRequested`.
     ///
     /// A `Cached` with no animation of its own can still be moving: an
@@ -1149,7 +1379,7 @@ struct State {
     /// the previous `RedrawRequested`. These change the picture without
     /// re-recording this texture, so an enclosing texture that bakes it in
     /// must be told about them separately.
-    last_composite: Option<(Affine, f32, f32, f32)>,
+    last_composite: Option<(Homography, f32, f32, f32)>,
     /// Whether the previous frame was drawn live ([`Cached::live_at_rest`]).
     /// Starts `true`, so a layer that is moving from its very first frame
     /// records afresh even with a cache that holds another tree's picture.
@@ -1244,8 +1474,14 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let user_transform = self.affine(bounds);
-        let cursor = self.content_cursor(cursor, bounds, user_transform, renderer);
+        let user_transform = self.flat_map(bounds, renderer.scale_factor());
+        let cursor = self.content_cursor(
+            cursor,
+            bounds,
+            user_transform,
+            tree.state.downcast_ref::<State>(),
+            renderer,
+        );
 
         let redraw_now = match event {
             Event::Window(window::Event::RedrawRequested(now)) => Some(*now),
@@ -1367,7 +1603,13 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let cursor = self.content_cursor(cursor, bounds, self.affine(bounds), renderer);
+        let cursor = self.content_cursor(
+            cursor,
+            bounds,
+            self.flat_map(bounds, renderer.scale_factor()),
+            tree.state.downcast_ref::<State>(),
+            renderer,
+        );
 
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
@@ -1389,13 +1631,13 @@ where
         // An overlay of translated content opens where the image is; iced's
         // overlay API can only translate, so scaled, rotated or skewed
         // content keeps the layout origin.
-        let transform = self.affine(layout.bounds());
-        let translation =
-            if geometry::nearly_translation(transform, layout.bounds(), renderer.scale_factor()) {
+        let (bounds, scale) = (layout.bounds(), renderer.scale_factor());
+        let translation = match self.affine(bounds, scale) {
+            Some(transform) if geometry::nearly_translation(transform, bounds, scale) => {
                 translation + transform.translation()
-            } else {
-                translation
-            };
+            }
+            _ => translation,
+        };
 
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
@@ -1731,6 +1973,66 @@ mod tests {
         harness.frame(now);
         harness.click("go");
         assert_eq!(harness.into_messages(), vec![Message::Go]);
+    }
+
+    /// Review 5, finding 2: under perspective the pointer reaches the
+    /// content only where it is drawn, in front of the cut at the eye's
+    /// plane — not wherever the inverse map lands inside it. The review's
+    /// map, whose cut runs diagonally across what the composite covers.
+    #[test]
+    fn content_past_the_cut_at_the_eyes_plane_is_not_clickable() {
+        use crate::transform::{Matrix3d, TransformList, TransformOrigin};
+        use iced::widget::mouse_area;
+
+        let h = Matrix3d::new([
+            1e-4, 1e-4, 0.0, -1.0, //
+            -1e-4, 1e-4, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        let cache = TextureCache::new();
+        let build = || -> crate::Element<'_, Message> {
+            cached(
+                cache.clone(),
+                mouse_area(shape().width(2.0).height(2.0).fill(Color::BLACK)).on_press(Message::Go),
+            )
+            .transform(TransformList::new().matrix_3d(h))
+            .transform_origin(TransformOrigin::TOP_LEFT)
+            .into()
+        };
+        // The content at the origin, drawn as its texture with two pixels
+        // of padding.
+        let flat = Transform::from(h).flatten();
+        let content = Rectangle::new(Point::ORIGIN, Size::new(2.0, 2.0));
+        let texture = content.expand(BLEED as f32);
+        let inverse = flat.inverse().expect("invertible");
+        let on_content = |p: Point| {
+            inverse
+                .map_point(p)
+                .is_some_and(|local| content.shrink(0.25).contains(local))
+        };
+        let pixels =
+            (2..98).flat_map(|y| (2..98).map(move |x| Point::new(x as f32 + 0.5, y as f32 + 0.5)));
+        let shown = pixels
+            .clone()
+            .find(|p| on_content(*p) && flat.is_in_front(texture, *p))
+            .expect("a pixel showing the content");
+        let past = pixels
+            .filter(|p| on_content(*p) && !flat.is_in_front(texture, *p))
+            .find(|p| {
+                // Well past the cut, not on its edge.
+                [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
+                    .iter()
+                    .all(|(dx, dy)| !flat.is_in_front(texture, Point::new(p.x + dx, p.y + dy)))
+            })
+            .expect("a pixel past the cut over the content");
+
+        for (point, expected) in [(past, vec![]), (shown, vec![Message::Go])] {
+            let mut harness = Harness::new(Size::new(100.0, 100.0), build());
+            harness.frame(Instant::now());
+            harness.click_at(point);
+            assert_eq!(harness.into_messages(), expected, "{point:?}");
+        }
     }
 
     /// Red on the left half, blue on the right: 100 by 50 at the origin.

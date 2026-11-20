@@ -1,7 +1,7 @@
 //! Vector paths the engine can animate: drawn on, morphed and followed.
 //!
-//! A path cannot be an [`Animatable`](crate::Animatable): it holds far more
-//! than [`MAX_COMPONENTS`](crate::MAX_COMPONENTS) numbers. What moves is a
+//! A path is not an [`Animatable`](crate::Animatable): it holds far too many
+//! numbers, of a count that changes from path to path. What moves is a
 //! scalar — which part of the stroke is drawn, how far a morph has got,
 //! where along the path something is — and the geometry is worked out from
 //! it where it is drawn. Everything expensive (normalising into cubics,

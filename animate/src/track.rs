@@ -1,14 +1,15 @@
-//! A single animation track: one property, one curve, up to four components.
+//! A single animation track: one property, one curve, any number of
+//! components (inline up to four).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 pub use iced_core::animation::Easing;
 
 use crate::repeat::Repeat;
+use crate::slots::{AtomicSlots, Slots};
 use crate::spring::{Spring, SpringParams};
-use crate::value::MAX_COMPONENTS;
 
 /// How a track gets from its current value to its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,28 +186,29 @@ impl Phase {
 enum Solver {
     Spring {
         params: SpringParams,
-        springs: [Spring; MAX_COMPONENTS],
+        /// One spring per component, each with its own velocity.
+        springs: Box<[Spring]>,
     },
     Ease {
         easing: Easing,
         duration: Duration,
-        from: [f32; MAX_COMPONENTS],
+        from: Slots,
         elapsed: f32,
         reversed: bool,
     },
 }
 
 impl Solver {
-    fn new(curve: Curve, start: &[f32; MAX_COMPONENTS]) -> Self {
+    fn new(curve: Curve, start: &[f32]) -> Self {
         match curve.kind {
             CurveKind::Spring(params) => Solver::Spring {
                 params,
-                springs: std::array::from_fn(|i| Spring::new(params, start[i])),
+                springs: start.iter().map(|s| Spring::new(params, *s)).collect(),
             },
             CurveKind::Ease { easing, duration } => Solver::Ease {
                 easing,
                 duration,
-                from: *start,
+                from: Slots::from_slice(start),
                 elapsed: 0.0,
                 reversed: false,
             },
@@ -237,7 +239,7 @@ impl Solver {
 struct State {
     solver: Solver,
     delay: Duration,
-    target: [f32; MAX_COMPONENTS],
+    target: Slots,
     /// Time left before the curve starts moving, in seconds.
     delay_left: f32,
     /// The repeat the caller asked for; what `retarget` compares, so that a
@@ -249,25 +251,21 @@ struct State {
     /// Where the cycle starts and where it was told to go. `target` is where
     /// the run in progress is headed: `declared` on odd runs, `origin` on
     /// the even runs of an alternating cycle.
-    origin: [f32; MAX_COMPONENTS],
-    declared: [f32; MAX_COMPONENTS],
+    origin: Slots,
+    declared: Slots,
     /// The run in progress, counted from 1.
     run: u32,
 }
 
-/// Replaces every non-finite component of `values` (among the first
-/// `components`) with the matching component of `fallback`.
+/// Replaces every non-finite component of `values` with the matching
+/// component of `fallback`.
 ///
 /// Returns whether anything was replaced. The fallback is always a value the
 /// track has already published, so it is finite by construction.
-fn sanitise(
-    values: &mut [f32; MAX_COMPONENTS],
-    fallback: &[f32; MAX_COMPONENTS],
-    components: usize,
-) -> bool {
+fn sanitise(values: &mut [f32], fallback: &[f32]) -> bool {
     let mut replaced = false;
 
-    for (value, fallback) in values.iter_mut().zip(fallback).take(components) {
+    for (value, fallback) in values.iter_mut().zip(fallback) {
         if !value.is_finite() {
             *value = *fallback;
             replaced = true;
@@ -281,31 +279,23 @@ fn sanitise(
 /// frame gets near it, and an eased repeat drops whole pairs of runs first.
 const MAX_RUNS_PER_TICK: u32 = 64;
 
-/// Bit-for-bit equality of the first `components` slots.
-fn same(a: &[f32; MAX_COMPONENTS], b: &[f32; MAX_COMPONENTS], components: usize) -> bool {
-    a[..components]
-        .iter()
-        .zip(&b[..components])
-        .all(|(a, b)| a.to_bits() == b.to_bits())
+/// Bit-for-bit equality.
+fn same(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
 /// Advances the run in progress by `dt`: the new value, whether the run is
 /// over, and the time the frame ran past its end — always zero for a
 /// spring, whose end is a tolerance rather than an instant.
-fn solve(
-    state: &mut State,
-    dt: f32,
-    components: usize,
-    current: &[f32; MAX_COMPONENTS],
-) -> ([f32; MAX_COMPONENTS], bool, f32) {
-    let mut next = *current;
-    let goals = state.target;
+fn solve(state: &mut State, dt: f32, current: &[f32]) -> (Slots, bool, f32) {
+    let mut next = Slots::from_slice(current);
+    let goals = state.target.clone();
 
     match &mut state.solver {
         Solver::Spring { springs, .. } => {
             let mut all_settled = true;
 
-            for (i, spring) in springs.iter_mut().enumerate().take(components) {
+            for (i, spring) in springs.iter_mut().enumerate() {
                 spring.tick(dt);
 
                 if spring.is_settled() {
@@ -338,8 +328,8 @@ fn solve(
                 easing.value(progress)
             };
 
-            for i in 0..components {
-                next[i] = from[i] + (goals[i] - from[i]) * eased;
+            for (i, value) in next.iter_mut().enumerate() {
+                *value = from[i] + (goals[i] - from[i]) * eased;
             }
 
             (next, progress >= 1.0, (*elapsed - total).max(0.0))
@@ -351,26 +341,21 @@ fn solve(
 /// The repeat a cycle from `origin` to `declared` actually runs — a cycle
 /// that goes nowhere runs once — and where it comes to rest: back at
 /// `origin` after an even number of alternating runs, else at `declared`.
-fn cycle(
-    requested: Repeat,
-    origin: [f32; MAX_COMPONENTS],
-    declared: [f32; MAX_COMPONENTS],
-    components: usize,
-) -> (Repeat, [f32; MAX_COMPONENTS]) {
-    let repeat = if same(&origin, &declared, components) {
+fn cycle(requested: Repeat, origin: &Slots, declared: &Slots) -> (Repeat, Slots) {
+    let repeat = if same(origin, declared) {
         Repeat::ONCE
     } else {
         requested
     };
     let rest = if repeat.rests_at_start() {
-        origin
+        origin.clone()
     } else {
-        declared
+        declared.clone()
     };
     (repeat, rest)
 }
 
-fn start_next_run(state: &mut State, components: usize) {
+fn start_next_run(state: &mut State) {
     // `u32::MAX` is odd, so wrapping to 2 keeps the direction of a forever
     // cycle that outlives the counter.
     state.run = state.run.checked_add(1).unwrap_or(2);
@@ -378,15 +363,15 @@ fn start_next_run(state: &mut State, components: usize) {
     let repeat = state.repeat;
     let reversed = repeat.is_reversed(state.run);
     let (from, to) = if reversed {
-        (state.declared, state.origin)
+        (state.declared.clone(), state.origin.clone())
     } else {
-        (state.origin, state.declared)
+        (state.origin.clone(), state.declared.clone())
     };
-    state.target = to;
+    state.target = to.clone();
 
     match &mut state.solver {
         Solver::Spring { params, springs } => {
-            for (i, spring) in springs.iter_mut().enumerate().take(components) {
+            for (i, spring) in springs.iter_mut().enumerate() {
                 // Alternating, the spring is already at rest on `from` and
                 // turns round there; otherwise it jumps back and starts over.
                 if !repeat.is_alternate() {
@@ -456,20 +441,22 @@ pub(crate) enum Step {
 ///
 /// [`value`]: Self::value
 pub(crate) struct Track {
-    value: [AtomicU32; MAX_COMPONENTS],
+    value: AtomicSlots,
     /// How many times the track has been [restarted](Self::restart): which
     /// run the published value belongs to. Stored after the run's first
     /// value, so a reader that sees a run sees that value, or a later one.
     run: AtomicU64,
-    /// Whether this is the progress of a [`Motion::transition`], read
-    /// through the ends the engine keeps beside it rather than as a value
-    /// of its own.
+    /// What the track means: `None` for a plain value, or the type of the
+    /// ends a [`Motion::transition`] or [`Motion::transform`] blends through
+    /// it, its progress. A key is only ever declared again with the same
+    /// meaning; see `engine::reuse_mismatch`.
     ///
     /// [`Motion::transition`]: crate::Motion::transition
-    progress: bool,
+    /// [`Motion::transform`]: crate::Motion::transform
+    ends: Option<std::any::TypeId>,
     /// The target of [`state`](Self::state), mirrored into atomics so that a
     /// widget can read it in `layout` as cheaply as it reads the value.
-    target: [AtomicU32; MAX_COMPONENTS],
+    target: AtomicSlots,
     components: usize,
     settled: AtomicBool,
     tier: AtomicU8,
@@ -498,25 +485,26 @@ impl std::fmt::Debug for Track {
 }
 
 impl Track {
-    /// Creates a track resting at `initial`, holding `components` scalars;
-    /// `progress` marks the progress of a transition.
+    /// Creates a track resting at `initial`, holding one scalar per
+    /// component of it; `ends` is the type of the ends a transition blends
+    /// through it, `None` for a plain value.
     ///
     /// A non-finite `initial` rests at `0.0` for that component.
     pub(crate) fn new(
         curve: Curve,
-        initial: [f32; MAX_COMPONENTS],
-        components: usize,
-        progress: bool,
+        initial: &[f32],
+        ends: Option<std::any::TypeId>,
         build: u64,
     ) -> Self {
-        let mut start = initial;
-        let _ = sanitise(&mut start, &[0.0; MAX_COMPONENTS], components);
+        let mut start = Slots::from_slice(initial);
+        let components = start.len();
+        let _ = sanitise(&mut start, &Slots::zeroed(components));
 
         Self {
-            value: std::array::from_fn(|i| AtomicU32::new(start[i].to_bits())),
-            target: std::array::from_fn(|i| AtomicU32::new(start[i].to_bits())),
+            value: AtomicSlots::new(&start),
+            target: AtomicSlots::new(&start),
             run: AtomicU64::new(0),
-            progress,
+            ends,
             components,
             settled: AtomicBool::new(true),
             tier: AtomicU8::new(UNMARKED),
@@ -530,11 +518,11 @@ impl Track {
             state: Mutex::new(State {
                 solver: Solver::new(curve, &start),
                 delay: curve.delay,
-                target: start,
+                target: start.clone(),
                 delay_left: 0.0,
                 requested: Repeat::ONCE,
                 repeat: Repeat::ONCE,
-                origin: start,
+                origin: start.clone(),
                 declared: start,
                 run: 1,
             }),
@@ -546,14 +534,24 @@ impl Track {
         self.components
     }
 
-    /// Whether this is the progress of a transition; see the field.
-    pub(crate) fn is_progress(&self) -> bool {
-        self.progress
+    /// What the track means; see the field.
+    pub(crate) fn ends(&self) -> Option<std::any::TypeId> {
+        self.ends
     }
 
     /// Returns the published value of every component.
-    pub(crate) fn value(&self) -> [f32; MAX_COMPONENTS] {
-        std::array::from_fn(|i| f32::from_bits(self.value[i].load(Ordering::Acquire)))
+    pub(crate) fn value(&self) -> Slots {
+        let mut out = Slots::zeroed(self.components);
+        self.value_into(&mut out);
+        out
+    }
+
+    /// [`value`](Self::value) into `out`, which holds at least one slot per
+    /// component: how a reader takes a value with no allocation.
+    pub(crate) fn value_into(&self, out: &mut [f32]) {
+        for (slot, atomic) in out.iter_mut().zip(self.value.iter()) {
+            *slot = f32::from_bits(atomic.load(Ordering::Acquire));
+        }
     }
 
     /// The run the published value belongs to: see the field. Read it
@@ -563,13 +561,16 @@ impl Track {
         self.run.load(Ordering::Acquire)
     }
 
-    /// Returns the target of every component: where the track is headed, or
-    /// where it rests once it has arrived.
-    pub(crate) fn target(&self) -> [f32; MAX_COMPONENTS] {
-        std::array::from_fn(|i| f32::from_bits(self.target[i].load(Ordering::Relaxed)))
+    /// The target of every component — where the track is headed, or where
+    /// it rests once it has arrived — into `out`; see
+    /// [`value_into`](Self::value_into).
+    pub(crate) fn target_into(&self, out: &mut [f32]) {
+        for (slot, atomic) in out.iter_mut().zip(self.target.iter()) {
+            *slot = f32::from_bits(atomic.load(Ordering::Relaxed));
+        }
     }
 
-    fn publish(&self, value: &[f32; MAX_COMPONENTS]) {
+    fn publish(&self, value: &[f32]) {
         for (slot, component) in self.value.iter().zip(value.iter()) {
             slot.store(component.to_bits(), Ordering::Release);
         }
@@ -630,14 +631,8 @@ impl Track {
 
     /// Starts a cycle from `origin` to `declared` and publishes where it
     /// will rest, for `Anim::target`.
-    fn begin_cycle(
-        &self,
-        state: &mut State,
-        requested: Repeat,
-        origin: [f32; MAX_COMPONENTS],
-        declared: [f32; MAX_COMPONENTS],
-    ) {
-        let (repeat, rest) = cycle(requested, origin, declared, self.components);
+    fn begin_cycle(&self, state: &mut State, requested: Repeat, origin: Slots, declared: Slots) {
+        let (repeat, rest) = cycle(requested, &origin, &declared);
 
         state.requested = requested;
         state.repeat = repeat;
@@ -681,17 +676,17 @@ impl Track {
     /// call from `view()` on every rebuild. A change of spring tuning retunes
     /// the springs in place; only a change of *family* (spring ↔ ease)
     /// rebuilds the solver from the current value.
-    pub(crate) fn retarget(&self, curve: Curve, target: &[f32; MAX_COMPONENTS]) {
+    pub(crate) fn retarget(&self, curve: Curve, target: &[f32]) {
         let components = self.components;
 
         debug_assert!(
-            target[..components].iter().all(|v| v.is_finite()),
-            "animation target must be finite"
+            target.len() == components && target.iter().all(|v| v.is_finite()),
+            "animation target must be finite, one per component"
         );
 
         let current = self.value();
-        let mut target = *target;
-        if sanitise(&mut target, &current, components) {
+        let mut target = Slots::from_slice(target);
+        if sanitise(&mut target, &current) {
             self.report_non_finite();
         }
 
@@ -700,7 +695,7 @@ impl Track {
         let unchanged = state.solver.kind() == curve.kind
             && state.delay == curve.delay
             && state.requested == curve.repeat
-            && same(&state.declared, &target, components);
+            && same(&state.declared, &target);
 
         if unchanged {
             return;
@@ -711,22 +706,18 @@ impl Track {
         }
 
         state.delay = curve.delay;
-        state.target = target;
+        state.target = target.clone();
         state.delay_left = curve.delay.as_secs_f32();
 
-        self.begin_cycle(&mut state, curve.repeat, current, target);
+        self.begin_cycle(&mut state, curve.repeat, current.clone(), target);
 
-        // `target` is `Copy`; taking it out of `state` first keeps the solver
-        // borrow below exclusive.
-        let goals = state.target;
+        // Taken out of `state` first, which keeps the solver borrow below
+        // exclusive.
+        let goals = state.target.clone();
 
         // An ease asked to go where it already is has nothing to interpolate:
         // holding for the full delay and duration would only cost frames.
-        let already_there = matches!(curve.kind, CurveKind::Ease { .. })
-            && goals[..components]
-                .iter()
-                .zip(&current[..components])
-                .all(|(goal, now)| goal.to_bits() == now.to_bits());
+        let already_there = matches!(curve.kind, CurveKind::Ease { .. }) && same(&goals, &current);
         if already_there {
             state.delay_left = 0.0;
         }
@@ -779,12 +770,7 @@ impl Track {
     /// animation or a one-shot sequence is seeded.
     ///
     /// [`retarget`]: Self::retarget
-    pub(crate) fn restart(
-        &self,
-        curve: Curve,
-        from: &[f32; MAX_COMPONENTS],
-        target: &[f32; MAX_COMPONENTS],
-    ) {
+    pub(crate) fn restart(&self, curve: Curve, from: &[f32], target: &[f32]) {
         self.restart_with(curve, from, target, |_, _, _| {});
     }
 
@@ -803,24 +789,21 @@ impl Track {
     pub(crate) fn restart_with(
         &self,
         curve: Curve,
-        from: &[f32; MAX_COMPONENTS],
-        target: &[f32; MAX_COMPONENTS],
-        before: impl FnOnce(&[f32; MAX_COMPONENTS], u64, &[f32; MAX_COMPONENTS]),
+        from: &[f32],
+        target: &[f32],
+        before: impl FnOnce(&[f32], u64, &[f32]),
     ) {
-        let components = self.components;
-
         debug_assert!(
-            from[..components]
-                .iter()
-                .chain(&target[..components])
-                .all(|v| v.is_finite()),
-            "animation values must be finite"
+            from.len() == self.components
+                && target.len() == self.components
+                && from.iter().chain(target).all(|v| v.is_finite()),
+            "animation values must be finite, one per component"
         );
 
-        let mut start = *from;
-        let replaced = sanitise(&mut start, &self.value(), components);
-        let mut goal = *target;
-        let replaced = sanitise(&mut goal, &start, components) || replaced;
+        let mut start = Slots::from_slice(from);
+        let replaced = sanitise(&mut start, &self.value());
+        let mut goal = Slots::from_slice(target);
+        let replaced = sanitise(&mut goal, &start) || replaced;
         if replaced {
             self.report_non_finite();
         }
@@ -829,19 +812,19 @@ impl Track {
 
         // Only the lock holder stores the run, so this cannot race.
         let run = self.run.load(Ordering::Relaxed) + 1;
-        let (_, rest) = cycle(curve.repeat, start, goal, components);
+        let (_, rest) = cycle(curve.repeat, &start, &goal);
         before(&self.value(), run, &rest);
 
         state.delay = curve.delay;
-        state.target = goal;
+        state.target = goal.clone();
         state.delay_left = curve.delay.as_secs_f32();
         state.solver = Solver::new(curve, &start);
 
         // Mirrored for `Anim::target`, as `retarget` does; without it an
         // entrance reports its starting pose as its target.
-        self.begin_cycle(&mut state, curve.repeat, start, goal);
+        self.begin_cycle(&mut state, curve.repeat, start.clone(), goal);
 
-        let goals = state.target;
+        let goals = state.target.clone();
 
         if let Solver::Spring { springs, .. } = &mut state.solver {
             for (spring, goal) in springs.iter_mut().zip(goals.iter()) {
@@ -884,13 +867,12 @@ impl Track {
     }
 
     fn advance(&self, state: &mut State, dt: f32) -> Step {
-        let components = self.components;
         let before = self.value();
         let mut dt = dt;
         let mut hops = 0;
 
         let settled = loop {
-            let (mut next, finished, leftover) = solve(state, dt, components, &self.value());
+            let (mut next, finished, leftover) = solve(state, dt, &self.value());
 
             if !finished {
                 self.publish(&next);
@@ -898,14 +880,14 @@ impl Track {
             }
 
             // The run is over: land exactly on its end.
-            next[..components].copy_from_slice(&state.target[..components]);
+            next.copy_from_slice(&state.target);
             self.publish(&next);
 
             if !state.repeat.has_run_after(state.run) {
                 break true;
             }
 
-            start_next_run(state, components);
+            start_next_run(state);
 
             // What the frame has left pays the gap first, then the next run.
             let gap = state.repeat.pause().as_secs_f32();
@@ -931,11 +913,7 @@ impl Track {
             self.set_phase(Phase::Present);
         }
 
-        let after = self.value();
-        let changed = before[..components]
-            .iter()
-            .zip(&after[..components])
-            .any(|(a, b)| a.to_bits() != b.to_bits());
+        let changed = !same(&before, &self.value());
 
         if changed {
             Step::Moved
@@ -949,29 +927,18 @@ impl Track {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_COMPONENTS, sanitise};
+    use super::sanitise;
 
     #[test]
     fn non_finite_components_fall_back_to_the_current_value() {
         let current = [1.0, 2.0, 3.0, 4.0];
         let mut target = [f32::NAN, 5.0, f32::INFINITY, f32::NEG_INFINITY];
 
-        assert!(sanitise(&mut target, &current, MAX_COMPONENTS));
+        assert!(sanitise(&mut target, &current));
         assert_eq!(target, [1.0, 5.0, 3.0, 4.0]);
 
-        let mut clean = [0.5; MAX_COMPONENTS];
-        assert!(!sanitise(&mut clean, &current, MAX_COMPONENTS));
-        assert_eq!(clean, [0.5; MAX_COMPONENTS]);
-    }
-
-    #[test]
-    fn only_declared_components_are_sanitised() {
-        let current = [0.0; MAX_COMPONENTS];
-        let mut target = [1.0, f32::NAN, f32::NAN, f32::NAN];
-        assert!(
-            !sanitise(&mut target, &current, 1),
-            "slots past `components` are unused"
-        );
-        assert!(target[1].is_nan());
+        let mut clean = [0.5; 4];
+        assert!(!sanitise(&mut clean, &current));
+        assert_eq!(clean, [0.5; 4]);
     }
 }

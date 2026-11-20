@@ -49,6 +49,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - run: cargo test -p iced_animate
+      # The release-only fallbacks (a reused key degrades instead of asserting).
+      - run: cargo test --release -p iced_animate
       - run: cargo check -p iced_animate --no-default-features
       - run: cargo test -p iced_texture_cache
       # One backend alone, under clippy so the cfg split stays warning-free.

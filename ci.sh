@@ -20,6 +20,8 @@ run cargo build --workspace --examples --all-features
 # --- per-crate (Linux slice) -------------------------------------------------
 # Each crate alone, so feature unification cannot hide a missing feature.
 run cargo test -p iced_animate
+# The release-only fallbacks (a reused key degrades instead of asserting).
+run cargo test --release -p iced_animate
 run cargo check -p iced_animate --no-default-features
 run cargo test -p iced_animate --all-features
 run cargo clippy -p iced_animate --all-targets --all-features -- -D warnings
@@ -47,7 +49,32 @@ run cargo deny check
 # against each other (a single-crate dry run of anything but iced_animate
 # fails until the others are on crates.io) and verifies every package builds
 # from its packaged files (fonts and OFL.txt included).
-run cargo publish --dry-run -p iced_animate -p iced_texture_cache -p iced_page_router -p iced_luminate --allow-dirty
+#
+# The verification builds each crate against the others as registry crates,
+# and cargo treats a registry crate as immutable: an earlier dry run's
+# extracted sources under registry/src are reused as they are, and so is its
+# compiled library, whose fingerprint does not look at the sources. Both go
+# stale as soon as a crate's API changes, so this run clears its own: the
+# packaged tarballs, this workspace's extractions (and nothing else) and the
+# workspace crates' artifacts in a target directory of its own, where the
+# dependencies stay built.
+crates=(iced_animate iced_texture_cache iced_page_router iced_luminate)
+package_target="target/publish-dry-run"
+registry_src="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+stale=("target/package" "$package_target/package")
+for crate in "${crates[@]}"; do
+  stale+=("$registry_src"/*/"$crate"-[0-9]*)
+  stale+=("$package_target"/debug/deps/{lib,}"$crate"-*)
+  stale+=("$package_target"/debug/{.fingerprint,build}/"$crate"-*)
+done
+for path in "${stale[@]}"; do
+  # An unmatched glob stays as written and names nothing.
+  if [[ -e "$path" ]]; then
+    echo "- $path"
+    rm -rf -- "$path"
+  fi
+done
+CARGO_TARGET_DIR="$package_target" run cargo publish --dry-run -p iced_animate -p iced_texture_cache -p iced_page_router -p iced_luminate --allow-dirty
 # docs.rs-equivalent builds: each crate alone with its docs.rs feature set, so
 # a backend without a Linux platform feature is caught here.
 RUSTDOCFLAGS="-D warnings" run cargo doc -p iced_animate --no-deps --all-features
