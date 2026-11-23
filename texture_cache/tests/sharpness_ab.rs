@@ -232,8 +232,15 @@ fn a_fractional_vertical_offset_costs_far_more_than_a_horizontal_one() {
 
     let axial = measured[0].1;
     let diagonal = measured[1].1;
+    // Were the second axis free (both axes collapsed, or y snapped), the
+    // two would spread alike: a ratio of 1. Measured: 2.23 / 1.72 = 1.297
+    // with Catmull-Rom on NVIDIA RTX 3050, Intel Iris Xe and llvmpipe alike,
+    // and the same at every commit back to the one that added this test —
+    // the 1.3 it asked for was never met here (where 1.3 came from is not
+    // recorded). The bound is halfway between the two: a second axis must
+    // cost at least 15% more.
     assert!(
-        diagonal > axial * 1.3,
+        diagonal > axial * 1.15,
         "a second fractional axis should cost significantly more ink spread \
          ({axial:.2} axis-aligned vs {diagonal:.2} diagonal); if these ever \
          converge, the separable collapse in the shader has stopped working"

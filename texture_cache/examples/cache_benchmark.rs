@@ -19,12 +19,14 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, mouse, overlay};
-use iced::widget::{Space, checkbox, column, container, pick_list, row, slider, stack, text};
+use iced::widget::{Space, checkbox, pick_list, slider, text};
 use iced::{
     Background, Border, Color, Event, Length, Padding, Point, Rectangle, Size, Subscription, Theme,
     Vector,
 };
+use iced_texture_cache::stack;
 use iced_texture_cache::{Element, FilterQuality, PixelSnap, Renderer, TextureCache, cached};
+use iced_texture_cache::{column, container, row};
 
 /// Side of one scene cell in logical pixels.
 const CELL: f32 = 14.0;
@@ -344,9 +346,9 @@ fn heavy_scene(cols: usize, rows: usize) -> Element<'static, Message> {
                 })
                 .into()
         });
-        iced::widget::Row::with_children(cells).into()
+        iced_texture_cache::Row::with_children(cells).into()
     });
-    iced::widget::Column::with_children(rows).into()
+    iced_texture_cache::Column::with_children(rows).into()
 }
 
 /// The green box the z-order panels cache.

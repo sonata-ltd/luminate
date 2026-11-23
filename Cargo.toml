@@ -16,6 +16,7 @@ iced_core = "0.14"
 iced_runtime = "0.14"
 iced_graphics = "0.14"
 iced_renderer = { version = "0.14", default-features = false }
+iced_widget = { version = "0.14", default-features = false }
 iced_wgpu = { version = "0.14", default-features = false }
 iced_tiny_skia = { version = "0.14", default-features = false }
 iced_test = "0.14"

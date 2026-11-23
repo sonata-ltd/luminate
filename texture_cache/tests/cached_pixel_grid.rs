@@ -104,12 +104,12 @@ impl Harness {
         let padding = self
             .motion
             .to(key!(), FAST, Padding::ZERO.top(top).left(10.0));
-        let square = iced::widget::container(iced::widget::Space::new())
+        let square = iced_texture_cache::container(iced::widget::Space::new())
             .width(SIDE)
             .height(SIDE)
-            .style(|_: &iced::Theme| iced::widget::container::Style {
+            .style(|_: &iced::Theme| iced_texture_cache::container::Style {
                 background: Some(Color::BLACK.into()),
-                ..iced::widget::container::Style::default()
+                ..iced_texture_cache::container::Style::default()
             });
         let layer: Element<'_, (), iced::Theme, Renderer> = sized(
             cached(self.cache.clone(), square)

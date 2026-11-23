@@ -14,13 +14,14 @@ use iced::advanced::renderer::Headless;
 use iced::advanced::widget::{Operation, operation};
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
-use iced::widget::{button, container, row, space};
+use iced::widget::space;
 use iced::{Color, Event, Length, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::Selector;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{Renderer, TextureCache, cached};
+use iced_texture_cache::{button, container, row};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const FRAME: Duration = Duration::from_millis(16);
@@ -229,20 +230,17 @@ fn oversized_content_falls_back_inline_at_its_own_position() {
     );
 }
 
-/// Content too large for a texture is drawn upright under a rotation (same
-/// centre and area). It has to be culled and clipped by that upright
-/// picture, not by the rotated one it stands in for: a 17 000 × 40 bar at
-/// (20, 20), turned a quarter about its centre (8 520, 40) and moved right,
-/// stands upright at x = 8 520 + `shift` ± 20 — wholly or mostly off this
-/// window — while its fallback lies along y = 20..60 with that same centre,
-/// across most of it.
+/// Content too large for a texture is drawn exactly, in tiles of the part
+/// that is visible: turned, it is turned. (Changed with the retained scene:
+/// item 1 drew it upright, at the same centre and area.) A 17 000 × 40 bar at
+/// (20, 20), turned a quarter about its centre (8 520, 40) and moved right by
+/// `shift`, stands at x = 8 520 + `shift` ± 20, across the whole window's
+/// height.
 #[test]
-fn oversized_turned_content_is_culled_and_clipped_by_what_is_drawn() {
+fn oversized_turned_content_is_drawn_turned_in_tiles() {
     use iced_texture_cache::transform::TransformList;
 
-    // Off the window entirely when turned (x from 17 500), and partly on it
-    // (x 16 500..16 540, so the turned clip is a 40 px sliver).
-    for shift in [9_000.0, 8_000.0] {
+    for shift in [8_000.0, 0.0] {
         let mut h = Harness::new(Size::new(17_100.0, 100.0));
         let cache = TextureCache::new();
         let view = container(
@@ -259,28 +257,33 @@ fn oversized_turned_content_is_culled_and_clipped_by_what_is_drawn() {
         .padding(20);
         let rgba = h.frame(view, &[], 1.0);
         let centre = 8_520 + shift as usize;
-        for x in [10_000, 12_000, centre - 5_000] {
+        for y in [5, 50, 95] {
             assert_eq!(
-                h.pixel(&rgba, x, 40),
+                h.pixel(&rgba, centre, y),
                 [255, 0, 0, 255],
-                "shift {shift}: the upright fallback covers x = {x}"
+                "shift {shift}: the turned bar covers ({centre}, {y})"
             );
         }
         assert_eq!(
-            h.pixel(&rgba, 10_000, 10),
+            h.pixel(&rgba, centre - 40, 50),
             [255, 255, 255, 255],
-            "shift {shift}: and is upright, 40 px tall"
+            "shift {shift}: and is 40 px wide"
         );
-        assert_eq!(cache.record_count(), 0);
+        assert_eq!(
+            h.pixel(&rgba, 10_000 - shift as usize / 2, 40),
+            [255, 255, 255, 255],
+            "shift {shift}: nothing lies along the layout box"
+        );
+        assert_eq!(cache.record_count(), 0, "too large for one texture");
     }
 }
 
-/// A morph moves content too large for a texture before the rotation
-/// does, and the upright picture drawn in its place is the closest map to
-/// the two together. The pointer has to go back through that same map: a
-/// 17 000 × 40 button turned a quarter about its centre and morphed 20 px
-/// to the right is drawn 20 px *down* from its layout box, and a press
-/// there must press it.
+/// A morph moves content too large for a texture before the rotation does,
+/// and the tiles are drawn under the two together; the pointer goes back
+/// through the same map. A 17 000 × 40 button turned a quarter about its
+/// centre (8 520, 40) and morphed 20 px to the right is drawn 20 px *down*,
+/// standing at x = 8 500..8 540: a press there presses it. (Changed with
+/// the retained scene: item 1 drew it upright.)
 #[test]
 fn a_press_on_morphed_oversized_turned_content_lands_where_it_is_drawn() {
     use iced::mouse::Button;
@@ -312,21 +315,20 @@ fn a_press_on_morphed_oversized_turned_content_lands_where_it_is_drawn() {
         .padding(20)
     };
 
-    let at = iced::Point::new(100.0, 70.0);
+    let at = iced::Point::new(8_520.0, 50.0);
     h.cursor = mouse::Cursor::Available(at);
     let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
     let rgba = h.frame(view(), std::slice::from_ref(&moved), 1.0);
     let _ = h.frame(view(), &[moved], 1.0);
-    // Drawn there: y = 40..80, not the layout box's 20..60.
     assert_ne!(
-        h.pixel(&rgba, 100, 70),
+        h.pixel(&rgba, 8_520, 50),
         [255, 255, 255, 255],
-        "drawn at (100, 70)"
+        "drawn at (8 520, 50)"
     );
     assert_eq!(
-        h.pixel(&rgba, 100, 30),
+        h.pixel(&rgba, 100, 40),
         [255, 255, 255, 255],
-        "and not above"
+        "and not along the layout box"
     );
     assert_eq!(cache.record_count(), 0, "too large for a texture");
 
@@ -426,8 +428,8 @@ fn a_scale_whose_area_overflows_is_never_drawn_live() {
 /// there is nothing to see.
 #[test]
 fn extreme_but_finite_maps_never_panic() {
-    use iced::widget::stack;
     use iced_texture_cache::frosted;
+    use iced_texture_cache::stack;
     use iced_texture_cache::transform::{Affine, TransformList, TransformOrigin};
 
     let maps = [

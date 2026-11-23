@@ -1,0 +1,1538 @@
+//! Culled traversal (round P): a layer whose content reports how it draws
+//! finds its members without drawing what is out of view, and draws exactly
+//! what a full traversal draws — first frame, scrolling, transformed
+//! overflow, members joining and leaving — on both backends. Pixels are
+//! compared with the same scene drawn with culling off
+//! (`testing::cull_members(false)`); the work is counted (canvas
+//! generations, text draws, widget draws, culled passes, fallbacks).
+//!
+//! The counters are process-wide: one test at a time.
+#![cfg(all(feature = "tiny-skia", feature = "canvas"))]
+
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Headless};
+use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, clipboard};
+use iced::time::Instant;
+use iced::widget::{canvas, space, text};
+use iced::{Color, Degrees, Event, Length, Padding, Point, Rectangle, Size, Vector, mouse, window};
+use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::report::{self, ChildReport, DrawReport, DrawReporting};
+use iced_texture_cache::testing::{
+    DiscoveryCounts, cull_members, discovery_counts, exact_sampling, force_tiles,
+    headless_tiny_skia, reset_discovery_counts,
+};
+use iced_texture_cache::transform::TransformList;
+use iced_texture_cache::{Renderer, layer, stack};
+
+type El<'a> = iced_texture_cache::Element<'a, ()>;
+
+static ALONE: Mutex<()> = Mutex::new(());
+static GENERATED: AtomicUsize = AtomicUsize::new(0);
+
+const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
+const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
+const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
+const ORANGE: Color = Color::from_rgb(1.0, 0.6, 0.0);
+const SIZE: Size = Size::new(200.0, 100.0);
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    let guard = ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    exact_sampling(true);
+    force_tiles(false);
+    cull_members(true);
+    guard
+}
+
+/// A canvas that counts its geometry's generation.
+struct Generated(Color);
+
+impl canvas::Program<(), iced::Theme, Renderer> for Generated {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry<Renderer>> {
+        let _ = GENERATED.fetch_add(1, Ordering::Relaxed);
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.0);
+        vec![frame.into_geometry()]
+    }
+}
+
+fn generated() -> usize {
+    GENERATED.swap(0, Ordering::Relaxed)
+}
+
+fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
+    iced_texture_cache::container(space())
+        .width(width)
+        .height(height)
+        .style(move |_| iced::widget::container::Style::default().background(colour))
+        .into()
+}
+
+/// Row `i` of a tall list: a box and a line of text, 50 px — content a
+/// display list keeps, so a live layer stays live.
+fn cell(i: usize) -> El<'static> {
+    iced_texture_cache::row![
+        solid(if i.is_multiple_of(2) { RED } else { BLUE }, 100.0, 50.0),
+        text(format!("row {i}")).size(10),
+    ]
+    .into()
+}
+
+/// Row `i` with a counted canvas instead of the box: content only a texture
+/// holds (a tiled layer here).
+fn canvas_cell(i: usize) -> El<'static> {
+    iced_texture_cache::row![
+        canvas(Generated(if i.is_multiple_of(2) { RED } else { BLUE }))
+            .width(100.0)
+            .height(50.0),
+        text(format!("row {i}")).size(10),
+    ]
+    .into()
+}
+
+fn hidden() -> iced_texture_cache::scrollable::Direction {
+    iced_texture_cache::scrollable::Direction::Vertical(
+        iced_texture_cache::scrollable::Scrollbar::new()
+            .width(0)
+            .scroller_width(0),
+    )
+}
+
+/// A window drawing frames headlessly, with events.
+struct Window {
+    renderer: Renderer,
+    cache: Option<user_interface::Cache>,
+    now: Instant,
+}
+
+impl Window {
+    fn new(renderer: Renderer) -> Self {
+        Self {
+            renderer,
+            cache: Some(user_interface::Cache::default()),
+            now: Instant::now(),
+        }
+    }
+
+    fn frame(&mut self, root: El<'_>) -> Vec<u8> {
+        self.frame_with(root, &[], mouse::Cursor::Unavailable)
+    }
+
+    fn frame_with(&mut self, root: El<'_>, events: &[Event], cursor: mouse::Cursor) -> Vec<u8> {
+        self.now += Duration::from_millis(16);
+        let cache = self.cache.take().expect("returned after every frame");
+        let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
+            UserInterface::build(root, SIZE, cache, &mut self.renderer);
+        let mut all = events.to_vec();
+        all.push(Event::Window(window::Event::RedrawRequested(self.now)));
+        let _ = ui.update(
+            &all,
+            cursor,
+            &mut self.renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        self.renderer.reset(Rectangle::with_size(SIZE));
+        ui.draw(
+            &mut self.renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            cursor,
+        );
+        self.cache = Some(ui.into_cache());
+        self.renderer.screenshot(
+            Size::new(SIZE.width as u32, SIZE.height as u32),
+            1.0,
+            Color::WHITE,
+        )
+    }
+}
+
+fn headless_wgpu() -> Renderer {
+    iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(16.0),
+        Some("wgpu"),
+    ))
+    .expect("a GPU adapter is available")
+}
+
+fn pixel(shot: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let at = (y * SIZE.width as usize + x) * 4;
+    [shot[at], shot[at + 1], shot[at + 2]]
+}
+
+fn is(colour: [u8; 3], want: Color) -> bool {
+    let want = [want.r, want.g, want.b].map(|c| (c * 255.0).round() as u8);
+    colour.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
+}
+
+/// The bounds of the pixels that differ: (x0, y0, x1, y1).
+fn where_differing(a: &[u8], b: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let width = SIZE.width as usize;
+    a.chunks(4)
+        .zip(b.chunks(4))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| (i % width, i / width))
+        .fold(None, |bounds, (x, y)| match bounds {
+            None => Some((x, y, x, y)),
+            Some((x0, y0, x1, y1)) => Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y))),
+        })
+}
+
+fn differing(a: &[u8], b: &[u8]) -> usize {
+    a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count()
+}
+
+/// One frame's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Work {
+    canvases: usize,
+    counts: DiscoveryCounts,
+}
+
+/// Draws `frames` of `scene` (frame `i` gets the events of `events(i)`),
+/// culling on or off; the shots and each frame's work.
+fn run(
+    renderer: fn() -> Renderer,
+    culling: bool,
+    frames: usize,
+    scene: &dyn Fn(usize) -> El<'static>,
+    events: &dyn Fn(usize) -> (Vec<Event>, mouse::Cursor),
+) -> (Vec<Vec<u8>>, Vec<Work>) {
+    cull_members(culling);
+    let mut window = Window::new(renderer());
+    let mut shots = Vec::new();
+    let mut work = Vec::new();
+    for i in 0..frames {
+        let (events, cursor) = events(i);
+        let _ = generated();
+        reset_discovery_counts();
+        shots.push(window.frame_with(scene(i), &events, cursor));
+        work.push(Work {
+            canvases: generated(),
+            counts: discovery_counts(),
+        });
+    }
+    cull_members(true);
+    (shots, work)
+}
+
+fn no_events(_: usize) -> (Vec<Event>, mouse::Cursor) {
+    (Vec::new(), mouse::Cursor::Unavailable)
+}
+
+/// Culled and full runs of `scene`: every frame equal; the work of each.
+fn compare(
+    name: &str,
+    renderer: fn() -> Renderer,
+    frames: usize,
+    scene: &dyn Fn(usize) -> El<'static>,
+    events: &dyn Fn(usize) -> (Vec<Event>, mouse::Cursor),
+) -> (Vec<Vec<u8>>, Vec<Work>, Vec<Work>) {
+    let (culled, culled_work) = run(renderer, true, frames, scene, events);
+    let (full, full_work) = run(renderer, false, frames, scene, events);
+    for (frame, (a, b)) in culled.iter().zip(&full).enumerate() {
+        assert_eq!(
+            differing(a, b),
+            0,
+            "{name}: frame {frame} differs from a full traversal (culled {:?}, full {:?})",
+            culled_work[frame],
+            full_work[frame]
+        );
+    }
+    (culled, culled_work, full_work)
+}
+
+/// Forty rows in a column, 2 000 px tall, in a layer inside a scrollable
+/// 100 px tall, in a layer: the shape of `review.rs`'s culling case, built
+/// from luminate's containers.
+fn tall(live: bool, member: Option<(usize, Vector)>) -> El<'static> {
+    let mut rows: Vec<El<'static>> = (0..40)
+        .map(|i| if live { cell(i) } else { canvas_cell(i) })
+        .collect();
+    if let Some((at, by)) = member {
+        rows[at] = iced_texture_cache::row![
+            layer(solid(ORANGE, 60.0, 40.0)).translate(by),
+            text(format!("row {at}")).size(10),
+        ]
+        .height(50.0)
+        .into();
+    }
+    let column = iced_texture_cache::column(rows);
+    layer(stack![
+        solid(GREEN, 200.0, 100.0),
+        iced_texture_cache::scrollable(layer(column).live_at_rest(live))
+            .direction(hidden())
+            .height(100.0),
+    ])
+    .into()
+}
+
+// 1. An eligible path draws nothing out of view on its first frame.
+
+fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Live: the content kept as a display list, captured for what is in
+    // view. Three rows touch the 100 px in view (grown by its margin).
+    let (_, culled, full) = compare("live", renderer, 4, &|_| tall(true, None), &no_events);
+    eprintln!(
+        "CULLING live: first frame culled {} text draws, full {}; at rest {:?}",
+        culled[0].counts.text_draws,
+        full[0].counts.text_draws,
+        culled[1..]
+            .iter()
+            .map(|w| w.counts.text_draws)
+            .collect::<Vec<_>>()
+    );
+    assert!(culled[0].counts.text_draws <= 4, "live: {:?}", culled[0]);
+    assert!(full[0].counts.text_draws >= 40, "live, full: {:?}", full[0]);
+    assert!(culled[0].counts.culled_passes >= 1, "live: {:?}", culled[0]);
+    assert_eq!(culled[0].counts.fallbacks, 0, "live: {:?}", culled[0]);
+    assert_eq!(culled[0].counts.unknown, 0, "live: {:?}", culled[0]);
+    assert!(
+        culled[1..].iter().all(|w| w.counts.text_draws == 0),
+        "live: at rest"
+    );
+    // Tiled: canvases, which only a texture holds. The pass that finds the
+    // members draws three rows; the tiles in view are recorded whole (a
+    // tile is 1 024 texels: rows 0 to 20).
+    force_tiles(true);
+    let (_, culled, full) = compare("tiled", renderer, 4, &|_| tall(false, None), &no_events);
+    force_tiles(false);
+    eprintln!(
+        "CULLING tiled: first frame culled {} canvases, full {}; at rest {:?}",
+        culled[0].canvases,
+        full[0].canvases,
+        culled[1..].iter().map(|w| w.canvases).collect::<Vec<_>>()
+    );
+    let membership = full[0].canvases - culled[0].canvases;
+    assert!(
+        membership >= 37,
+        "tiled: the culled first frame saved {membership} canvases"
+    );
+    assert!(
+        culled[0].counts.culled_passes >= 1,
+        "tiled: {:?}",
+        culled[0]
+    );
+    assert_eq!(culled[0].counts.fallbacks, 0, "tiled: {:?}", culled[0]);
+    assert!(
+        culled[1..].iter().all(|w| w.canvases == 0),
+        "tiled: at rest"
+    );
+}
+
+// 2. A member laid out out of view and moved into view by its transform is
+// drawn; the cost of a member far from where it shows.
+
+fn assert_an_offscreen_member_moved_into_view_is_drawn(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let mut costs = Vec::new();
+    for at in [4_usize, 20, 36] {
+        let by = Vector::new(10.0, -(at as f32) * 50.0 + 10.0);
+        let (shots, culled, full) = compare(
+            "offscreen member",
+            renderer,
+            3,
+            &|_| tall(true, Some((at, by))),
+            &no_events,
+        );
+        let shown = pixel(&shots[0], 30, 25);
+        assert!(is(shown, ORANGE), "row {at}: the member shows {shown:?}");
+        assert_eq!(culled[0].counts.fallbacks, 0);
+        costs.push((at, culled[0].counts.text_draws, full[0].counts.text_draws));
+    }
+    // The way to a member far from where it shows widens the pass by every
+    // row between: the cost approaches a full traversal's.
+    eprintln!("CULLING far member (row, text draws culled, text draws full): {costs:?}");
+    assert!(costs[0].1 < costs[2].1, "{costs:?}");
+    assert!(costs[2].1 * 10 >= costs[2].2 * 8, "{costs:?}");
+}
+
+// 3. Transformed overflow beneath each unknown wrapper: a full traversal,
+// counted, and pixels equal to it.
+
+/// A wrapper that hides itself — tree, state and `operate` forwarded to its
+/// content, as iced's `pin` and `themer` do — and clips its content with a
+/// plain layer: invisible to any walk, caught by the check.
+struct Hidden<'a>(El<'a>);
+
+impl Widget<(), iced::Theme, Renderer> for Hidden<'_> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.0.as_widget().tag()
+    }
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.0.as_widget().state()
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.0.as_widget().children()
+    }
+    fn diff(&self, tree: &mut Tree) {
+        self.0.as_widget().diff(tree);
+    }
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.0.as_widget_mut().layout(tree, renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.0
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        renderer.with_layer(layout.bounds(), |renderer| {
+            self.0
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        });
+    }
+}
+
+/// A member turned and pushed past the box it is laid out in.
+fn turned_member() -> El<'static> {
+    layer(solid(ORANGE, 30.0, 30.0))
+        .transform(
+            TransformList::new()
+                .translate(40.0, 30.0)
+                .rotate(Degrees(30.0)),
+        )
+        .into()
+}
+
+/// The rows above, then `wrapper` around the turned member, in a tall list
+/// in a live layer in a scrollable.
+fn under(wrapper: &dyn Fn(El<'static>) -> El<'static>) -> El<'static> {
+    let mut rows: Vec<El<'static>> = (0..10).map(cell).collect();
+    rows.insert(
+        1,
+        iced_texture_cache::container(wrapper(turned_member()))
+            .width(60.0)
+            .height(40.0)
+            .into(),
+    );
+    layer(stack![
+        solid(GREEN, 200.0, 100.0),
+        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+            .direction(hidden())
+            .height(100.0),
+    ])
+    .into()
+}
+
+type Wrap = fn(El<'static>) -> El<'static>;
+
+#[allow(clippy::too_many_lines)] // one wrapper after another
+fn assert_unknown_wrappers_fall_back(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let stock: [(&str, Wrap); 9] = [
+        ("stock column", |c| iced::widget::column![c].into()),
+        ("stock row", |c| iced::widget::row![c].into()),
+        ("stock container", |c| iced::widget::container(c).into()),
+        ("stock scrollable", |c| iced::widget::scrollable(c).into()),
+        ("stock button", |c| {
+            iced::widget::button(c).clip(true).into()
+        }),
+        ("stock stack", |c| iced::widget::stack![space(), c].into()),
+        ("stock keyed column", |c| {
+            iced::widget::keyed_column([(0, c)]).into()
+        }),
+        ("stock tooltip", |c| {
+            iced::widget::tooltip(c, text("tip"), iced::widget::tooltip::Position::Top).into()
+        }),
+        ("stock grid", |c| iced::widget::grid([c]).into()),
+    ];
+    for (name, wrap) in stock {
+        let (_, culled, _) = compare(name, renderer, 3, &|_| under(&wrap), &no_events);
+        assert!(culled[0].counts.unknown >= 1, "{name}: {:?}", culled[0]);
+        assert_eq!(culled[0].counts.culled_passes, 0, "{name}: {:?}", culled[0]);
+    }
+    // A pane grid (one pane holding the member): unknown too.
+    let state: &'static iced::widget::pane_grid::State<()> =
+        Box::leak(Box::new(iced::widget::pane_grid::State::new(()).0));
+    let (_, culled, _) = compare(
+        "stock pane grid",
+        renderer,
+        3,
+        &|_| {
+            under(&|c| {
+                let member = RefCell::new(Some(c));
+                iced::widget::pane_grid(state, move |_, (), _| {
+                    iced::widget::pane_grid::Content::new(
+                        member.borrow_mut().take().unwrap_or_else(|| space().into()),
+                    )
+                })
+                .into()
+            })
+        },
+        &no_events,
+    );
+    assert!(culled[0].counts.unknown >= 1, "pane grid: {:?}", culled[0]);
+    assert_eq!(
+        culled[0].counts.culled_passes, 0,
+        "pane grid: {:?}",
+        culled[0]
+    );
+    // Invisible to the walk: the check finds the clip at the member.
+    let (_, culled, _) = compare(
+        "hidden clipping wrapper",
+        renderer,
+        3,
+        &|_| under(&|c| El::new(Hidden(c))),
+        &no_events,
+    );
+    assert!(culled[0].counts.fallbacks >= 1, "hidden: {:?}", culled[0]);
+    // A hidden wrapper that does nothing is nothing: culled, sound.
+    let (_, culled, _) = compare(
+        "mouse area",
+        renderer,
+        3,
+        &|_| under(&|c| iced::widget::mouse_area(c).into()),
+        &no_events,
+    );
+    assert!(
+        culled[0].counts.culled_passes >= 1,
+        "mouse area: {:?}",
+        culled[0]
+    );
+    assert_eq!(culled[0].counts.fallbacks, 0, "mouse area: {:?}", culled[0]);
+    // iced's `hover` and `float` are hidden too (they hand `operate` to
+    // their children, no traversal of their own): at rest neither opens a
+    // layer nor translates around the member, so the pass is sound. (`hover`
+    // opens a plain layer around its top while hovered, which the check
+    // would find; `float` floats in an overlay, outside any layer's pass.)
+    let hidden_stock: [(&str, Wrap); 2] = [
+        ("hover", |c| iced::widget::hover(c, text("top"))),
+        ("float", |c| iced::widget::float(c).into()),
+    ];
+    for (name, wrap) in hidden_stock {
+        let (_, culled, _) = compare(name, renderer, 3, &|_| under(&wrap), &no_events);
+        assert_eq!(culled[0].counts.fallbacks, 0, "{name}: {:?}", culled[0]);
+        assert_eq!(culled[0].counts.unknown, 0, "{name}: {:?}", culled[0]);
+    }
+    // Luminate's own containers around the same member: culled, sound.
+    let own: [(&str, Wrap); 6] = [
+        ("column", |c| iced_texture_cache::column![c].into()),
+        ("container clip", |c| {
+            iced_texture_cache::container(c).clip(true).into()
+        }),
+        ("button clip", |c| {
+            iced_texture_cache::button(c).clip(true).into()
+        }),
+        ("scrollable", |c| iced_texture_cache::scrollable(c).into()),
+        ("grid", |c| iced_texture_cache::grid([c]).into()),
+        ("keyed column", |c| {
+            iced_texture_cache::keyed::column([(0, c)]).into()
+        }),
+    ];
+    for (name, wrap) in own {
+        let (_, culled, _) = compare(name, renderer, 3, &|_| under(&wrap), &no_events);
+        assert!(
+            culled[0].counts.culled_passes >= 1,
+            "{name}: {:?}",
+            culled[0]
+        );
+        assert_eq!(culled[0].counts.fallbacks, 0, "{name}: {:?}", culled[0]);
+        assert_eq!(culled[0].counts.unknown, 0, "{name}: {:?}", culled[0]);
+    }
+}
+
+// 4. A custom widget that opts in through the trait, and the wrapper.
+
+/// A custom container: one child, its viewport cut to its bounds, through
+/// the trait when `reports`.
+struct Panel<'a> {
+    content: El<'a>,
+    reports: bool,
+}
+
+impl DrawReporting<Renderer> for Panel<'_> {
+    fn draw_report(&self, _tree: &Tree, layout: Layout<'_>) -> DrawReport {
+        DrawReport::new().child(ChildReport::new().narrowed_to(layout.bounds()))
+    }
+
+    fn operate_child(
+        &mut self,
+        _index: usize,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+}
+
+impl Widget<(), iced::Theme, Renderer> for Panel<'_> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.reports {
+            report::operate(self, tree, layout, renderer, operation);
+        } else {
+            operation.container(None, layout.bounds());
+            operation.traverse(&mut |operation| {
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    operation,
+                );
+            });
+        }
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        report::hand(
+            renderer,
+            viewport,
+            |viewport| bounds.intersection(viewport),
+            |renderer, viewport| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    layout,
+                    cursor,
+                    viewport,
+                );
+            },
+        );
+    }
+}
+
+fn panel_list(reports: bool) -> El<'static> {
+    let column = iced_texture_cache::column((0..40).map(cell));
+    layer(stack![
+        solid(GREEN, 200.0, 100.0),
+        iced_texture_cache::scrollable(
+            layer(El::new(Panel {
+                content: column.into(),
+                reports,
+            }))
+            .live_at_rest(true)
+        )
+        .direction(hidden())
+        .height(100.0),
+    ])
+    .into()
+}
+
+fn assert_custom_widgets_opt_in(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let (_, opted, _) = compare(
+        "panel reporting",
+        renderer,
+        3,
+        &|_| panel_list(true),
+        &no_events,
+    );
+    let (_, unknown, _) = compare(
+        "panel silent",
+        renderer,
+        3,
+        &|_| panel_list(false),
+        &no_events,
+    );
+    eprintln!(
+        "CULLING custom panel: reporting {} text draws, silent {}",
+        opted[0].counts.text_draws, unknown[0].counts.text_draws
+    );
+    assert!(
+        opted[0].counts.culled_passes >= 1 && opted[0].counts.fallbacks == 0,
+        "{:?}",
+        opted[0]
+    );
+    assert!(
+        opted[0].counts.text_draws + 30 <= unknown[0].counts.text_draws,
+        "{opted:?} {unknown:?}"
+    );
+    assert!(unknown[0].counts.unknown >= 1, "{:?}", unknown[0]);
+    // The wrapper, each behaviour it reports.
+    let wrapped: [(&str, Wrap); 3] = [
+        ("reported clip", |c| report::reported(c).clip(true).into()),
+        ("reported translate", |c| {
+            report::reported(c).translate(Vector::new(5.0, 3.0)).into()
+        }),
+        ("reported unchanged", |c| {
+            report::reported(c).forwards_unchanged().into()
+        }),
+    ];
+    for (name, wrap) in wrapped {
+        let (_, culled, _) = compare(name, renderer, 3, &|_| under(&wrap), &no_events);
+        assert!(
+            culled[0].counts.culled_passes >= 1,
+            "{name}: {:?}",
+            culled[0]
+        );
+        assert_eq!(culled[0].counts.fallbacks, 0, "{name}: {:?}", culled[0]);
+        assert_eq!(culled[0].counts.unknown, 0, "{name}: {:?}", culled[0]);
+    }
+}
+
+// 5. Layout, structure, scroll and the explicit hook: found again, equal to
+// a full traversal frame by frame.
+
+#[allow(clippy::too_many_lines)] // one case after another, read top to bottom
+fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Layout: the member's row moves up into view at frame 2.
+    let (shots, _, _) = compare(
+        "layout",
+        renderer,
+        4,
+        &|frame| {
+            tall(
+                true,
+                Some((if frame < 2 { 30 } else { 1 }, Vector::new(10.0, 0.0))),
+            )
+        },
+        &no_events,
+    );
+    assert!(
+        is(pixel(&shots[3], 30, 70), ORANGE),
+        "layout: {:?}",
+        pixel(&shots[3], 30, 70)
+    );
+    // Structure: a member joins in view at frame 2, and leaves at frame 3.
+    let (shots, _, _) = compare(
+        "structure",
+        renderer,
+        5,
+        &|frame| {
+            tall(
+                true,
+                (frame == 2 || frame == 4).then_some((0, Vector::new(10.0, 5.0))),
+            )
+        },
+        &no_events,
+    );
+    assert!(is(pixel(&shots[2], 30, 25), ORANGE), "structure: joins");
+    assert!(!is(pixel(&shots[3], 30, 25), ORANGE), "structure: leaves");
+    // Scroll: the wheel brings row 10 (the member) into view.
+    let cursor = mouse::Cursor::Available(Point::new(50.0, 50.0));
+    let (shots, culled, _) = compare(
+        "scroll",
+        renderer,
+        4,
+        &|_| tall(true, Some((10, Vector::new(10.0, 0.0)))),
+        &|frame| {
+            if frame == 1 {
+                (
+                    vec![Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -500.0 },
+                    })],
+                    cursor,
+                )
+            } else {
+                (Vec::new(), cursor)
+            }
+        },
+    );
+    assert!(
+        is(pixel(&shots[3], 30, 25), ORANGE),
+        "scroll: {:?}",
+        pixel(&shots[3], 30, 25)
+    );
+    assert!(
+        culled[1..].iter().any(|w| w.counts.culled_passes >= 1),
+        "scroll: {culled:?}"
+    );
+    // The view moves past what a live layer captured (an outer scroll, which
+    // invalidates nothing inside): its content is captured again.
+    let outer = || -> El<'static> {
+        layer(
+            iced_texture_cache::scrollable(
+                layer(iced_texture_cache::column((0..40).map(cell))).live_at_rest(true),
+            )
+            .direction(hidden())
+            .height(100.0),
+        )
+        .into()
+    };
+    let cursor = mouse::Cursor::Available(Point::new(50.0, 50.0));
+    let (shots, _, _) = compare("outer scroll", renderer, 4, &|_| outer(), &|frame| {
+        if frame == 1 {
+            (
+                vec![Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -300.0 },
+                })],
+                cursor,
+            )
+        } else {
+            (Vec::new(), cursor)
+        }
+    });
+    // Row 7 (blue) at 350–400 now shows at 50–100.
+    assert!(
+        is(pixel(&shots[3], 20, 75), BLUE),
+        "outer scroll: {:?}",
+        pixel(&shots[3], 20, 75)
+    );
+    // The hook: a generation change alone finds the members again.
+    let (_, culled, _) = compare(
+        "generation",
+        renderer,
+        4,
+        &|frame| {
+            let rows = iced_texture_cache::column((0..40).map(cell));
+            layer(stack![
+                solid(GREEN, 200.0, 100.0),
+                iced_texture_cache::scrollable(
+                    layer(report::reported(rows).generation(u64::from(frame >= 2)))
+                        .live_at_rest(true)
+                )
+                .direction(hidden())
+                .height(100.0),
+            ])
+            .into()
+        },
+        &no_events,
+    );
+    assert_eq!(
+        culled[1].counts.culled_passes, 0,
+        "generation: at rest {:?}",
+        culled[1]
+    );
+    assert!(
+        culled[2].counts.culled_passes >= 1,
+        "generation: bumped {:?}",
+        culled[2]
+    );
+}
+
+// 5b. Changes nothing but the refresh catches, at frame 3 (after the
+// first frames' own strategy changes): a culled, retained window against a
+// fresh build drawn in full, frame by frame.
+
+/// Each frame of `scene` from a retained window with culling on, against
+/// a fresh window (new caches) drawn with culling off: the scene alone when
+/// it needs no events, else every frame so far replayed (scroll state comes
+/// from the events). The reference is built with `scene(frame, true)`: a
+/// scene whose layers ignore events for the retained window lets them
+/// react in the reference, so that the reference is the full, correct
+/// picture.
+fn compare_fresh(
+    name: &str,
+    renderer: fn() -> Renderer,
+    frames: usize,
+    scene: &dyn Fn(usize, bool) -> El<'static>,
+    events: &dyn Fn(usize) -> (Vec<Event>, mouse::Cursor),
+    replay: bool,
+) -> (Vec<Vec<u8>>, Vec<Work>) {
+    cull_members(true);
+    let mut window = Window::new(renderer());
+    let mut shots = Vec::new();
+    let mut work = Vec::new();
+    for frame in 0..frames {
+        let (now, cursor) = events(frame);
+        reset_discovery_counts();
+        let shot = window.frame_with(scene(frame, false), &now, cursor);
+        work.push(Work {
+            canvases: generated(),
+            counts: discovery_counts(),
+        });
+        cull_members(false);
+        let mut fresh = Window::new(renderer());
+        let mut reference = Vec::new();
+        for earlier in if replay { 0..=frame } else { frame..=frame } {
+            let (then, cursor) = events(earlier);
+            let then = if replay { then } else { Vec::new() };
+            reference = fresh.frame_with(scene(earlier, true), &then, cursor);
+        }
+        cull_members(true);
+        if let Ok(dir) = std::env::var("CULLING_DUMP")
+            && differing(&shot, &reference) != 0
+        {
+            let _ = std::fs::write(format!("{dir}/{name}-{frame}-culled.rgba"), &shot);
+            let _ = std::fs::write(format!("{dir}/{name}-{frame}-fresh.rgba"), &reference);
+        }
+        assert_eq!(
+            differing(&shot, &reference),
+            0,
+            "{name}: frame {frame} differs from a fresh build drawn in full, in {:?} ({:?})",
+            where_differing(&shot, &reference),
+            work[frame]
+        );
+        shots.push(shot);
+    }
+    (shots, work)
+}
+
+/// A tall live list (a layer in a scrollable 100 px tall, in a root layer
+/// that does not invalidate itself on events, so that no older mechanism
+/// redraws the list), `content` at its top: the list draws culled.
+fn live_list(top: El<'static>, rows_from: usize, reference: bool) -> El<'static> {
+    let mut rows = vec![top];
+    rows.extend((rows_from..40).map(cell));
+    layer(
+        iced_texture_cache::scrollable(
+            layer(iced_texture_cache::column(rows).height(2000.0))
+                .live_at_rest(true)
+                .auto_invalidate(reference),
+        )
+        .direction(hidden())
+        .height(100.0),
+    )
+    .auto_invalidate(reference)
+    .into()
+}
+
+fn wheel_at(at: usize, y: f32, cursor: Point) -> impl Fn(usize) -> (Vec<Event>, mouse::Cursor) {
+    move |frame| {
+        let cursor = mouse::Cursor::Available(cursor);
+        if frame == at {
+            (
+                vec![Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+                })],
+                cursor,
+            )
+        } else {
+            (Vec::new(), cursor)
+        }
+    }
+}
+
+fn assert_refresh_layout(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Layout: row 0 grows at frame 3; the rows below and a member move down
+    // 30 px. No widget is new, no member's composite or size changes, and
+    // nothing is invalidated: only the walk sees the layout change.
+    let (shots, work) = compare_fresh(
+        "layout",
+        renderer,
+        6,
+        &|frame, reference| {
+            let top: El<'static> = iced_texture_cache::column![
+                solid(GREEN, 100.0, if frame < 3 { 20.0 } else { 50.0 }),
+                layer(solid(ORANGE, 40.0, 20.0)),
+            ]
+            .into();
+            live_list(top, 1, reference)
+        },
+        &no_events,
+        false,
+    );
+    assert!(
+        is(pixel(&shots[5], 20, 60), ORANGE),
+        "layout: {:?}",
+        pixel(&shots[5], 20, 60)
+    );
+    assert!(work[3].counts.culled_passes >= 1, "layout: {:?}", work[3]);
+}
+
+fn assert_refresh_scroll(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Scroll: a scrollable inside a live layer jumps to its end at frame 3
+    // (anchored at the bottom: no event, nothing invalidated); only the
+    // scroll offset it reports tells the layer.
+    let (shots, work) = compare_fresh(
+        "scroll",
+        renderer,
+        6,
+        &|frame, reference| {
+            let inner = iced_texture_cache::scrollable(iced_texture_cache::column(
+                (0..20).map(|i| cell(i + 1)),
+            ))
+            .direction(hidden())
+            .height(80.0);
+            let inner = if frame < 3 {
+                inner
+            } else {
+                inner.anchor_bottom()
+            };
+            live_list(inner.into(), 3, reference)
+        },
+        &no_events,
+        false,
+    );
+    // The inner list moved: its end shows (equal to the fresh build, above).
+    assert!(differing(&shots[2], &shots[5]) > 0, "scroll: nothing moved");
+    assert!(work[3].counts.culled_passes >= 1, "scroll: {:?}", work[3]);
+}
+
+fn assert_refresh_outer_scroll(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Outer scroll: the scrollable in the root layer scrolls at frame 3 (the
+    // root does not invalidate itself on events): only the root's walk sees
+    // the offset, and finds the live list again where it now is.
+    let (shots, work) = compare_fresh(
+        "outer scroll",
+        renderer,
+        6,
+        &|_, reference| -> El<'static> {
+            layer(
+                iced_texture_cache::scrollable(
+                    layer(iced_texture_cache::column((0..40).map(cell))).live_at_rest(true),
+                )
+                .direction(hidden())
+                .height(100.0),
+            )
+            .auto_invalidate(reference)
+            .into()
+        },
+        &wheel_at(3, -300.0, Point::new(50.0, 50.0)),
+        true,
+    );
+    assert!(
+        is(pixel(&shots[5], 20, 75), BLUE),
+        "outer scroll: {:?}",
+        pixel(&shots[5], 20, 75)
+    );
+    assert!(
+        work[3].counts.culled_passes >= 1,
+        "outer scroll: {:?}",
+        work[3]
+    );
+}
+
+fn assert_refresh_coverage(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Coverage: the root layer is moved up 300 px at frame 3, which brings
+    // rows 6–8 of a live member into view. Nothing is drawn again (a move
+    // re-composites): only the visible region leaving what the member's
+    // list covered tells it to capture again.
+    let (shots, work) = compare_fresh(
+        "coverage",
+        renderer,
+        6,
+        &|frame, _| -> El<'static> {
+            // In a scrollable, so that the layers' boxes are the list's
+            // 2 000 px, not the window's 100.
+            let root =
+                layer(layer(iced_texture_cache::column((0..40).map(cell))).live_at_rest(true))
+                    .translate(Vector::new(0.0, if frame < 3 { 0.0 } else { -300.0 }));
+            iced_texture_cache::scrollable(root)
+                .direction(hidden())
+                .height(100.0)
+                .into()
+        },
+        &no_events,
+        false,
+    );
+    assert!(
+        is(pixel(&shots[5], 20, 75), BLUE),
+        "coverage: {:?}",
+        pixel(&shots[5], 20, 75)
+    );
+    assert!(work[3].counts.culled_passes >= 1, "coverage: {:?}", work[3]);
+}
+
+// A layer that never joins (its container culls it: it lies past the
+// layer around's box) asks to be reached once, not every frame: at rest,
+// nothing is drawn again. (Asking every frame redrew the layer around, and
+// with it a live member, each frame: found by the differential test.)
+
+fn assert_an_unreached_member_asks_once(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let scene = |_: usize, _: bool| -> El<'static> {
+        layer(iced_texture_cache::column![
+            solid(GREEN, 100.0, 150.0),
+            layer(solid(ORANGE, 20.0, 20.0)),
+        ])
+        .into()
+    };
+    let (_, work) = compare_fresh("unreached", renderer, 6, &scene, &no_events, false);
+    let at_rest: u64 = work[2..]
+        .iter()
+        .map(|w| w.counts.culled_passes + w.counts.full_passes + w.counts.texture_records)
+        .sum();
+    assert_eq!(at_rest, 0, "passes at rest: {work:?}");
+}
+
+// 6. Scrolling: a member joined under a culled viewport, in a scrollable
+// reaching past it, is cut by the scrollable's clip as a full traversal
+// opens it — not by the culled viewport — when the view moves on.
+
+fn scrolled_clip() -> El<'static> {
+    // The member's box is 60–90; it is drawn 38 px lower (98–128), past
+    // the 100 px in view when it joins: the culled viewport holds its box
+    // and what is in view, so a clip cut to that viewport would end at 101.
+    let inner = iced_texture_cache::scrollable(iced_texture_cache::column![
+        layer(solid(ORANGE, 40.0, 30.0)).translate(Vector::new(0.0, 38.0)),
+        space().height(200.0),
+    ])
+    .direction(hidden())
+    .height(100.0);
+    let content = iced_texture_cache::column![
+        solid(GREEN, 100.0, 60.0),
+        inner,
+        iced_texture_cache::column((0..20).map(canvas_cell)),
+    ];
+    layer(
+        iced_texture_cache::scrollable(layer(content))
+            .direction(hidden())
+            .height(100.0),
+    )
+    .into()
+}
+
+fn assert_a_scrolled_member_keeps_its_full_clip(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    force_tiles(true);
+    // Over the outer scrollable, above the inner one.
+    let cursor = mouse::Cursor::Available(Point::new(50.0, 30.0));
+    let (shots, culled, _) = compare(
+        "scrolled clip",
+        renderer,
+        5,
+        &|_| scrolled_clip(),
+        &|frame| {
+            if frame == 2 {
+                (
+                    vec![Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -50.0 },
+                    })],
+                    cursor,
+                )
+            } else {
+                (Vec::new(), cursor)
+            }
+        },
+    );
+    force_tiles(false);
+    // After the scroll the member's lower part, past what was in view when
+    // it joined, shows: layout y 120, on screen 70.
+    let shown = pixel(&shots[4], 20, 70);
+    assert!(
+        is(shown, ORANGE),
+        "the member below the old view: {shown:?}"
+    );
+    assert!(
+        culled.iter().any(|w| w.counts.culled_passes >= 1),
+        "{culled:?}"
+    );
+    assert!(culled.iter().all(|w| w.counts.fallbacks == 0), "{culled:?}");
+}
+
+// 7. Buttons, modelled exactly (`button.rs:395`–`396`).
+
+fn buttons(case: usize, frame: usize) -> El<'static> {
+    let member =
+        |by: Vector| -> El<'static> { layer(solid(ORANGE, 30.0, 30.0)).translate(by).into() };
+    let mut rows: Vec<El<'static>> = (0..30).map(cell).collect();
+    match case {
+        // Transformed and overflowing the button it is in.
+        0 => {
+            rows[0] = iced_texture_cache::button(turned_member())
+                .clip(true)
+                .height(50.0)
+                .into();
+        }
+        // Inside an ancestor clip (a scrollable 40 px tall), overflowing.
+        1 => {
+            rows[0] = iced_texture_cache::scrollable(
+                iced_texture_cache::button(member(Vector::new(20.0, 25.0))).clip(true),
+            )
+            .height(40.0)
+            .into();
+        }
+        // Laid out out of view; its member moved into view at frame 1.
+        2 => {
+            let by = if frame >= 1 {
+                Vector::new(0.0, -1200.0)
+            } else {
+                Vector::ZERO
+            };
+            rows[25] = iced_texture_cache::button(member(by))
+                .clip(true)
+                .padding(Padding::ZERO)
+                .into();
+        }
+        _ => {}
+    }
+    if case == 3 {
+        return off_view_button(frame);
+    }
+    layer(stack![
+        solid(GREEN, 200.0, 100.0),
+        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+            .direction(hidden())
+            .height(100.0),
+    ])
+    .into()
+}
+
+/// A clipping button laid out above what is in view (the scrollable around
+/// the layer is scrolled 300 px from frame 1), whose content is drawn 60 px
+/// lower and 150 px right, into view and clear of the rows: a full traversal hands the content the button's bounds
+/// (so its column culls itself, and nothing shows); an off-view button hands
+/// the viewport *whole*, which a culled pass, cut to what a full traversal
+/// hands, must not let through.
+fn off_view_button(frame: usize) -> El<'static> {
+    let content = report::reported(iced_texture_cache::column![
+        solid(ORANGE, 40.0, 10.0),
+        solid(ORANGE, 40.0, 10.0),
+    ])
+    .translate(Vector::new(150.0, 60.0));
+    // A keyed column culls nothing: the button is drawn though its bounds
+    // miss what is in view.
+    let content_layer = layer(iced_texture_cache::keyed::column([
+        (0, solid(GREEN, 200.0, 250.0)),
+        (
+            1,
+            iced_texture_cache::button(content)
+                .clip(true)
+                .padding(Padding::ZERO)
+                .height(20.0)
+                .into(),
+        ),
+        (2, iced_texture_cache::column((0..10).map(cell)).into()),
+    ]))
+    .live_at_rest(true);
+    let _ = frame;
+    iced_texture_cache::scrollable(content_layer)
+        .direction(hidden())
+        .height(100.0)
+        .into()
+}
+
+fn assert_buttons_are_modelled_exactly(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let cursor = mouse::Cursor::Available(Point::new(50.0, 50.0));
+    for case in 0..4 {
+        let (_, culled, _) = compare(
+            &format!("button case {case}"),
+            renderer,
+            4,
+            &|frame| buttons(case, frame),
+            &|frame| {
+                if case == 3 && frame == 1 {
+                    (
+                        vec![Event::Mouse(mouse::Event::WheelScrolled {
+                            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -300.0 },
+                        })],
+                        cursor,
+                    )
+                } else {
+                    (Vec::new(), cursor)
+                }
+            },
+        );
+        assert!(
+            culled
+                .iter()
+                .all(|w| w.counts.fallbacks == 0 && w.counts.unknown == 0),
+            "button case {case}: {culled:?}"
+        );
+        assert!(
+            culled[0].counts.culled_passes >= 1,
+            "button case {case}: {:?}",
+            culled[0]
+        );
+    }
+}
+
+// The iced behaviour the model rests on, pinned: a stock widget hands its
+// content the same viewports as luminate's, drawn directly.
+
+thread_local! {
+    static SEEN: RefCell<Vec<Rectangle>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A leaf that records the viewport it is drawn with.
+struct Probe;
+
+impl Widget<(), iced::Theme, Renderer> for Probe {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(10.0), Length::Fixed(10.0))
+    }
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, 10.0, 10.0)
+    }
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        SEEN.with(|seen| seen.borrow_mut().push(*viewport));
+    }
+}
+
+fn probe() -> El<'static> {
+    El::new(Probe)
+}
+
+fn viewports(root: El<'static>) -> Vec<Rectangle> {
+    SEEN.with(|seen| seen.borrow_mut().clear());
+    let mut window = Window::new(headless_tiny_skia());
+    let _ = window.frame(root);
+    SEEN.with(|seen| seen.borrow().clone())
+}
+
+fn assert_iced_behaviour_is_pinned() {
+    let _alone = alone();
+    // The viewport a parent hands: away from the widgets (laid out at the
+    // origin), or over them.
+    let away = Rectangle::new(Point::new(100.0, 50.0), Size::new(50.0, 50.0));
+    let near = Rectangle::new(Point::new(4.0, 4.0), Size::new(50.0, 50.0));
+    let cases: [(&str, Rectangle, Wrap, Wrap); 7] = [
+        // button.rs:395–396: cut to its bounds where they meet the
+        // viewport; the viewport whole where they do not.
+        (
+            "button clip, viewport meeting it",
+            near,
+            |c| iced::widget::button(c).clip(true).into(),
+            |c| iced_texture_cache::button(c).clip(true).into(),
+        ),
+        (
+            "button clip, viewport away",
+            away,
+            |c| iced::widget::button(c).clip(true).into(),
+            |c| iced_texture_cache::button(c).clip(true).into(),
+        ),
+        (
+            "button, no clip",
+            near,
+            |c| iced::widget::button(c).into(),
+            |c| iced_texture_cache::button(c).into(),
+        ),
+        // container.rs:351: nothing drawn where its bounds miss the viewport.
+        (
+            "container, viewport away",
+            away,
+            |c| iced::widget::container(c).into(),
+            |c| iced_texture_cache::container(c).into(),
+        ),
+        (
+            "container clip",
+            near,
+            |c| iced::widget::container(c).padding(5).clip(true).into(),
+            |c| {
+                iced_texture_cache::container(c)
+                    .padding(5)
+                    .clip(true)
+                    .into()
+            },
+        ),
+        // column.rs: the column, and each child, culled by its bounds.
+        (
+            "column",
+            near,
+            |c| iced::widget::column![c, space().height(200.0), probe()].into(),
+            |c| iced_texture_cache::column![c, space().height(200.0), probe()].into(),
+        ),
+        // scrollable.rs:1152, 1188: the content's viewport is the visible
+        // bounds moved by the offset.
+        (
+            "scrollable",
+            near,
+            |c| {
+                iced::widget::scrollable(iced::widget::column![
+                    space().height(30.0),
+                    c,
+                    space().height(300.0)
+                ])
+                .height(50.0)
+                .into()
+            },
+            |c| {
+                iced_texture_cache::scrollable(iced_texture_cache::column![
+                    space().height(30.0),
+                    c,
+                    space().height(300.0)
+                ])
+                .height(50.0)
+                .into()
+            },
+        ),
+    ];
+    for (name, viewport, stock, own) in cases {
+        let stock = viewports(El::new(Viewported(stock(probe()), viewport)));
+        let own = viewports(El::new(Viewported(own(probe()), viewport)));
+        eprintln!("PINNED {name}: {stock:?}");
+        assert_eq!(stock, own, "{name}: iced's viewports, then luminate's");
+        if name == "button clip, viewport away" {
+            assert_eq!(stock, vec![away], "{name}: handed the viewport whole");
+        }
+        if name == "container, viewport away" {
+            assert!(stock.is_empty(), "{name}: {stock:?}");
+        }
+    }
+}
+
+/// Draws its content with a fixed viewport.
+struct Viewported(El<'static>, Rectangle);
+
+impl Widget<(), iced::Theme, Renderer> for Viewported {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.0)]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.0));
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.0
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        self.0.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            &self.1,
+        );
+    }
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        _event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        _shell: &mut Shell<'_, ()>,
+        _viewport: &Rectangle,
+    ) {
+    }
+}
+
+#[test]
+fn iced_behaviour_is_pinned() {
+    assert_iced_behaviour_is_pinned();
+}
+
+macro_rules! both {
+    ($($name:ident => $assert:ident;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                $assert(headless_tiny_skia);
+            }
+        )*
+        mod gpu {
+            use super::*;
+            $(
+                #[test]
+                #[ignore = "needs a GPU adapter"]
+                fn $name() {
+                    $assert(headless_wgpu);
+                }
+            )*
+        }
+    };
+}
+
+both! {
+    an_eligible_path_draws_nothing_out_of_view => assert_an_eligible_path_draws_nothing_out_of_view;
+    an_offscreen_member_moved_into_view_is_drawn =>
+        assert_an_offscreen_member_moved_into_view_is_drawn;
+    unknown_wrappers_fall_back => assert_unknown_wrappers_fall_back;
+    custom_widgets_opt_in => assert_custom_widgets_opt_in;
+    changes_are_found_again => assert_changes_are_found_again;
+    buttons_are_modelled_exactly => assert_buttons_are_modelled_exactly;
+    a_scrolled_member_keeps_its_full_clip => assert_a_scrolled_member_keeps_its_full_clip;
+    refresh_layout => assert_refresh_layout;
+    refresh_scroll => assert_refresh_scroll;
+    refresh_outer_scroll => assert_refresh_outer_scroll;
+    refresh_coverage => assert_refresh_coverage;
+    an_unreached_member_asks_once => assert_an_unreached_member_asks_once;
+}

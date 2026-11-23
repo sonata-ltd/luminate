@@ -7,8 +7,8 @@
 //   opacity 0, mode 4, mask_edges 8, warp_stretch 12, radius 16, size 32,
 //   warp_squash 40, warp_target_width 44, mask_u 48, mask_v 64,
 //   warp_radius 80, then twelve scalars from 96 to 144, project_u 144,
-//   project_v 160, mask_j 176, project_w 192, mask_w 208, drawn 224; 240
-//   in all.
+//   project_v 160, mask_j 176, project_w 192, mask_w 208, drawn 224,
+//   clip 240, owned 256, window 272, sampling 288; 304 in all.
 // Scalars packed around the vectors rather than vec4s (whose lanes would
 // have to be unpacked) keep every vector naturally aligned without `@align`.
 struct Params {
@@ -106,38 +106,109 @@ struct Params {
     // projection a drawn fragment may have: the cut in front of the eye, 0
     // for none.
     drawn: vec4<f32>,
+    // The clip luminate applies between a layer and its members: where its
+    // device half-planes start in `clip_planes`, how many there are, then
+    // nothing.
+    clip: vec4<f32>,
+    // For a tile, the part of the layer it owns, in the layer's uv: (u0, v0,
+    // u1, v1), half-open; u0 > u1 owns everything. Tiles of one layer meet
+    // exactly: a pixel is drawn by the tile the point it shows falls in.
+    owned: vec4<f32>,
+    // Where this texture lies in the layer's texel grid: its first texel's
+    // offset, then the whole layer's size in texels; zero size for a texture
+    // that is the whole layer. Every tile of a layer, and the layer in one
+    // texture, compute the same point with the same arithmetic and differ
+    // only by this whole-texel offset, so they read the same texels with the
+    // same weights.
+    window: vec4<f32>,
+    // x: 1 when the texture may be read through the hardware's filtering
+    // (`reconstruct_filtered`), 0 when only texel by texel
+    // (`reconstruct_at`); see `composite.rs::fast_sampling`.
+    sampling: vec4<f32>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
+// Every clip's device half-planes (a, b, c, _), a·x + b·y + c the signed
+// distance of a pixel centre to an edge, positive inside; `clip.rs` holds
+// the same rule. Any number of them: a read-only storage buffer here, a
+// texture read texel by texel where there are no storage buffers (the
+// declaration between the markers is replaced; see `composite.rs`).
+// clip storage: begin
+@group(1) @binding(0) var<storage, read> clip_planes: array<vec4<f32>>;
+fn clip_plane(index: u32) -> vec4<f32> {
+    return clip_planes[index];
+}
+// clip storage: end
+
+// How much of the pixel centred on `device` the clip covers: the product of
+// each edge's `clamp(0.5 + d)`, in the clip's order. `ClipPolygon::coverage`
+// is the same.
+fn clip_coverage(device: vec2<f32>) -> f32 {
+    var covered = 1.0;
+    let start = u32(params.clip.x);
+    let count = u32(params.clip.y);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let plane = clip_plane(start + i);
+        covered = covered * clamp(0.5 + plane.x * device.x + plane.y * device.y + plane.z, 0.0, 1.0);
+    }
+    return covered;
+}
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
 }
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     // One oversized triangle, (-1,-1) (3,-1) (-1,3), covers the whole
-    // viewport after clipping; the visible square maps to uv 0..1.
+    // viewport after clipping. The fragment shader works from each
+    // fragment's own device position.
     let x = f32(i32(index & 1u) * 4 - 1);
     let y = f32(i32(index >> 1u) * 4 - 1);
     var out: VertexOutput;
     out.position = vec4<f32>(x, y, 0.0, 1.0);
-    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
     return out;
 }
 
-// Samples a texel centre. `textureSampleLevel` (explicit LOD) is mandatory:
-// it is the only sampling form allowed inside the non-uniform control flow
-// below. LOD 0 is the only level there is — cache textures have no mip chain.
-fn samp(uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(cache_texture, cache_sampler, uv, 0.0);
+// The layer's size in texels: the whole layer's, which this texture may be
+// a tile of.
+fn layer_dims() -> vec2<f32> {
+    if (params.window.z > 0.0) {
+        return params.window.zw;
+    }
+    return vec2<f32>(textureDimensions(cache_texture));
+}
+
+// One texel of the layer, by its integer coordinate in the layer's grid,
+// read from this texture: clamped to its edge.
+fn texel(at: vec2<f32>) -> vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(cache_texture));
+    let local = vec2<i32>(at - params.window.xy);
+    return textureLoad(cache_texture, clamp(local, vec2<i32>(0), dims - vec2<i32>(1)), 0);
+}
+
+// A bilinear read at `at`, in the layer's texels (centres at half
+// integers), its weights in `f32`. Not the sampler's: hardware filtering
+// rounds its weights to the adapter's sub-texel precision (8 bits on the
+// adapters measured) at points it computes from a normalised coordinate,
+// so the same layer point read from two textures of different sizes — a
+// tile, the layer in one — could round apart by 1/256 of a texel's step.
+fn tap(at: vec2<f32>) -> vec4<f32> {
+    let p = at - vec2<f32>(0.5);
+    let i = floor(p);
+    let f = p - i;
+    let top = mix(texel(i), texel(i + vec2<f32>(1.0, 0.0)), f.x);
+    let bottom = mix(texel(i + vec2<f32>(0.0, 1.0)), texel(i + vec2<f32>(1.0, 1.0)), f.x);
+    return mix(top, bottom, f.y);
 }
 
 // The texture holds premultiplied colour, so scaling every channel of the
 // reconstructed sample by the group opacity keeps it premultiplied.
 //
-// `in.uv` covers 0..1 over this primitive's own quad. The projection maps it
-// to the point of the texture it shows — for a pane of frosted glass, the
+// The projection maps the fragment's device pixel (its centre, exactly as
+// the rasteriser places it, rather than a coordinate interpolated over a
+// primitive whose corners the rasteriser snaps) to the point of the
+// texture it shows — for a pane of frosted glass, the
 // point of the blurred source drawn under it, through the inverse of the
 // source's own map — and the warp, if any, moves that point.
 // `reconstruct`'s clamp to texel centres keeps a point past the texture edge
@@ -146,12 +217,12 @@ fn samp(uv: vec2<f32>) -> vec4<f32> {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Into the texture's own uv, through the inverse of the composite's
     // map, and the quad's own anti-aliased edge there.
-    let projected = project(in.uv);
+    let projected = project(in.position.xy);
     if (!within_cut(projected.z, params.drawn.w)) {
         return vec4<f32>(0.0);
     }
     let local = projected.xy;
-    let edge = edge_coverage(local, in.uv);
+    let edge = edge_coverage(local, in.position.xy);
     if (edge <= 0.0) {
         return vec4<f32>(0.0);
     }
@@ -163,23 +234,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let uv = source.xy;
+    // A tile draws what its own part of the texture shows, where the warp,
+    // if any, takes it from.
+    let owned = params.owned;
+    if (owned.x <= owned.z
+        && (uv.x < owned.x || uv.x >= owned.z || uv.y < owned.y || uv.y >= owned.w)) {
+        return vec4<f32>(0.0);
+    }
 
     // A warped composite has already been rounded by the genie, against its
     // own curved edges; the rectangle's mask below would cut the collapsing
     // shape along the quad it no longer fills.
     var alpha = source.z;
     if (!warping()) {
-        let shape = shape_point(in.uv);
+        let shape = shape_point(in.position.xy);
         if (!within_cut(shape.z, params.mask_u.w)) {
             return vec4<f32>(0.0);
         }
-        alpha = coverage(shape.xy, mask_jacobian(in.uv));
+        alpha = coverage(shape.xy, mask_jacobian(in.position.xy));
     }
 
     // Premultiplied throughout, so scaling every channel by the coverage
     // keeps it premultiplied — the same reason the opacity can be a plain
     // multiply.
-    return reconstruct(uv) * params.opacity * alpha * edge;
+    return reconstruct(uv) * params.opacity * alpha * edge * clip_coverage(in.position.xy);
 }
 
 // Whether a fragment whose map divides by `w` shows a point in front of the
@@ -225,7 +303,7 @@ fn gradient(row: vec3<f32>, w_row: vec3<f32>, uv: vec2<f32>) -> vec2<f32> {
     let p = vec3<f32>(uv, 1.0);
     let top = dot(row, p);
     let w = dot(w_row, p);
-    return (row.xy * w - top * w_row.xy) / (w * w) / params.drawn.xy;
+    return (row.xy * w - top * w_row.xy) / (w * w);
 }
 
 // The Jacobian from device pixels to the mask's shape at this fragment, in
@@ -499,19 +577,38 @@ fn warp_source(uv: vec2<f32>) -> vec3<f32> {
 // Catmull-Rom reconstruction (B = 0, C = 1/2): an *interpolating* kernel that
 // passes through the source texels (exact at integer phase) with a mild
 // high-frequency boost, keeping moving edges and text sharp during a sub-pixel
-// translate — sharper than hardware bilinear and far sharper than a smoothing
-// B-spline.
+// translate — sharper than bilinear and far sharper than a smoothing B-spline.
 //
-// A naive Catmull-Rom is 4x4 = 16 point samples per pixel. Instead we exploit
-// the hardware *linear* sampler (the pipeline's is Linear/Linear): the central
-// positive weight pair (w1, w2) of each axis is folded into a single bilinear
-// fetch at a fractional offset, so the full 2D kernel costs only 3x3 = 9
-// fetches — bit-for-bit the same result. The kernel is separable, so when one
-// axis is at integer phase (the vertical axis during a horizontal slide, say)
-// that axis collapses to its centre row/column and the cost drops to 3 fetches.
-// For a settled or snapped position both axes collapse and a single fetch is
-// exact.
+// The 4x4 texels are read one by one (`texel`) and weighted in `f32`, as
+// `resample.rs` does on the CPU: no hardware filtering, whose weights are
+// rounded (see `tap`). The kernel is separable, so when one axis is at
+// integer phase (the vertical axis during a horizontal slide, say) that axis
+// collapses to its centre row/column and the cost drops to 4 reads; for a
+// settled or snapped position both collapse and one read is exact. `uv` is
+// the layer's: every texel is addressed in the layer's grid.
 fn reconstruct(uv: vec2<f32>) -> vec4<f32> {
+    if (params.sampling.x > 0.5) {
+        return reconstruct_filtered(uv);
+    }
+    return reconstruct_at(uv * layer_dims());
+}
+
+// Samples a texel centre. `textureSampleLevel` (explicit LOD) is mandatory:
+// it is the only sampling form allowed inside the non-uniform control flow
+// below. LOD 0 is the only level there is — cache textures have no mip chain.
+fn samp(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(cache_texture, cache_sampler, uv, 0.0);
+}
+
+// `reconstruct_at` through the hardware's bilinear filtering: the central
+// pair of each axis's Catmull-Rom folded into one filtered fetch, 9 fetches
+// for the full kernel, 3 for a slide, 1 at rest. The hardware rounds its
+// weights to its sub-texel precision (8 bits measured), at a coordinate it
+// normalises by the texture's size: within 2/255 of `reconstruct_at` (the
+// contract in the design note, measured by `tests/sampling.rs`), and used
+// only for a texture that is all of its layer (no tile of the same layer
+// rounds differently beside it).
+fn reconstruct_filtered(uv: vec2<f32>) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(cache_texture));
 
     // The cheap tiers: one bilinear tap, clamped to the texel centres so the
@@ -592,5 +689,81 @@ fn reconstruct(uv: vec2<f32>) -> vec4<f32> {
     color = color + samp(vec2<f32>(ux0, uy2)) * (w0.x * w3.y);
     color = color + samp(vec2<f32>(ux1, uy2)) * (w12.x * w3.y);
     color = color + samp(vec2<f32>(ux2, uy2)) * (w3.x * w3.y);
+    return color;
+}
+
+
+// `reconstruct` at `at`, in texels of the layer's grid.
+fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
+    let dims = layer_dims();
+
+    // The cheap tiers: one bilinear tap, clamped to the texel centres so the
+    // tap never reaches past the layer's edge.
+    if (params.mode > 0.5) {
+        return tap(clamp(at, vec2<f32>(0.5), dims - vec2<f32>(0.5)));
+    }
+
+    // Continuous texel coordinate; texel centres sit at integers.
+    let coord = at - vec2<f32>(0.5);
+    let base = floor(coord);
+    let f = coord - base;
+
+    // Per-axis integer-phase test (texel grid aligned to device pixels).
+    let near_x = f.x < 0.01 || f.x > 0.99;
+    let near_y = f.y < 0.01 || f.y > 0.99;
+    let last = ceil(dims) - vec2<f32>(1.0);
+
+    // Fully snapped / at rest: one texel maps to one device pixel.
+    if (near_x && near_y) {
+        return texel(clamp(round(coord), vec2<f32>(0.0), last));
+    }
+
+    // Catmull-Rom weights per axis, for texels base-1 .. base+2. They sum to
+    // 1 on each axis (partition of unity).
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    // The texels, clamped to the layer's edge: its recorded content is
+    // inset by `BLEED` transparent texels, so outer taps fade into
+    // transparency instead of smearing the border.
+    let xs = array<f32, 4>(
+        clamp(base.x - 1.0, 0.0, last.x),
+        clamp(base.x, 0.0, last.x),
+        clamp(base.x + 1.0, 0.0, last.x),
+        clamp(base.x + 2.0, 0.0, last.x),
+    );
+    let ys = array<f32, 4>(
+        clamp(base.y - 1.0, 0.0, last.y),
+        clamp(base.y, 0.0, last.y),
+        clamp(base.y + 1.0, 0.0, last.y),
+        clamp(base.y + 2.0, 0.0, last.y),
+    );
+    // Separable collapse: an axis at integer phase keeps only its central
+    // pair, renormalised (its outer weights are within a hair of zero), as
+    // `resample.rs`'s `weights` does.
+    var wx = array<f32, 4>(w0.x, w1.x, w2.x, w3.x);
+    if (near_x) {
+        let pair = w1.x + w2.x;
+        wx = array<f32, 4>(0.0, w1.x / pair, w2.x / pair, 0.0);
+    }
+    var wy = array<f32, 4>(w0.y, w1.y, w2.y, w3.y);
+    if (near_y) {
+        let pair = w1.y + w2.y;
+        wy = array<f32, 4>(0.0, w1.y / pair, w2.y / pair, 0.0);
+    }
+    var color = vec4<f32>(0.0);
+    for (var j = 0; j < 4; j++) {
+        if (wy[j] == 0.0) {
+            continue;
+        }
+        for (var i = 0; i < 4; i++) {
+            let weight = wx[i] * wy[j];
+            if (weight == 0.0) {
+                continue;
+            }
+            color = color + texel(vec2<f32>(xs[i], ys[j])) * weight;
+        }
+    }
     return color;
 }

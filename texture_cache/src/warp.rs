@@ -15,7 +15,9 @@
 //! position along that travel path rather than within the content, so rows
 //! enter the neck one after another instead of narrowing all together.
 
-use iced_core::{Point, Rectangle, Transformation, mouse};
+#[cfg(any(feature = "tiny-skia", test))]
+use iced_core::Transformation;
+use iced_core::{Point, Rectangle, mouse};
 
 /// Collapse at which the stretch is complete.
 const STRETCH_END: f32 = 0.4;
@@ -443,6 +445,7 @@ impl Warp {
     /// of zero cannot express (its inverse is not finite) and which draws
     /// nothing anyway.
     #[must_use]
+    #[cfg(any(feature = "tiny-skia", test))]
     pub(crate) fn affine_transform(self, content: Rectangle) -> Option<Transformation> {
         let Some((progress, anchor)) = self.affine_fallback() else {
             return Some(Transformation::IDENTITY);

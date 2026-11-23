@@ -232,6 +232,10 @@ where
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        // Laid out before anything is drawn: the layer drawing the source,
+        // and every layer inside it, draws its content in full from now on,
+        // for the blur reads past what is in view (`crate::discovery`).
+        self.source.mark_glass_source();
         layout::atomic(limits, self.width, self.height)
     }
 
@@ -287,8 +291,8 @@ where
 mod tests {
     use super::*;
     use crate::cached;
+    use crate::stack;
     use crate::test_support::Harness;
-    use iced::widget::stack;
     use iced_animate::widget::shape;
     use iced_core::time::Instant;
     use iced_core::{Color, Size};
@@ -345,7 +349,7 @@ mod tests {
     /// own rounding with nothing to cut it back.
     #[test]
     fn a_border_radius_cuts_the_corners_off_the_pane() {
-        use iced::widget::container;
+        use crate::container;
 
         let source = TextureCache::new();
         let square = |color| shape().width(40.0).height(40.0).fill(color);
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_pane_blurs_the_texture_of_its_source() {
-        use iced::widget::container;
+        use crate::container;
 
         let source = TextureCache::new();
         let square = |color| shape().width(40.0).height(40.0).fill(color);

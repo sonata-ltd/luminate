@@ -10,6 +10,22 @@ pub use iced;
 pub use iced_animate as animate;
 pub use iced_page_router as router;
 pub use iced_texture_cache as texture;
+/// Luminate's containers: iced's `column`, `row`, `grid`, `keyed::column`,
+/// `container`, `button` and `scrollable`, adapted to report how they draw
+/// (see [`iced_texture_cache::report`]), so that a layer around them finds
+/// its members without drawing what is out of view. Use them rather than
+/// iced's inside layers: iced's work there too, but a layer cannot know how
+/// they draw and traverses its whole content (out of view included) every
+/// time it finds its members.
+pub use iced_texture_cache::{
+    Button, Column, Container, Grid, Row, Scrollable, button, column, container, grid, keyed, row,
+    scrollable,
+};
+/// Luminate's stack: see [`iced_texture_cache::Stack`]. Use it rather than
+/// `iced::widget::stack` inside layers whose members may overflow: iced's
+/// stack opens layers luminate must take for clips, which cut overflowing
+/// members at its viewport.
+pub use iced_texture_cache::{Stack, stack};
 pub use luminate::Luminate;
 pub use theme::Theme;
 

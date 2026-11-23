@@ -21,6 +21,7 @@ workspace = true
 iced_core.workspace = true
 iced_graphics.workspace = true
 iced_renderer.workspace = true
+iced_widget.workspace = true
 iced_wgpu = { workspace = true, optional = true }
 iced_tiny_skia = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
@@ -35,6 +36,8 @@ log.workspace = true
 iced = { workspace = true, features = [
     "wgpu",
     "tiny-skia",
+    "canvas",
+    "image",
     "crisp",
     "web-colors",
     "thread-pool",
@@ -92,4 +95,8 @@ required-features = ["wgpu"]
 
 [[example]]
 name = "transform"
+required-features = ["wgpu"]
+
+[[example]]
+name = "transform3d"
 required-features = ["wgpu"]

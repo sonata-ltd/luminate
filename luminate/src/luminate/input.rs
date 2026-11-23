@@ -2,7 +2,8 @@
 
 use iced::Pixels;
 use iced::advanced::widget::tree::{self, Tag};
-use iced::widget::{Column, text_input};
+use iced::widget::text_input;
+use iced_texture_cache::Column;
 
 use crate::descriptor::Input;
 use crate::luminate::Luminate;

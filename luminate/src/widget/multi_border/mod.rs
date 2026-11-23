@@ -503,9 +503,10 @@ mod tests {
     use std::rc::Rc;
 
     use iced::advanced::widget::tree;
-    use iced::widget::{button, text, text_input};
+    use iced::widget::{text, text_input};
     use iced::{Point, Size};
     use iced_test::Simulator;
+    use iced_texture_cache::button;
 
     use super::*;
 

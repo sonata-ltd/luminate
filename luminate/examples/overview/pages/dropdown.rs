@@ -1,6 +1,6 @@
 //! Dropdown: label and hint, search, an error and a 10 000-option virtualized menu.
 
-use iced_luminate::iced::widget::column;
+use iced_luminate::column;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::widget::dropdown::dropdown;
 use iced_luminate::{Element, Luminate, Renderer, Theme};

@@ -1,11 +1,12 @@
 use iced::font::Weight;
-use iced::widget::{Space, column, container};
+use iced::widget::Space;
 use iced::{Length, Padding};
 use iced_luminate::descriptor::Button;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::theme::typography::{TextSize, TextStyle, styled_text};
 use iced_luminate::widget::table::column as table_column;
 use iced_luminate::{Element, Luminate, Renderer, Theme};
+use iced_luminate::{column, container};
 
 use crate::hero::Hero;
 use crate::iso::scenes_flat;

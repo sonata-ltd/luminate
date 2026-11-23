@@ -19,7 +19,6 @@
 //! drawing something alongside the content — a shadow that has to follow
 //! the same rectangle — can ask for the very same frame.
 
-use iced_animate::transform::Affine;
 use iced_core::{Point, Rectangle, Size, Transformation, border};
 
 use crate::geometry::SCALE_EPS;
@@ -180,34 +179,6 @@ impl MorphFrame {
         Transformation::translate(self.frame.x, self.frame.y)
             * Transformation::scale(self.scale)
             * Transformation::translate(-self.crop.x, -self.crop.y)
-    }
-
-    /// Where a composite of this frame is clipped on screen, the content
-    /// laid out under `transform`; `None` when none of it is in `viewport`,
-    /// and when `transform` overflows `f32` on the frame.
-    ///
-    /// The crop is cut by this clip, and on wgpu also by the rounded mask
-    /// [`corners`](Self::corners) puts on it, which smooths its straight
-    /// edges too; the clip then stands a pixel off so as not to step them.
-    /// A mask without corners masks nothing, so a square frame keeps the
-    /// exact clip.
-    ///
-    /// Under a rotation or a skew the clip is the frame's bounding
-    /// rectangle: a square frame is then cut only by the content's own
-    /// edges, and a rounded one by its mask.
-    pub(crate) fn clip(self, transform: Affine, viewport: &Rectangle) -> Option<Rectangle> {
-        let frame = transform.bounds_of(self.frame);
-        // A map that overflows on the frame lands nowhere finite.
-        if !crate::geometry::is_finite(frame) {
-            return None;
-        }
-        let frame = if self.radius > 0.0 {
-            frame.expand(1.0)
-        } else {
-            frame
-        };
-
-        frame.intersection(viewport)
     }
 
     /// The frame's corners in the content's own units, for a composite under

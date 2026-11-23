@@ -79,10 +79,29 @@ pub type Renderer = TinySkiaRenderer;
 #[cfg(feature = "wgpu")]
 pub struct WgpuRenderer {
     inner: iced_wgpu::Renderer,
+    /// The display lists being captured, innermost last; see
+    /// [`TextureRenderer::capture`].
+    capture: Vec<WgpuCaptured>,
     store: Arc<WgpuCacheStore>,
     scale_factor: f32,
     /// The transformations inherited from ancestors, composed.
     transformations: Transformations,
+    /// Whether primitives are drawn or dropped, innermost last; empty is
+    /// drawn. See [`TextureRenderer::with_primitives`].
+    primitives: Vec<bool>,
+    /// The clip layers open, each in the renderer's root space, innermost
+    /// last; see [`TextureRenderer::clip_since`].
+    clips: Vec<(Rectangle, ClipKind)>,
+    /// The texture this renderer records into, and its size: see
+    /// [`TextureRenderer::recording`].
+    target: Option<(crate::TextureCacheId, Size<u32>)>,
+    /// Layers and transformations opened but not yet handed to the backend:
+    /// see [`Opening`].
+    opening: Vec<Opening>,
+    /// What the next layer opened is, when it is not a plain clip: see
+    /// [`TextureRenderer::with_stacking_layer`] and
+    /// [`TextureRenderer::with_reported_layer`].
+    next_kind: Option<ClipKind>,
 }
 
 /// The software half of [`Renderer`]: `iced_tiny_skia::Renderer` plus cache
@@ -93,11 +112,61 @@ pub struct WgpuRenderer {
 #[cfg(feature = "tiny-skia")]
 pub struct TinySkiaRenderer {
     inner: iced_tiny_skia::Renderer,
+    /// The display lists being captured, innermost last; see
+    /// [`TextureRenderer::capture`].
+    capture: Vec<TinySkiaCaptured>,
     store: Arc<TinySkiaCacheStore>,
     scale_factor: f32,
     /// The transformations inherited from ancestors, composed.
     transformations: Transformations,
+    /// Whether primitives are drawn or dropped, innermost last; empty is
+    /// drawn. See [`TextureRenderer::with_primitives`].
+    primitives: Vec<bool>,
+    /// The clip layers open, each in the renderer's root space, innermost
+    /// last; see [`TextureRenderer::clip_since`].
+    clips: Vec<(Rectangle, ClipKind)>,
+    /// The texture this renderer records into, and its size: see
+    /// [`TextureRenderer::recording`].
+    target: Option<(crate::TextureCacheId, Size<u32>)>,
+    /// Layers and transformations opened but not yet handed to the backend:
+    /// see [`Opening`].
+    opening: Vec<Opening>,
+    /// What the next layer opened is, when it is not a plain clip: see
+    /// [`TextureRenderer::with_stacking_layer`] and
+    /// [`TextureRenderer::with_reported_layer`].
+    next_kind: Option<ClipKind>,
 }
+
+/// A layer or transformation opened and not yet handed to the backend.
+///
+/// A layer reaches the backend only once something is drawn inside it, so
+/// the backend never holds an empty layer. On `iced_wgpu` an empty layer can
+/// misplace others: `iced_graphics::layer::Stack::merge` skips empty layers
+/// while scanning down for a run of mergeable ones, and then merges the run
+/// into the layer *above* the lowest one it accepted
+/// (`target_index = current` before `current -= 1`) — when that is a
+/// skipped empty layer, the run takes on that empty layer's bounds. A live
+/// replay whose content opened an empty clip layer (iced's `Stack` opens one
+/// per child; a member draws nothing in place) put the composites after it
+/// into that layer: cut to its rectangle, or not drawn at all. With no empty
+/// layers, the run lands in a layer of its own bounds, in order. Eliding an
+/// empty layer changes nothing drawn: it holds nothing.
+#[derive(Debug, Clone, Copy)]
+enum Opening {
+    Layer(Rectangle),
+    Transformation(Transformation),
+}
+
+#[cfg(feature = "wgpu")]
+type WgpuCaptured = crate::display_list::Captured<
+    <iced_wgpu::Renderer as text::Renderer>::Paragraph,
+    <iced_wgpu::Renderer as text::Renderer>::Font,
+>;
+#[cfg(feature = "tiny-skia")]
+type TinySkiaCaptured = crate::display_list::Captured<
+    <iced_tiny_skia::Renderer as text::Renderer>::Paragraph,
+    <iced_tiny_skia::Renderer as text::Renderer>::Font,
+>;
 
 /// The stack of transformations the renderer is inside, each entry composed
 /// with the ones before it, as iced's own layer stack composes them.
@@ -217,6 +286,24 @@ impl Placed {
             device,
             w_limit: w_limit(to_device, bounds),
         })
+    }
+
+    /// For a tile, the cut at the eye's plane the whole layer has, so that
+    /// its tiles end on one line; see [`Composite`]'s `owned`.
+    fn cut_as(
+        mut self,
+        owned: Option<([f32; 4], Rectangle, f32)>,
+        inherited: &Transformations,
+        scale_factor: f32,
+        transform: Transform,
+    ) -> Self {
+        if let Some((_, whole, _)) = owned
+            && self.w_limit > 0.0
+            && let Some(layer) = Self::new(inherited, scale_factor, transform, whole)
+        {
+            self.w_limit = layer.w_limit;
+        }
+        self
     }
 
     /// The map from device pixels to the layout space as an affine one: the
@@ -345,17 +432,142 @@ fn visible(
     if !crate::geometry::is_finite(clip) {
         return None;
     }
-    let device = device.intersection(&clip)?;
+    // On whole device pixels: the rasteriser snaps a primitive's corners to
+    // its sub-pixel grid (1/256 px on the adapters measured), so a primitive
+    // with a fractional corner is drawn up to 1/512 px from where its
+    // projection assumes, and two primitives sharing one map (the tiles of a
+    // layer, or a layer and the same layer in tiles) would read the texture
+    // at points up to 1/256 px apart. A Catmull-Rom of a one-pixel pattern
+    // turns that into 2 of 255. Whole pixels snap to themselves.
+    let device = whole_pixels(device.intersection(&clip)?);
     let drawn = to_device.inverse()?.bounds_of(device);
     crate::geometry::is_finite(drawn).then_some((device, drawn))
 }
 
+/// What a clip layer the renderer opened is to a [`Layer`](crate::Layer)'s
+/// members: see [`clip_since`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClipKind {
+    /// A clip whose provenance the renderer does not know.
+    Clip,
+    /// A layer that only stacks (`with_stacking_layer`): no clip.
+    Stacking,
+    /// A clip a reporting widget opened (`with_reported_layer`): it cuts
+    /// members at the given rectangle (root space), its clip under a full
+    /// traversal, whatever viewport the pass drew for.
+    Reported(Rectangle),
+}
+
+/// The intersection of the clip layers opened past `depth`, in root space —
+/// every layer but the stacking ones (`with_stacking_layer`), a reported
+/// one by what it reported; `None` when none is.
+fn clip_since(clips: &[(Rectangle, ClipKind)], depth: usize) -> Option<Rectangle> {
+    clips
+        .get(depth..)?
+        .iter()
+        .filter_map(|(clip, kind)| match kind {
+            ClipKind::Clip => Some(*clip),
+            ClipKind::Stacking => None,
+            ClipKind::Reported(semantic) => Some(*semantic),
+        })
+        .reduce(|a, b| {
+            a.intersection(&b)
+                .unwrap_or(Rectangle::new(a.position(), Size::ZERO))
+        })
+}
+
+/// Whether a clip whose provenance is not known is open past `depth`.
+fn raw_clips_since(clips: &[(Rectangle, ClipKind)], depth: usize) -> bool {
+    clips
+        .get(depth..)
+        .is_some_and(|clips| clips.iter().any(|(_, kind)| *kind == ClipKind::Clip))
+}
+
+/// A composite's own clip (`clip.rs`), in the renderer's current space,
+/// carried into device pixels: its half-planes and its bounds. No clip is no
+/// half-plane over everything; `None` when the clip is degenerate, so that
+/// nothing is drawn.
+fn device_clip(
+    inherited: &Transformations,
+    scale_factor: f32,
+    clip: Option<crate::clip::ClipPolygon>,
+) -> Option<(Vec<[f32; 3]>, Rectangle)> {
+    let Some(clip) = clip else {
+        let everything = Rectangle::new(Point::new(-1e9, -1e9), Size::new(2e9, 2e9));
+        return Some((Vec::new(), everything));
+    };
+    let to_device =
+        Affine::with_scale(scale_factor, scale_factor) * Affine::from(inherited.current());
+    let device = clip.map_affine(to_device)?;
+    Some((device.half_planes(), device.bounds()))
+}
+
 /// `rect` grown outwards to whole pixels.
-#[cfg(feature = "tiny-skia")]
 fn whole_pixels(rect: Rectangle) -> Rectangle {
     let (left, top) = (rect.x.floor(), rect.y.floor());
     let (right, bottom) = ((rect.x + rect.width).ceil(), (rect.y + rect.height).ceil());
     Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
+}
+
+/// [`TextureRenderer::replay`] for one half: every kept call drawn again.
+macro_rules! replay_half {
+    ($renderer:expr, $list:expr) => {{
+        use crate::display_list::Command;
+        let renderer = $renderer;
+        match $list.get() {
+            Some(captured) if captured.replayable => {
+                let captured: &crate::display_list::Captured<_, _> = captured;
+                for command in &captured.commands {
+                    match command.clone() {
+                        Command::StartLayer(bounds) => renderer.start_layer(bounds),
+                        Command::EndLayer => renderer.end_layer(),
+                        Command::StartTransformation(t) => renderer.start_transformation(t),
+                        Command::EndTransformation => renderer.end_transformation(),
+                        Command::Quad(quad, background) => renderer.fill_quad(quad, background),
+                        Command::Paragraph(paragraph, position, color, clip) => {
+                            text::Renderer::fill_paragraph(
+                                renderer, &paragraph, position, color, clip,
+                            );
+                        }
+                        Command::Text(text, position, color, clip) => {
+                            text::Renderer::fill_text(renderer, text, position, color, clip);
+                        }
+                        Command::Raw(raw) => iced_graphics::text::Renderer::fill_raw(renderer, raw),
+                        Command::Mesh(mesh) => mesh::Renderer::draw_mesh(renderer, mesh),
+                        Command::MeshCache(cache) => {
+                            mesh::Renderer::draw_mesh_cache(renderer, cache)
+                        }
+                        #[cfg(feature = "svg")]
+                        Command::Svg(svg, bounds, clip) => {
+                            iced_core::svg::Renderer::draw_svg(renderer, svg, bounds, clip);
+                        }
+                        Command::Image(image, bounds, clip) => {
+                            renderer.replay_image(image, bounds, clip);
+                        }
+                        Command::Cached(cache, bounds, content, clip, composite) => {
+                            renderer.draw_cached(&cache, bounds, content, clip, composite);
+                        }
+                        Command::Frosted(source, bounds, clip, transform, opacity, frost) => {
+                            renderer.draw_frosted(&source, bounds, clip, transform, opacity, frost);
+                        }
+                        Command::Context(planes, clip) => renderer.draw_context(&planes, clip),
+                        Command::Radial(bounds, fill, corners, opacity) => {
+                            crate::RadialRenderer::draw_radial(
+                                renderer,
+                                bounds,
+                                fill,
+                                corners,
+                                opacity,
+                                &mut crate::RadialCache::default(),
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }};
 }
 
 macro_rules! half {
@@ -367,11 +579,104 @@ macro_rules! half {
                     store,
                     scale_factor,
                     transformations: Transformations::default(),
+                    primitives: Vec::new(),
+                    clips: Vec::new(),
+                    capture: Vec::new(),
+                    target: None,
+                    opening: Vec::new(),
+                    next_kind: None,
                 }
             }
 
             pub(crate) fn inner_mut(&mut self) -> &mut $inner {
                 &mut self.inner
+            }
+
+            /// Marks the next layer opened as a stacking one.
+            pub(crate) fn mark_stacking(&mut self) {
+                self.next_kind = Some(ClipKind::Stacking);
+            }
+
+            /// Marks the next layer opened as one a reporting widget opened,
+            /// cutting members at `semantic` (local space).
+            pub(crate) fn mark_reported(&mut self, semantic: Rectangle) {
+                let root = semantic * self.transformations.current();
+                self.next_kind = Some(ClipKind::Reported(root));
+            }
+
+            /// The backend, to draw into: the layers and transformations
+            /// opened since the last drawing handed to it first (see
+            /// [`Opening`]).
+            fn drawing(&mut self) -> &mut $inner {
+                for opening in self.opening.drain(..) {
+                    match opening {
+                        Opening::Layer(bounds) => self.inner.start_layer(bounds),
+                        Opening::Transformation(transformation) => {
+                            self.inner.start_transformation(transformation);
+                        }
+                    }
+                }
+                &mut self.inner
+            }
+
+            /// Whether primitives reach the backend; see
+            /// [`TextureRenderer::with_primitives`].
+            fn draws(&self) -> bool {
+                self.primitives.last().copied().unwrap_or(true)
+            }
+
+            /// Keeps `command` in the display list being captured, if one
+            /// is; returns whether it did. Nothing is kept while primitives
+            /// are dropped.
+            fn keep(
+                &mut self,
+                command: impl FnOnce() -> crate::display_list::Command<
+                    <$inner as text::Renderer>::Paragraph,
+                    <$inner as text::Renderer>::Font,
+                >,
+            ) -> bool {
+                if !self.draws() {
+                    return self.capture.last().is_some();
+                }
+                match self.capture.last_mut() {
+                    Some(list) => {
+                        list.commands.push(command());
+                        true
+                    }
+                    None => false,
+                }
+            }
+
+            /// Keeps a structural `command` (a layer or a transformation
+            /// opened or closed) in the display list being captured, if one
+            /// is, whether or not primitives are dropped: drawing enabled
+            /// again inside the scope must replay inside it. Returns
+            /// whether it did.
+            fn keep_structure(
+                &mut self,
+                command: crate::display_list::Command<
+                    <$inner as text::Renderer>::Paragraph,
+                    <$inner as text::Renderer>::Font,
+                >,
+            ) -> bool {
+                match self.capture.last_mut() {
+                    Some(list) => {
+                        list.commands.push(command);
+                        true
+                    }
+                    None => false,
+                }
+            }
+
+            /// Marks the display list being captured as not replayable.
+            fn unkeepable(&mut self) -> bool {
+                match self.capture.last_mut() {
+                    Some(list) => {
+                        list.replayable = false;
+                        true
+                    }
+                    None => false,
+                }
             }
 
             /// Adopts the scale factor of the frame being presented, and
@@ -393,29 +698,76 @@ macro_rules! half {
 
         impl renderer::Renderer for $name {
             fn start_layer(&mut self, bounds: Rectangle) {
-                self.inner.start_layer(bounds);
+                let root = bounds * self.transformations.current();
+                // Every layer is a clip, but one opened to stack a child
+                // over others (`with_stacking_layer`), which says so.
+                let kind = self.next_kind.take().unwrap_or(ClipKind::Clip);
+                self.clips.push((root, kind));
+                if !self.keep_structure(crate::display_list::Command::StartLayer(bounds)) {
+                    self.opening.push(Opening::Layer(bounds));
+                }
             }
 
             fn end_layer(&mut self) {
-                self.inner.end_layer();
+                let _ = self.clips.pop();
+                if !self.keep_structure(crate::display_list::Command::EndLayer) {
+                    // Nothing drawn since it opened: it never reaches the
+                    // backend.
+                    match self.opening.pop() {
+                        Some(Opening::Layer(_)) => {}
+                        Some(opening) => {
+                            debug_assert!(false, "a layer ends inside {opening:?}");
+                            self.opening.push(opening);
+                            self.drawing().end_layer();
+                        }
+                        None => self.inner.end_layer(),
+                    }
+                }
             }
 
             fn start_transformation(&mut self, transformation: Transformation) {
                 self.transformations.push(transformation);
-                self.inner.start_transformation(transformation);
+                if !self.keep_structure(crate::display_list::Command::StartTransformation(
+                    transformation,
+                )) {
+                    if self.opening.is_empty() {
+                        self.inner.start_transformation(transformation);
+                    } else {
+                        self.opening.push(Opening::Transformation(transformation));
+                    }
+                }
             }
 
             fn end_transformation(&mut self) {
                 self.transformations.pop();
-                self.inner.end_transformation();
+                if !self.keep_structure(crate::display_list::Command::EndTransformation) {
+                    match self.opening.pop() {
+                        Some(Opening::Transformation(_)) => {}
+                        Some(opening) => {
+                            debug_assert!(false, "a transformation ends inside {opening:?}");
+                            self.opening.push(opening);
+                            self.drawing().end_transformation();
+                        }
+                        None => self.inner.end_transformation(),
+                    }
+                }
             }
 
             fn fill_quad(&mut self, quad: renderer::Quad, background: impl Into<Background>) {
-                self.inner.fill_quad(quad, background);
+                let background = background.into();
+                if self.keep(|| crate::display_list::Command::Quad(quad, background)) {
+                    return;
+                }
+                if self.draws() {
+                    self.drawing().fill_quad(quad, background);
+                }
             }
 
             fn reset(&mut self, new_bounds: Rectangle) {
                 self.transformations.clear();
+                self.primitives.clear();
+                self.clips.clear();
+                self.opening.clear();
                 self.inner.reset(new_bounds);
             }
 
@@ -457,8 +809,21 @@ macro_rules! half {
                 color: Color,
                 clip_bounds: Rectangle,
             ) {
-                self.inner
-                    .fill_paragraph(paragraph, position, color, clip_bounds);
+                crate::discovery::count_text_draw();
+                if self.keep(|| {
+                    crate::display_list::Command::Paragraph(
+                        paragraph.clone(),
+                        position,
+                        color,
+                        clip_bounds,
+                    )
+                }) {
+                    return;
+                }
+                if self.draws() {
+                    self.drawing()
+                        .fill_paragraph(paragraph, position, color, clip_bounds);
+                }
             }
 
             fn fill_editor(
@@ -468,7 +833,15 @@ macro_rules! half {
                 color: Color,
                 clip_bounds: Rectangle,
             ) {
-                self.inner.fill_editor(editor, position, color, clip_bounds);
+                crate::discovery::count_text_draw();
+                // An editor's buffer cannot be kept: see `display_list`.
+                if self.unkeepable() {
+                    return;
+                }
+                if self.draws() {
+                    self.drawing()
+                        .fill_editor(editor, position, color, clip_bounds);
+                }
             }
 
             fn fill_text(
@@ -478,23 +851,66 @@ macro_rules! half {
                 color: Color,
                 clip_bounds: Rectangle,
             ) {
-                self.inner.fill_text(text, position, color, clip_bounds);
+                crate::discovery::count_text_draw();
+                let text = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands.push(crate::display_list::Command::Text(
+                            text,
+                            position,
+                            color,
+                            clip_bounds,
+                        ));
+                        return;
+                    }
+                    _ => text,
+                };
+                if self.draws() {
+                    self.drawing().fill_text(text, position, color, clip_bounds);
+                }
             }
         }
 
         impl iced_graphics::text::Renderer for $name {
             fn fill_raw(&mut self, raw: iced_graphics::text::Raw) {
-                self.inner.fill_raw(raw);
+                let raw = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands.push(crate::display_list::Command::Raw(raw));
+                        return;
+                    }
+                    _ => raw,
+                };
+                if self.draws() {
+                    self.drawing().fill_raw(raw);
+                }
             }
         }
 
         impl mesh::Renderer for $name {
             fn draw_mesh(&mut self, mesh: mesh::Mesh) {
-                self.inner.draw_mesh(mesh);
+                let mesh = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands.push(crate::display_list::Command::Mesh(mesh));
+                        return;
+                    }
+                    _ => mesh,
+                };
+                if self.draws() {
+                    self.drawing().draw_mesh(mesh);
+                }
             }
 
             fn draw_mesh_cache(&mut self, cache: mesh::Cache) {
-                self.inner.draw_mesh_cache(cache);
+                let cache = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands
+                            .push(crate::display_list::Command::MeshCache(cache));
+                        return;
+                    }
+                    _ => cache,
+                };
+                if self.draws() {
+                    self.drawing().draw_mesh_cache(cache);
+                }
             }
         }
 
@@ -505,7 +921,20 @@ macro_rules! half {
             }
 
             fn draw_svg(&mut self, svg: iced_core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
-                self.inner.draw_svg(svg, bounds, clip_bounds);
+                let svg = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands.push(crate::display_list::Command::Svg(
+                            svg,
+                            bounds,
+                            clip_bounds,
+                        ));
+                        return;
+                    }
+                    _ => svg,
+                };
+                if self.draws() {
+                    self.drawing().draw_svg(svg, bounds, clip_bounds);
+                }
             }
         }
 
@@ -519,7 +948,13 @@ macro_rules! half {
             }
 
             fn draw_geometry(&mut self, geometry: Self::Geometry) {
-                self.inner.draw_geometry(geometry);
+                // A canvas's geometry cannot be kept: see `display_list`.
+                if self.unkeepable() {
+                    return;
+                }
+                if self.draws() {
+                    self.drawing().draw_geometry(geometry);
+                }
             }
         }
 
@@ -561,6 +996,18 @@ macro_rules! half {
 #[cfg(any(feature = "tiny-skia", feature = "image"))]
 macro_rules! image_renderer {
     ($name:ident) => {
+        impl $name {
+            /// Draws a kept image again; see [`TextureRenderer::replay`].
+            fn replay_image(
+                &mut self,
+                image: image::Image<image::Handle>,
+                bounds: Rectangle,
+                clip: Rectangle,
+            ) {
+                image::Renderer::draw_image(self, image, bounds, clip);
+            }
+        }
+
         impl image::Renderer for $name {
             type Handle = image::Handle;
 
@@ -578,7 +1025,25 @@ macro_rules! image_renderer {
                 bounds: Rectangle,
                 clip_bounds: Rectangle,
             ) {
-                self.inner.draw_image(image, bounds, clip_bounds);
+                let image = match self.capture.last_mut() {
+                    Some(list) if self.primitives.last().copied().unwrap_or(true) => {
+                        list.commands.push(crate::display_list::Command::Image(
+                            image,
+                            bounds,
+                            clip_bounds,
+                        ));
+                        return;
+                    }
+                    _ => image,
+                };
+                if self.draws() {
+                    // Loaded now: iced_wgpu otherwise uploads a large raster
+                    // on a later frame (measured: a 1024² image first shows
+                    // on the third frame), and a texture recorded before
+                    // then would keep the image out until its next record.
+                    let _ = self.inner.load_image(&image.handle);
+                    self.drawing().draw_image(image, bounds, clip_bounds);
+                }
             }
         }
     };
@@ -588,6 +1053,12 @@ macro_rules! image_renderer {
 half!(WgpuRenderer, iced_wgpu::Renderer, WgpuCacheStore);
 #[cfg(all(feature = "wgpu", feature = "image"))]
 image_renderer!(WgpuRenderer);
+/// Without `image` the wgpu half draws no images, so it never kept one.
+#[cfg(all(feature = "wgpu", not(feature = "image")))]
+impl WgpuRenderer {
+    #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
+    fn replay_image(&mut self, _: image::Image<image::Handle>, _: Rectangle, _: Rectangle) {}
+}
 #[cfg(feature = "tiny-skia")]
 half!(
     TinySkiaRenderer,
@@ -615,6 +1086,42 @@ impl iced_animate::widget::MeshSupport for TinySkiaRenderer {
 
 #[cfg(feature = "wgpu")]
 impl WgpuRenderer {
+    /// [`TextureRenderer::draw_context`] on wgpu: see `context_gpu.rs`.
+    fn draw_context_gpu(&mut self, planes: &[crate::ContextPlane], clip: Rectangle) {
+        use iced_wgpu::primitive::Renderer as _;
+
+        if !self.draws() || !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let current = self.transformations.current();
+        let to_device =
+            Affine::with_scale(self.scale_factor, self.scale_factor) * Affine::from(current);
+        let scale = self.scale_factor * current.scale_factor();
+        let Some(prepared) =
+            crate::context::prepare(planes, to_device, scale, to_device.bounds_of(clip))
+        else {
+            return;
+        };
+        let views = planes
+            .iter()
+            .map(|plane| self.store.view_and_size(plane.cache.id()))
+            .collect();
+        let primitive = crate::context_gpu::ContextPrimitive::new(&prepared, planes, views);
+        let Some(back) = to_device.inverse() else {
+            return;
+        };
+        let drawn = back.bounds_of(prepared.device);
+        if !crate::geometry::is_finite(drawn) {
+            return;
+        }
+        self.with_layer(clip, |renderer| {
+            renderer.drawing().draw_primitive(drawn, primitive);
+        });
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl WgpuRenderer {
     /// Mirrors `iced_wgpu`'s headless renderer, but keeps the device so
     /// caches record and composite exactly as in a window.
     async fn headless_new(
@@ -622,11 +1129,13 @@ impl WgpuRenderer {
         default_text_size: Pixels,
         backend: Option<&str>,
     ) -> Option<Self> {
-        use crate::compositor::{headless_format, instance_flags, request_gpu};
+        use crate::compositor::{ProbeLock, headless_format, instance_flags, request_gpu};
 
         if backend.is_some_and(|backend| backend != "wgpu") {
             return None;
         }
+        // One probe at a time in the process: see `ProbeLock`.
+        let _probe = ProbeLock::acquire();
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
@@ -688,12 +1197,133 @@ impl TextureRenderer for WgpuRenderer {
 
         store.record(cache, size, scale_factor, |inner, viewport| {
             let mut nested = Self::new(inner, Arc::clone(&store), scale_factor);
+            nested.target = Some((cache.id(), size));
             nested.reset(Rectangle::with_size(viewport.logical_size()));
-            f(&mut nested);
+            // A layer inside is baked into this texture, unless it is the
+            // recording layer's own content, which says otherwise inside `f`.
+            crate::layer_context::with_frame(crate::layer_context::Frame::Barrier, || {
+                f(&mut nested);
+            });
             nested.inner
         })
     }
 
+    fn with_primitives(&mut self, enabled: bool, f: impl FnOnce(&mut Self)) {
+        self.primitives.push(enabled);
+        f(self);
+        let _ = self.primitives.pop();
+    }
+
+    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList {
+        // What is kept is drawn when replayed, whatever is dropped around
+        // the capture now.
+        self.capture.push(crate::display_list::Captured::default());
+        self.primitives.push(true);
+        f(self);
+        let _ = self.primitives.pop();
+        let captured = self.capture.pop().unwrap_or_default();
+        crate::DisplayList::new(captured)
+    }
+
+    fn replay(&mut self, list: &crate::DisplayList) -> bool {
+        // Drawn again from the list: no widget drew text.
+        crate::discovery::replaying(|| replay_half!(self, list))
+    }
+
+    fn reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+    ) -> bool {
+        self.store
+            .reduce(source, target, levels, offset, size, scale_factor, gate)
+    }
+
+    fn note_window(&mut self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        self.store.note_window(cache, window);
+    }
+
+    fn recording(&self) -> Option<(crate::TextureCacheId, Size<u32>)> {
+        self.target
+    }
+
+    fn placement_of(&self, cache: crate::TextureCacheId) -> Option<Homography> {
+        self.store.placement_of(cache)
+    }
+
+    fn note_placed(&mut self, cache: &TextureCache, bounds: Rectangle, transform: Transform) {
+        if let Some(placed) =
+            Placed::new(&self.transformations, self.scale_factor, transform, bounds)
+        {
+            self.store.note_placed(cache.id(), bounds, placed.to_root);
+        }
+    }
+
+    fn hash_area(&mut self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+        self.store.hash_area(source, slot)
+    }
+
+    fn fits(&self, size: Size<u32>) -> bool {
+        self.store.fits(size) && !tiles_forced(size)
+    }
+
+    fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
+        self.store.set_evictable(cache.id(), evictable);
+    }
+
+    fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
+        self.mark_stacking();
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn frame(&self) -> u64 {
+        self.store.frame()
+    }
+
+    fn transformation(&self) -> Transformation {
+        self.transformations.current()
+    }
+
+    fn clip_depth(&self) -> usize {
+        self.clips.len()
+    }
+
+    fn clip_since(&self, depth: usize) -> Option<Rectangle> {
+        clip_since(&self.clips, depth)
+    }
+
+    fn raw_clips_since(&self, depth: usize) -> bool {
+        raw_clips_since(&self.clips, depth)
+    }
+
+    fn with_reported_layer(
+        &mut self,
+        bounds: Rectangle,
+        semantic: Rectangle,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.mark_reported(semantic);
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn draw_context(&mut self, planes: &[crate::ContextPlane], clip: Rectangle) {
+        if self.keep(|| crate::display_list::Command::Context(planes.to_vec(), clip)) {
+            return;
+        }
+        self.draw_context_gpu(planes, clip);
+    }
+
+    fn note_flattened(&mut self, cache: &TextureCache, surface: Option<&TextureCache>) -> bool {
+        self.store
+            .note_flattened(cache.id(), surface.map(TextureCache::id))
+    }
+
+    #[allow(clippy::too_many_lines)] // the software composite, read top to bottom
     fn draw_cached(
         &mut self,
         cache: &TextureCache,
@@ -703,6 +1333,20 @@ impl TextureRenderer for WgpuRenderer {
         composite: Composite,
     ) {
         use iced_wgpu::primitive::Renderer as _;
+        if self.keep(|| {
+            crate::display_list::Command::Cached(
+                cache.clone(),
+                bounds,
+                content,
+                clip,
+                composite.clone(),
+            )
+        }) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
 
         let Some(opacity) = normalize_opacity(composite.opacity) else {
             return;
@@ -712,12 +1356,27 @@ impl TextureRenderer for WgpuRenderer {
         if !crate::geometry::is_finite(clip) {
             return;
         }
+        // A tile of a warped layer is drawn over the whole layer's quad: the
+        // warp moves what it shows anywhere in it, and the tile keeps the
+        // pixels that come from its own part.
+        let quad = match composite.owned {
+            Some((_, whole, _)) if composite.warp.is_live() => whole,
+            _ => bounds,
+        };
         let Some(placed) = Placed::new(
             &self.transformations,
             self.scale_factor,
             composite.transform,
-            bounds,
-        ) else {
+            quad,
+        )
+        .map(|placed| {
+            placed.cut_as(
+                composite.owned,
+                &self.transformations,
+                self.scale_factor,
+                composite.transform,
+            )
+        }) else {
             return;
         };
         let Some(view) = self.store.view(cache.id()) else {
@@ -729,24 +1388,40 @@ impl TextureRenderer for WgpuRenderer {
         // At rest the texture is cut to the content's own corners, measured
         // on the content inside the padding. The warp is defined on the same
         // content, and its own mask rounds those corners in real pixels.
-        let inside = crate::geometry::content_shape(bounds, content);
+        // A tile is drawn as the whole layer is, through the layer's own
+        // rectangle — the same projection, frame and mask, so the same
+        // arithmetic for every tile and for the layer in one texture — and
+        // reads its own texture through where that lies in the layer's grid.
+        let layer = composite.owned.map_or(bounds, |(_, whole, _)| whole);
+        let inside = crate::geometry::content_shape(layer, content);
         // The genie measures the content in device pixels. Under a stretch
         // or a skew the two axes differ, and the narrower scale is kept.
         // The rectangle's own mask needs no such compromise: it ramps along
         // its distance's direction through `Mask::from_device`.
         let (across_x, across_y) = crate::geometry::edge_scale(placed.local_affine());
         let ramp = across_x.min(across_y);
-        let frame = crate::composite::Frame::new(bounds, content, composite.corners, ramp);
+        let frame = crate::composite::Frame::new(layer, content, composite.corners, ramp);
+        // Luminate's own clip, in device pixels: the primitive covers only
+        // what it lets through, and the shader ramps its edges.
+        let Some((clip_planes, clip_bounds)) =
+            device_clip(&self.transformations, self.scale_factor, composite.clip)
+        else {
+            return;
+        };
+        let Some(placed_device) = placed.device.intersection(&clip_bounds) else {
+            return;
+        };
+
         let Some((device, drawn)) = visible(
             &self.transformations,
             self.scale_factor,
-            placed.device,
+            placed_device,
             clip,
         ) else {
             return;
         };
         let projection =
-            crate::composite::Projection::new(placed.to_local, bounds, device, placed.w_limit);
+            crate::composite::Projection::new(placed.to_local, layer, device, placed.w_limit);
         let mask = crate::composite::Mask {
             // The projection's cut already ends the composite.
             w_limit: 0.0,
@@ -756,7 +1431,7 @@ impl TextureRenderer for WgpuRenderer {
             // the padded origin to the content's.
             to_shape: Homography::from(
                 Affine::with_translation(iced_core::Vector::new(-inside.x, -inside.y))
-                    * Affine::with_scale(bounds.width, bounds.height),
+                    * Affine::with_scale(layer.width, layer.height),
             ) * projection.homography(),
             from_device: placed.local_affine(),
             edges: false,
@@ -773,13 +1448,29 @@ impl TextureRenderer for WgpuRenderer {
             composite.warp,
             frame,
             projection,
+            clip_planes,
+            composite
+                .owned
+                .map_or(crate::composite::EVERYTHING, |(owned, whole, scale)| {
+                    let uv = |[left, top, right, bottom]: [f32; 4]| {
+                        [
+                            (left - whole.x) / whole.width,
+                            (top - whole.y) / whole.height,
+                            (right - whole.x) / whole.width,
+                            (bottom - whole.y) / whole.height,
+                        ]
+                    };
+                    [
+                        uv(owned),
+                        crate::geometry::tile_window(bounds, whole, scale),
+                    ]
+                }),
         );
         if !primitive.is_finite() {
             return;
         }
-
         self.with_layer(clip, |renderer| {
-            renderer.inner.draw_primitive(drawn, primitive);
+            renderer.drawing().draw_primitive(drawn, primitive);
         });
     }
 
@@ -793,6 +1484,21 @@ impl TextureRenderer for WgpuRenderer {
         frost: Frost,
     ) {
         use iced_wgpu::primitive::Renderer as _;
+        if self.keep(|| {
+            crate::display_list::Command::Frosted(
+                source.clone(),
+                bounds,
+                clip,
+                transform,
+                opacity,
+                frost,
+            )
+        }) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
 
         let Some(opacity) = normalize_opacity(opacity) else {
             return;
@@ -800,12 +1506,18 @@ impl TextureRenderer for WgpuRenderer {
         if !crate::geometry::is_finite(clip) {
             return;
         }
+        // A tiled source: read through its tiles, in parts (see `node.rs`).
+        if let Some(tiled) = crate::node::tiled_source(source.id()) {
+            crate::node::draw_frosted_tiled(self, &tiled, bounds, clip, transform, opacity, frost);
+            return;
+        }
+        crate::node::flatten_for_glass(self, source, clip);
         // `frost` is handed over unresolved: the radius is in logical
         // pixels and the blur runs in the pixels of the *source* texture,
         // whose recorded scale (`scale` times that widget's supersample)
         // only the store knows. Resolving it here against this renderer's
         // own scale factor would halve the sigma of a supersampled source.
-        let Some((view, placement)) = self.store.frosted(source.id(), frost) else {
+        let Some((view, placement, window)) = self.store.frosted(source.id(), frost) else {
             return;
         };
         let Some(glass) = Glass::new(
@@ -831,8 +1543,6 @@ impl TextureRenderer for WgpuRenderer {
         };
         let projection =
             crate::composite::Projection::new(glass.to_source, unit, device, glass.source_limit);
-        let from_uv = Affine::with_translation(iced_core::Vector::new(device.x, device.y))
-            * Affine::with_scale(device.width, device.height);
         let mask = crate::composite::Mask {
             // The affine maps on either side leave `to_pane`'s `w` as it is.
             w_limit: glass.pane_limit,
@@ -840,8 +1550,7 @@ impl TextureRenderer for WgpuRenderer {
             size: bounds.size(),
             to_shape: Homography::from(Affine::with_translation(iced_core::Vector::new(
                 -bounds.x, -bounds.y,
-            ))) * glass.to_pane
-                * Homography::from(from_uv),
+            ))) * glass.to_pane,
             from_device: affine_or_jacobian(glass.to_pane, device.center()),
             edges: true,
         };
@@ -857,13 +1566,19 @@ impl TextureRenderer for WgpuRenderer {
             crate::warp::Warp::None,
             frame,
             projection,
+            Vec::new(),
+            // A glass input cut from a tiled layer: read in the layer's
+            // grid, texel by texel, as the layer in one texture is.
+            window.map_or(crate::composite::EVERYTHING, |window| {
+                [crate::composite::EVERYTHING[0], window]
+            }),
         );
         if !primitive.is_finite() {
             return;
         }
 
         self.with_layer(clip, |renderer| {
-            renderer.inner.draw_primitive(drawn, primitive);
+            renderer.drawing().draw_primitive(drawn, primitive);
         });
     }
 }
@@ -924,12 +1639,179 @@ impl TextureRenderer for TinySkiaRenderer {
 
         store.record(cache, size, scale_factor, |inner, viewport| {
             let mut nested = Self::new(inner, Arc::clone(&store), scale_factor);
+            nested.target = Some((cache.id(), size));
             nested.reset(Rectangle::with_size(viewport.logical_size()));
-            f(&mut nested);
+            // A layer inside is baked into this texture, unless it is the
+            // recording layer's own content, which says otherwise inside `f`.
+            crate::layer_context::with_frame(crate::layer_context::Frame::Barrier, || {
+                f(&mut nested);
+            });
             nested.inner
         })
     }
 
+    fn with_primitives(&mut self, enabled: bool, f: impl FnOnce(&mut Self)) {
+        self.primitives.push(enabled);
+        f(self);
+        let _ = self.primitives.pop();
+    }
+
+    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList {
+        // What is kept is drawn when replayed, whatever is dropped around
+        // the capture now.
+        self.capture.push(crate::display_list::Captured::default());
+        self.primitives.push(true);
+        f(self);
+        let _ = self.primitives.pop();
+        let captured = self.capture.pop().unwrap_or_default();
+        crate::DisplayList::new(captured)
+    }
+
+    fn replay(&mut self, list: &crate::DisplayList) -> bool {
+        // Drawn again from the list: no widget drew text.
+        crate::discovery::replaying(|| replay_half!(self, list))
+    }
+
+    fn reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+    ) -> bool {
+        self.store
+            .reduce(source, target, levels, offset, size, scale_factor, gate)
+    }
+
+    fn note_window(&mut self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        self.store.note_window(cache, window);
+    }
+
+    fn recording(&self) -> Option<(crate::TextureCacheId, Size<u32>)> {
+        self.target
+    }
+
+    fn placement_of(&self, cache: crate::TextureCacheId) -> Option<Homography> {
+        self.store.placement_of(cache)
+    }
+
+    fn note_placed(&mut self, cache: &TextureCache, bounds: Rectangle, transform: Transform) {
+        if let Some(placed) =
+            Placed::new(&self.transformations, self.scale_factor, transform, bounds)
+        {
+            self.store.note_placed(cache.id(), bounds, placed.to_root);
+        }
+    }
+
+    fn hash_area(&mut self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+        self.store.hash_area(source, slot)
+    }
+
+    fn fits(&self, size: Size<u32>) -> bool {
+        crate::record::fits_cpu(size) && !tiles_forced(size)
+    }
+
+    fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
+        self.store.set_evictable(cache.id(), evictable);
+    }
+
+    fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
+        self.mark_stacking();
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn frame(&self) -> u64 {
+        self.store.frame()
+    }
+
+    fn transformation(&self) -> Transformation {
+        self.transformations.current()
+    }
+
+    fn clip_depth(&self) -> usize {
+        self.clips.len()
+    }
+
+    fn clip_since(&self, depth: usize) -> Option<Rectangle> {
+        clip_since(&self.clips, depth)
+    }
+
+    fn raw_clips_since(&self, depth: usize) -> bool {
+        raw_clips_since(&self.clips, depth)
+    }
+
+    fn with_reported_layer(
+        &mut self,
+        bounds: Rectangle,
+        semantic: Rectangle,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.mark_reported(semantic);
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn draw_context(&mut self, planes: &[crate::ContextPlane], clip: Rectangle) {
+        if self.keep(|| crate::display_list::Command::Context(planes.to_vec(), clip)) {
+            return;
+        }
+        if !self.draws() || !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let current = self.transformations.current();
+        let to_device =
+            Affine::with_scale(self.scale_factor, self.scale_factor) * Affine::from(current);
+        let scale = self.scale_factor * current.scale_factor();
+        let Some(prepared) =
+            crate::context::prepare(planes, to_device, scale, to_device.bounds_of(clip))
+        else {
+            return;
+        };
+        let raster = prepared.device;
+        let size = Size::new(raster.width as u32, raster.height as u32);
+        if !crate::record::fits_cpu(size) {
+            log::warn!(
+                "a 3D rendering context over {}x{} device pixels exceeds the software texture \
+                 limit; it is not drawn",
+                size.width,
+                size.height
+            );
+            return;
+        }
+        let rgba = self.store.rasterise_context(&prepared, planes);
+        let handle = image::Handle::from_rgba(size.width, size.height, rgba);
+
+        // Back into the current space, nudged as a composite's raster is.
+        let Some(back) = to_device.inverse() else {
+            return;
+        };
+        let nudge = |value: f32| value + 0.25_f32.copysign(value);
+        let device = Rectangle::new(Point::new(nudge(raster.x), nudge(raster.y)), raster.size());
+        let drawn = back.bounds_of(device);
+        if !crate::geometry::is_finite(drawn) {
+            return;
+        }
+        let image = image::Image {
+            handle,
+            filter_method: image::FilterMethod::Nearest,
+            rotation: iced_core::Radians(0.0),
+            border_radius: iced_core::border::Radius::default(),
+            opacity: 1.0,
+            snap: false,
+        };
+        self.with_layer(clip, |renderer| {
+            image::Renderer::draw_image(renderer.drawing(), image, drawn, drawn);
+        });
+    }
+
+    fn note_flattened(&mut self, cache: &TextureCache, surface: Option<&TextureCache>) -> bool {
+        self.store
+            .note_flattened(cache.id(), surface.map(TextureCache::id))
+    }
+
+    #[allow(clippy::too_many_lines)] // the software composite, read top to bottom
     fn draw_cached(
         &mut self,
         cache: &TextureCache,
@@ -939,6 +1821,20 @@ impl TextureRenderer for TinySkiaRenderer {
         composite: Composite,
     ) {
         use crate::resample::{Corners, Kernel, Resample};
+        if self.keep(|| {
+            crate::display_list::Command::Cached(
+                cache.clone(),
+                bounds,
+                content,
+                clip,
+                composite.clone(),
+            )
+        }) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
 
         let Some(opacity) = normalize_opacity(composite.opacity) else {
             return;
@@ -964,6 +1860,14 @@ impl TextureRenderer for TinySkiaRenderer {
             ),
         };
         let Some(placed) = Placed::new(&self.transformations, self.scale_factor, transform, bounds)
+            .map(|placed| {
+                placed.cut_as(
+                    composite.owned,
+                    &self.transformations,
+                    self.scale_factor,
+                    transform,
+                )
+            })
         else {
             return;
         };
@@ -975,9 +1879,15 @@ impl TextureRenderer for TinySkiaRenderer {
         // `iced_tiny_skia` places it exactly.
         let clip_device = Affine::with_scale(self.scale_factor, self.scale_factor)
             * Affine::from(self.transformations.current());
+        let Some((clip_planes, clip_bounds)) =
+            device_clip(&self.transformations, self.scale_factor, composite.clip)
+        else {
+            return;
+        };
         let Some(raster) = placed
             .device
             .intersection(&clip_device.bounds_of(clip))
+            .and_then(|raster| raster.intersection(&clip_bounds))
             .map(whole_pixels)
         else {
             return;
@@ -1009,24 +1919,17 @@ impl TextureRenderer for TinySkiaRenderer {
         let resample = Resample {
             w_limit: placed.w_limit,
             to_local: placed.to_local,
-            bounds,
-            // Nearest is exact only on a grid that lands on the device's;
-            // one turned or skewed by a negligible fraction of a pixel across
-            // the texture still does.
-            // Under perspective no grid lands on the device's.
-            kernel: Kernel::for_filter(
-                composite.filter,
-                placed.to_root.to_affine().is_some_and(|to_root| {
-                    crate::geometry::nearly_axis_aligned(
-                        Affine::with_scale(self.scale_factor, self.scale_factor) * to_root,
-                        bounds,
-                        1.0,
-                    )
-                }),
-            ),
+            // The GPU's kernel for the tier, whatever the map.
+            kernel: Kernel::for_filter(composite.filter),
             edge: crate::geometry::edge_scale(placed.local_affine()),
             corners,
             pane: None,
+            clip: crate::clip::Planes::new(&clip_planes),
+            owned: composite.owned.map(|(owned, _, _)| owned),
+            edges: composite.owned.map_or(bounds, |(_, whole, _)| whole),
+            window: composite
+                .owned
+                .map(|(_, whole, scale)| crate::geometry::tile_window(bounds, whole, scale)),
         };
         let origin = (raster.x as i32, raster.y as i32);
         let Some(handle) = self
@@ -1062,10 +1965,11 @@ impl TextureRenderer for TinySkiaRenderer {
         };
 
         self.with_layer(clip, |renderer| {
-            image::Renderer::draw_image(&mut renderer.inner, image, drawn, drawn);
+            image::Renderer::draw_image(renderer.drawing(), image, drawn, drawn);
         });
     }
 
+    #[allow(clippy::too_many_lines)] // the software glass, read top to bottom
     fn draw_frosted(
         &mut self,
         source: &TextureCache,
@@ -1076,6 +1980,21 @@ impl TextureRenderer for TinySkiaRenderer {
         frost: Frost,
     ) {
         use crate::resample::{Kernel, Pane, Resample};
+        if self.keep(|| {
+            crate::display_list::Command::Frosted(
+                source.clone(),
+                bounds,
+                clip,
+                transform,
+                opacity,
+                frost,
+            )
+        }) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
 
         let Some(opacity) = normalize_opacity(opacity) else {
             return;
@@ -1083,6 +2002,12 @@ impl TextureRenderer for TinySkiaRenderer {
         if !crate::geometry::is_finite(clip) {
             return;
         }
+        // A tiled source: read through its tiles, in parts (see `node.rs`).
+        if let Some(tiled) = crate::node::tiled_source(source.id()) {
+            crate::node::draw_frosted_tiled(self, &tiled, bounds, clip, transform, opacity, frost);
+            return;
+        }
+        crate::node::flatten_for_glass(self, source, clip);
         let clip_device = Affine::with_scale(self.scale_factor, self.scale_factor)
             * Affine::from(self.transformations.current());
         let Some(back) = clip_device.inverse() else {
@@ -1097,7 +2022,7 @@ impl TextureRenderer for TinySkiaRenderer {
         // pane in its own frame: the shader's arithmetic, so the two
         // backends read the same texels.
         let mut raster = None;
-        let handle = self.store.frosted(source.id(), frost, |placement| {
+        let handle = self.store.frosted(source.id(), frost, |placement, window| {
             let glass = Glass::new(
                 &self.transformations,
                 self.scale_factor,
@@ -1127,7 +2052,6 @@ impl TextureRenderer for TinySkiaRenderer {
             let resample = Resample {
                 w_limit: glass.source_limit,
                 to_local: glass.to_source,
-                bounds: Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0)),
                 // Sharpening what was just blurred would ring: see
                 // `TextureRenderer::draw_frosted`.
                 kernel: Kernel::Bilinear,
@@ -1142,6 +2066,12 @@ impl TextureRenderer for TinySkiaRenderer {
                     shape: bounds,
                     radii: crate::geometry::clamp_radii(bounds.size(), frost.corners.into()),
                 }),
+                clip: crate::clip::Planes::default(),
+                owned: None,
+                edges: Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0)),
+                // A glass input cut from a tiled layer: read in the layer's
+                // grid, as the layer in one texture is.
+                window,
             };
             Some((resample, (device.x as i32, device.y as i32), size))
         });
@@ -1168,7 +2098,7 @@ impl TextureRenderer for TinySkiaRenderer {
         };
 
         self.with_layer(clip, |renderer| {
-            image::Renderer::draw_image(&mut renderer.inner, image, drawn, drawn);
+            image::Renderer::draw_image(renderer.drawing(), image, drawn, drawn);
         });
     }
 }
@@ -1208,10 +2138,15 @@ impl TextureRenderer for Renderer {
                 let store = Arc::clone(&renderer.store);
 
                 store.record(cache, size, scale_factor, |inner, viewport| {
-                    let mut nested =
-                        Self::Primary(WgpuRenderer::new(inner, Arc::clone(&store), scale_factor));
+                    let mut nested = Self::Primary({
+                        let mut half = WgpuRenderer::new(inner, Arc::clone(&store), scale_factor);
+                        half.target = Some((cache.id(), size));
+                        half
+                    });
                     nested.reset(Rectangle::with_size(viewport.logical_size()));
-                    f(&mut nested);
+                    crate::layer_context::with_frame(crate::layer_context::Frame::Barrier, || {
+                        f(&mut nested);
+                    });
 
                     match nested {
                         Self::Primary(nested) => nested.inner,
@@ -1225,13 +2160,16 @@ impl TextureRenderer for Renderer {
                 let store = Arc::clone(&renderer.store);
 
                 store.record(cache, size, scale_factor, |inner, viewport| {
-                    let mut nested = Self::Secondary(TinySkiaRenderer::new(
-                        inner,
-                        Arc::clone(&store),
-                        scale_factor,
-                    ));
+                    let mut nested = Self::Secondary({
+                        let mut half =
+                            TinySkiaRenderer::new(inner, Arc::clone(&store), scale_factor);
+                        half.target = Some((cache.id(), size));
+                        half
+                    });
                     nested.reset(Rectangle::with_size(viewport.logical_size()));
-                    f(&mut nested);
+                    crate::layer_context::with_frame(crate::layer_context::Frame::Barrier, || {
+                        f(&mut nested);
+                    });
 
                     match nested {
                         Self::Secondary(nested) => nested.inner,
@@ -1242,6 +2180,7 @@ impl TextureRenderer for Renderer {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // the software composite, read top to bottom
     fn draw_cached(
         &mut self,
         cache: &TextureCache,
@@ -1275,6 +2214,198 @@ impl TextureRenderer for Renderer {
             }
             Self::Secondary(renderer) => {
                 renderer.draw_frosted(source, bounds, clip, transform, opacity, frost);
+            }
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => {
+                renderer.reduce(source, target, levels, offset, size, scale_factor, gate)
+            }
+            Self::Secondary(renderer) => {
+                renderer.reduce(source, target, levels, offset, size, scale_factor, gate)
+            }
+        }
+    }
+
+    fn note_placed(&mut self, cache: &TextureCache, bounds: Rectangle, transform: Transform) {
+        match self {
+            Self::Primary(renderer) => renderer.note_placed(cache, bounds, transform),
+            Self::Secondary(renderer) => renderer.note_placed(cache, bounds, transform),
+        }
+    }
+
+    fn note_window(&mut self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        match self {
+            Self::Primary(renderer) => renderer.note_window(cache, window),
+            Self::Secondary(renderer) => renderer.note_window(cache, window),
+        }
+    }
+
+    fn recording(&self) -> Option<(crate::TextureCacheId, Size<u32>)> {
+        match self {
+            Self::Primary(renderer) => renderer.recording(),
+            Self::Secondary(renderer) => renderer.recording(),
+        }
+    }
+
+    fn placement_of(&self, cache: crate::TextureCacheId) -> Option<Homography> {
+        match self {
+            Self::Primary(renderer) => renderer.placement_of(cache),
+            Self::Secondary(renderer) => renderer.placement_of(cache),
+        }
+    }
+
+    fn hash_area(&mut self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+        match self {
+            Self::Primary(renderer) => renderer.hash_area(source, slot),
+            Self::Secondary(renderer) => renderer.hash_area(source, slot),
+        }
+    }
+
+    fn fits(&self, size: Size<u32>) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.fits(size),
+            Self::Secondary(renderer) => renderer.fits(size),
+        }
+    }
+
+    fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
+        match self {
+            Self::Primary(renderer) => renderer.set_evictable(cache, evictable),
+            Self::Secondary(renderer) => renderer.set_evictable(cache, evictable),
+        }
+    }
+
+    fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
+        match self {
+            Self::Primary(renderer) => renderer.mark_stacking(),
+            Self::Secondary(renderer) => renderer.mark_stacking(),
+        }
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn frame(&self) -> u64 {
+        match self {
+            Self::Primary(renderer) => renderer.frame(),
+            Self::Secondary(renderer) => renderer.frame(),
+        }
+    }
+
+    fn transformation(&self) -> Transformation {
+        match self {
+            Self::Primary(renderer) => renderer.transformation(),
+            Self::Secondary(renderer) => renderer.transformation(),
+        }
+    }
+
+    fn clip_depth(&self) -> usize {
+        match self {
+            Self::Primary(renderer) => renderer.clip_depth(),
+            Self::Secondary(renderer) => renderer.clip_depth(),
+        }
+    }
+
+    fn clip_since(&self, depth: usize) -> Option<Rectangle> {
+        match self {
+            Self::Primary(renderer) => renderer.clip_since(depth),
+            Self::Secondary(renderer) => renderer.clip_since(depth),
+        }
+    }
+
+    fn raw_clips_since(&self, depth: usize) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.raw_clips_since(depth),
+            Self::Secondary(renderer) => renderer.raw_clips_since(depth),
+        }
+    }
+
+    fn with_reported_layer(
+        &mut self,
+        bounds: Rectangle,
+        semantic: Rectangle,
+        f: impl FnOnce(&mut Self),
+    ) {
+        match self {
+            Self::Primary(renderer) => renderer.mark_reported(semantic),
+            Self::Secondary(renderer) => renderer.mark_reported(semantic),
+        }
+        renderer::Renderer::with_layer(self, bounds, f);
+    }
+
+    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList {
+        match self {
+            Self::Primary(renderer) => {
+                renderer
+                    .capture
+                    .push(crate::display_list::Captured::default());
+                renderer.primitives.push(true);
+            }
+            Self::Secondary(renderer) => {
+                renderer
+                    .capture
+                    .push(crate::display_list::Captured::default());
+                renderer.primitives.push(true);
+            }
+        }
+        f(self);
+        match self {
+            Self::Primary(renderer) => {
+                let _ = renderer.primitives.pop();
+                crate::DisplayList::new(renderer.capture.pop().unwrap_or_default())
+            }
+            Self::Secondary(renderer) => {
+                let _ = renderer.primitives.pop();
+                crate::DisplayList::new(renderer.capture.pop().unwrap_or_default())
+            }
+        }
+    }
+
+    fn replay(&mut self, list: &crate::DisplayList) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.replay(list),
+            Self::Secondary(renderer) => renderer.replay(list),
+        }
+    }
+
+    fn draw_context(&mut self, planes: &[crate::ContextPlane], clip: Rectangle) {
+        match self {
+            Self::Primary(renderer) => renderer.draw_context(planes, clip),
+            Self::Secondary(renderer) => renderer.draw_context(planes, clip),
+        }
+    }
+
+    fn note_flattened(&mut self, cache: &TextureCache, surface: Option<&TextureCache>) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.note_flattened(cache, surface),
+            Self::Secondary(renderer) => renderer.note_flattened(cache, surface),
+        }
+    }
+
+    fn with_primitives(&mut self, enabled: bool, f: impl FnOnce(&mut Self)) {
+        // The halves keep the setting; `f` needs the whole renderer, so it
+        // is pushed and popped on whichever half is live.
+        match self {
+            Self::Primary(renderer) => renderer.primitives.push(enabled),
+            Self::Secondary(renderer) => renderer.primitives.push(enabled),
+        }
+        f(self);
+        match self {
+            Self::Primary(renderer) => {
+                let _ = renderer.primitives.pop();
+            }
+            Self::Secondary(renderer) => {
+                let _ = renderer.primitives.pop();
             }
         }
     }
@@ -1331,6 +2462,115 @@ pub(crate) fn resample_count(renderer: &Renderer) -> u64 {
     }
 }
 
+/// The GPU context of a wgpu renderer, for tests that drive the device.
+#[cfg(all(test, feature = "wgpu", feature = "tiny-skia"))]
+pub(crate) fn gpu_for_tests(renderer: &Renderer) -> Option<&crate::record::GpuContext> {
+    #[cfg(feature = "tiny-skia")]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => Some(renderer.store.gpu()),
+            Renderer::Secondary(_) => None,
+        }
+    }
+    #[cfg(not(feature = "tiny-skia"))]
+    {
+        Some(renderer.store.gpu())
+    }
+}
+
+/// The bytes of the texture behind `view`, `size` texels, rows packed.
+#[cfg(all(test, feature = "wgpu", feature = "tiny-skia"))]
+pub(crate) fn read_back_for_tests(
+    gpu: &crate::record::GpuContext,
+    view: &wgpu::TextureView,
+    size: Size<u32>,
+) -> Vec<u8> {
+    let row = (size.width * 4).div_ceil(256) * 256;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * size.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        view.texture().as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit(Some(encoder.finish()));
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    // The crate's one blocking read-back: counted, so that a test can tell a
+    // frame made none (`testing::synchronous_readbacks`).
+    let _ = crate::node::SYNC_READBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let mapped = buffer.slice(..).get_mapped_range();
+    let mut out = Vec::with_capacity((size.width * size.height * 4) as usize);
+    for y in 0..size.height {
+        let start = (y * row) as usize;
+        out.extend_from_slice(&mapped[start..start + (size.width * 4) as usize]);
+    }
+    out
+}
+
+/// Waits for the GPU's area-hash readings in flight. Tests only.
+pub(crate) fn settle_hashes(renderer: &Renderer) {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        if let Renderer::Primary(renderer) = renderer {
+            renderer.store.settle();
+        }
+    }
+    #[cfg(all(feature = "wgpu", not(feature = "tiny-skia")))]
+    {
+        renderer.store.settle();
+    }
+    #[cfg(not(feature = "wgpu"))]
+    {
+        let _ = renderer;
+    }
+}
+
+/// Textures the renderer's store holds. Diagnostics only.
+pub(crate) fn texture_count(renderer: &Renderer) -> usize {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.texture_count(),
+            Renderer::Secondary(renderer) => renderer.store.texture_count(),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.texture_count()
+    }
+}
+
+/// When set, every texture larger than a tile counts as too large, so that
+/// tests can compare tiled content with the same content in one texture.
+pub(crate) static FORCE_TILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether tiles are forced on: see [`FORCE_TILES`].
+fn tiles_forced(size: Size<u32>) -> bool {
+    FORCE_TILES.load(std::sync::atomic::Ordering::Relaxed)
+        && (size.width as f32 > crate::node::TILE_TEXELS
+            || size.height as f32 > crate::node::TILE_TEXELS)
+}
+
 /// Live derived blur textures. Diagnostics only.
 pub(crate) fn derived_len(renderer: &Renderer) -> usize {
     #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
@@ -1357,8 +2597,14 @@ impl crate::RadialRenderer for WgpuRenderer {
         _cache: &mut crate::RadialCache,
     ) {
         use iced_wgpu::primitive::Renderer as _;
+        if self.keep(|| crate::display_list::Command::Radial(bounds, fill, corners, opacity)) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
         if crate::radial::drawable(bounds, fill, opacity) {
-            self.inner.draw_primitive(
+            self.drawing().draw_primitive(
                 bounds,
                 crate::radial::gpu::RadialPrimitive::new(bounds, fill, corners, opacity),
             );
@@ -1376,6 +2622,12 @@ impl crate::RadialRenderer for TinySkiaRenderer {
         opacity: f32,
         cache: &mut crate::RadialCache,
     ) {
+        if self.keep(|| crate::display_list::Command::Radial(bounds, fill, corners, opacity)) {
+            return;
+        }
+        if !self.draws() {
+            return;
+        }
         if !crate::radial::drawable(bounds, fill, opacity) {
             return;
         }
@@ -1384,7 +2636,7 @@ impl crate::RadialRenderer for TinySkiaRenderer {
             return;
         };
         image::Renderer::draw_image(
-            &mut self.inner,
+            self.drawing(),
             image::Image {
                 handle,
                 filter_method: image::FilterMethod::Linear,
@@ -1415,6 +2667,111 @@ impl crate::RadialRenderer for Renderer {
                 renderer.draw_radial(bounds, fill, corners, opacity, cache);
             }
         }
+    }
+}
+
+/// What `iced_graphics::layer::Stack::merge` does with an empty layer, pinned
+/// so a change in iced shows here (see [`Opening`]).
+#[cfg(test)]
+mod iced_merge {
+    use iced_core::{Point, Rectangle, Size};
+    use iced_graphics::layer::{Layer, Stack};
+
+    /// A layer of one kind of primitive at a level, named by what it holds.
+    #[derive(Debug, Default)]
+    struct Toy {
+        bounds: Rectangle,
+        level: usize,
+        holds: Vec<&'static str>,
+    }
+
+    impl Layer for Toy {
+        fn with_bounds(bounds: Rectangle) -> Self {
+            Self {
+                bounds,
+                ..Self::default()
+            }
+        }
+        fn bounds(&self) -> Rectangle {
+            self.bounds
+        }
+        fn flush(&mut self) {}
+        fn resize(&mut self, bounds: Rectangle) {
+            self.bounds = bounds;
+        }
+        fn reset(&mut self) {
+            self.holds.clear();
+            self.level = 0;
+        }
+        fn start(&self) -> usize {
+            if self.holds.is_empty() {
+                usize::MAX
+            } else {
+                self.level
+            }
+        }
+        fn end(&self) -> usize {
+            if self.holds.is_empty() { 0 } else { self.level }
+        }
+        fn merge(&mut self, layer: &mut Self) {
+            if !layer.holds.is_empty() {
+                self.level = layer.level;
+            }
+            self.holds.append(&mut layer.holds);
+        }
+    }
+
+    fn rect(x: f32, width: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, 0.0), Size::new(width, 10.0))
+    }
+
+    /// The layers drawn, in order, with their bounds and contents.
+    fn merged(layers: &[(Rectangle, usize, &'static str)]) -> Vec<(Rectangle, Vec<&'static str>)> {
+        let mut stack = Stack::<Toy>::new();
+        for (bounds, level, holds) in layers {
+            stack.push_clip(*bounds);
+            let (layer, _) = stack.current_mut();
+            if !holds.is_empty() {
+                layer.level = *level;
+                layer.holds.push(holds);
+            }
+            stack.pop_clip();
+        }
+        stack.merge();
+        stack
+            .iter()
+            .skip(1)
+            .filter(|layer| !layer.holds.is_empty())
+            .map(|layer| (layer.bounds, layer.holds.clone()))
+            .collect()
+    }
+
+    /// A quad layer, an empty layer of other bounds, then two primitive
+    /// layers, all but the empty one over the same bounds: the run is
+    /// merged into the empty layer and takes on its bounds (the composites
+    /// cut to it). Without the empty layer, every layer keeps its bounds.
+    #[test]
+    fn a_run_is_merged_into_an_empty_layer_it_skipped() {
+        let (screen, small) = (rect(0.0, 200.0), rect(20.0, 100.0));
+        assert_eq!(
+            merged(&[
+                (screen, 1, "quad"),
+                (small, 0, ""),
+                (screen, 3, "member"),
+                (screen, 3, "sibling")
+            ]),
+            vec![(screen, vec!["quad"]), (small, vec!["member", "sibling"])],
+            "iced merges a run into a skipped empty layer"
+        );
+        assert_eq!(
+            merged(&[
+                (screen, 1, "quad"),
+                (screen, 3, "member"),
+                (screen, 3, "sibling")
+            ]),
+            vec![(screen, vec!["quad"]), (screen, vec!["member", "sibling"])],
+            "with no empty layer, every layer keeps its bounds, in order"
+        );
     }
 }
 

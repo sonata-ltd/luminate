@@ -19,13 +19,13 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer, text};
 use iced::border::Radius;
 use iced::time::{Duration, Instant};
-use iced::widget::container;
-use iced::widget::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
 use iced::{
     Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, border,
     window,
 };
 use iced_animate::{Anim, Curve, CurveKind, Motion, MotionKey, Spring, SpringParams, curves};
+use iced_texture_cache::container;
+use iced_texture_cache::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
 
 use crate::theme::palette::mix;
 
@@ -846,11 +846,13 @@ mod tests {
 
     /// A page taller than the frame, so a vertical bar exists at all.
     fn page(motion: &Motion) -> Page<'static> {
-        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
-            .motion(motion.clone())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .on_scroll(|_| Scrolled)
+        fading_scrollable(
+            iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
+        )
+        .motion(motion.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_scroll(|_| Scrolled)
     }
 
     /// What one delivered event produced.
@@ -1168,7 +1170,7 @@ mod tests {
     /// A page that overflows both ways, with both bars turned on.
     fn wide_page(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced::widget::container(iced::widget::text("a long wide page"))
+            iced_texture_cache::container(iced::widget::text("a long wide page"))
                 .width(900.0)
                 .height(900.0),
         )
@@ -1623,10 +1625,12 @@ mod tests {
     /// A page with no engine behind it. Every track is a constant, so
     /// nothing may animate — including the scroll.
     fn plain(_: &Motion) -> Page<'static> {
-        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .on_scroll(|_| Scrolled)
+        fading_scrollable(
+            iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_scroll(|_| Scrolled)
     }
 
     /// A turn of the wheel is somewhere to go, not somewhere to be: the
@@ -1759,7 +1763,7 @@ mod tests {
     /// measured rather than clamped.
     fn tall(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced::widget::container(iced::widget::text("a long page")).height(20_000.0),
+            iced_texture_cache::container(iced::widget::text("a long page")).height(20_000.0),
         )
         .motion(motion.clone())
         .width(Length::Fill)
@@ -1907,9 +1911,9 @@ mod tests {
     /// cursor every test below puts there.
     fn nested(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced::widget::container(
-                iced::widget::scrollable(
-                    iced::widget::container(iced::widget::text("a long page")).height(900.0),
+            iced_texture_cache::container(
+                iced_texture_cache::scrollable(
+                    iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
                 )
                 .height(300.0),
             )
@@ -3039,7 +3043,7 @@ impl<'a, Message: 'a, Theme, Renderer> FadingScrollable<'a, Message, Theme, Rend
 where
     Theme: Catalog + scrollable::Catalog + 'a,
     <Theme as scrollable::Catalog>::Class<'a>: From<scrollable::StyleFn<'a, Theme>>,
-    Renderer: text::Renderer + 'a,
+    Renderer: text::Renderer + TextureRenderer + 'a,
 {
     /// Wraps `content` in a vertical scrollable with fading bars.
     #[must_use]
@@ -3442,7 +3446,7 @@ fn blank<'a, Message, Theme, Renderer>(
 where
     Theme: Catalog + scrollable::Catalog + 'a,
     <Theme as scrollable::Catalog>::Class<'a>: From<scrollable::StyleFn<'a, Theme>>,
-    Renderer: text::Renderer,
+    Renderer: text::Renderer + TextureRenderer,
 {
     inner.style(|_theme, _status| {
         let rail = scrollable::Rail {
@@ -3682,7 +3686,7 @@ fn jump(
 impl<'a, Message, Theme, Renderer> FadingScrollable<'a, Message, Theme, Renderer>
 where
     Theme: Catalog + scrollable::Catalog,
-    Renderer: text::Renderer,
+    Renderer: text::Renderer + TextureRenderer,
 {
     fn visible_fade_lengths(
         &self,
@@ -4322,7 +4326,7 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for FadingScrollable<'_, Message, Theme, Renderer>
 where
     Theme: Catalog + scrollable::Catalog,
-    Renderer: text::Renderer,
+    Renderer: text::Renderer + TextureRenderer,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -4656,7 +4660,7 @@ impl<'a, Message, Theme, Renderer> From<FadingScrollable<'a, Message, Theme, Ren
 where
     Message: 'a,
     Theme: Catalog + scrollable::Catalog + 'a,
-    Renderer: text::Renderer + 'a,
+    Renderer: text::Renderer + TextureRenderer + 'a,
 {
     fn from(value: FadingScrollable<'a, Message, Theme, Renderer>) -> Self {
         Element::new(value)
@@ -4671,7 +4675,7 @@ pub fn fading_scrollable<'a, Message: 'a, Theme, Renderer>(
 where
     Theme: Catalog + scrollable::Catalog + 'a,
     <Theme as scrollable::Catalog>::Class<'a>: From<scrollable::StyleFn<'a, Theme>>,
-    Renderer: text::Renderer + 'a,
+    Renderer: text::Renderer + TextureRenderer + 'a,
 {
     FadingScrollable::new(content)
 }

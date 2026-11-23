@@ -15,13 +15,14 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
-use iced::widget::{button, container, row, text};
+use iced::widget::text;
 use iced::{Color, Degrees, Event, Point, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{FilterQuality, Renderer, TextureCache, cached};
+use iced_texture_cache::{button, container, row};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);

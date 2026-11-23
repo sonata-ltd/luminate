@@ -11,10 +11,11 @@
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
-use iced::widget::{row, stack};
 use iced::{Color, Event, Font, Pixels, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::row;
+use iced_texture_cache::stack;
 use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);

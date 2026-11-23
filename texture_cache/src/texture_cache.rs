@@ -9,6 +9,16 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureCacheId(u64);
 
+#[cfg(test)]
+thread_local! {
+    /// Runs inside `take_damage`, standing for another thread: tests only.
+    static TAKE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Regions a cache keeps before counting as invalidated whole.
+const MAX_REGIONS: usize = 64;
+
 impl std::fmt::Display for TextureCacheId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cache#{}", self.0)
@@ -27,10 +37,13 @@ pub(crate) struct Inner {
     /// they last propagated to their ancestors.
     generation: AtomicU64,
     records: AtomicU64,
-    /// The last record was refused as too large, so the widget is drawing
-    /// its content in place, without the warp a texture would carry; its
-    /// hit-testing has to know. Cleared by the next record that succeeds.
-    uncacheable: AtomicBool,
+    /// What changed since the damage was last taken: `None` for everything
+    /// (or nothing, when the flag is clear), else the rectangles given to
+    /// [`TextureCache::invalidate_region`].
+    damage: std::sync::Mutex<Option<Vec<iced_core::Rectangle>>>,
+    /// Whether a pane of glass ever read this cache: a layer under it, or
+    /// inside it, then draws its content in full (see `crate::discovery`).
+    glass_source: AtomicBool,
 }
 
 /// A handle to a cached texture. Cloning shares the same cache.
@@ -99,9 +112,20 @@ impl TextureCache {
                 invalidated: AtomicBool::new(true),
                 generation: AtomicU64::new(1),
                 records: AtomicU64::new(0),
-                uncacheable: AtomicBool::new(false),
+                damage: std::sync::Mutex::new(None),
+                glass_source: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Notes that a pane of glass reads this cache.
+    pub(crate) fn mark_glass_source(&self) {
+        self.inner.glass_source.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a pane of glass ever read this cache.
+    pub(crate) fn is_glass_source(&self) -> bool {
+        self.inner.glass_source.load(Ordering::Relaxed)
     }
 
     /// The identity shared by every clone of this handle.
@@ -112,11 +136,73 @@ impl TextureCache {
 
     /// Marks the cached content stale; the next draw re-records it.
     pub fn invalidate(&self) {
-        // Two independent stores: the renderer reads only the flag and
-        // `ancestors::propagate` reads only the generation, so their
-        // relative order is never observed.
-        self.inner.invalidated.store(true, Ordering::Relaxed);
+        // The damage and the flag change together, under the damage's lock:
+        // see `take_damage`. The generation is read on its own (by
+        // `ancestors::propagate`), so its order is never observed.
+        {
+            let mut damage = self.damage();
+            *damage = None;
+            self.inner.invalidated.store(true, Ordering::Relaxed);
+        }
         let _ = self.inner.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks only `rect` of the cached content stale, in the layout space of
+    /// the layer the cache belongs to (the space its content is laid out
+    /// in). A layer recorded in tiles re-draws only the tiles and the
+    /// full-resolution areas `rect` overlaps; a layer in one texture records
+    /// it whole, as [`invalidate`](Self::invalidate) does. Rectangles given
+    /// before the next record add up; an `invalidate` in between makes it
+    /// everything again.
+    pub fn invalidate_region(&self, rect: iced_core::Rectangle) {
+        {
+            let mut damage = self.damage();
+            let whole = self.inner.invalidated.load(Ordering::Relaxed) && damage.is_none();
+            if !whole {
+                let regions = damage.get_or_insert_with(Vec::new);
+                regions.push(rect);
+                // Never taken (a surface never recorded) or many: everything.
+                if regions.len() > MAX_REGIONS {
+                    *damage = None;
+                }
+            }
+            self.inner.invalidated.store(true, Ordering::Relaxed);
+        }
+        let _ = self.inner.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn damage(&self) -> std::sync::MutexGuard<'_, Option<Vec<iced_core::Rectangle>>> {
+        self.inner
+            .damage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What changed since the last record, without taking it: `None` for
+    /// everything, `Some(rects)` for those regions.
+    pub(crate) fn damage_regions(&self) -> Option<Vec<iced_core::Rectangle>> {
+        self.damage().clone()
+    }
+
+    /// Takes what changed since the last record: `None` if nothing did,
+    /// `Some(None)` if everything may have, `Some(Some(rects))` if only those
+    /// regions did. Clears the invalidation flag, as
+    /// [`take_invalidated`](Self::take_invalidated) does.
+    #[allow(clippy::option_option)] // nothing, everything, or these regions
+    pub(crate) fn take_damage(&self) -> Option<Option<Vec<iced_core::Rectangle>>> {
+        #[cfg(test)]
+        TAKE_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        // One transition under the lock every writer takes: a whole
+        // invalidation from another thread lands wholly before (and is
+        // taken) or wholly after (and stays for the next take).
+        let mut damage = self.damage();
+        let was = self.inner.invalidated.swap(false, Ordering::Relaxed);
+        let taken = damage.take();
+        was.then_some(taken)
     }
 
     /// Whether the cache is waiting to be re-recorded.
@@ -147,7 +233,12 @@ impl TextureCache {
     /// an invalidation is consumed even when the request is uncacheable.
     #[must_use]
     pub fn take_invalidated(&self) -> bool {
-        self.inner.invalidated.swap(false, Ordering::Relaxed)
+        let mut damage = self.damage();
+        let was = self.inner.invalidated.swap(false, Ordering::Relaxed);
+        if was {
+            *damage = None;
+        }
+        was
     }
 
     /// Counts one rasterization (see [`record_count`](Self::record_count)).
@@ -156,20 +247,6 @@ impl TextureCache {
     /// call it once per `Record::Fresh`.
     pub fn note_record(&self) {
         let _ = self.inner.records.fetch_add(1, Ordering::Relaxed);
-        self.inner.uncacheable.store(false, Ordering::Relaxed);
-    }
-
-    /// Whether the last record was refused as too large for a texture, so
-    /// the content is being drawn in place; see [`Record::Uncacheable`].
-    ///
-    /// [`Record::Uncacheable`]: crate::Record::Uncacheable
-    pub(crate) fn is_uncacheable(&self) -> bool {
-        self.inner.uncacheable.load(Ordering::Relaxed)
-    }
-
-    /// Notes that a record was refused as too large.
-    pub(crate) fn note_uncacheable(&self) {
-        self.inner.uncacheable.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn liveness(&self) -> Weak<Inner> {
@@ -200,6 +277,31 @@ impl std::hash::Hash for TextureCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `invalidate` that lands while a renderer takes the damage of a
+    /// region invalidation is never lost: either that take reports the
+    /// whole, or the next one does. The hook stands for the other thread:
+    /// with the take in two halves it ran between them (and the whole was
+    /// lost); now the take is one transition, and the hook runs just before
+    /// it.
+    #[test]
+    fn a_whole_invalidation_during_a_take_is_never_lost() {
+        let cache = TextureCache::new();
+        let _ = cache.take_damage();
+        cache.invalidate_region(iced_core::Rectangle::new(
+            iced_core::Point::ORIGIN,
+            iced_core::Size::new(4.0, 4.0),
+        ));
+        let other = cache.clone();
+        TAKE_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || other.invalidate())));
+        let first = cache.take_damage();
+        TAKE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let second = cache.take_damage();
+        assert!(
+            first == Some(None) || second == Some(None),
+            "the whole invalidation was lost: {first:?} then {second:?}"
+        );
+    }
 
     #[test]
     fn new_cache_starts_invalidated() {

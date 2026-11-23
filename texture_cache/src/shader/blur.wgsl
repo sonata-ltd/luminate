@@ -34,39 +34,56 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     return out;
 }
 
-// The resolution reduction, not the blur: one bilinear fetch per
-// destination texel.
-//
-// When the source level's dimension is even, the destination centre lands
-// exactly on the corner between four source texels and the fetch is an
-// exact 2x2 box average. When it is odd it is not: halving 5 to 3 puts the
-// destination centres at source coordinates 0.833, 2.5 and 4.167, so the
-// middle one is a pure copy of a single texel and its neighbours are
-// 2/3-1/3 mixes. That error is spread across the whole row rather than
-// confined to the far edge, and one wrong texel becomes `downscale` wrong
-// device pixels once the derivative is drawn back at screen size.
-//
-// It is accepted rather than fixed: the residual Gaussian that follows
-// hides most of it, and the level sizes still agree with
-// `Blur::target_size` either way. It does mean this is NOT the same filter
-// `blur::cpu::downsample` applies, which averages whole and partial blocks
-// of the source explicitly.
+// One texel by its integer coordinate, clamped to the edge (the
+// specification's duplicated edge row).
+fn texel(at: vec2<i32>) -> vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(source_texture));
+    return textureLoad(source_texture, clamp(at, vec2<i32>(0), dims - vec2<i32>(1)), 0);
+}
+
+// The destination texel's index, from its pixel centre.
+fn here(position: vec4<f32>) -> vec2<i32> {
+    return vec2<i32>(floor(position.xy));
+}
+
+// Every read here is by integer texel coordinate with weights in `f32`,
+// never the sampler's: hardware filtering rounds its weights to the
+// adapter's sub-texel precision at a coordinate normalised by the
+// texture's size, so the same point of a layer blurred in two textures of
+// different sizes — two glass inputs cut from one tiled layer, or one of
+// them and the layer in one texture — came out a level apart. Read this
+// way, a texel's result depends only on the texels around it.
+
+// The resolution reduction, not the blur: the 2×2 box under each
+// destination texel, texels `2j` and `2j + 1` on each axis. Past an odd
+// edge the clamp repeats the last texel, which averages a partial block
+// over the texels it has, as `blur::cpu::downsample` does.
 @fragment
 fn fs_halve(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSampleLevel(source_texture, source_sampler, in.uv, 0.0);
+    let at = here(in.position) * 2;
+    return (texel(at) + texel(at + vec2<i32>(1, 0)) + texel(at + vec2<i32>(0, 1))
+        + texel(at + vec2<i32>(1, 1))) * 0.25;
+}
+
+// The read at `offset` texels from `at` along the pass's direction: the
+// linear blend of the two texels either side, as a bilinear fetch there
+// would give with exact weights.
+fn along(at: vec2<i32>, offset: f32) -> vec4<f32> {
+    let direction = vec2<i32>(params.direction);
+    let base = floor(offset);
+    let fraction = offset - base;
+    let first = at + direction * i32(base);
+    return mix(texel(first), texel(first + direction), fraction);
 }
 
 // One separable Gaussian pass. The first tap is the centre and stands
 // alone; every other is mirrored, so a kernel of `2n - 1` texels costs `n`
-// fetches.
-//
-// Clamp-to-edge is the sampler's, not ours: the address mode duplicates the
-// edge row, which is what the CSS backdrop-filter specification prescribes
-// and what keeps an opaque edge opaque instead of fading it out.
+// pairs of reads (each tap's offset falls between two texels: the linear
+// read merges two of the kernel's weights).
 //
 // The texture is premultiplied and no channel is ever un- or
 // re-premultiplied here — the sum is a plain weighted sum of what the
-// sampler returns.
+// texels hold.
 //
 // Which space that sum happens in depends on the build. Every target
 // carries the recording format: sRGB-typed when
@@ -79,16 +96,12 @@ fn fs_halve(in: VertexOutput) -> @location(0) vec4<f32> {
 // space rather than true linear light.
 @fragment
 fn fs_blur(in: VertexOutput) -> @location(0) vec4<f32> {
-    let step = params.direction * params.texel;
-    var color = textureSampleLevel(source_texture, source_sampler, in.uv, 0.0)
-        * params.taps[0].y;
+    let at = here(in.position);
+    var color = texel(at) * params.taps[0].y;
 
     for (var i = 1u; i < params.tap_count; i = i + 1u) {
         let tap = params.taps[i];
-        let offset = step * tap.x;
-        color = color
-            + textureSampleLevel(source_texture, source_sampler, in.uv + offset, 0.0) * tap.y
-            + textureSampleLevel(source_texture, source_sampler, in.uv - offset, 0.0) * tap.y;
+        color = color + along(at, tap.x) * tap.y + along(at, -tap.x) * tap.y;
     }
 
     return color;

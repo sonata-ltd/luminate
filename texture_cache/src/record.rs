@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
 use iced_animate::transform::{Affine as TransformAffine, Homography, Transform};
@@ -29,7 +30,7 @@ use crate::warp::Warp;
 
 /// Outcome of [`TextureRenderer::record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "Uncacheable content must be drawn in place"]
+#[must_use = "Uncacheable content must be drawn another way"]
 pub enum Record {
     /// The closure ran and the texture now holds its output.
     Fresh,
@@ -37,7 +38,9 @@ pub enum Record {
     Reused,
     /// The request exceeds the backend's limits (see
     /// [`TextureRenderer::record`]): nothing was recorded and the closure
-    /// did not run. The caller draws its content in place.
+    /// did not run. The caller draws its content another way: a
+    /// [`Layer`](crate::Layer) asks [`TextureRenderer::fits`] first and
+    /// records content this large in tiles.
     Uncacheable,
 }
 
@@ -94,7 +97,11 @@ pub struct Frost {
 ///     .corners(12.0);
 /// assert_eq!(composite.opacity, 0.8);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// `Clone`, not `Copy`: it may carry a clip luminate applies between a
+/// layer and its members, which has no fixed clip-complexity limit, as
+/// immutable shared data (cloning shares it rather than copying it).
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Composite {
     /// The map from the space the texture's `bounds` are given in to the
@@ -133,6 +140,19 @@ pub struct Composite {
     /// The non-affine warp applied to the texture; [`Warp::None`] draws it
     /// as recorded. See [`Cached::genie`](crate::Cached::genie).
     pub warp: Warp,
+    /// The clip luminate applies between a layer and its members, in the
+    /// renderer's current space; see `clip.rs`. `None` clips nothing beyond
+    /// `draw_cached`'s own rectangle.
+    pub(crate) clip: Option<crate::clip::ClipPolygon>,
+    /// For one tile of a layer recorded in tiles: the part of `bounds` this
+    /// composite owns, half-open, and the whole layer's rectangle, both in
+    /// the same space as `bounds`. A device pixel is drawn by the tile whose
+    /// owned part the point it shows (through the warp, if any) falls in, so
+    /// tiles meet without a gap, an overlap or a seam whatever the map; the
+    /// rest of `bounds` is the tile's sampling gutter. The quad's edge ramps
+    /// on the whole layer's edges, as the layer's own would. Third, the
+    /// layer's texels per logical pixel: its tiles lie on one texel grid.
+    pub(crate) owned: Option<([f32; 4], Rectangle, f32)>,
 }
 
 impl Composite {
@@ -151,7 +171,23 @@ impl Composite {
                 bottom_left: 0.0,
             },
             warp: Warp::None,
+            clip: None,
+            owned: None,
         }
+    }
+
+    /// Draws only the part of `bounds` the composite owns; see the field.
+    #[must_use]
+    pub(crate) fn owned(mut self, owned: Option<([f32; 4], Rectangle, f32)>) -> Self {
+        self.owned = owned;
+        self
+    }
+
+    /// Clips the composite to `clip`, in the renderer's current space.
+    #[must_use]
+    pub(crate) fn clip(mut self, clip: Option<crate::clip::ClipPolygon>) -> Self {
+        self.clip = clip;
+        self
     }
 
     /// Sets the [`transform`](Self::transform).
@@ -321,6 +357,199 @@ pub trait TextureRenderer: iced_core::Renderer {
         opacity: f32,
         frost: Frost,
     );
+
+    /// Runs `f` with every primitive dropped (`enabled == false`) or drawn
+    /// again (`true`); the innermost call wins, and the setting ends with
+    /// `f`. Layers and transformations still apply while primitives are
+    /// dropped, and [`record`](Self::record) still records: its own nested
+    /// renderer draws.
+    ///
+    /// A [`Layer`](crate::Layer) traverses its content this way, after
+    /// compositing its own plane, so that the layers inside reach the
+    /// renderer at their turn in paint order without the content they sit
+    /// in being drawn twice. A third-party renderer must drop every
+    /// primitive — quads, text, images, meshes, composites, panes — while
+    /// disabled.
+    fn with_primitives(&mut self, enabled: bool, f: impl FnOnce(&mut Self));
+
+    /// Records that the flattened picture of `cache` — a
+    /// [`Layer`](crate::Layer)'s own plane and the layers composited with
+    /// it — is the texture of `surface`, or of `cache` itself when `None`,
+    /// and returns whether a pane of glass ([`draw_frosted`](Self::draw_frosted))
+    /// read `cache` lately. A pane of glass over `cache` reads its flattened
+    /// picture.
+    ///
+    /// A layer with members calls this as it composites: told that it is
+    /// read, it composites its members into its surface, so that the glass
+    /// sees them.
+    fn note_flattened(&mut self, cache: &TextureCache, surface: Option<&TextureCache>) -> bool;
+
+    /// The translations and scales inherited from ancestors, composed: where
+    /// the renderer's current space lies in the space it draws into.
+    #[must_use]
+    fn transformation(&self) -> iced_core::Transformation;
+
+    /// How many clip layers are open: a mark for [`clip_since`](Self::clip_since).
+    #[must_use]
+    fn clip_depth(&self) -> usize;
+
+    /// The intersection of the clip layers opened since `depth` was taken
+    /// with [`clip_depth`](Self::clip_depth), in the space the renderer draws
+    /// into (the current transformation applied); `None` when none was.
+    /// A layer measures with it the clips between itself and a member.
+    #[must_use]
+    fn clip_since(&self, depth: usize) -> Option<Rectangle>;
+
+    /// Whether a clip layer whose provenance the renderer does not know —
+    /// one opened by `with_layer` itself, rather than through
+    /// [`with_stacking_layer`](Self::with_stacking_layer) or
+    /// [`with_reported_layer`](Self::with_reported_layer) — is open since
+    /// `depth`. A culled traversal (see [`report`](crate::report)) that
+    /// finds one between a layer and a member falls back to a full one. The
+    /// default says yes: a renderer that keeps no provenance knows nothing.
+    #[must_use]
+    fn raw_clips_since(&self, depth: usize) -> bool {
+        let _ = depth;
+        true
+    }
+
+    /// Opens a clip layer over `bounds` that a reporting widget opened (see
+    /// [`report::clip`](crate::report::clip)): drawn as `with_layer` draws
+    /// it, but a [`Layer`](crate::Layer)'s members are cut by `semantic`,
+    /// the clip the widget opens when its content is traversed in full —
+    /// never by the narrower one a culled traversal's viewport makes. The
+    /// default opens a plain layer.
+    fn with_reported_layer(
+        &mut self,
+        bounds: Rectangle,
+        semantic: Rectangle,
+        f: impl FnOnce(&mut Self),
+    ) where
+        Self: Sized,
+    {
+        let _ = semantic;
+        self.with_layer(bounds, f);
+    }
+
+    /// Draws a 3D rendering context: `planes`, in the current space, in the
+    /// exact order [`scene::order`](iced_animate::transform::scene::order)
+    /// gives them — intersecting planes cut along the line where they meet,
+    /// hidden backs and whatever is behind the eye left out — clipped to
+    /// `clip`.
+    ///
+    /// Every edge inside the context is resolved by four coverage samples
+    /// per pixel at the standard 4× positions, with a GPU rasteriser's
+    /// top-left rule; each piece is shaded once per pixel through its
+    /// plane's inverse map, translucent planes blend back to front per
+    /// sample, and rounded corners are cut analytically. A plane whose
+    /// texture was never recorded draws nothing.
+    fn draw_context(&mut self, planes: &[crate::ContextPlane], clip: Rectangle);
+
+    /// Writes `source` halved `levels` times — 2×2 area averages in linear
+    /// light, premultiplied (`reduce.rs`), the same bytes on every backend;
+    /// `0` copies it — into `target` at texel `offset` (which may be
+    /// negative), clipped to `target`; `target` is made a transparent
+    /// texture of `size` texels at `scale_factor` first if it is not one
+    /// already. With `gate`, writes nothing unless the last
+    /// [`hash_area`](Self::hash_area) of that slot found a change (on wgpu,
+    /// where it is decided on the GPU; the software backend decides before
+    /// it is asked). `false` if `source` has no texture.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+    ) -> bool;
+
+    /// Hashes `source`'s texture (`hash.rs`) and compares the hash with the
+    /// one last kept for `slot`, keeping the new one: whether a re-drawn area
+    /// of content changed. `Some` when the answer is known now (the
+    /// software backend); `None` when it is left on the GPU (wgpu), where a
+    /// [`reduce`](Self::reduce) gated on `slot` writes only if it changed and
+    /// the answer is read back later, without waiting.
+    fn hash_area(&mut self, source: &TextureCache, slot: &TextureCache) -> Option<bool>;
+
+    /// Notes that `cache`'s texture is a window of a larger texel grid — a
+    /// glass input cut from a tiled layer: `[x, y, width, height]`, its
+    /// first texel's offset in the grid and the grid's size, in full
+    /// resolution texels; `None` for a texture that is all of what it is
+    /// placed over. A pane of glass then reads it in the grid's texels, as
+    /// a tile is read, so every input of the layer computes the same
+    /// weights for the same point (see `draw_frosted_tiled`). Its placement
+    /// ([`note_placed`](Self::note_placed)) is then the grid's.
+    fn note_window(&mut self, cache: &TextureCache, window: Option<[f32; 4]>);
+
+    /// The texture this renderer records into and its size, while it is a
+    /// recording's: what its drawing's coordinates are relative to.
+    fn recording(&self) -> Option<(crate::TextureCacheId, Size<u32>)>;
+
+    /// Where the texture of `cache` was last placed on screen: the map from
+    /// its normalised coordinates (`0..1` across it) to device pixels,
+    /// through every texture it was composited into. `None` if it never was.
+    fn placement_of(&self, cache: crate::TextureCacheId) -> Option<Homography>;
+
+    /// Notes that `cache`'s texture is placed over `bounds` under
+    /// `transform`, in the current space, as compositing it would, without
+    /// drawing it: where a pane of glass finds what it reads.
+    fn note_placed(
+        &mut self,
+        cache: &TextureCache,
+        bounds: Rectangle,
+        transform: iced_animate::transform::Transform,
+    );
+
+    /// Whether a texture of `size` physical pixels fits this backend; a
+    /// [`record`](Self::record) of a larger one is
+    /// [`Uncacheable`](Record::Uncacheable).
+    #[must_use]
+    fn fits(&self, size: Size<u32>) -> bool;
+
+    /// Whether `cache`'s texture is freed once a whole frame passes in
+    /// which nothing recorded, composited or read it — for a layer whose
+    /// way of drawing does not keep that texture (drawn live, or in tiles).
+    /// Every handle to `cache` stays valid: with no texture held, it
+    /// records again when next drawn. The default frees nothing.
+    fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
+        let _ = (cache, evictable);
+    }
+
+    /// Opens a layer that only stacks what `f` draws over what was drawn
+    /// before — as [`Stack`](crate::Stack) does for each child after the
+    /// first — rather than clipping it. Drawn as `with_layer` draws it; but
+    /// where a [`Layer`](crate::Layer)'s members are cut by the clips
+    /// opened between it and them, a stacking layer is not one of them.
+    /// Every other layer is a clip. The default opens a plain layer.
+    fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self))
+    where
+        Self: Sized,
+    {
+        self.with_layer(bounds, f);
+    }
+
+    /// Frame boundaries so far (presents and screenshots): what tells one
+    /// frame from the next. The default never moves.
+    fn frame(&self) -> u64 {
+        0
+    }
+
+    /// Runs `f`, keeping what it draws in a [`DisplayList`](crate::DisplayList)
+    /// instead of drawing it: every call, layers and transformations
+    /// included, in order. Records made inside `f` still record. A
+    /// [`Layer`](crate::Layer) keeps its content this way, to draw it again
+    /// — live, or into the tiles of content too large for one texture —
+    /// without visiting the widget.
+    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList;
+
+    /// Draws `list` again, as captured, in the current space. Returns
+    /// whether it could: `false` for a list another backend captured, or
+    /// one holding a call that could not be kept (a text editor's buffer, a
+    /// canvas's geometry), which then draws nothing.
+    fn replay(&mut self, list: &crate::DisplayList) -> bool;
 }
 
 /// Software textures are capped per side and in bytes: rasterizing more
@@ -408,6 +637,33 @@ pub(crate) struct Source {
     scale: f32,
 }
 
+/// A glass input's window of its grid, alive while its cache is: see
+/// [`TextureRenderer::note_window`].
+type Window = (Weak<Inner>, [f32; 4]);
+
+/// The window of `id`, in texels of its blurred derivative at `downscale`:
+/// the offset and the grid's size divided by it, the size rounded up as the
+/// derivative's own is (`Blur::target_size`), so a grid of one texture and
+/// its windows read the same texels.
+fn derived_window(
+    windows: &Mutex<HashMap<Id, Window>>,
+    id: Id,
+    downscale: u32,
+) -> Option<[f32; 4]> {
+    let [x, y, width, height] = windows
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)?
+        .1;
+    let d = downscale.max(1) as f32;
+    Some([
+        x / d,
+        y / d,
+        (width / d).ceil().max(1.0),
+        (height / d).ceil().max(1.0),
+    ])
+}
+
 /// A backend's recorded texture.
 trait Texture {
     fn liveness(&self) -> &Weak<Inner>;
@@ -435,8 +691,32 @@ impl<T: Texture> Entry<T> {
 /// The backend-independent half of a store: entries by cache id.
 struct Entries<T> {
     map: Mutex<HashMap<Id, Entry<T>>>,
+    /// The frame each texture was last recorded, composited or read in
+    /// (see [`Entries::touch`]), and the frame now: what
+    /// [`Entries::release_idle`] goes by.
+    used: Mutex<HashMap<Id, u64>>,
+    frame: std::sync::atomic::AtomicU64,
+    /// Textures no way of drawing needs kept (see
+    /// [`Entries::set_evictable`]): freed once a frame passes unused.
+    evictable: Mutex<std::collections::HashSet<Id>>,
     nesting: Mutex<Nesting>,
+    /// Panes of glass over a layer read its flattened picture — its own
+    /// plane and its members — which a layer with members keeps in its
+    /// surface: the cache read instead of each key, and for each read key the
+    /// frames since it was last read.
+    flattened: Mutex<Flattened>,
 }
+
+/// See [`Entries::flattened`].
+#[derive(Debug, Default)]
+struct Flattened {
+    surfaces: HashMap<Id, Id>,
+    read: HashMap<Id, u32>,
+}
+
+/// How many frame boundaries a pane of glass's read keeps a layer's
+/// flattened picture up to date for.
+const FLATTENED_FRAMES: u32 = 2;
 
 /// A texture composited into another one's recording: the size it was drawn
 /// at, and how that drawn rectangle (origin at its corner) maps into the
@@ -491,12 +771,101 @@ impl<T: Texture> Entries<T> {
     fn new() -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            used: Mutex::new(HashMap::new()),
+            frame: std::sync::atomic::AtomicU64::new(0),
+            evictable: Mutex::new(std::collections::HashSet::new()),
             nesting: Mutex::new(Nesting::default()),
+            flattened: Mutex::new(Flattened::default()),
         }
+    }
+
+    fn flattened(&self) -> MutexGuard<'_, Flattened> {
+        self.flattened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that the flattened picture of `id` is `surface` (`None`: its
+    /// own texture), and returns whether a pane of glass read `id` lately.
+    fn note_flattened(&self, id: Id, surface: Option<Id>) -> bool {
+        let mut flattened = self.flattened();
+        match surface {
+            Some(surface) => {
+                let _ = flattened.surfaces.insert(id, surface);
+            }
+            None => {
+                let _ = flattened.surfaces.remove(&id);
+            }
+        }
+        flattened.read.contains_key(&id)
+    }
+
+    /// The texture a pane of glass over `id` reads, noting the read.
+    fn read_flattened(&self, id: Id) -> Id {
+        let mut flattened = self.flattened();
+        let _ = flattened.read.insert(id, 0);
+        flattened.surfaces.get(&id).copied().unwrap_or(id)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Id, Entry<T>>> {
         self.map.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the texture of `id` is used this frame: recorded,
+    /// composited, or read (by glass, a context, a reduction).
+    fn touch(&self, id: Id) {
+        let frame = self.frame.load(Ordering::Relaxed);
+        let _ = self
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, frame);
+    }
+
+    /// Whether the texture of `id` may be freed when idle: its layer's way
+    /// of drawing does not keep it (drawn live, or in tiles). Checked at
+    /// every frame boundary, drawn or not — a page out of view included.
+    fn set_evictable(&self, id: Id, evictable: bool) {
+        let mut set = self
+            .evictable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if evictable {
+            let _ = set.insert(id);
+        } else {
+            let _ = set.remove(&id);
+        }
+    }
+
+    /// Frees the texture of `id` if it was not used last frame nor so far
+    /// in this one; returns whether it did. The cache's handles stay
+    /// valid: with no texture held, it records again when next drawn.
+    fn release_idle(&self, id: Id) -> bool {
+        let frame = self.frame.load(Ordering::Relaxed);
+        let idle = self
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .is_none_or(|used| used + 1 < frame);
+        if !idle {
+            return false;
+        }
+        // Lock order: nesting, then entries, as in `note_composited`.
+        let mut nesting = self.nesting();
+        let mut map = self.lock();
+        if map.remove(&id).is_none() {
+            return false;
+        }
+        let _ = nesting.children.remove(&id);
+        drop((nesting, map));
+        let _ = self
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        let _ = self.flattened().surfaces.remove(&id);
+        true
     }
 
     fn nesting(&self) -> MutexGuard<'_, Nesting> {
@@ -506,6 +875,7 @@ impl<T: Texture> Entries<T> {
     /// Starts collecting the composites drawn into the texture of `id`;
     /// [`Recording::finish`] stores them once the recording completes.
     fn begin_record(&self, id: Id) -> Recording<'_, T> {
+        self.touch(id);
         self.nesting().recording.push(Vec::new());
         Recording { entries: self, id }
     }
@@ -517,6 +887,36 @@ impl<T: Texture> Entries<T> {
         let mut map = self.lock();
         map.retain(|_, entry| entry.liveness().strong_count() > 0);
         nesting.children.retain(|id, _| map.contains_key(id));
+        let live: std::collections::HashSet<Id> = map.keys().copied().collect();
+        drop((nesting, map));
+        let _ = self.frame.fetch_add(1, Ordering::Relaxed);
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| live.contains(id));
+        let evictable: Vec<Id> = {
+            let mut set = self
+                .evictable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            set.retain(|id| live.contains(id));
+            set.iter().copied().collect()
+        };
+        for id in evictable {
+            let _ = self.release_idle(id);
+        }
+        let mut flattened = self.flattened();
+        flattened.read.retain(|_, frames| {
+            *frames += 1;
+            *frames <= FLATTENED_FRAMES
+        });
+        // A layer's mapping goes with its texture: a key nothing records any
+        // more, or a surface that is gone, is dropped. A key never recorded
+        // is kept only while it is being read.
+        let Flattened { surfaces, read } = &mut *flattened;
+        surfaces.retain(|key, surface| {
+            (live.contains(key) || read.contains_key(key)) && live.contains(surface)
+        });
     }
 
     /// Size and scale of the last record of `id`; `None` if it was never
@@ -533,6 +933,7 @@ impl<T: Texture> Entries<T> {
     // See `Texture::source`: each backend's `frosted` calls this directly,
     // rather than through a per-store wrapper.
     fn source(&self, id: Id) -> Option<Source> {
+        self.touch(id);
         match self.lock().get(&id)? {
             Entry::Recorded(texture) => Some(texture.source()),
             Entry::Uncacheable { .. } => None,
@@ -547,6 +948,7 @@ impl<T: Texture> Entries<T> {
     /// Whatever was composited into the texture of `id` is placed again
     /// through this composite; see [`Nesting`].
     fn note_composited(&self, id: Id, bounds: Rectangle, transform: Homography) {
+        self.touch(id);
         let nested = Nested {
             id,
             size: bounds.size(),
@@ -568,12 +970,11 @@ impl<T: Texture> Entries<T> {
     /// Records that `cache` cannot be cached at `size` (any stale texture is
     /// dropped) and logs once per cache.
     fn mark_uncacheable(&self, cache: &TextureCache, size: Size<u32>, limit: fmt::Arguments<'_>) {
-        cache.note_uncacheable();
         let mut map = self.lock();
 
         if !matches!(map.get(&cache.id()), Some(Entry::Uncacheable { .. })) {
             log::warn!(
-                "{} at {}x{} px exceeds the {limit}; its content is drawn in place",
+                "{} at {}x{} px exceeds the {limit}; it is not recorded",
                 cache.id(),
                 size.width,
                 size.height
@@ -782,6 +1183,9 @@ mod gpu {
 
     /// Cache storage of the wgpu backend: the device, one texture per live
     /// cache and a pool of nested renderers.
+    /// An area's hash slot, alive while its `TextureCache` is.
+    type Slot = (std::sync::Weak<Inner>, Arc<wgpu::Buffer>);
+
     pub(crate) struct WgpuCacheStore {
         gpu: GpuContext,
         default_font: Font,
@@ -794,6 +1198,16 @@ mod gpu {
         /// Built on the first blur and never rebuilt: an app that never asks
         /// for one must not pay for two pipelines and a shader compile.
         pipelines: OnceLock<BlurPipelines>,
+        /// Built on the first reduction.
+        reduce: OnceLock<crate::reduce_gpu::ReducePipeline>,
+        /// Built on the first area hash.
+        hash: OnceLock<crate::hash_gpu::HashPipeline>,
+        /// The GPU slot of each hashed area: its kept hash and changed flag.
+        slots: Mutex<HashMap<Id, Slot>>,
+        /// Readings of slots, as the GPU delivers them.
+        pub(crate) readings: Arc<Mutex<Vec<crate::hash_gpu::Reading>>>,
+        /// Glass inputs that are windows of a grid: see `note_window`.
+        windows: Mutex<HashMap<Id, super::Window>>,
         /// Intermediate render targets of the chain. Named `targets` rather
         /// than `pool`, which the nested-renderer pool above already holds.
         targets: TargetPool,
@@ -802,6 +1216,11 @@ mod gpu {
     }
 
     impl WgpuCacheStore {
+        /// Whether a texture of `size` fits the device.
+        pub(crate) fn fits(&self, size: Size<u32>) -> bool {
+            fits(clamp_size(size), self.gpu.max_texture_dimension)
+        }
+
         pub(crate) fn new(gpu: GpuContext, default_font: Font, default_text_size: Pixels) -> Self {
             Self {
                 gpu,
@@ -811,6 +1230,11 @@ mod gpu {
                 pool: Pool::new(),
                 derived: Mutex::new(HashMap::new()),
                 pipelines: OnceLock::new(),
+                reduce: OnceLock::new(),
+                hash: OnceLock::new(),
+                slots: Mutex::new(HashMap::new()),
+                readings: Arc::new(Mutex::new(Vec::new())),
+                windows: Mutex::new(HashMap::new()),
                 targets: TargetPool::new(),
                 blurs: AtomicU64::new(0),
             }
@@ -824,6 +1248,17 @@ mod gpu {
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
             self.entries.trim();
+            // An area's hash slot dies with the area; readings nobody takes
+            // (only tests do) do not pile up.
+            self.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+            {
+                let mut readings = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
+                let excess = readings.len().saturating_sub(1024);
+                let _ = readings.drain(..excess);
+            }
 
             // Derivatives die with their source, and also on their own: a
             // radius that was set once and abandoned must not pin a texture.
@@ -864,11 +1299,135 @@ mod gpu {
                 dimension: wgpu::TextureDimension::D2,
                 format: self.gpu.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
 
             Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+        }
+
+        /// See [`TextureRenderer::hash_area`]: left on the GPU.
+        pub(crate) fn hash_area(&self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+            let (view, size) = {
+                let entries = self.entries.lock();
+                let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                    return Some(true);
+                };
+                (texture.view.clone(), texture.size)
+            };
+            let buffer = Arc::clone(
+                &self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(slot.id())
+                    .or_insert_with(|| {
+                        (
+                            slot.liveness(),
+                            Arc::new(crate::hash_gpu::HashPipeline::slot(&self.gpu.device)),
+                        )
+                    })
+                    .1,
+            );
+            let pipeline = self
+                .hash
+                .get_or_init(|| crate::hash_gpu::HashPipeline::new(&self.gpu.device));
+            pipeline.run(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &view,
+                size,
+                self.gpu.format.is_srgb(),
+                slot.id(),
+                &buffer,
+                Arc::clone(&self.readings),
+            );
+            // Deliver whatever readings are ready; never wait.
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+            None
+        }
+
+        /// The slot buffer of `slot`, if it was ever hashed.
+        pub(crate) fn slot(&self, slot: &TextureCache) -> Option<Arc<wgpu::Buffer>> {
+            self.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&slot.id())
+                .map(|(_, buffer)| Arc::clone(buffer))
+        }
+
+        /// Waits for every reading in flight. Tests only.
+        pub(crate) fn settle(&self) {
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+
+        /// The CPU store's [`reduce`](super::tiny_skia_store::TinySkiaCacheStore::reduce)
+        /// on the GPU: `shader/reduce.wgsl`, the same bytes.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn reduce(
+            &self,
+            source: &TextureCache,
+            target: &TextureCache,
+            levels: u32,
+            offset: (i32, i32),
+            size: Size<u32>,
+            scale_factor: f32,
+            gate: Option<&TextureCache>,
+        ) -> bool {
+            let size = clamp_size(size);
+            let (source_view, source_size, existing) = {
+                let entries = self.entries.lock();
+                let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                    return false;
+                };
+                let existing = match entries.get(&target.id()) {
+                    Some(Entry::Recorded(target)) if target.size == size => {
+                        Some(target.view.clone())
+                    }
+                    _ => None,
+                };
+                (texture.view.clone(), texture.size, existing)
+            };
+            let pipeline = self.reduce.get_or_init(|| {
+                crate::reduce_gpu::ReducePipeline::new(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    self.gpu.format,
+                )
+            });
+            let gate = gate.and_then(|gate| self.slot(gate));
+            let view = pipeline.run(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &source_view,
+                source_size,
+                levels,
+                existing,
+                size,
+                offset,
+                gate.as_deref(),
+            );
+            let mut entries = self.entries.lock();
+            let placement = match entries.get(&target.id()) {
+                Some(Entry::Recorded(texture)) => texture.placement,
+                _ => super::UNPLACED,
+            };
+            let _ = entries.insert(
+                target.id(),
+                Entry::Recorded(WgpuTexture {
+                    view,
+                    size,
+                    scale_factor,
+                    liveness: target.liveness(),
+                    epoch: super::next_epoch(),
+                    placement,
+                }),
+            );
+            drop(entries);
+            target.note_record();
+            true
         }
 
         /// Records into the texture of `cache` (see
@@ -950,7 +1509,17 @@ mod gpu {
         }
 
         /// The texture of `id`, if recorded.
+        /// The texture of `id` and its size in texels.
+        pub(crate) fn view_and_size(&self, id: Id) -> Option<(Arc<wgpu::TextureView>, Size<u32>)> {
+            self.entries.touch(id);
+            match self.entries.lock().get(&id)? {
+                Entry::Recorded(texture) => Some((texture.view.clone(), texture.size)),
+                Entry::Uncacheable { .. } => None,
+            }
+        }
+
         pub(crate) fn view(&self, id: Id) -> Option<Arc<wgpu::TextureView>> {
+            self.entries.touch(id);
             match self.entries.lock().get(&id)? {
                 Entry::Recorded(texture) => Some(texture.view.clone()),
                 Entry::Uncacheable { .. } => None,
@@ -968,6 +1537,37 @@ mod gpu {
             transform: impl Into<Homography>,
         ) {
             self.entries.note_composited(id, bounds, transform.into());
+        }
+
+        /// See [`TextureRenderer::note_flattened`].
+        pub(crate) fn note_flattened(&self, id: Id, surface: Option<Id>) -> bool {
+            self.entries.note_flattened(id, surface)
+        }
+
+        /// Notes where the texture of `id` is composited, as a composite of
+        /// it would: see [`TextureRenderer::note_placed`].
+        /// See [`TextureRenderer::placement_of`].
+        pub(crate) fn placement_of(&self, id: Id) -> Option<Homography> {
+            let placement = self.entries.source(id)?.placement;
+            (placement != super::UNPLACED).then_some(placement)
+        }
+
+        /// See [`TextureRenderer::note_window`].
+        pub(crate) fn note_window(&self, cache: &TextureCache, window: Option<[f32; 4]>) {
+            let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+            windows.retain(|_, (liveness, _)| liveness.strong_count() > 0);
+            match window {
+                Some(window) => {
+                    let _ = windows.insert(cache.id(), (cache.liveness(), window));
+                }
+                None => {
+                    let _ = windows.remove(&cache.id());
+                }
+            }
+        }
+
+        pub(crate) fn note_placed(&self, id: Id, bounds: Rectangle, to_root: Homography) {
+            self.note_composited(id, bounds, to_root);
         }
 
         /// The blurred backdrop of the texture of `id`: the derived view,
@@ -988,7 +1588,7 @@ mod gpu {
             &self,
             id: Id,
             frost: super::Frost,
-        ) -> Option<(Arc<wgpu::TextureView>, Homography)> {
+        ) -> Option<(Arc<wgpu::TextureView>, Homography, Option<[f32; 4]>)> {
             // The source's size is read here and the view itself only after
             // `derived` is taken, so a re-record landing between the two
             // would pair a size with a texture of a different one. The
@@ -996,6 +1596,7 @@ mod gpu {
             // construction, so that cannot happen; and if it ever could,
             // the epoch stored alongside would be stale and the next frame
             // would rebuild the derivative anyway.
+            let id = self.entries.read_flattened(id);
             let source = self.entries.source(id)?;
             let blur = crate::blur::Blur::resolve(frost.radius, source.scale, frost.downscale)?;
             let (epoch, source_size) = (source.epoch, source.size);
@@ -1046,7 +1647,8 @@ mod gpu {
             let entry = derived.get_mut(&key)?;
             entry.idle = 0;
 
-            Some((entry.view.clone(), source.placement))
+            let window = super::derived_window(&self.windows, id, blur.downscale);
+            Some((entry.view.clone(), source.placement, window))
         }
 
         /// Blurs run so far. Diagnostics only.
@@ -1060,6 +1662,22 @@ mod gpu {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .len()
+        }
+
+        /// Whether the texture of `id` is freed once a frame passes
+        /// unused: see `Entries::set_evictable`.
+        pub(crate) fn set_evictable(&self, id: Id, evictable: bool) {
+            self.entries.set_evictable(id, evictable);
+        }
+
+        /// Frame boundaries so far.
+        pub(crate) fn frame(&self) -> u64 {
+            self.entries.frame.load(Ordering::Relaxed)
+        }
+
+        /// Textures the store is holding. Diagnostics only.
+        pub(crate) fn texture_count(&self) -> usize {
+            self.entries.lock().len()
         }
     }
 }
@@ -1176,23 +1794,35 @@ mod cpu {
         /// Resamples run so far, for
         /// [`TinySkiaCacheStore::resample_count`].
         resamples: AtomicU64,
+        /// The hash last kept per slot, alive while the slot is: see
+        /// `hash_area`.
+        hashes: Mutex<HashMap<Id, KeptHash>>,
+        /// Glass inputs that are windows of a grid: see `note_window`.
+        windows: Mutex<HashMap<Id, super::Window>>,
     }
+
+    /// An area's kept hash, alive while its slot is.
+    type KeptHash = (Weak<Inner>, [u32; 4]);
 
     /// Everything that decides the pixels of one resample, compared
     /// exactly: a resample is reused only when it would come out the same.
-    #[derive(Debug, Clone, Copy, PartialEq)]
+    #[derive(Debug, Clone, PartialEq)]
     pub(super) struct ResampleKey {
         epoch: u64,
         kernel: crate::resample::Kernel,
         origin: (i32, i32),
         size: Size<u32>,
         numbers: [f32; 38],
+        clip: crate::clip::Planes,
+        owned: Option<[f32; 4]>,
+        edges: Rectangle,
+        window: Option<[f32; 4]>,
     }
 
     impl ResampleKey {
         fn new(epoch: u64, resample: &Resample, origin: (i32, i32), size: Size<u32>) -> Self {
             let m = resample.to_local.to_array();
-            let bounds = resample.bounds;
+            let bounds = resample.edges;
             let (shape, radii) = resample
                 .corners
                 .map_or((Rectangle::default(), [0.0; 4]), |corners| {
@@ -1248,6 +1878,10 @@ mod cpu {
                     pane_radii[2],
                     pane_radii[3],
                 ],
+                clip: resample.clip.clone(),
+                owned: resample.owned,
+                edges: resample.edges,
+                window: resample.window,
             }
         }
     }
@@ -1262,6 +1896,8 @@ mod cpu {
                 derived: Mutex::new(HashMap::new()),
                 blurs: AtomicU64::new(0),
                 resamples: AtomicU64::new(0),
+                hashes: Mutex::new(HashMap::new()),
+                windows: Mutex::new(HashMap::new()),
             }
         }
 
@@ -1269,6 +1905,11 @@ mod cpu {
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
             self.entries.trim();
+            // An area's hash goes with its slot.
+            self.hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, (liveness, _)| liveness.strong_count() > 0);
 
             // Derivatives die with their source, and also on their own: a
             // radius that was set once and abandoned must not pin memory.
@@ -1394,6 +2035,115 @@ mod cpu {
             Record::Fresh
         }
 
+        /// `source` halved `levels` times (`reduce::halve`) into `target` at
+        /// texel `offset`, `target` made `size` texels at `scale_factor`,
+        /// transparent, first if it is not that already. `false` if
+        /// `source` has no texture.
+        #[allow(clippy::cast_possible_wrap)] // texture sizes are at most 16 384
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn reduce(
+            &self,
+            source: &TextureCache,
+            target: &TextureCache,
+            levels: u32,
+            offset: (i32, i32),
+            size: Size<u32>,
+            scale_factor: f32,
+            gate: Option<&TextureCache>,
+        ) -> bool {
+            let _ = gate; // decided before: see `hash_area`
+            let size = clamp_size(size);
+            let mut entries = self.entries.lock();
+            let reduced = {
+                let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                    return false;
+                };
+                let Some((pixmap, _)) = &texture.scratch else {
+                    return false;
+                };
+                crate::reduce::halve(pixmap.data(), texture.size, levels)
+            };
+            let entry = entries
+                .entry(target.id())
+                .or_insert_with(|| Entry::Uncacheable {
+                    liveness: target.liveness(),
+                });
+            let fresh = !matches!(entry, Entry::Recorded(texture)
+                if texture.size == size && texture.scratch.is_some());
+            if fresh {
+                let pixmap = tiny_skia::Pixmap::new(size.width, size.height)
+                    .expect("size fits the software texture limit");
+                let mask = tiny_skia::Mask::new(size.width, size.height)
+                    .expect("size fits the software texture limit");
+                *entry = Entry::Recorded(TinySkiaTexture {
+                    handle: image::Handle::from_rgba(1, 1, vec![0; 4]),
+                    resampled: None,
+                    scratch: Some((pixmap, mask)),
+                    size,
+                    scale_factor,
+                    liveness: target.liveness(),
+                    epoch: super::next_epoch(),
+                    placement: super::UNPLACED,
+                });
+            }
+            let Entry::Recorded(texture) = entry else {
+                return false;
+            };
+            let (data, reduced_size) = reduced;
+            if let Some((pixmap, _)) = texture.scratch.as_mut() {
+                let width = size.width as usize;
+                let pixels = pixmap.data_mut();
+                // Clipped to the target on every side.
+                let x0 = offset.0.max(0);
+                let x1 = (offset.0 + reduced_size.width as i32).min(size.width as i32);
+                for row in 0..reduced_size.height as i32 {
+                    let y = offset.1 + row;
+                    if y < 0 || y >= size.height as i32 || x1 <= x0 {
+                        continue;
+                    }
+                    let from =
+                        (row as usize * reduced_size.width as usize + (x0 - offset.0) as usize) * 4;
+                    let to = (y as usize * width + x0 as usize) * 4;
+                    let len = (x1 - x0) as usize * 4;
+                    pixels[to..to + len].copy_from_slice(&data[from..from + len]);
+                }
+                texture.handle = image::Handle::from_rgba(
+                    size.width,
+                    size.height,
+                    pixmap_to_rgba(pixmap.data()),
+                );
+            }
+            texture.resampled = None;
+            texture.scale_factor = scale_factor;
+            texture.epoch = super::next_epoch();
+            drop(entries);
+            target.note_record();
+            true
+        }
+
+        /// See [`TextureRenderer::hash_area`]: decided now, kept in `hashes`.
+        pub(crate) fn hash_area(&self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+            let hash = {
+                let entries = self.entries.lock();
+                let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                    return Some(true);
+                };
+                let (pixmap, _) = texture.scratch.as_ref()?;
+                crate::hash::hash(pixmap.data())
+            };
+            let previous = self
+                .hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(slot.id(), (slot.liveness(), hash))
+                .map(|(_, hash)| hash);
+            let changed = previous != Some(hash);
+            if changed {
+                let _ = crate::node::AREA_CHANGES.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(changed)
+        }
+
         /// The texture of `id` resampled by `resample` into the device
         /// rectangle at `origin`, `size` pixels large, as a handle drawn one
         /// texel per device pixel; `None` if it was never recorded or a
@@ -1410,6 +2160,7 @@ mod cpu {
             origin: (i32, i32),
             size: Size<u32>,
         ) -> Option<image::Handle> {
+            self.entries.touch(id);
             let mut entries = self.entries.lock();
             let Some(Entry::Recorded(texture)) = entries.get_mut(&id) else {
                 return None;
@@ -1434,6 +2185,33 @@ mod cpu {
             texture.resampled = Some((key, handle.clone()));
 
             Some(handle)
+        }
+
+        /// Rasterises a prepared 3D rendering context over the recorded
+        /// textures of `planes`; see `context::rasterise`.
+        pub(crate) fn rasterise_context(
+            &self,
+            prepared: &crate::context::Prepared,
+            planes: &[crate::ContextPlane],
+        ) -> Vec<u8> {
+            for plane in planes {
+                self.entries.touch(plane.cache.id());
+            }
+            let entries = self.entries.lock();
+            let textures: Vec<Option<Texels<'_>>> = planes
+                .iter()
+                .map(|plane| match entries.get(&plane.cache.id()) {
+                    Some(Entry::Recorded(texture)) => {
+                        let (pixmap, _) = texture.scratch.as_ref()?;
+                        Some(Texels {
+                            bytes: pixmap.data(),
+                            size: texture.size,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            crate::context::rasterise(prepared, planes, &textures)
         }
 
         /// Resamples run so far. Diagnostics only.
@@ -1474,6 +2252,37 @@ mod cpu {
             self.entries.note_composited(id, bounds, transform.into());
         }
 
+        /// See [`TextureRenderer::note_flattened`].
+        pub(crate) fn note_flattened(&self, id: Id, surface: Option<Id>) -> bool {
+            self.entries.note_flattened(id, surface)
+        }
+
+        /// Notes where the texture of `id` is composited, as a composite of
+        /// it would: see [`TextureRenderer::note_placed`].
+        /// See [`TextureRenderer::placement_of`].
+        pub(crate) fn placement_of(&self, id: Id) -> Option<Homography> {
+            let placement = self.entries.source(id)?.placement;
+            (placement != super::UNPLACED).then_some(placement)
+        }
+
+        /// See [`TextureRenderer::note_window`].
+        pub(crate) fn note_window(&self, cache: &TextureCache, window: Option<[f32; 4]>) {
+            let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+            windows.retain(|_, (liveness, _)| liveness.strong_count() > 0);
+            match window {
+                Some(window) => {
+                    let _ = windows.insert(cache.id(), (cache.liveness(), window));
+                }
+                None => {
+                    let _ = windows.remove(&cache.id());
+                }
+            }
+        }
+
+        pub(crate) fn note_placed(&self, id: Id, bounds: Rectangle, to_root: Homography) {
+            self.note_composited(id, bounds, to_root);
+        }
+
         /// The blurred backdrop of the texture of `id`, resampled for a pane
         /// of glass into a raster of device pixels drawn one texel per
         /// pixel, as a composite is (see [`handle_resampled`]).
@@ -1504,11 +2313,16 @@ mod cpu {
             &self,
             id: Id,
             frost: super::Frost,
-            raster: impl FnOnce(Homography) -> Option<(Resample, (i32, i32), Size<u32>)>,
+            raster: impl FnOnce(
+                Homography,
+                Option<[f32; 4]>,
+            ) -> Option<(Resample, (i32, i32), Size<u32>)>,
         ) -> Option<image::Handle> {
+            let id = self.entries.read_flattened(id);
             let source = self.entries.source(id)?;
             let blur = crate::blur::Blur::resolve(frost.radius, source.scale, frost.downscale)?;
-            let (resample, origin, size) = raster(source.placement)?;
+            let window = super::derived_window(&self.windows, id, blur.downscale);
+            let (resample, origin, size) = raster(source.placement, window)?;
             let (epoch, source_size) = (source.epoch, source.size);
 
             let key = blur.key(id);
@@ -1591,6 +2405,15 @@ mod cpu {
             Some(pixels)
         }
 
+        /// Area hashes kept. Diagnostics only.
+        #[cfg(test)]
+        pub(crate) fn hash_count(&self) -> usize {
+            self.hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+
         /// Blurs run so far. Diagnostics only.
         pub(crate) fn blur_count(&self) -> u64 {
             self.blurs.load(Ordering::Relaxed)
@@ -1602,6 +2425,22 @@ mod cpu {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .len()
+        }
+
+        /// Whether the texture of `id` is freed once a frame passes
+        /// unused: see `Entries::set_evictable`.
+        pub(crate) fn set_evictable(&self, id: Id, evictable: bool) {
+            self.entries.set_evictable(id, evictable);
+        }
+
+        /// Frame boundaries so far.
+        pub(crate) fn frame(&self) -> u64 {
+            self.entries.frame.load(Ordering::Relaxed)
+        }
+
+        /// Textures the store is holding. Diagnostics only.
+        pub(crate) fn texture_count(&self) -> usize {
+            self.entries.lock().len()
         }
 
         /// The blurs the live derivatives were built with. Test-only: it is
@@ -1750,6 +2589,19 @@ mod store_tests {
 
     fn store() -> TinySkiaCacheStore {
         TinySkiaCacheStore::new(Font::DEFAULT, Pixels(16.0))
+    }
+
+    /// Review M3/M4, finding 9: the flattened-source mapping of a layer that
+    /// is gone is dropped with its texture.
+    #[test]
+    fn a_dead_layers_flattened_source_is_pruned() {
+        let store = store();
+        for _ in 0..50 {
+            let (own, surface) = (TextureCache::new(), TextureCache::new());
+            let _ = store.note_flattened(own.id(), Some(surface.id()));
+        }
+        store.begin_frame();
+        assert_eq!(store.entries.flattened().surfaces.len(), 0);
     }
 
     /// A record that draws nothing.
@@ -2097,7 +2949,7 @@ mod store_tests {
         frost: Frost,
         glass: Rectangle,
     ) -> Option<image::Handle> {
-        store.frosted(id, frost, |placement| {
+        store.frosted(id, frost, |placement, _window| {
             let to_source = placement.inverse()?;
             let device = glass.intersection(&placement.bounds_of(UNIT))?;
             let origin = (device.x.floor() as i32, device.y.floor() as i32);
@@ -2108,7 +2960,6 @@ mod store_tests {
             let resample = Resample {
                 w_limit: 0.0,
                 to_local: to_source,
-                bounds: UNIT,
                 kernel: Kernel::Bilinear,
                 edge: crate::geometry::edge_scale(to_source.to_affine()?),
                 corners: None,
@@ -2118,6 +2969,10 @@ mod store_tests {
                     shape: glass,
                     radii: [0.0; 4],
                 }),
+                clip: crate::clip::Planes::default(),
+                owned: None,
+                edges: UNIT,
+                window: None,
             };
             Some((resample, origin, size))
         })
@@ -2129,6 +2984,22 @@ mod store_tests {
         assert_eq!(store.record(&cache, SIZE, 1.0, red), Record::Fresh);
         store.note_composited(cache.id(), GLASS, Transformation::IDENTITY);
         cache
+    }
+
+    /// The hash kept per area slot goes with the slot: slots dropped, the
+    /// next frame boundary forgets them.
+    #[test]
+    fn area_hashes_die_with_their_slots() {
+        let store = store();
+        let source = frosted_source(&store);
+        let slots: Vec<TextureCache> = (0..8).map(|_| TextureCache::new()).collect();
+        for slot in &slots {
+            assert_eq!(store.hash_area(&source, slot), Some(true));
+        }
+        assert_eq!(store.hash_count(), 8);
+        drop(slots);
+        store.begin_frame();
+        assert_eq!(store.hash_count(), 0, "hashes of dropped slots");
     }
 
     #[test]

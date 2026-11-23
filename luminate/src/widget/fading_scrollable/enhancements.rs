@@ -2,8 +2,9 @@
 use super::*;
 use iced::advanced::{Renderer as _, Widget as _};
 use iced::advanced::{clipboard, renderer::Headless};
-use iced::widget::{Column, Id, Space};
+use iced::widget::{Id, Space};
 use iced::{Point, Size};
+use iced_texture_cache::Column;
 
 type Widget = FadingScrollable<'static, (), crate::Theme, crate::Renderer>;
 struct Harness {
@@ -115,7 +116,7 @@ fn follow_glides_fractionally_and_manual_scrolling_suspends_until_target_changes
 #[test]
 fn following_remeasures_a_shrinking_target_in_a_hundred_pixel_viewport() {
     let make = |height| -> crate::Element<'static, ()> {
-        iced::widget::column![
+        iced_texture_cache::column![
             Space::new().height(140),
             container(Space::new().height(height)).id("last")
         ]
@@ -143,13 +144,13 @@ fn following_remeasures_a_shrinking_target_in_a_hundred_pixel_viewport() {
 
 #[test]
 fn following_a_target_inside_a_scrolled_nested_scrollable_uses_where_it_is_drawn() {
-    let inner = fading_scrollable(iced::widget::column![
+    let inner = fading_scrollable(iced_texture_cache::column![
         Space::new().height(200),
         container(Space::new().width(180).height(40)).id("nested"),
         Space::new().height(200),
     ])
     .height(100);
-    let content = iced::widget::column![inner, Space::new().height(300)].into();
+    let content = iced_texture_cache::column![inner, Space::new().height(300)].into();
     let mut h = Harness::new(content, None);
     h.frame();
 

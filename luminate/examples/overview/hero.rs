@@ -2,7 +2,7 @@
 //! what the page shows, above the page's own content.
 
 use iced::border::Radius;
-use iced::widget::{Space, container, row};
+use iced::widget::Space;
 use iced::{Border, Padding};
 use iced_luminate::iced::font::Weight;
 use iced_luminate::iced::widget::{column, text};
@@ -11,6 +11,7 @@ use iced_luminate::theme::TextClass;
 use iced_luminate::theme::palette::ColorScale;
 use iced_luminate::theme::typography::{DisplaySize, TextSize, TextStyle, styled_text};
 use iced_luminate::{Element, Luminate};
+use iced_luminate::{container, row};
 
 use crate::iso::{self, Scene};
 

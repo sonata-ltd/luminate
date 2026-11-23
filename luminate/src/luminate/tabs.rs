@@ -1,7 +1,8 @@
 //! [`Luminate::tabs`].
 
-use iced::widget::{container, stack};
 use iced::{Alignment, Color, Length, Padding};
+use iced_texture_cache::container;
+use iced_texture_cache::stack;
 
 use crate::descriptor::Tabs;
 use crate::luminate::Luminate;

@@ -6,9 +6,10 @@ use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::keyboard::{self, key};
-use iced::widget::{container, text, text_input};
+use iced::widget::{text, text_input};
 use iced::{Event, Length, Padding, Point, Radians, Rectangle, Size, Vector, touch};
 use iced_animate::{Anim, Motion, MotionKey, curves};
+use iced_texture_cache::container;
 
 use super::menu::Menu;
 use super::search;

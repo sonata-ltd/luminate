@@ -1,6 +1,12 @@
 //! The GPU blur chain: halve to the target level, a separable Gaussian
 //! there, and a pool of intermediate targets.
 //!
+//! Every read is by integer texel coordinate with weights in `f32`
+//! (`textureLoad`), not the sampler: a filtered fetch rounds its weights at
+//! a coordinate normalised by the texture's size, so two textures of
+//! different sizes holding the same texels blurred a level apart in places
+//! (glass inputs cut from one tiled layer; see the design note).
+//!
 //! Everything runs in its own command encoder, submitted by
 //! [`BlurPipelines::run`] itself — reached from `WgpuCacheStore::frosted`
 //! during the draw pass, so the passes land in the queue before the frame
@@ -467,8 +473,8 @@ impl BlurPipelines {
                         .map_or(source.as_ref(), |held| held.view.as_ref()),
                     target: &target.view,
                     // A halving pass takes no taps; the fragment entry point
-                    // reads none. The texel size is still the source's,
-                    // because that is what the sampler walks.
+                    // reads none. Both read by integer texel coordinate
+                    // (`shader/blur.wgsl`), so the texel size is unused.
                     params: Params::new(level, [0.0, 0.0], &[]),
                 },
             );

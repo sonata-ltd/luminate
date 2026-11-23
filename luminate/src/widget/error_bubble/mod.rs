@@ -804,7 +804,8 @@ mod tests {
 
     #[test]
     fn the_arrow_is_painted_outside_the_bubble() {
-        use iced::widget::{Space, container};
+        use iced::widget::Space;
+        use iced_texture_cache::container;
 
         // A 200 × 40 anchor at (0, 100): the bubble goes above it.
         let root: iced::Element<'_, (), iced::Theme, crate::Renderer> = container(error_bubble(
@@ -847,8 +848,9 @@ mod tests {
 
     #[test]
     fn the_child_overlay_survives_a_shown_bubble() {
-        use iced::widget::{container, pick_list};
+        use iced::widget::pick_list;
         use iced_test::Simulator;
+        use iced_texture_cache::container;
 
         #[derive(Debug, Clone, PartialEq)]
         enum Message {

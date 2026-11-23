@@ -230,10 +230,42 @@ mod gpu {
         }
     }
 
+    /// Serialises the creation of wgpu instances and adapters in this
+    /// process: the Vulkan loader scans its drivers inside
+    /// `vkCreateInstance` without guarding against another thread doing the
+    /// same, and two concurrent probes (parallel tests each building a
+    /// headless renderer) crash it with a segfault. Held across the probe's
+    /// awaits, so the guard is `Send`: a spin on an atomic flag, released
+    /// on drop, unwinding included.
+    pub(crate) struct ProbeLock(());
+
+    static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    impl ProbeLock {
+        /// Waits for, then takes, the process-wide probe lock.
+        pub(crate) fn acquire() -> Self {
+            use std::sync::atomic::Ordering;
+            while PROBING
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                std::thread::yield_now();
+            }
+            Self(())
+        }
+    }
+
+    impl Drop for ProbeLock {
+        fn drop(&mut self) {
+            PROBING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     async fn find_adapter(
         backends: wgpu::Backends,
         window: impl compositor::Window + Clone,
     ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), iced_graphics::Error> {
+        let _probe = ProbeLock::acquire();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             flags: instance_flags(),
@@ -593,7 +625,7 @@ mod gpu {
 #[cfg(feature = "wgpu")]
 pub use gpu::WgpuCompositor;
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::{headless_format, instance_flags, request_gpu};
+pub(crate) use gpu::{ProbeLock, headless_format, instance_flags, request_gpu};
 
 #[cfg(feature = "tiny-skia")]
 mod cpu {

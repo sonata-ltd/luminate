@@ -7,20 +7,13 @@ use iced_animate::{Anim, Curve, Motion, MotionKey, Tier};
 use iced_core::layout::{Layout, Limits, Node};
 use iced_core::widget::{Id, Operation, Tree, tree};
 use iced_core::{
-    Clipboard, Element, Event, Length, Pixels, Point, Rectangle, Shell, Size, Transformation,
-    Vector, Widget, mouse, overlay, renderer, window,
+    Clipboard, Element, Event, Length, Pixels, Point, Rectangle, Shell, Size, Vector, Widget,
+    mouse, overlay, renderer, window,
 };
 
-use crate::ancestors;
 use crate::filter::FilterQuality;
-use crate::geometry::{composite_geometry, lerp, snap_to_grid};
-use crate::reaction::{Activity, observe};
-use crate::record::{Composite, Record, TextureRenderer};
-use crate::texture_cache::TextureCache;
-
-/// Pages are recorded edge to edge: they are clipped to the stack anyway, and
-/// a margin would put the texture's own grid at a fractional phase.
-const BLEED: u32 = 0;
+use crate::geometry::{lerp, snap_to_grid};
+use crate::record::TextureRenderer;
 
 /// A sliding page stack whose pages hold still in the layout.
 ///
@@ -75,7 +68,11 @@ const BLEED: u32 = 0;
 /// ```
 pub struct ContentStack<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     id: Option<Id>,
-    children: Vec<Element<'a, Message, Theme, Renderer>>,
+    /// The pages; each made a layer of its own when the widget is first
+    /// used (`layered`), however the stack became an element.
+    children: std::cell::RefCell<Vec<Element<'a, Message, Theme, Renderer>>>,
+    /// Whether `children` are layers yet: see [`Self::layered`].
+    layered: std::cell::Cell<bool>,
     /// `None` takes the width the parent offers.
     width: Option<f32>,
     max_height: f32,
@@ -92,33 +89,13 @@ impl<Message, Theme, Renderer> std::fmt::Debug for ContentStack<'_, Message, The
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContentStack")
             .field("id", &self.id)
-            .field("pages", &self.children.len())
+            .field("pages", &self.children.borrow().len())
             .field("width", &self.width)
             .field("max_height", &self.max_height)
             .field("current", &self.current)
             .field("curve", &self.curve)
             .field("filter", &self.filter)
             .finish_non_exhaustive()
-    }
-}
-
-/// One page's texture and the bookkeeping that keeps it fresh.
-#[derive(Debug)]
-struct Page {
-    cache: TextureCache,
-    activity: Activity,
-    last_interaction: mouse::Interaction,
-    propagated: u64,
-}
-
-impl Page {
-    fn new() -> Self {
-        Self {
-            cache: TextureCache::new(),
-            activity: Activity::default(),
-            last_interaction: mouse::Interaction::None,
-            propagated: 0,
-        }
     }
 }
 
@@ -137,7 +114,6 @@ struct State {
     key: MotionKey,
     /// Position in page units: `1.5` is half way between pages 1 and 2.
     slide: Anim<f32>,
-    pages: Vec<Page>,
     /// Pages laid out this frame, ascending, at most two. Layout children are
     /// emitted in this order, so index order is layout-child order.
     visible: Vec<usize>,
@@ -152,7 +128,6 @@ impl State {
             },
             key: MotionKey::unique(),
             slide: Anim::constant(0.0),
-            pages: (0..page_count).map(|_| Page::new()).collect(),
             visible: Vec::new(),
         };
 
@@ -281,7 +256,8 @@ where
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             id: None,
-            children: Vec::with_capacity(capacity),
+            children: std::cell::RefCell::new(Vec::with_capacity(capacity)),
+            layered: std::cell::Cell::new(false),
             width: None,
             max_height: f32::INFINITY,
             current: 0,
@@ -320,7 +296,7 @@ where
     /// including zero-sized ones.
     #[must_use]
     pub fn push(mut self, child: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
-        self.children.push(child.into());
+        self.children.get_mut().push(child.into());
         self
     }
 
@@ -372,10 +348,12 @@ where
     }
 }
 
-impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for ContentStack<'_, Message, Theme, Renderer>
+impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for ContentStack<'a, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Message: 'a,
+    Theme: 'a,
+    Renderer: renderer::Renderer + TextureRenderer + 'a,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -385,24 +363,22 @@ where
         tree::State::new(State::new(
             self.motion.as_ref(),
             self.curve,
-            self.children.len(),
+            self.layered().len(),
             self.current,
         ))
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.children.iter().map(Tree::new).collect()
+        self.layered().iter().map(Tree::new).collect()
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.children);
+        tree.diff_children(&self.layered());
 
         let state = tree.state.downcast_mut::<State>();
 
-        state.pages.resize_with(self.children.len(), Page::new);
-
         // Pages may have been removed since the indices were recorded.
-        let last = self.children.len().saturating_sub(1);
+        let last = self.layered().len().saturating_sub(1);
         state.switch.current = state.switch.current.min(last);
         state.switch.pending = state.switch.pending.map(|pending| pending.min(last));
 
@@ -411,12 +387,6 @@ where
 
         if heading_to != current {
             state.switch.pending = Some(current);
-
-            // The pages the slide will pass over are recorded fresh.
-            let from = state.switch.current;
-            for page in &state.pages[from.min(current)..=from.max(current)] {
-                page.cache.invalidate();
-            }
         }
 
         state.retarget(self.motion.as_ref(), self.curve);
@@ -435,14 +405,15 @@ where
 
         let (camera, visible) = {
             let state = tree.state.downcast_ref::<State>();
-            let camera = camera(state.position(), self.children.len());
-            (camera, visible_indices(camera, self.children.len()))
+            let pages = self.layered().len();
+            let camera = camera(state.position(), pages);
+            (camera, visible_indices(camera, pages))
         };
 
         let child_limits = Limits::new(Size::new(width, 0.0), Size::new(width, max_height));
         let mut measured: Vec<(usize, Node)> = Vec::with_capacity(visible.len());
         for &i in &visible {
-            let node = self.children[i].as_widget_mut().layout(
+            let node = self.pages_mut()[i].as_widget_mut().layout(
                 &mut tree.children[i],
                 renderer,
                 &child_limits,
@@ -490,7 +461,7 @@ where
         operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             for (i, child_layout) in visible_pages(&visible, layout) {
-                self.children[i].as_widget_mut().operate(
+                self.pages_mut()[i].as_widget_mut().operate(
                     &mut tree.children[i],
                     child_layout,
                     renderer,
@@ -525,7 +496,6 @@ where
         let State {
             switch,
             slide,
-            pages,
             visible,
             ..
         } = state.downcast_mut::<State>();
@@ -539,70 +509,36 @@ where
             switch.current = next;
             shell.invalidate_layout();
             shell.request_redraw();
-            // The resting page is drawn directly from now on: an enclosing
-            // texture must pick up the final pose.
-            ancestors::invalidate_ancestors();
         }
 
         let sliding = slide.is_animating();
         let offset_x = slide.get() * width;
         let cursor = shift_cursor(cursor, offset_x);
 
-        // Mid-slide the page textures composite at a moving offset: the
-        // stack's own image changes every frame even when no page cache does,
-        // so an enclosing texture re-records each frame.
-        if sliding && redraw_now.is_some() {
-            ancestors::invalidate_ancestors();
-        }
-
         let visible = visible.clone();
         for (i, child_layout) in visible_pages(&visible, layout) {
-            let page = &mut pages[i];
-            let child = &mut self.children[i];
-            let child_tree = &mut trees[i];
-
-            let mut local_messages = Vec::new();
-            let mut local = Shell::new(&mut local_messages);
-
-            // A `Cached` inside this page is baked into the page texture.
-            ancestors::with_ancestor(&page.cache, || {
-                child.as_widget_mut().update(
-                    child_tree,
-                    event,
-                    child_layout,
-                    cursor,
-                    renderer,
-                    clipboard,
-                    &mut local,
-                    viewport,
-                );
-            });
-
-            if sliding {
-                // A hover appearance change the page applies silently on
-                // `RedrawRequested` (the page moving under a static cursor).
-                let interaction_changed = redraw_now.is_some() && {
-                    let interaction = child.as_widget().mouse_interaction(
-                        child_tree,
-                        child_layout,
-                        cursor,
-                        viewport,
-                        renderer,
-                    );
-                    let changed = page.last_interaction != interaction;
-                    page.last_interaction = interaction;
-                    changed
+            // The page's carried translation, retained before it updates so
+            // that its picture follows the slide: see `draw`.
+            if redraw_now.is_some() {
+                let page = child_layout.bounds();
+                let origin = page_origin(page, offset_x, renderer.scale_factor());
+                let shift = if sliding {
+                    Vector::new(-offset_x, 0.0)
+                } else {
+                    Vector::new(origin.x - page.x, origin.y - page.y)
                 };
-
-                if observe(&local, redraw_now, interaction_changed, &mut page.activity) {
-                    page.cache.invalidate();
-                }
+                let _ = crate::cached::carry(&trees[i], shift, sliding);
             }
-
-            // A page texture is baked into every enclosing texture.
-            let _ = ancestors::propagate(&page.cache, &mut page.propagated);
-
-            shell.merge(local, |m| m);
+            self.pages_mut()[i].as_widget_mut().update(
+                &mut trees[i],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
         }
     }
 
@@ -619,7 +555,7 @@ where
 
         visible_pages(&state.visible, layout)
             .map(|(i, child_layout)| {
-                self.children[i].as_widget().mouse_interaction(
+                self.layered()[i].as_widget().mouse_interaction(
                     &tree.children[i],
                     child_layout,
                     cursor,
@@ -641,7 +577,8 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if self.children.is_empty() {
+        let pages = self.layered();
+        if pages.is_empty() {
             return;
         }
 
@@ -660,103 +597,39 @@ where
             return;
         };
 
+        let _ = filter;
         renderer.with_layer(clip, |renderer| {
             for (i, child_layout) in visible_pages(&state.visible, layout) {
                 let page_bounds = child_layout.bounds();
+                // At rest on the device grid; mid-slide exactly where the
+                // slide has got to.
                 let origin = page_origin(page_bounds, offset_x, scale);
-
-                // Where the page lands on screen. Off-screen pages are not
-                // worth a record.
+                let shift = if sliding {
+                    Vector::new(-offset_x, 0.0)
+                } else {
+                    Vector::new(origin.x - page_bounds.x, origin.y - page_bounds.y)
+                };
                 let on_screen = Rectangle {
-                    x: origin.x,
-                    y: origin.y,
+                    x: page_bounds.x + shift.x,
+                    y: page_bounds.y + shift.y,
                     ..page_bounds
                 };
                 if on_screen.intersection(&clip).is_none() {
                     continue;
                 }
-
-                let child = &self.children[i];
-                let child_tree = &tree.children[i];
-
-                if !sliding {
-                    // The resting page, drawn in place at exactly the origin
-                    // the composite would have used.
-                    renderer.with_translation(
-                        Vector::new(origin.x - page_bounds.x, origin.y - page_bounds.y),
-                        |renderer| {
-                            child.as_widget().draw(
-                                child_tree,
-                                renderer,
-                                theme,
-                                style,
-                                child_layout,
-                                cursor,
-                                viewport,
-                            );
-                        },
-                    );
-                    continue;
-                }
-
-                // The texture is recorded against the page's *layout* box,
-                // which does not move for the length of the slide, and the
-                // offset is applied to the composite instead. That is what
-                // keeps the record identical frame to frame and the origin
-                // free of any quantised motion.
-                let composite = composite_geometry(
-                    BLEED,
-                    page_bounds,
-                    scale,
-                    1.0,
-                    Some(page_bounds.position()),
+                // Each page is a layer, carried by the stack's slide as a
+                // translation retained on its node: the slide moves its
+                // picture and nothing has to be drawn again.
+                let _ = crate::cached::carry(&tree.children[i], shift, sliding);
+                pages[i].as_widget().draw(
+                    &tree.children[i],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    viewport,
                 );
-                let record_origin = Vector::new(-page_bounds.x, -page_bounds.y);
-
-                let record = renderer.record(
-                    &state.pages[i].cache,
-                    composite.physical,
-                    composite.texture_scale,
-                    |r| {
-                        r.with_translation(record_origin, |r| {
-                            child.as_widget().draw(
-                                child_tree,
-                                r,
-                                theme,
-                                style,
-                                child_layout,
-                                cursor,
-                                &page_bounds,
-                            );
-                        });
-                    },
-                );
-
-                match record {
-                    Record::Fresh | Record::Reused => renderer.draw_cached(
-                        &state.pages[i].cache,
-                        composite.cache_bounds,
-                        composite.cache_bounds,
-                        clip,
-                        Composite::new(filter).transform(Transformation::translate(-offset_x, 0.0)),
-                    ),
-                    // Too large for a texture: draw it where it belongs, by
-                    // the same rule, so nothing jumps when it fits again.
-                    Record::Uncacheable => renderer.with_translation(
-                        Vector::new(origin.x - page_bounds.x, origin.y - page_bounds.y),
-                        |renderer| {
-                            child.as_widget().draw(
-                                child_tree,
-                                renderer,
-                                theme,
-                                style,
-                                child_layout,
-                                cursor,
-                                &page_bounds,
-                            );
-                        },
-                    ),
-                }
             }
         });
     }
@@ -779,7 +652,11 @@ where
         let mut overlays = Vec::new();
         let mut layouts = layout.children();
 
-        for (i, (child, child_tree)) in self.children.iter_mut().zip(&mut tree.children).enumerate()
+        for (i, (child, child_tree)) in self
+            .pages_mut()
+            .iter_mut()
+            .zip(&mut tree.children)
+            .enumerate()
         {
             if !visible.contains(&i) {
                 continue;
@@ -820,6 +697,47 @@ where
     }
 }
 
+impl<'a, Message, Theme, Renderer> ContentStack<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: renderer::Renderer + TextureRenderer + 'a,
+{
+    /// The pages, each a [`Layer`](crate::Layer) of its own, so that the
+    /// layers inside a page are members of the page's layer, not baked into
+    /// a texture of the stack's. Pages hold still in the layout; the slide
+    /// is a translation retained on each page's node. A page at rest is
+    /// drawn live; a sliding one is recorded once and carried.
+    ///
+    /// Made layers the first time the widget is used, from any of its
+    /// methods: the stack is the same widget whether it became an element
+    /// through `.into()` or `Element::new`.
+    fn layered(&self) -> std::cell::Ref<'_, Vec<Element<'a, Message, Theme, Renderer>>> {
+        if !self.layered.replace(true) {
+            let filter = self.filter;
+            let pages = std::mem::take(&mut *self.children.borrow_mut());
+            *self.children.borrow_mut() = pages
+                .into_iter()
+                .map(|child| {
+                    let page = crate::layer(child).live_at_rest(true);
+                    let page = match filter {
+                        Some(filter) => page.filter_quality(filter),
+                        None => page,
+                    };
+                    Element::from(page)
+                })
+                .collect();
+        }
+        self.children.borrow()
+    }
+
+    /// The pages, layers, to change.
+    fn pages_mut(&mut self) -> &mut Vec<Element<'a, Message, Theme, Renderer>> {
+        drop(self.layered());
+        self.children.get_mut()
+    }
+}
+
 /// A [`ContentStack`] over `children`. See the widget for the details.
 #[must_use]
 pub fn content_stack<'a, Message, Theme, Renderer>(
@@ -836,7 +754,8 @@ where
 mod tests {
     use super::*;
     use crate::test_support::Harness;
-    use iced::widget::{button, column, text};
+    use crate::{button, column};
+    use iced::widget::text;
     use iced_core::clipboard;
     use iced_core::time::Instant;
     use iced_core::{Color, Theme};
@@ -1066,10 +985,11 @@ mod tests {
                 break;
             }
         }
-        let counts: Vec<u64> = state(&tree)
-            .pages
+        // Each page is a layer, recorded once and carried by the slide.
+        let counts: Vec<u64> = tree
+            .children
             .iter()
-            .map(|page| page.cache.record_count())
+            .map(|page| crate::cached::record_count(page).expect("a page is a layer"))
             .collect();
         assert_eq!(
             counts,

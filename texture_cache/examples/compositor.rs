@@ -14,11 +14,12 @@
 
 use std::time::Instant;
 
-use iced::widget::{button, column, container, row, text};
+use iced::widget::text;
 use iced::{Alignment, Color, Length, Subscription, Vector};
 use iced_texture_cache::iced_animate::curves::SMOOTH;
 use iced_texture_cache::iced_animate::{Motion, key};
 use iced_texture_cache::{Element, TextureCache, cached};
+use iced_texture_cache::{button, column, container, row};
 use luminate_examples_support::{Autoplay, CellStyle, MUTED, RebuildCounter, cell, demo};
 
 /// Fixed-width stages so the cells line up in two columns.

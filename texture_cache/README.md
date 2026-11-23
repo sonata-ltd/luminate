@@ -91,10 +91,46 @@ Invalidation is automatic when the content reacts to an event (captures it,
 publishes a message, invalidates layout or widgets, requests a redraw, or
 changes its hover appearance). Call `TextureCache::invalidate` for content
 that changes without an event; `auto_invalidate(false)` makes that the only
-event-driven trigger (size and scale changes and nested caches still
-re-record). `TextureCache::generation()` counts invalidations. A nested
-`Cached` is baked into its outer's texture, and an inner re-record forces the
-outer to re-record in the same frame.
+event-driven trigger (size and scale changes still re-record).
+`TextureCache::generation()` counts invalidations.
+
+### Layers and members
+
+`Cached` is a `Layer` (`layer(content)` keeps its texture in the widget tree,
+`.cache(TextureCache)` names one). A layer's texture holds its **own plane**:
+the layers inside its content are its *members*, kept in a retained scene
+with where each lies (the translations and clips of the content between),
+and composited after it, directly, under its map composed with theirs —
+turned, skewed or under perspective — clipped by polygons both backends
+cover alike. Moving, turning, fading or warping a member re-records nothing;
+a member's content change re-records only the member. Only group opacity,
+rounded corners, warps and morphs of a layer with members, and panes of
+glass reading it, composite a layer and its members into one surface. A
+member drawn live (`live_at_rest`) keeps its content as a display list.
+Content too large for one texture is recorded in tiles of what is visible,
+through its own drawing — coarser levels of detail where it is far or
+minified, so any visible region fits a fixed budget — and stays one layer:
+transformed, clipped, ordered, hit-tested, faded, warped and placed in 3D as
+a whole, its group surface in tiles too, drawn exactly as the layer in one
+texture would be. A pager's
+or content stack's pages are layers too, so layers inside a page stay
+members.
+
+### 3D rendering contexts
+
+`perspective(distance)` and `perspective_origin` set the perspective a
+layer's members are seen through. `transform_style(TransformStyle::Preserve3d)`
+keeps the members in 3D: the layer's own plane and its members' share one 3D
+rendering context, drawn in the exact order of depth from
+`transform::scene::order`, intersecting planes cut where they meet, every
+edge inside resolved by four coverage samples per pixel at the standard 4×
+positions (a multisampled offscreen target on wgpu, the same algorithm on
+the CPU), translucent planes blended back to front per sample.
+`backface_visibility(Hidden)` drops a plane whose back faces the viewer. The
+pointer finds the plane in front by `scene::front_most` over the same
+geometry. As in CSS, opacity below one, corners, a warp or a morph force a
+layer flat: its members are flattened into its plane. The `transform3d`
+example shows two crossing cards.
 
 ### Crispness
 
@@ -342,8 +378,9 @@ section for why and what would be needed to close the gap.
 
 ### Z-order
 
-Anything drawn *after* a `Cached` inside the same parent layer renders
-**beneath** the cached texture (iced's layer stack reopens the previous layer
+A member layer is drawn over its parent's whole plane. Anything else drawn
+*after* a `Cached` inside the same parent layer renders **beneath** the
+cached texture (iced's layer stack reopens the previous layer
 after the texture's clip; the same happens for `image`/`text` vs quads). Put
 overlapping siblings in a `stack`, which gives each child its own layer. The
 `cache_benchmark` example shows both.
@@ -381,8 +418,9 @@ over thin wrappers that add cache storage and a per-window scale factor; iced's
 follows iced (`ICED_BACKEND=wgpu|tiny-skia` forces one);
 `TextureRenderer::backend` reports which one is active. `TextureRenderer` is
 the open trait a custom renderer implements to be cacheable: `record` returns
-`Record::{Fresh, Reused, Uncacheable}`, and on `Uncacheable` the widget draws
-its content in place.
+`Record::{Fresh, Reused, Uncacheable}`; `fits` tells a widget beforehand
+whether a texture of a size is allowed, and a layer records content too
+large for one in tiles.
 
 ### Surface format
 
@@ -424,8 +462,104 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
 ## Limitations
 
 * Paint-tier engine tracks *inside* a cached subtree are not detected (the
-  engine ticks outside it); put an animating `Cached` outermost, or its outer
-  will re-record every frame.
+  engine ticks outside it); put the animation on a `Layer` around the
+  animating content.
+* Composited through its surface, a layer's members are cut to its padded
+  box.
+* Content holding a text editor or canvas geometry cannot be kept as a
+  display list (iced hands those over without a way to copy them): such a
+  layer is not drawn live as a member; it records a texture, or tiles.
+* Content too large for one texture is recorded in tiles of 1024 texels
+  around its visible part, at most 64 per layer (and as many for its group
+  surface), at coarser levels of detail (each half the last) where the
+  budget or the minification calls for it. A coarser level is built from
+  the content drawn at full resolution, halved by area averages in linear
+  light, and the reductions are kept (64 MiB per layer): a level-L region
+  costs about `4^L` full-resolution draws the first time, nothing when it
+  is shown again, and only the areas a `TextureCache::invalidate_region`
+  overlaps when the content changes. iced's `text_editor` and `canvas`
+  ignore the viewport, so each draw costs their whole draw.
+* After `invalidate()` of a tiled layer, whether a redrawn area changed is
+  decided on the GPU on wgpu (a 128-bit hash, not cryptographic: a change
+  goes unseen with probability about 2⁻¹²⁸), so the coarse tiles over
+  every redrawn area are re-assembled and a group surface above them
+  re-records once that frame; the software backend skips both.
+* A region invalidated inside nested layers reaches each one as the bounds
+  of the region carried through the maps, grown at each resampling step by
+  three texels of the coarsest level shown there (see the design note);
+  past a warp or a map that is not invertible, the layers further out are
+  invalidated whole. A member that changes without a region re-records its
+  whole footprint (a conservative bound: under a warp or in a 3D context,
+  the whole group surface).
+* Members are not clipped by their parent's bounds (overflow is visible);
+  only explicit clips clip them.
+  A group's surface and a flattened plane grow to hold overflowing
+  members; a group in tiles, or one too large for one texture with its
+  overflow, draws its surface in tiles over the grown extent. Inside a layer's
+  content, every clip the content opens cuts its members — including the
+  layers a stock `iced::widget::Stack` opens over its viewport. Use
+  `iced_texture_cache::stack` (or `iced_luminate::stack`), whose layers
+  only stack, for members to overflow its viewport. iced's `float` needs
+  no replacement: it opens a layer only when floating, in its overlay,
+  which is drawn outside any layer's content (`float.rs:322`), so it never
+  cuts a layer's members.
+* A layer finds its members by drawing its content (`Widget::operate` can
+  find a member but cannot draw it). Drawn live, in tiles, or reached for a
+  stale member, a layer whose content *reports how it draws* draws it only
+  for what is in view and the way to each member whose transformed
+  footprint is in view; otherwise it draws all of it. Luminate's
+  containers report: `column`, `row`, `grid`, `keyed::column`,
+  `container`, `button`, `scrollable` and `stack` from this crate (also in
+  `iced_luminate`), with iced's API and style types. iced's own containers
+  work too, at the cost of a full traversal each time a layer finds its
+  members. Their styles are iced's own types, so an existing theme styles
+  them without adapters; the scrollable's `Direction`, `Scrollbar`,
+  `Anchor` and `Viewport` are its own (iced's keep their fields private),
+  with iced's builders and semantics, and it answers iced's scroll
+  operations by `Id`. A custom container opts in through `report::DrawReporting` and
+  `report::operate`, or wraps its content in `report::reported`; a culled
+  pass is checked as it runs and falls back to a full one when anything
+  unreported shows up. Discovery is redone when the content's layout,
+  structure, a scroll offset or a report's `generation` changes, and when a
+  member comes into view; a member laid out far from where its transform
+  shows it can make that cost a full traversal's. Not caught: a wrapper
+  hidden from every walk whose effect is nothing under the culled viewport
+  but something under the full one.
+
+  ```rust
+  use iced_texture_cache::{column, layer, scrollable};
+
+  // Forty rows in a live layer in a scrollable: the first frame draws the
+  // rows in view, not all forty.
+  let rows = column((0..40).map(|i| iced::widget::text(i).height(50).into()));
+  let _: iced_texture_cache::Element<'_, ()> =
+      layer(scrollable(layer(rows).live_at_rest(true)).height(100)).into();
+  ```
+* Clips between a layer and its members have no fixed complexity limit:
+  any nest of turned clips intersects to the polygon it is, rendered
+  consistently across the supported backends within available resources
+  and numerical precision (on wgpu, a frame's clip edges are held in a
+  storage buffer, or a float texture where there are no storage buffers,
+  that grows as needed).
+* The renderer hands the backend no empty layer: a layer reaches it when
+  something is drawn inside (an empty one would draw nothing). On
+  `iced_wgpu` 0.14 an empty layer can give the layers merged after it its
+  own bounds, cutting or dropping composites (see the design note).
+* Glass over a tiled layer reads cells of 64 to 512 texels; a pane crossing
+  a cell corner reads up to four, and a pane's level may differ from the
+  one its size alone asks for when kept cells make another cheaper; every
+  level gives the same picture, byte for byte, as does the layer in one
+  texture.
+* A member drawn from one texture into a coarse tile of a group surface is
+  prefiltered from its own texture; a member composited minified anywhere
+  else is resampled with the composite's kernel, as before.
+* On wgpu a texture that is all of its layer is read through the
+  hardware's bilinear filtering, within 2/255 per channel of the exact
+  texel-by-texel read (measured on NVIDIA, Intel and llvmpipe; see
+  `testing::exact_sampling`); tiles are always read texel by texel.
+* Glass over a tiled layer blurs it in parts of the pane, each with a
+  gutter as wide as the blur reads: within 1/255 of the same pane over the
+  layer in one texture.
 * The texture covers the whole layout box, not the visible part: a `Cached`
   around a long list inside a `scrollable` records the entire list.
 * Only the cursor is mapped through `translate`, `scale` and `transform`;
@@ -433,13 +567,10 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   of scaled, rotated or skewed content open at the layout origin.
 * The software backend resamples a composite on the CPU over the pixels it
   covers: once while it rests, once per frame while it moves.
-* Content too large for a texture is drawn in place upright (same centre
-  and area) under a rotation or a skew, with a warning.
 * Order follows draw order and layers; there is no explicit z-index.
 * The scale factor used for recording lags one frame behind a DPI change.
 * Textures are bounded by the device limit (GPU) or 16 384 px and 256 MiB
-  (software); oversize content draws inline with a warning, without group
-  opacity.
+  (software); larger content is tiled (above).
 * A record borrows a nested renderer from a pool that holds one per nesting
   depth (a `Cached` inside a `Cached` takes a second one), so nothing is kept
   per cache except its texture. Composites are sampled bilinearly without

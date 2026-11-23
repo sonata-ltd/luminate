@@ -1844,6 +1844,7 @@ dependencies = [
  "iced_test",
  "iced_tiny_skia",
  "iced_wgpu",
+ "iced_widget",
  "log",
  "luminate_examples_support",
  "naga",

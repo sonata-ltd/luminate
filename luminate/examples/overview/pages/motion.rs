@@ -20,15 +20,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use iced::time::Instant;
-use iced::widget::scrollable;
 use iced_luminate::animate::path::{DrawRange, Fit, MotionPath, PathData};
 use iced_luminate::animate::widget::path;
 use iced_luminate::animate::{
     Curve, Easing, Motion, MotionKey, Repeat, SpringParams, curves::SMOOTH, key,
 };
-use iced_luminate::iced::widget::{column, stack, text};
+use iced_luminate::iced::widget::{column, text};
 use iced_luminate::iced::{Alignment, Length, Point, Rectangle, Size};
 use iced_luminate::router::{Action, Page, Registry};
+use iced_luminate::scrollable;
+use iced_luminate::stack;
 use iced_luminate::texture::TextureCache;
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 use luminate_examples_support::{ACTIVE, CellStyle, IDLE, MUTED, RebuildCounter, cell, demo};

@@ -106,10 +106,55 @@ struct Params {
     /// projection or the mask is projective, so the edge ramp and the
     /// mask's Jacobian are measured per pixel, else `0.0`; then nothing.
     drawn: [f32; 4],
+    /// The clip luminate applies between a layer and its members: where its
+    /// device half-planes start in the pipeline's clip storage, and how
+    /// many there are (any number; see [`ClipStorage`]), then nothing.
+    clip: [f32; 4],
+    /// For a tile, the part of the layer it owns, in the layer's `uv`, as
+    /// `[u0, v0, u1, v1]`, half-open; `u0 > u1` owns everything.
+    owned: [f32; 4],
+    /// Where the texture lies in the layer's texel grid: its first texel,
+    /// then the layer's size in texels; `[0; 4]` for a texture that is the
+    /// whole layer.
+    window: [f32; 4],
+    /// `[1, …]` when the texture may be read through the hardware's
+    /// filtering: see [`fast_sampling`].
+    sampling: [f32; 4],
 }
 
+/// Whether a composite may read its texture through the hardware's
+/// bilinear filtering rather than texel by texel. Equivalence is a matter
+/// of sampling semantics, not of the map: every point the shader reads,
+/// its weights, its clamping at the texture's edge and its premultiplied
+/// colour are the same both ways, except that the hardware rounds each
+/// weight to its sub-texel precision, at a coordinate normalised by the
+/// texture's size. That rounding is bounded (the contract in
+/// `docs/design/3d-transforms.md`, measured per adapter by
+/// `tests/sampling.rs`), and it is a seam only where two textures of one
+/// layer meet — they round apart. So the rule is: the texture is all of
+/// its layer (`window` is empty: not a tile, not a surface of part of a
+/// layer), and nothing has asked for exact reads (`testing::exact_sampling`).
+/// Rotation, scaling, perspective, transparency and the texture's edges
+/// are all within the contract.
+pub(crate) fn fast_sampling(window: [f32; 4]) -> bool {
+    window[2] == 0.0 && !EXACT_SAMPLING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set to read every texture texel by texel: see [`fast_sampling`].
+pub(crate) static EXACT_SAMPLING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `owned` and `window` for a composite of a whole texture.
+pub(crate) const EVERYTHING: [[f32; 4]; 2] = [[1.0, 0.0, 0.0, 1.0], [0.0; 4]];
+
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 240, "the WGSL `Params` struct is 240 bytes");
+const _: () = assert!(PARAMS_SIZE == 304, "the WGSL `Params` struct is 304 bytes");
+
+/// The byte stride between instances in a params buffer under a device's
+/// `min_uniform_buffer_offset_alignment`.
+fn params_stride(alignment: u32) -> u64 {
+    PARAMS_SIZE.div_ceil(u64::from(alignment.max(1))) * u64::from(alignment.max(1))
+}
 
 /// An edge ramp so wide it never shows: the quad's edges are not
 /// anti-aliased by an identity projection, whose quad is the primitive.
@@ -136,8 +181,7 @@ pub(crate) struct Projection {
     u: [f32; 4],
     v: [f32; 4],
     w: [f32; 4],
-    /// The primitive's size in device pixels: how `uv` changes per device
-    /// pixel, which a per-pixel ramp needs.
+    /// The primitive's size in device pixels.
     drawn: (f32, f32),
     /// The largest `w` (of the uploaded, normalised map) a fragment may
     /// have to be drawn: the cut in front of the eye. `0` when there is
@@ -169,16 +213,17 @@ impl Projection {
         drawn: Rectangle,
         w_limit: f32,
     ) -> Self {
-        // uv -> device pixel -> local -> texture uv, right-most first.
-        let from_uv = Affine::with_translation(iced_core::Vector::new(drawn.x, drawn.y))
-            * Affine::with_scale(drawn.width, drawn.height);
+        // Device pixel -> local -> texture uv, right-most first. The shader
+        // feeds it the fragment's own pixel centre, which the rasteriser
+        // places exactly, rather than a coordinate interpolated over the
+        // primitive.
         let to_uv = Affine::with_scale(1.0 / bounds.width, 1.0 / bounds.height)
             * Affine::with_translation(iced_core::Vector::new(-bounds.x, -bounds.y));
         let size = (drawn.width, drawn.height);
 
         if let Some(to_local) = to_local.to_affine() {
             // `[a, b, c, d, e, f]`: `u` is the first row, `a·x + c·y + e`.
-            let m = (to_uv * to_local * from_uv).to_array();
+            let m = (to_uv * to_local).to_array();
             let (across_x, across_y) = crate::geometry::edge_scale(to_local);
             return Self {
                 u: [m[0], m[2], m[4], across_x * bounds.width],
@@ -193,8 +238,7 @@ impl Projection {
         // is merely a large or small multiple of an ordinary one would
         // overflow or underflow in `f32`. The cut is scaled with it: the
         // affine maps on either side of `to_local` leave its `w` unchanged.
-        let (map, scale) =
-            normalised_with_scale(Homography::from(to_uv) * to_local * Homography::from(from_uv));
+        let (map, scale) = normalised_with_scale(Homography::from(to_uv) * to_local);
         let m = map.to_array();
         Self {
             u: [m[0], m[1], m[2], 0.0],
@@ -210,7 +254,7 @@ impl Projection {
         self.w[..3] != [0.0, 0.0, 1.0]
     }
 
-    /// The map itself, primitive `uv` to texture `uv`.
+    /// The map itself, device pixel to texture `uv`.
     pub(crate) fn homography(self) -> Homography {
         Homography::new([
             self.u[0], self.u[1], self.u[2], self.v[0], self.v[1], self.v[2], self.w[0], self.w[1],
@@ -218,7 +262,7 @@ impl Projection {
         ])
     }
 
-    /// The texture `uv` a primitive `uv` reads, `None` behind the eye. The
+    /// The texture `uv` a device pixel reads, `None` behind the eye. The
     /// shader's `project`.
     #[cfg(test)]
     fn map(self, uv: iced_core::Point) -> Option<iced_core::Point> {
@@ -377,6 +421,7 @@ impl Default for WarpParams {
 }
 
 impl Params {
+    #[allow(clippy::too_many_arguments)] // one per uniform block it fills
     fn new(
         opacity: f32,
         filter: FilterQuality,
@@ -384,6 +429,8 @@ impl Params {
         warp: Warp,
         frame: Frame,
         projection: Projection,
+        clip: (u32, u32),
+        owned: [[f32; 4]; 2],
     ) -> Self {
         let warp = match warp {
             Warp::None => WarpParams::default(),
@@ -451,6 +498,11 @@ impl Params {
                 )),
                 projection.limit,
             ],
+            // Exact as `f32` below 2^24 planes, far past any clip storage.
+            clip: [clip.0 as f32, clip.1 as f32, 0.0, 0.0],
+            owned: owned[0],
+            window: owned[1],
+            sampling: [f32::from(u8::from(fast_sampling(owned[1]))), 0.0, 0.0, 0.0],
         }
     }
 }
@@ -479,6 +531,10 @@ pub(crate) struct CompositePrimitive {
     frame: Frame,
     /// Where each fragment reads the texture, and the quad's edge ramp.
     projection: Projection,
+    /// The clip's device half-planes; see `clip.rs`.
+    clip: Vec<[f32; 3]>,
+    /// The part of the texture a tile owns, in its `uv`; see `Params`.
+    owned: [[f32; 4]; 2],
     /// The instance `prepare` assigned, read back by `draw`. Stored on the
     /// primitive so `draw` does not depend on being called in preparation
     /// order.
@@ -486,6 +542,7 @@ pub(crate) struct CompositePrimitive {
 }
 
 impl CompositePrimitive {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         view: Arc<wgpu::TextureView>,
         opacity: f32,
@@ -494,6 +551,8 @@ impl CompositePrimitive {
         warp: Warp,
         frame: Frame,
         projection: Projection,
+        clip: Vec<[f32; 3]>,
+        owned: [[f32; 4]; 2],
     ) -> Self {
         debug_assert!(
             (0.0..=1.0).contains(&opacity),
@@ -508,6 +567,8 @@ impl CompositePrimitive {
             warp,
             frame,
             projection,
+            clip,
+            owned,
             instance: AtomicU32::new(0),
         }
     }
@@ -529,9 +590,12 @@ impl CompositePrimitive {
             self.warp,
             self.frame,
             self.projection,
+            (0, 0),
+            self.owned,
         );
         bytemuck::cast_slice::<Params, f32>(std::slice::from_ref(&params))
             .iter()
+            .chain(self.clip.iter().flatten())
             .all(|value| value.is_finite())
     }
 }
@@ -559,6 +623,7 @@ struct Binding {
 }
 
 /// Appends one instance's parameters to `shadow` and returns its instance.
+#[allow(clippy::too_many_arguments)]
 fn assign_instance(
     shadow: &mut Vec<Params>,
     opacity: f32,
@@ -567,8 +632,12 @@ fn assign_instance(
     warp: Warp,
     frame: Frame,
     projection: Projection,
+    clip: (u32, u32),
+    owned: [[f32; 4]; 2],
 ) -> u32 {
-    shadow.push(Params::new(opacity, filter, mask, warp, frame, projection));
+    shadow.push(Params::new(
+        opacity, filter, mask, warp, frame, projection, clip, owned,
+    ));
     u32::try_from(shadow.len() - 1).expect("fewer than u32::MAX composites per frame")
 }
 
@@ -582,6 +651,244 @@ pub(crate) struct CompositePipeline {
     stride: u64,
     /// Keyed by [`texture_key`].
     bindings: HashMap<usize, Binding>,
+    /// Every clip's half-planes this frame.
+    clips: ClipStorage,
+}
+
+/// Whether the next composite pipeline keeps its clips in a texture even
+/// where storage buffers exist: the path of a device without them (WebGL2),
+/// forced so tests can compare the two on one adapter.
+pub(crate) static FORCE_CLIP_TEXTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The half-planes of every clip composited this frame, one after another,
+/// in storage that grows as it needs to: a clip has any number of edges.
+/// Each instance's params name its run (`Params::clip`).
+///
+/// In a read-only storage buffer, or — on a device without storage buffers
+/// in the fragment stage, such as WebGL2 — in an `Rgba32Float` texture
+/// read texel by texel (`textureLoad`, no filtering), `CLIP_TEXTURE_WIDTH`
+/// planes a row. Both hold the same `f32`s and the shader multiplies the
+/// same coverages in the same order from either, so the two draw the same
+/// bytes (`tests/clips.rs` compares them). Not several passes: `iced_wgpu`
+/// draws a primitive that needs its own passes after every other primitive
+/// of its layer, which would reorder the composites.
+struct ClipStorage {
+    texture: bool,
+    layout: wgpu::BindGroupLayout,
+    /// Planes the storage holds.
+    capacity: u32,
+    buffer: Option<wgpu::Buffer>,
+    image: Option<wgpu::Texture>,
+    bind_group: wgpu::BindGroup,
+    /// What this frame's instances wrote, so a larger storage can be filled
+    /// again.
+    shadow: Vec<[f32; 4]>,
+}
+
+/// Planes a row of the clip texture holds: `16 384` bytes, a whole number
+/// of `COPY_BYTES_PER_ROW_ALIGNMENT`s, and within WebGL2's 2 048 texels.
+const CLIP_TEXTURE_WIDTH: u32 = 1024;
+
+impl ClipStorage {
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = FORCE_CLIP_TEXTURE.load(std::sync::atomic::Ordering::Relaxed)
+            || device.limits().max_storage_buffers_per_shader_stage == 0;
+        let ty = if texture {
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            }
+        } else {
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(16),
+            }
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iced_texture_cache composite clips layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty,
+                count: None,
+            }],
+        });
+        let (buffer, image, bind_group) =
+            Self::allocate(device, &layout, texture, CLIP_TEXTURE_WIDTH);
+        Self {
+            texture,
+            layout,
+            capacity: CLIP_TEXTURE_WIDTH,
+            buffer,
+            image,
+            bind_group,
+            shadow: Vec::new(),
+        }
+    }
+
+    fn allocate(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        texture: bool,
+        capacity: u32,
+    ) -> (Option<wgpu::Buffer>, Option<wgpu::Texture>, wgpu::BindGroup) {
+        CLIP_STORAGE_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if texture {
+            let image = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iced_texture_cache composite clips"),
+                size: wgpu::Extent3d {
+                    width: CLIP_TEXTURE_WIDTH,
+                    height: capacity / CLIP_TEXTURE_WIDTH,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = image.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iced_texture_cache composite clips"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
+            (None, Some(image), bind_group)
+        } else {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iced_texture_cache composite clips"),
+                size: u64::from(capacity) * 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iced_texture_cache composite clips"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            (Some(buffer), None, bind_group)
+        }
+    }
+
+    /// Appends `planes`, growing the storage if it must; returns their run.
+    fn push(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: &[[f32; 3]],
+    ) -> (u32, u32) {
+        if planes.is_empty() {
+            return (0, 0);
+        }
+        let start = self.shadow.len();
+        self.shadow
+            .extend(planes.iter().map(|[a, b, c]| [*a, *b, *c, 0.0]));
+        let end = self.shadow.len();
+        let needed = u32::try_from(end).expect("fewer than u32::MAX clip planes a frame");
+        if needed > self.capacity {
+            // Whole rows of the texture; written again from the shadow, as
+            // instances already prepared this frame keep their runs.
+            let capacity = needed.next_power_of_two().max(CLIP_TEXTURE_WIDTH);
+            let (buffer, image, bind_group) =
+                Self::allocate(device, &self.layout, self.texture, capacity);
+            self.capacity = capacity;
+            self.buffer = buffer;
+            self.image = image;
+            self.bind_group = bind_group;
+            self.write(queue, 0, end);
+        } else {
+            self.write(queue, start, end);
+        }
+        (start as u32, (end - start) as u32)
+    }
+
+    /// Uploads the shadow's planes `start..end`.
+    fn write(&self, queue: &wgpu::Queue, start: usize, end: usize) {
+        if let Some(buffer) = &self.buffer {
+            queue.write_buffer(
+                buffer,
+                start as u64 * 16,
+                bytemuck::cast_slice(&self.shadow[start..end]),
+            );
+        }
+        if let Some(image) = &self.image {
+            // The rows the run touches, whole; past the shadow, zeros.
+            let width = CLIP_TEXTURE_WIDTH as usize;
+            let (first, last) = (start / width, (end - 1) / width);
+            let mut rows = vec![[0.0_f32; 4]; (last - first + 1) * width];
+            let held = &self.shadow[first * width..end];
+            rows[..held.len()].copy_from_slice(held);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: image,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: first as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&rows),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(CLIP_TEXTURE_WIDTH * 16),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: CLIP_TEXTURE_WIDTH,
+                    height: (last - first + 1) as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// The shader for this storage: `composite.wgsl` with its clip storage
+    /// declared as a buffer or as a texture.
+    fn shader(&self) -> String {
+        if self.texture {
+            clip_texture_shader()
+        } else {
+            SHADER.to_owned()
+        }
+    }
+}
+
+/// Clip storages allocated (created or grown) since the process started.
+/// Diagnostics only.
+pub(crate) static CLIP_STORAGE_ALLOCATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `composite.wgsl` reading its clips from a texture: the declaration
+/// between its `clip storage` markers replaced.
+fn clip_texture_shader() -> String {
+    const BEGIN: &str = "// clip storage: begin";
+    const END: &str = "// clip storage: end";
+    let (head, rest) = SHADER
+        .split_once(BEGIN)
+        .expect("the shader marks its clip storage");
+    let (_, tail) = rest
+        .split_once(END)
+        .expect("the shader marks its clip storage");
+    format!(
+        "{head}{BEGIN}
+@group(1) @binding(0) var clip_planes: texture_2d<f32>;
+fn clip_plane(index: u32) -> vec4<f32> {{
+    return textureLoad(clip_planes, vec2<u32>(index % {CLIP_TEXTURE_WIDTH}u, index / {CLIP_TEXTURE_WIDTH}u), 0);
+}}
+{END}{tail}"
+    )
 }
 
 impl CompositePipeline {
@@ -646,9 +953,10 @@ impl CompositePipeline {
 
 impl Pipeline for CompositePipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let clips = ClipStorage::new(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache composite shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(clips.shader().into()),
         });
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -685,7 +993,7 @@ impl Pipeline for CompositePipeline {
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_texture_cache composite pipeline layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&layout, &clips.layout],
             push_constant_ranges: &[],
         });
 
@@ -732,8 +1040,10 @@ impl Pipeline for CompositePipeline {
             ..wgpu::SamplerDescriptor::default()
         });
 
-        let stride =
-            u64::from(device.limits().min_uniform_buffer_offset_alignment).max(PARAMS_SIZE);
+        // Every instance's dynamic offset must be a multiple of the
+        // alignment: the params rounded up to it (304 bytes take 512 at the
+        // usual 256), not the larger of the two.
+        let stride = params_stride(device.limits().min_uniform_buffer_offset_alignment);
 
         Self {
             pipeline,
@@ -741,6 +1051,7 @@ impl Pipeline for CompositePipeline {
             layout,
             stride,
             bindings: HashMap::new(),
+            clips,
         }
     }
 
@@ -753,6 +1064,7 @@ impl Pipeline for CompositePipeline {
             binding.shadow.clear();
             Arc::strong_count(&binding.view) > 1
         });
+        self.clips.shadow.clear();
     }
 }
 
@@ -791,6 +1103,7 @@ impl Primitive for CompositePrimitive {
             let _ = pipeline.bindings.insert(key, binding);
         }
 
+        let clip = pipeline.clips.push(device, queue, &self.clip);
         let Some(binding) = pipeline.bindings.get_mut(&key) else {
             return;
         };
@@ -803,6 +1116,8 @@ impl Primitive for CompositePrimitive {
             self.warp,
             self.frame,
             self.projection,
+            clip,
+            self.owned,
         );
         queue.write_buffer(
             &binding.params,
@@ -826,6 +1141,7 @@ impl Primitive for CompositePrimitive {
 
         render_pass.set_pipeline(&pipeline.pipeline);
         render_pass.set_bind_group(0, &binding.bind_group, &[offset]);
+        render_pass.set_bind_group(1, &pipeline.clips.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
 
         true
@@ -834,6 +1150,14 @@ impl Primitive for CompositePrimitive {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instances_lie_on_the_offset_alignment() {
+        assert_eq!(params_stride(256), 512);
+        assert_eq!(params_stride(64), 320);
+        assert_eq!(params_stride(1024), 1024);
+        assert_eq!(params_stride(256) % 256, 0);
+    }
+
     use super::*;
     use crate::warp::{Corner, Genie, GenieShape};
     use iced_core::{Point, Size};
@@ -863,6 +1187,8 @@ mod tests {
             warp,
             frame,
             Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
         )
     }
 
@@ -914,6 +1240,8 @@ mod tests {
             Warp::None,
             RECT,
             Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
         );
         assert_eq!(uploaded.radius, [10.0; 4]);
 
@@ -938,6 +1266,8 @@ mod tests {
             Warp::None,
             RECT,
             Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
         );
         assert_eq!(uploaded.mask_j, [0.05, 0.0, 0.0, 0.5]);
     }
@@ -994,6 +1324,8 @@ mod tests {
             Warp::None,
             RECT,
             Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
         )
     }
 
@@ -1049,6 +1381,8 @@ mod tests {
             Warp::None,
             RECT,
             Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
         );
 
         assert_eq!(shadow[whole as usize].mask_u, [10.0, 0.0, 0.0, 0.0]);
@@ -1088,8 +1422,9 @@ mod tests {
             0.0,
         );
         for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 0.25)] {
+            let device = Point::new(drawn.x + x * drawn.width, drawn.y + y * drawn.height);
             assert!(close(
-                projection.map(Point::new(x, y)).expect("in front"),
+                projection.map(device).expect("in front"),
                 Point::new(x, y)
             ));
         }
@@ -1112,19 +1447,20 @@ mod tests {
             0.0,
         );
 
+        let at = |x: f32, y: f32| Point::new(drawn.x + x * drawn.width, drawn.y + y * drawn.height);
         // The primitive's centre is the texture's.
         assert!(close(
-            projection.map(Point::new(0.5, 0.5)).expect("in front"),
+            projection.map(at(0.5, 0.5)).expect("in front"),
             Point::new(0.5, 0.5)
         ));
         // A quarter turn clockwise brings the texture's top-left corner to
         // the primitive's top-right.
         assert!(close(
-            projection.map(Point::new(1.0, 0.0)).expect("in front"),
+            projection.map(at(1.0, 0.0)).expect("in front"),
             Point::new(0.0, 0.0)
         ));
         assert!(close(
-            projection.map(Point::new(0.0, 1.0)).expect("in front"),
+            projection.map(at(0.0, 1.0)).expect("in front"),
             Point::new(1.0, 1.0)
         ));
         assert!((projection.u[3] - 20.0).abs() < 1e-3);
@@ -1140,12 +1476,15 @@ mod tests {
 
     #[test]
     fn the_shader_parses_and_validates() {
-        let module = naga::front::wgsl::parse_str(SHADER).expect("WGSL parses");
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        let _ = validator.validate(&module).expect("WGSL validates");
+        // With its clips in a storage buffer, and in a texture.
+        for source in [SHADER.to_owned(), clip_texture_shader()] {
+            let module = naga::front::wgsl::parse_str(&source).expect("WGSL parses");
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            );
+            let _ = validator.validate(&module).expect("WGSL validates");
+        }
     }
 
     /// The two halves of the uniform block agree field for field. A
@@ -1199,6 +1538,10 @@ mod tests {
             ("project_w", offset_of!(Params, project_w)),
             ("mask_w", offset_of!(Params, mask_w)),
             ("drawn", offset_of!(Params, drawn)),
+            ("clip", offset_of!(Params, clip)),
+            ("owned", offset_of!(Params, owned)),
+            ("window", offset_of!(Params, window)),
+            ("sampling", offset_of!(Params, sampling)),
         ];
 
         assert_eq!(members.len(), rust.len(), "the same number of fields");

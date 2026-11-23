@@ -22,7 +22,9 @@ use crate::filter::FilterQuality;
 /// The reconstruction kernel a resample runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kernel {
-    /// The texel the point falls in.
+    /// The texel the point falls in (the tests' reference; no composite
+    /// picks it: see [`Kernel::for_filter`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     Nearest,
     /// One bilinear tap, as a GPU sampler's.
     Bilinear,
@@ -31,17 +33,17 @@ pub(crate) enum Kernel {
 }
 
 impl Kernel {
-    /// The kernel `filter` composites with under a map whose linear part is
-    /// `axis_aligned` or not.
+    /// The kernel `filter` composites with: the GPU's, whatever the map.
     ///
-    /// [`FilterQuality::Snap`] promises a composite on the pixel grid, where
-    /// the nearest texel is exact. A rotated or skewed grid never lands on
-    /// the device's, and nearest would stair-step every edge, so there it
-    /// takes the single bilinear tap the GPU's `Snap` already uses.
-    pub(crate) fn for_filter(filter: FilterQuality, axis_aligned: bool) -> Self {
+    /// [`FilterQuality::Snap`] reads one bilinear tap, as the GPU's `Snap`
+    /// does. On the pixel grid with one texel per pixel that is the nearest
+    /// texel exactly; off it — a fractional placement in a 3D context, a
+    /// scale, a turn — nearest would differ from the GPU (an axis-aligned
+    /// map need not be texel-aligned: a translation by 2.25 px read white
+    /// on the CPU and grey on the GPU), so the CPU never picks it.
+    pub(crate) fn for_filter(filter: FilterQuality) -> Self {
         match filter {
             FilterQuality::CatmullRom => Self::CatmullRom,
-            FilterQuality::Snap if axis_aligned => Self::Nearest,
             FilterQuality::Bilinear | FilterQuality::Snap => Self::Bilinear,
         }
     }
@@ -55,6 +57,54 @@ pub(crate) struct Texels<'a> {
 }
 
 impl Texels<'_> {
+    /// [`sample`](Self::sample) of a texture that is a window of a larger
+    /// grid — a tile of a layer: `(x, y)` in texels of the grid, which is
+    /// `grid` texels in size, and the texture's first texel at `offset` in
+    /// it. The weights come from the grid's coordinate and the clamps from
+    /// its edges, so every tile, and the layer in one texture, compute the
+    /// same weights for the same point; only which texture holds a texel
+    /// differs.
+    pub(crate) fn sample_window(
+        &self,
+        kernel: Kernel,
+        x: f32,
+        y: f32,
+        offset: (i64, i64),
+        grid: (f32, f32),
+    ) -> [f32; 4] {
+        if self.size.width == 0 || self.size.height == 0 {
+            return [0.0; 4];
+        }
+        let shifted = |columns: &[(i64, f32)], rows: &[(i64, f32)]| {
+            let columns: Vec<(i64, f32)> =
+                columns.iter().map(|&(x, w)| (x - offset.0, w)).collect();
+            let rows: Vec<(i64, f32)> = rows.iter().map(|&(y, w)| (y - offset.1, w)).collect();
+            self.blend(&columns, &rows)
+        };
+        match kernel {
+            Kernel::Nearest => self.texel(x.floor() as i64 - offset.0, y.floor() as i64 - offset.1),
+            Kernel::Bilinear => {
+                let x = x.clamp(0.5, grid.0 - 0.5) - 0.5;
+                let y = y.clamp(0.5, grid.1 - 0.5) - 0.5;
+                let (x0, y0) = (x.floor(), y.floor());
+                let (fx, fy) = (x - x0, y - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                shifted(
+                    &[(x0, 1.0 - fx), (x0 + 1, fx)],
+                    &[(y0, 1.0 - fy), (y0 + 1, fy)],
+                )
+            }
+            Kernel::CatmullRom => {
+                let (cx, near_x) = phase(x);
+                let (cy, near_y) = phase(y);
+                if near_x && near_y {
+                    return self.texel(cx.round() as i64 - offset.0, cy.round() as i64 - offset.1);
+                }
+                shifted(&weights(cx, near_x), &weights(cy, near_y))
+            }
+        }
+    }
+
     fn texel(&self, x: i64, y: i64) -> [f32; 4] {
         let x = x.clamp(0, i64::from(self.size.width) - 1) as usize;
         let y = y.clamp(0, i64::from(self.size.height) - 1) as usize;
@@ -69,40 +119,12 @@ impl Texels<'_> {
     }
 
     /// The texture reconstructed at `(x, y)`, in texels from its top-left
-    /// corner: texel centres sit at half-integers, as on the GPU. Points
-    /// past the edge read the edge, as a clamp-to-edge sampler does.
+    /// corner: [`sample_window`](Self::sample_window) of a texture that is
+    /// its whole grid.
+    #[cfg(test)]
     pub(crate) fn sample(&self, kernel: Kernel, x: f32, y: f32) -> [f32; 4] {
-        if self.size.width == 0 || self.size.height == 0 {
-            return [0.0; 4];
-        }
-        match kernel {
-            Kernel::Nearest => self.texel(x.floor() as i64, y.floor() as i64),
-            Kernel::Bilinear => {
-                // Clamped to the texel centres, as the shader clamps its one
-                // tap, so the tap never blends past the edge.
-                let (w, h) = (self.size.width as f32, self.size.height as f32);
-                let x = x.clamp(0.5, w - 0.5) - 0.5;
-                let y = y.clamp(0.5, h - 0.5) - 0.5;
-                let (x0, y0) = (x.floor(), y.floor());
-                let (fx, fy) = (x - x0, y - y0);
-                let (x0, y0) = (x0 as i64, y0 as i64);
-                let rows = [(y0, 1.0 - fy), (y0 + 1, fy)];
-                let columns = [(x0, 1.0 - fx), (x0 + 1, fx)];
-                self.blend(&columns, &rows)
-            }
-            Kernel::CatmullRom => {
-                let (cx, near_x) = phase(x);
-                let (cy, near_y) = phase(y);
-                // At integer phase on both axes one texel is exact, and is
-                // what the shader's own fast path returns.
-                if near_x && near_y {
-                    return self.texel(cx.round() as i64, cy.round() as i64);
-                }
-                let columns = weights(cx, near_x);
-                let rows = weights(cy, near_y);
-                self.blend(&columns, &rows)
-            }
-        }
+        let grid = (self.size.width as f32, self.size.height as f32);
+        self.sample_window(kernel, x, y, (0, 0), grid)
     }
 
     fn blend(&self, columns: &[(i64, f32)], rows: &[(i64, f32)]) -> [f32; 4] {
@@ -218,15 +240,13 @@ impl Pane {
 }
 
 /// What one resample of a texture into a device raster needs to know.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Resample {
     /// Device pixel to the content's local units: the inverse of everything
     /// the composite is drawn under, device scale included. Projective under
     /// perspective, where a device pixel whose point lies behind the eye
     /// shows nothing.
     pub(crate) to_local: Homography,
-    /// The texture's rectangle in local units.
-    pub(crate) bounds: Rectangle,
     /// The kernel.
     pub(crate) kernel: Kernel,
     /// Device pixels per local unit across the texture's vertical edges and
@@ -243,6 +263,22 @@ pub(crate) struct Resample {
     /// it is drawn exactly where it is hit, never past the cut in front of
     /// the eye. `0` when there is none (an affine map).
     pub(crate) w_limit: f32,
+    /// Luminate's own clip, as device half-planes (`clip.rs`); empty for
+    /// none.
+    pub(crate) clip: crate::clip::Planes,
+    /// For a tile, the part of the layer it owns, by its edges `[left, top,
+    /// right, bottom]` in local units, half-open: a pixel whose centre maps
+    /// elsewhere is another tile's. `None` owns everything.
+    pub(crate) owned: Option<[f32; 4]>,
+    /// Where the quad's edges ramp, in local units: the texture's rectangle,
+    /// or for a tile the whole layer's; also the rectangle its texels are
+    /// addressed from.
+    pub(crate) edges: Rectangle,
+    /// For a tile, where its texture lies in the layer's texel grid: the
+    /// texel offset of its first texel, then the layer's size in texels
+    /// (`edges` is the layer's rectangle). `None` for a texture that is the
+    /// whole of `edges`. The shader's `window`.
+    pub(crate) window: Option<[f32; 4]>,
 }
 
 impl Resample {
@@ -251,11 +287,20 @@ impl Resample {
     /// `image::Handle`.
     pub(crate) fn run(&self, texels: Texels<'_>, origin: (i32, i32), size: Size<u32>) -> Vec<u8> {
         let mut out = vec![0u8; size.width as usize * size.height as usize * 4];
-        let texels_per_unit = (
-            texels.size.width as f32 / self.bounds.width,
-            texels.size.height as f32 / self.bounds.height,
-        );
-        if !(texels_per_unit.0.is_finite() && texels_per_unit.1.is_finite()) {
+        // Every texel is addressed in the layer's grid, then moved by the
+        // texture's whole-texel offset in it: a tile and the layer in one
+        // texture read the same texels with the same weights.
+        let [offset_x, offset_y, layer_w, layer_h] = self.window.unwrap_or([
+            0.0,
+            0.0,
+            texels.size.width as f32,
+            texels.size.height as f32,
+        ]);
+        let layer = self.edges;
+        // Texels per unit: a layer's scale, the same number for every texture
+        // of a layer, and for the layer drawn at another size.
+        let per_unit = (layer_w / layer.width, layer_h / layer.height);
+        if !(per_unit.0.is_finite() && per_unit.1.is_finite()) {
             return out;
         }
 
@@ -281,17 +326,25 @@ impl Resample {
                     (local, crate::geometry::edge_scale(jacobian), jacobian)
                 };
 
+                if let Some([left, top, right, bottom]) = self.owned
+                    && !(local.x >= left && local.x < right && local.y >= top && local.y < bottom)
+                {
+                    continue;
+                }
                 let coverage = self.edge_coverage(local, edge)
                     * self.corner_coverage(local, jacobian)
-                    * self.pane.map_or(1.0, |pane| pane.coverage(device));
+                    * self.pane.map_or(1.0, |pane| pane.coverage(device))
+                    * crate::clip::ClipPolygon::coverage(self.clip.as_slice(), device);
                 if coverage <= 0.0 {
                     continue;
                 }
 
-                let colour = texels.sample(
+                let colour = texels.sample_window(
                     self.kernel,
-                    (local.x - self.bounds.x) * texels_per_unit.0,
-                    (local.y - self.bounds.y) * texels_per_unit.1,
+                    (local.x - layer.x) * per_unit.0,
+                    (local.y - layer.y) * per_unit.1,
+                    (offset_x as i64, offset_y as i64),
+                    (layer_w, layer_h),
                 );
                 let at = (row as usize * size.width as usize + column as usize) * 4;
                 write_straight(&mut out[at..at + 4], colour, coverage);
@@ -304,7 +357,7 @@ impl Resample {
     /// The quad's own coverage: one inside, a ramp one device pixel wide
     /// across each edge, zero past it.
     fn edge_coverage(&self, local: Point, edge: (f32, f32)) -> f32 {
-        let b = self.bounds;
+        let b = self.edges;
         let inside_x = (local.x - b.x).min(b.x + b.width - local.x) * edge.0;
         let inside_y = (local.y - b.y).min(b.y + b.height - local.y) * edge.1;
         (0.5 + inside_x).clamp(0.0, 1.0) * (0.5 + inside_y).clamp(0.0, 1.0)
@@ -336,7 +389,7 @@ fn within_cut(to_local: Homography, device: Point, limit: f32) -> bool {
 
 /// Writes a premultiplied BGRA sample, scaled by `coverage`, as the
 /// straight-alpha RGBA an `image::Handle` takes (see `pixmap_to_rgba`).
-fn write_straight(out: &mut [u8], premultiplied_bgra: [f32; 4], coverage: f32) {
+pub(crate) fn write_straight(out: &mut [u8], premultiplied_bgra: [f32; 4], coverage: f32) {
     let [b, g, r, a] = premultiplied_bgra.map(|channel| channel * coverage);
     // A Catmull-Rom lobe can ring below zero or above full; clamp as the
     // GPU's unorm target does.
@@ -427,17 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn snap_turns_bilinear_off_the_grid() {
+    fn snap_reads_one_bilinear_tap_as_the_gpu_does() {
+        assert_eq!(Kernel::for_filter(FilterQuality::Snap), Kernel::Bilinear);
         assert_eq!(
-            Kernel::for_filter(FilterQuality::Snap, true),
-            Kernel::Nearest
-        );
-        assert_eq!(
-            Kernel::for_filter(FilterQuality::Snap, false),
+            Kernel::for_filter(FilterQuality::Bilinear),
             Kernel::Bilinear
         );
         assert_eq!(
-            Kernel::for_filter(FilterQuality::CatmullRom, false),
+            Kernel::for_filter(FilterQuality::CatmullRom),
             Kernel::CatmullRom
         );
     }
@@ -472,11 +522,14 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local,
-            bounds: Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0)),
             kernel: Kernel::Nearest,
             edge: (0.0, 0.0),
             corners: None,
             pane: None,
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0)),
+            window: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(60, 2));
         // x = 20.5: u = 20.5 / 0.4875 ≈ 42.05 of 400, texel 0 of 4.
@@ -494,11 +547,14 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local: Affine::IDENTITY.into(),
-            bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             kernel: Kernel::CatmullRom,
             edge: (1.0, 1.0),
             corners: None,
             pane: None,
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
+            window: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(4, 1));
         let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();
@@ -517,11 +573,14 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local: to_local.into(),
-            bounds,
             kernel: Kernel::Bilinear,
             edge: edge_scale(to_local),
             corners: None,
             pane: None,
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: bounds,
+            window: None,
         };
         let raster = resample.run(texels(&bytes, 20, 20), (-5, -5), Size::new(30, 30));
         let partial = raster
@@ -543,7 +602,6 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local: to_local.into(),
-            bounds,
             kernel: Kernel::Bilinear,
             edge: edge_scale(to_local),
             corners: Some(Corners {
@@ -551,6 +609,10 @@ mod tests {
                 radii: [5.0; 4],
             }),
             pane: None,
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: bounds,
+            window: None,
         };
         let raster = resample.run(texels(&bytes, 40, 40), (0, 0), Size::new(40, 40));
         assert_eq!(alpha(&raster, 40, 0, 0), 0, "outside the arc");
@@ -572,7 +634,6 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local: Affine::IDENTITY.into(),
-            bounds,
             kernel: Kernel::Bilinear,
             edge: (1.0, 1.0),
             corners: None,
@@ -582,6 +643,10 @@ mod tests {
                 shape: Rectangle::new(Point::new(offset, offset), Size::new(side, side)),
                 radii: [0.0; 4],
             }),
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: bounds,
+            window: None,
         };
         let raster = resample.run(texels(&bytes, 20, 20), (0, 0), Size::new(20, 20));
         for (x, y) in [(0, 0), (19, 0), (19, 19), (0, 19), (3, 3)] {
@@ -606,11 +671,14 @@ mod tests {
         let resample = Resample {
             w_limit: 0.0,
             to_local: to_local.into(),
-            bounds: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             kernel: Kernel::Nearest,
             edge: edge_scale(to_local),
             corners: None,
             pane: None,
+            clip: crate::clip::Planes::default(),
+            owned: None,
+            edges: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
+            window: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(5, 1));
         let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();

@@ -13,12 +13,13 @@
 
 use std::time::Instant;
 
-use iced::widget::{button, column, container, row, text};
+use iced::widget::text;
 use iced::{Alignment, Color, Degrees, Length, Subscription};
 use iced_texture_cache::iced_animate::curves::SMOOTH;
 use iced_texture_cache::iced_animate::{Anim, Motion, key};
 use iced_texture_cache::transform::{Offset, TransformList, TransformOrigin, TransformPose};
 use iced_texture_cache::{Element, FilterQuality, TextureCache, cached};
+use iced_texture_cache::{button, column, container, row};
 use luminate_examples_support::{Autoplay, CellStyle, MUTED, cell};
 
 const STYLE: CellStyle = CellStyle {

@@ -152,6 +152,22 @@ impl Blur {
         (wanted * wanted - carried).max(0.0).sqrt()
     }
 
+    /// How far, in texels of the source, the whole chain reads around a
+    /// texel it writes: the halving passes and the kernel there — the GPU's
+    /// Gaussian (`3σ`, `gaussian::kernel`) or the CPU's three box passes,
+    /// whichever reaches further — plus a halving block of slack, rounded up
+    /// to a multiple of the downscale so that a part of a source halves on
+    /// the same grid as the whole. A blur of a part of a source this far
+    /// inside its edges equals the blur of the whole there.
+    pub(crate) fn gutter(self) -> u32 {
+        let residual = self.residual_sigma();
+        let gaussian = (3.0 * residual).ceil().max(1.0) as u32;
+        let boxes: u32 = cpu_box_reach(residual);
+        let target = gaussian.max(boxes) + 2;
+        let d = self.downscale.max(1);
+        (target * d + d).div_ceil(d) * d
+    }
+
     /// Size of the derived texture for a source of `source` physical pixels.
     /// The far edge keeps its partial block rather than losing it.
     pub(crate) fn target_size(self, source: Size<u32>) -> Size<u32> {
@@ -238,6 +254,19 @@ fn nearest_power_of_two(requested: u32) -> u32 {
         upper
     } else {
         lower
+    }
+}
+
+/// The reach, in target texels, of the CPU's three box passes for `sigma`.
+fn cpu_box_reach(sigma: f32) -> u32 {
+    #[cfg(feature = "tiny-skia")]
+    {
+        cpu::box_widths(sigma).iter().map(|width| width / 2).sum()
+    }
+    #[cfg(not(feature = "tiny-skia"))]
+    {
+        // Three boxes whose variances add to sigma²: at most about 2σ.
+        (2.0 * sigma).ceil() as u32 + 1
     }
 }
 

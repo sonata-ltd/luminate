@@ -27,7 +27,7 @@ use iced::{Element, Event, Length, Rectangle, Size, Vector};
 /// # Example
 ///
 /// ```
-/// use iced_luminate::iced::widget::button;
+/// use iced_luminate::button;
 /// use iced_luminate::iced::{Element, Theme};
 /// use iced_luminate::widget::interaction_override::interaction_override;
 ///
@@ -221,8 +221,9 @@ where
 mod tests {
     use iced::Point;
     use iced::advanced::widget::tree;
-    use iced::widget::{button, text, text_input};
+    use iced::widget::{text, text_input};
     use iced_test::Simulator;
+    use iced_texture_cache::button;
 
     use super::*;
 

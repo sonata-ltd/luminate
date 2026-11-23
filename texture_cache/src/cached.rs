@@ -1,9 +1,12 @@
-//! [`Cached`]: rasterize a subtree once, composite it every frame.
+//! [`Layer`] (also [`Cached`]): rasterize a subtree's own plane once,
+//! composite it every frame, with the layers inside it composited
+//! separately.
 
 use std::rc::Rc;
 
 use std::cell::Cell;
 
+use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
 use iced_animate::transform::{
     Affine, Homography, Matrix3d, Transform, TransformList, TransformOrigin, TransformPose,
 };
@@ -16,14 +19,18 @@ use iced_core::{
 };
 
 use crate::ancestors;
+use crate::discovery;
 use crate::filter::FilterQuality;
 use crate::geometry;
+use crate::layer_context::{self, Frame, Hit, Role};
 #[cfg(doc)]
 use crate::morph::Morph;
 use crate::morph::{MorphFrame, MorphPath};
+use crate::node::{self as scene_node, Node, Picture};
 use crate::reaction::{Activity, observe};
 use crate::record::{Composite, Record, TextureRenderer};
 use crate::renderer::Backend;
+use crate::report;
 use crate::texture_cache::{TextureCache, TextureCacheId};
 use crate::warp::{Genie, GenieShape, Warp};
 
@@ -48,18 +55,6 @@ fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Ra
     } else {
         border::Radius::from(SQUARE)
     }
-}
-
-/// The affine map content too large for a texture is drawn in place under
-/// for `map`: `map` itself when affine, otherwise its affine approximation
-/// over `bounds` (iced draws no perspective); `None` when even that is not
-/// finite, part of the box being behind the eye.
-fn stand_in(map: Homography, bounds: Rectangle) -> Option<Affine> {
-    if let Some(affine) = map.to_affine() {
-        return Some(affine);
-    }
-    let (affine, bound) = map.affine_approximation(bounds);
-    bound.is_finite().then_some(affine)
 }
 
 /// Whether `corners` round anything at all.
@@ -131,11 +126,47 @@ pub enum PixelSnap {
     LayoutOnly,
 }
 
-/// Caches the rasterization of `content` in a [`TextureCache`] and
-/// composites that texture, optionally transformed, on every frame.
+/// A compositing layer: caches the rasterization of `content` in a
+/// [`TextureCache`] and composites that texture, optionally transformed, on
+/// every frame.
 ///
-/// `Cached` has no size of its own: it reports and lays out exactly as its
-/// content does.
+/// A layer has no size of its own: it reports and lays out exactly as its
+/// content does. Build one with [`layer`], which keeps its texture in the
+/// widget tree, or [`cached`], which records under a [`TextureCache`] you
+/// hold (to invalidate it, or read it through [`Frosted`](crate::Frosted)).
+/// `Cached` is the same type under its older name.
+///
+/// # Members
+///
+/// A layer's texture holds its **own plane** only: its content without the
+/// layers inside it. Those are its *members*, composited separately, after
+/// it — CSS's paint order for a transformed box — under its map composed
+/// with theirs, through whatever clips and translations of the content lie
+/// between. So a member that moves, turns, fades or warps re-records
+/// nothing, neither its own texture nor its parent's; only its own content
+/// changing re-records it, and only it.
+///
+/// Members are kept in a retained scene: each layer's picture, its
+/// members, and where each lies in its content are stored and updated only
+/// when they change, and the scene is drawn from them. A member is
+/// composited once, straight to the screen, under every map around it —
+/// turned, skewed, seen through perspective — and clipped by the clips of
+/// the content between, carried through those maps, on both backends
+/// alike.
+///
+/// Only when the layer and its members must be drawn as one picture — the
+/// layer fades, has rounded corners, or is warped or morphed — are they
+/// composited into the layer's *surface* first, in the texture's own space.
+/// The surface is re-composited when a member changes, never re-rasterised.
+/// A pane of glass over the layer reads that flattened picture.
+///
+/// A [`Pager`](crate::Pager)'s and a [`ContentStack`](crate::ContentStack)'s
+/// pages are layers too, so a layer inside a page is a member of it.
+///
+/// A member drawn live ([`live_at_rest`](Self::live_at_rest)) keeps its
+/// content as a [`DisplayList`](crate::DisplayList) and draws it at its
+/// place; content too large for one texture keeps one too, and records only
+/// the tiles of it that are visible.
 ///
 /// # When the texture is recorded
 ///
@@ -145,8 +176,9 @@ pub enum PixelSnap {
 ///   1.5× step of [`supersample_in_motion`](Self::supersample_in_motion);
 /// * the content reacted to an event and
 ///   [`auto_invalidate`](Self::auto_invalidate) is on (the default);
-/// * a nested `Cached` inside the content was invalidated (its image is
-///   baked into this texture).
+/// * a texture-recording widget inside the content that is not a layer (a
+///   pager mid-slide, a radial gradient in motion) changed: its picture is
+///   baked into this texture.
 ///
 /// # Hit-testing and overlays
 ///
@@ -165,10 +197,12 @@ pub enum PixelSnap {
 ///
 /// # Z-order
 ///
-/// Anything drawn *after* a `Cached` within the same parent layer renders
-/// beneath the cached texture (iced's layer stack reopens the previous layer
-/// after a clip; the same happens for `image`/`text` versus quads). Put
-/// overlapping siblings in a `stack`, which gives every child its own layer.
+/// A member is drawn over its parent's whole plane, including the parent's
+/// content laid out after it. Anything else drawn *after* a layer within the
+/// same iced layer renders beneath its texture (iced's layer stack reopens
+/// the previous layer after a clip; the same happens for `image`/`text`
+/// versus quads). Put overlapping siblings in a `stack`, which gives every
+/// child its own layer.
 ///
 /// # Limits
 ///
@@ -176,9 +210,18 @@ pub enum PixelSnap {
 ///   `Cached` around a long list inside a `scrollable` records the entire
 ///   list.
 /// * Content larger than the backend's texture limit (8192 px on wgpu's
-///   default limits, 16 384 px on the software backend) is drawn directly
-///   in place, with its clip and transform but **without** group opacity; a
-///   warning is logged once per cache.
+///   default limits, 16 384 px on the software backend) is recorded in
+///   tiles of 1024 texels around its visible part, through its own `draw`
+///   under each tile's translation and viewport; it stays one layer —
+///   transform, clip, order, hit testing, group opacity, warps and 3D
+///   alike — drawn exactly as the layer in one texture would be. Far or
+///   minified parts take coarser levels of detail, built from the content
+///   at full resolution by area averages in linear light (images inside
+///   included), so any visible region fits 64 tiles; a group's surface is
+///   in tiles too. Tiles that come into view
+///   are recorded, those that leave are dropped. Each tile draws the
+///   content again: a widget that ignores the viewport (iced's
+///   `text_editor` and `canvas` do) costs its whole draw per tile recorded.
 /// * Content outside the parent's clip, or with an opacity of zero, is
 ///   neither recorded nor composited.
 /// * The scale factor used for recording lags one frame behind a DPI
@@ -186,6 +229,10 @@ pub enum PixelSnap {
 /// * Paint-only animation *inside* the subtree is not detected (the engine
 ///   ticks outside it); call [`TextureCache::invalidate`] or animate on the
 ///   outside.
+/// * Composited through a surface, members are cut to the layer's own
+///   padded box; drawn straight after the layer they are not.
+/// * A pane of glass that starts reading a layer with members sees its own
+///   plane alone for one frame, until the layer composites its surface.
 ///
 /// # Examples
 ///
@@ -196,13 +243,21 @@ pub enum PixelSnap {
 /// let cache = TextureCache::new();
 /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("expensive")).into();
 /// ```
-pub struct Cached<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer>
+pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
     content: Element<'a, Message, Theme, Renderer>,
+    /// The texture of the layer's own plane: the one given to
+    /// [`cache`](Self::cache), or until layout adopts it, a placeholder for
+    /// the one the layer keeps in its tree state.
     cache: TextureCache,
+    /// Whether `cache` was given; see [`Layer::cache`].
+    explicit: bool,
     supersample: f32,
+    /// A factor on the recording resolution, below one too: tests only, see
+    /// [`Layer::test_resolution`].
+    test_resolution: f32,
     translate: Anim<Vector>,
     scale: Anim<f32>,
     /// See [`Cached::transform`].
@@ -227,14 +282,26 @@ where
     morph_progress: Anim<f32>,
     /// See [`Cached::border_radius`].
     corners: border::Radius,
+    /// See [`Layer::perspective`]: the distance, `∞` for none.
+    perspective: Anim<f32>,
+    /// See [`Layer::perspective_origin`].
+    perspective_origin: Anim<TransformOrigin>,
+    /// See [`Layer::transform_style`].
+    transform_style: TransformStyle,
+    /// See [`Layer::backface_visibility`].
+    backface: BackfaceVisibility,
+    /// The perspective of the layer this one is a flat member of, which its
+    /// placement is seen through: set at each traversal from the frame it
+    /// is reached in.
+    inherited: Cell<Option<Matrix3d>>,
 }
 
-impl<Message, Theme, Renderer> std::fmt::Debug for Cached<'_, Message, Theme, Renderer>
+impl<Message, Theme, Renderer> std::fmt::Debug for Layer<'_, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cached")
+        f.debug_struct("Layer")
             .field("cache", &self.cache)
             .field("supersample", &self.supersample)
             .field("translate", &self.translate)
@@ -256,19 +323,39 @@ where
     }
 }
 
-/// Caches the rasterization of `content` under `cache`. See [`Cached`].
+/// The name [`Layer`] had before it composited the layers inside it
+/// separately; every `Cached` is a `Layer`.
+pub type Cached<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> =
+    Layer<'a, Message, Theme, Renderer>;
+
+/// A [`Layer`] of `content`, which keeps its texture in its own tree state.
+/// See [`Layer`].
+#[must_use]
+pub fn layer<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Layer<'a, Message, Theme, Renderer>
+where
+    Renderer: renderer::Renderer + TextureRenderer,
+{
+    let mut layer = Layer::new(TextureCache::new(), content);
+    layer.explicit = false;
+    layer
+}
+
+/// A [`Layer`] of `content` recorded under `cache`: `layer(content)
+/// .cache(cache)`. See [`Layer`].
 #[must_use]
 pub fn cached<'a, Message, Theme, Renderer>(
     cache: TextureCache,
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Cached<'a, Message, Theme, Renderer>
+) -> Layer<'a, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
-    Cached::new(cache, content)
+    Layer::new(cache, content)
 }
 
-impl<'a, Message, Theme, Renderer> Cached<'a, Message, Theme, Renderer>
+impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
@@ -281,7 +368,9 @@ where
         Self {
             content: content.into(),
             cache,
+            explicit: true,
             supersample: 1.0,
+            test_resolution: 1.0,
             translate: Anim::constant(Vector::ZERO),
             scale: Anim::constant(1.0),
             transform: Anim::constant(TransformList::new().into()),
@@ -297,7 +386,72 @@ where
             morph: None,
             morph_progress: Anim::constant(1.0),
             corners: border::Radius::default(),
+            perspective: Anim::constant(f32::INFINITY),
+            perspective_origin: Anim::constant(TransformOrigin::CENTRE),
+            transform_style: TransformStyle::Flat,
+            backface: BackfaceVisibility::Visible,
+            inherited: Cell::new(None),
         }
+    }
+
+    /// CSS `perspective`: the distance, in logical pixels, from which the
+    /// layers inside this one — its members — are seen. `f32::INFINITY` (the
+    /// default) is `none`; a distance below one pixel is one pixel, and a
+    /// negative or non-finite one other than `∞` is `none`.
+    ///
+    /// It applies to the members' placements, flat or not, about
+    /// [`perspective_origin`](Self::perspective_origin), and not to this
+    /// layer's own plane: give the layer around it a perspective for that.
+    #[must_use]
+    pub fn perspective(mut self, distance: impl Into<Anim<f32>>) -> Self {
+        self.perspective = distance.into();
+        self
+    }
+
+    /// CSS `perspective-origin`: where in this layer's box the eye of
+    /// [`perspective`](Self::perspective) looks from. The centre by default;
+    /// the origin's depth is ignored.
+    #[must_use]
+    pub fn perspective_origin(mut self, origin: impl Into<Anim<TransformOrigin>>) -> Self {
+        self.perspective_origin = origin.into();
+        self
+    }
+
+    /// CSS `transform-style`. [`TransformStyle::Flat`], the default, draws
+    /// the members flattened into this layer's plane.
+    /// [`TransformStyle::Preserve3d`] keeps them in 3D: this layer's own
+    /// plane and its members' share one 3D rendering context — established
+    /// by the outermost such layer, extended by each one inside — drawn in
+    /// the exact order of depth, intersecting planes cut along the line
+    /// where they meet, every edge inside resolved by four coverage samples
+    /// per pixel, and hit-tested by that same order.
+    ///
+    /// As in CSS, a grouping property forces flat: a layer with an opacity
+    /// below one, rounded corners, a running warp or a morph draws its
+    /// members into its own plane, which then takes part in the context as
+    /// one plane.
+    #[must_use]
+    pub fn transform_style(mut self, style: TransformStyle) -> Self {
+        self.transform_style = style;
+        self
+    }
+
+    /// CSS `backface-visibility`: whether this layer's plane is drawn, and
+    /// hit, while its back faces the viewer inside a 3D rendering context.
+    #[must_use]
+    pub fn backface_visibility(mut self, visibility: BackfaceVisibility) -> Self {
+        self.backface = visibility;
+        self
+    }
+
+    /// Records the layer's own plane under `cache`: to invalidate it from
+    /// outside, or to read it as a [`Frosted`](crate::Frosted) source.
+    /// Without one the layer keeps a texture in its tree state.
+    #[must_use]
+    pub fn cache(mut self, cache: TextureCache) -> Self {
+        self.cache = cache;
+        self.explicit = true;
+        self
     }
 
     /// Rounds the corners of the composited texture. Zero (the default) is a
@@ -385,6 +539,19 @@ where
         self
     }
 
+    /// Records this layer at `factor` times its resolution — for a power of
+    /// two below one, the content at full resolution halved that many times
+    /// by area averages, as a tiled layer's coarser levels are (or, where
+    /// the content at full resolution is too large for one texture, drawn at
+    /// that resolution directly): a reference for what a tiled layer shows at
+    /// a coarser level of detail. For tests; not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_resolution(mut self, factor: f32) -> Self {
+        self.test_resolution = factor;
+        self
+    }
+
     /// Records at `max(supersample, 1.5)`× **only while the texture is
     /// moving**, dropping back to the plain factor at rest (where `Auto`
     /// snaps for a 1:1 blit). Off by default: it costs one extra record at
@@ -404,8 +571,8 @@ where
     /// (captures it, publishes a message, invalidates layout/widgets,
     /// requests a redraw) or its cursor-dependent appearance changes.
     /// Enabled by default; disable it so that events no longer re-record.
-    /// Explicit [`TextureCache::invalidate`], size and scale changes and
-    /// nested caches still do.
+    /// Explicit [`TextureCache::invalidate`], size and scale changes, and
+    /// textures baked into this one, still do.
     ///
     /// Engine tracks that change only *paint* inside the subtree are not
     /// detected (the engine ticks in [`Host`](iced_animate::widget::Host),
@@ -432,7 +599,14 @@ where
     /// resting translation or scale is drawn live under the same transform.
     /// The first frame of any movement records, and that record is always
     /// fresh: the texture is invalidated whenever the layer leaves live
-    /// drawing, so content that changed while live is never shown stale.
+    /// drawing, so content that changed while live is never shown stale. A
+    /// layer carried by a moving ancestor is moving too.
+    ///
+    /// A member layer drawn live keeps its content as a display list,
+    /// captured when the content changes and drawn at the layer's place
+    /// every frame, without its ancestors being visited; under a map iced
+    /// cannot draw, or a clip that is not a rectangle, the list is recorded
+    /// into the texture instead.
     #[must_use]
     pub fn live_at_rest(mut self, enabled: bool) -> Self {
         self.live_at_rest = enabled;
@@ -494,8 +668,8 @@ where
     /// mapped through the inverse, so a press lands on what it is drawn
     /// over. An overlay of rotated or skewed content opens at the layout
     /// origin, since iced's overlay API can only translate. Content too
-    /// large for a texture is drawn in place under the closest map iced can
-    /// express (the same centre and area, unrotated), with a warning.
+    /// large for a texture is recorded in tiles and drawn as one, under the
+    /// same map.
     ///
     /// # Examples
     ///
@@ -684,9 +858,8 @@ where
                 .is_some_and(|affine| geometry::expressible(affine, bounds, scale).is_some())
     }
 
-    /// Draws the content in place for [`Cached::live_at_rest`]: like the
-    /// uncacheable fallback, in its own layer, so the z-order is the same as
-    /// when composited. The transform is not snapped, so at rest the content
+    /// Draws the content in place for [`Cached::live_at_rest`], in its own
+    /// layer, so the z-order is the same as when composited. The transform is not snapped, so at rest the content
     /// lands exactly where it would without this wrapper.
     #[allow(clippy::too_many_arguments)]
     fn draw_live(
@@ -704,10 +877,6 @@ where
         let Some(affine) = self.affine(bounds, renderer.scale_factor()) else {
             return;
         };
-        let Some(clip) = geometry::composite_clip(bounds.expand(BLEED as f32), affine, viewport)
-        else {
-            return;
-        };
         // `draws_live` admits only maps iced can express to within a
         // negligible fraction of a pixel; the pointer follows what is drawn.
         let Some(transform) = geometry::expressible(affine, bounds, renderer.scale_factor()) else {
@@ -720,19 +889,40 @@ where
             tree.state.downcast_ref::<State>(),
             renderer,
         );
-        let content_viewport = clip * transform.inverse();
-        renderer.with_layer(clip, |r| {
-            r.with_transformation(transform, |r| {
-                self.content.as_widget().draw(
-                    &tree.children[0],
-                    r,
-                    theme,
-                    style,
-                    layout,
-                    cursor,
-                    &content_viewport,
-                );
+        // Drawn where the holder carries it, which the clip and the culling
+        // must see too (a page of a content stack is laid out beside the
+        // viewport and carried into it); the pointer is the holder's to map.
+        let carried = tree.state.downcast_ref::<State>().node.carried.get();
+        let transform = iced_core::Transformation::translate(carried.x, carried.y) * transform;
+        let placed = Affine::with_translation(carried) * affine;
+        // Its own plane is cut to its box, as its texture would be; its
+        // members are not (overflow is visible), only by the viewport.
+        let own_clip = geometry::composite_clip(bounds.expand(BLEED as f32), placed, viewport);
+        let members_viewport = *viewport * transform.inverse();
+        if let Some(clip) = own_clip {
+            renderer.with_layer(clip, |r| {
+                r.with_transformation(transform, |r| {
+                    let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
+                });
             });
+        } else {
+            // Its own box is out of view, its members may not be: they join
+            // it all the same, its whole content reached with nothing drawn.
+            renderer.with_primitives(false, |r| {
+                r.with_transformation(transform, |r| {
+                    let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
+                });
+            });
+        }
+        renderer.with_transformation(transform, |r| {
+            scene_node::render_members(
+                &tree.state.downcast_ref::<State>().node,
+                r,
+                None,
+                self.perspective_matrix(layout.bounds()),
+                None,
+                members_viewport,
+            );
         });
     }
 
@@ -750,16 +940,17 @@ where
     /// moves nothing visibly across the content at `bounds`.
     fn composite_filter(
         &self,
-        renderer: &Renderer,
+        tier: FilterQuality,
+        scale: f32,
         warp: Warp,
         transform: Affine,
         bounds: Rectangle,
     ) -> FilterQuality {
-        let filter = self.filter.unwrap_or_else(|| renderer.filter_quality());
+        let filter = self.filter.unwrap_or(tier);
 
         let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
-        let off_the_grid = filter.snaps()
-            && !geometry::nearly_axis_aligned(transform, bounds, renderer.scale_factor());
+        let off_the_grid =
+            filter.snaps() && !geometry::nearly_axis_aligned(transform, bounds, scale);
         if minifies || off_the_grid {
             FilterQuality::Bilinear
         } else {
@@ -767,50 +958,108 @@ where
         }
     }
 
-    /// Draws the content composited from its texture, recording it first if
-    /// it is stale.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_composited(
+    /// What this layer draws, in its parent's layout space: its texture's
+    /// geometry, the map and the rest of the composite it is drawn with,
+    /// the map its members are carried by. Computed from its own settings
+    /// alone — a parent's perspective is applied by the scene — so that the
+    /// scene can draw it without visiting the widget.
+    #[allow(clippy::too_many_lines)] // one composite decision, read top to bottom
+    fn picture(
         &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let state = tree.state.downcast_ref::<State>();
-        let bounds = layout.bounds();
-        let scale = renderer.scale_factor();
-
-        // Fully transparent (or NaN) content has nothing to show: not worth
-        // a record, nor the geometry below.
-        let opacity = self.opacity.get();
-        if opacity.is_nan() || opacity <= 0.0 {
-            return;
-        }
-        let opacity = opacity.min(1.0);
-
+        state: &State,
+        bounds: Rectangle,
+        scale: f32,
+        tier: FilterQuality,
+    ) -> Picture {
+        let raw = self.opacity.get();
+        let transparent = raw.is_nan() || raw <= 0.0;
+        let opacity = if transparent { 0.0 } else { raw.min(1.0) };
         let warp = self.warp();
-
-        let flat = self.flat_map(bounds, scale);
-        let Some(user_transform) = flat.to_affine() else {
-            self.draw_projective(
-                tree, renderer, theme, style, layout, cursor, viewport, flat, opacity,
-            );
-            return;
+        let flat = self.flat_map_of(self.own_placement(bounds), bounds, scale);
+        // A translation the holder carries the layer by (a content stack's
+        // slide) moves what is drawn, members included.
+        let carried = state.node.carried.get();
+        let carry = |matrix: Matrix3d| {
+            if carried == Vector::ZERO {
+                matrix
+            } else {
+                Matrix3d::with_translation(carried.x, carried.y, 0.0) * matrix
+            }
         };
-        // A collapsed map shows nothing and has no inverse to hit-test by.
-        if user_transform.is_singular() {
-            return;
-        }
+        let picture = |geometry, content, composite: Composite, children, hidden, crop| Picture {
+            geometry,
+            content,
+            crop,
+            composite: composite
+                .clone()
+                .transform(Transform::from(carry(composite.transform.to_matrix()))),
+            children: carry(children),
+            perspective: self.perspective_matrix(bounds),
+            preserves: self.preserves(),
+            grouped: self.grouped(),
+            backface: self.backface,
+            hidden,
+        };
 
-        let at_rest = state.at_rest;
-        let filter = self.composite_filter(renderer, warp, user_transform, bounds);
+        let Some(user_transform) = flat.to_affine() else {
+            // Under perspective nothing snaps, and `Snap` takes the single
+            // bilinear tap it takes under a rotation.
+            let filter = {
+                let filter = self.filter.unwrap_or(tier);
+                let minifies = warp.is_live() || self.is_morphing();
+                if filter.snaps() || minifies {
+                    FilterQuality::Bilinear
+                } else {
+                    filter
+                }
+            };
+            let composite = self.projective_geometry(state, bounds, scale);
+            let morph = self.morph_frame(composite.content_bounds);
+            let placement = self.own_placement(bounds).to_matrix();
+            let (content, drawn) = match morph {
+                Some(morph) => {
+                    // Off the axes the crop is left to the mask, as under a
+                    // rotation: a square frame is cut by a hair of a radius.
+                    let corners = morph.corners();
+                    let corners = if has_corners(corners) {
+                        corners
+                    } else {
+                        border::Radius::from(1e-3)
+                    };
+                    (
+                        morph.crop,
+                        Composite::new(filter)
+                            .transform(placement * Matrix3d::from(Affine::from(morph.transform())))
+                            .opacity(opacity)
+                            .corners(corners),
+                    )
+                }
+                None => (
+                    composite.content_bounds,
+                    Composite::new(filter)
+                        .transform(placement)
+                        .opacity(opacity)
+                        .corners(self.corners)
+                        .warp(warp),
+                ),
+            };
+            let empty = morph.is_some_and(MorphFrame::is_empty);
+            return picture(
+                composite,
+                content,
+                drawn,
+                placement,
+                transparent || empty,
+                morph.map(|morph| morph.crop),
+            );
+        };
 
-        let supersample =
-            geometry::record_supersample(self.supersample, self.supersample_in_motion, at_rest);
+        let filter = self.composite_filter(tier, scale, warp, user_transform, bounds);
+        let supersample = geometry::record_supersample(
+            self.supersample * self.test_resolution,
+            self.supersample_in_motion,
+            state.at_rest,
+        );
         // A widget that has never been through a redraw has no anchor yet;
         // where it is now is the best available answer, and it is a resting
         // position by definition.
@@ -818,7 +1067,6 @@ where
             .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
         let composite =
             geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor);
-
         let snap = geometry::snap_decision(
             filter,
             self.pixel_snap,
@@ -827,7 +1075,7 @@ where
                 || warp.is_live()
                 || self.is_morphing(),
             geometry::nearly_translation(user_transform, bounds, scale),
-            at_rest,
+            state.at_rest,
         );
         // Snapping moves the texture origin onto the grid, which lands the
         // whole texel grid there only when the map keeps it axis-aligned.
@@ -836,84 +1084,151 @@ where
         } else {
             user_transform
         };
-
+        // A 3D placement that happens to draw flat (a turn about an axis in
+        // the screen, without perspective) keeps its depth: a perspective
+        // around it, or a 3D rendering context, sees it.
+        let depth = self.own_placement(bounds).to_affine().is_none();
+        let carried = if depth {
+            self.own_placement(bounds).to_matrix()
+        } else {
+            Matrix3d::from(transform)
+        };
         // A morph is measured on the content as composited, so a snapped
         // layout origin moves its frame with the picture.
         let morph = self.morph_frame(composite.content_bounds);
-        if morph.is_some_and(MorphFrame::is_empty) {
-            return;
-        }
-
-        // Off-screen content has nowhere to show: not worth a record either.
-        // A morph shows only its frame, wherever the content was laid out.
-        let clip = match morph {
-            Some(morph) => morph.clip(transform, viewport),
-            None => geometry::composite_clip(composite.cache_bounds, transform, viewport),
+        let (content, drawn) = match morph {
+            Some(morph) => (
+                morph.crop,
+                Composite::new(filter)
+                    .transform(carried * Matrix3d::from(Affine::from(morph.transform())))
+                    .opacity(opacity)
+                    .corners(morph_corners(morph, transform, scale)),
+            ),
+            None => (
+                composite.content_bounds,
+                Composite::new(filter)
+                    .transform(Transform::from(carried))
+                    .opacity(opacity)
+                    .corners(self.corners)
+                    .warp(warp),
+            ),
         };
-        // Content too large for a texture is drawn in place instead, under
-        // the closest map iced can express — upright under a rotation or a
-        // skew — and that picture may be on screen when the turned one is
-        // not. Whether it is too large is only known once it is recorded,
-        // so only what neither picture reaches is culled here. (A texture
-        // that fits is then recorded and not drawn: once, while it stays
-        // valid, and only where the two pictures differ.)
-        let in_place = || InPlace::new(transform, morph, warp, bounds, &composite, viewport, scale);
-        if clip.is_none() && in_place().is_none() {
-            return;
-        }
+        // A collapsed map shows nothing and has no inverse to hit-test by.
+        let hidden =
+            transparent || user_transform.is_singular() || morph.is_some_and(MorphFrame::is_empty);
+        picture(
+            composite,
+            content,
+            drawn,
+            carried,
+            hidden,
+            morph.map(|morph| morph.crop),
+        )
+    }
 
+    /// Records this layer's own plane if it is stale — its content drawn,
+    /// the layers inside joining it as members — and otherwise, when a
+    /// member inside needs recording, reaches it: the content drawn once
+    /// more with every primitive dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) -> Record {
+        let state = tree.state.downcast_ref::<State>();
+        let node = &state.node;
+        let Some(picture) = node.picture.get() else {
+            return Record::Reused;
+        };
+        let geometry = picture.geometry;
+        let bounds = layout.bounds();
         let cursor = self.content_cursor(
             cursor,
             bounds,
-            user_transform.into(),
-            tree.state.downcast_ref::<State>(),
+            self.flat_map(bounds, renderer.scale_factor()),
+            state,
             renderer,
         );
-        let record = self.record(tree, renderer, theme, style, layout, cursor, &composite);
-
-        match (record, morph, clip) {
-            (Record::Fresh | Record::Reused, _, None) => {}
-            (Record::Fresh | Record::Reused, Some(morph), Some(clip)) => {
-                renderer.draw_cached(
-                    &self.cache,
-                    composite.cache_bounds,
-                    morph.crop,
-                    clip,
-                    Composite::new(filter)
-                        .transform(transform * Affine::from(morph.transform()))
-                        .opacity(opacity)
-                        .corners(morph_corners(morph, transform, scale)),
-                );
+        let key = (geometry.physical, geometry.texture_scale);
+        // A live member keeps its content as a display list, drawn at its
+        // place each frame without a texture.
+        // Only content one texture holds: drawn turned, a live member falls
+        // back to that texture.
+        // A layer moving from one strategy to another starts over in the
+        // new one: what it kept there predates changes the old one took in
+        // (an invalidation consumed by tiles, a list or a texture).
+        let previous = node.strategy.get();
+        let entering = |strategy: scene_node::Strategy| {
+            if previous != strategy {
+                self.cache.invalidate();
             }
-            (Record::Fresh | Record::Reused, None, Some(clip)) => {
-                renderer.draw_cached(
-                    &self.cache,
-                    composite.cache_bounds,
-                    composite.content_bounds,
-                    clip,
-                    Composite::new(filter)
-                        .transform(transform)
-                        .opacity(opacity)
-                        .corners(self.corners)
-                        .warp(warp),
-                );
+        };
+        if state.member.get()
+            && state.at_rest
+            && renderer.fits(geometry.physical)
+            && self.draws_live(bounds, renderer.scale_factor())
+            && {
+                entering(scene_node::Strategy::Live);
+                self.keep_content(tree, renderer, theme, style, layout, cursor, key)
             }
-            (Record::Uncacheable, ..) => {
-                if let Some(in_place) = in_place() {
-                    self.draw_in_place(
-                        state, in_place, tree, renderer, theme, style, layout, cursor,
-                    );
-                }
-            }
+        {
+            node.strategy.set(scene_node::Strategy::Live);
+            return Record::Reused;
         }
+        // Too large for one texture: recorded in tiles of what is visible,
+        // through the content's own drawing, one logical layer still.
+        if !renderer.fits(geometry.physical) {
+            node.covered.set(None);
+            let was_tiled =
+                node.strategy.replace(scene_node::Strategy::Tiled) == scene_node::Strategy::Tiled;
+            self.record_tiles(
+                tree, renderer, theme, style, layout, cursor, key, !was_tiled,
+            );
+            state.recorded.set(Some(key));
+            if node.pending.get() {
+                node.pending.set(false);
+                self.reach(tree, renderer, theme, style, layout, cursor);
+            }
+            return Record::Reused;
+        }
+        entering(scene_node::Strategy::Texture);
+        node.covered.set(None);
+        let told = self.cache.generation() == state.propagated_generation;
+        let record = self.record(tree, renderer, theme, style, layout, cursor, &geometry);
+        state.recorded.set(Some(key));
+        node.strategy.set(scene_node::Strategy::Texture);
+        match record {
+            Record::Fresh => {
+                // A record of a change no ancestor was told of yet: the group
+                // around accounts for this layer's whole footprint.
+                if !told {
+                    node.untold.set(node.untold.get().wrapping_add(1));
+                }
+                node.changed();
+                node.pending.set(false);
+            }
+            Record::Reused if node.pending.get() => {
+                node.pending.set(false);
+                self.reach(tree, renderer, theme, style, layout, cursor);
+            }
+            _ => {}
+        }
+        record
     }
 
-    /// [`draw_composited`](Self::draw_composited) for content drawn through
-    /// perspective: the placement's plane is projective, so nothing snaps
-    /// and nothing is drawn live; the texture is resampled per pixel under
-    /// the whole map, cut where it passes behind the eye.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_projective(
+    /// Records the tiles of this layer's content that the scene's plan
+    /// wants and that are missing or stale, through the content's own
+    /// drawing — each tile under its own translation and viewport — and
+    /// drops the tiles it no longer wants. When the content changed, every
+    /// tile goes stale, and the content is drawn once more, primitives
+    /// dropped, so that the layers inside join it as members.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn record_tiles(
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
@@ -921,144 +1236,617 @@ where
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        flat: Homography,
-        opacity: f32,
+        key: (Size<u32>, f32),
+        fresh: bool,
     ) {
+        use scene_node::{AREA_DRAWS, AREA_REDUCTIONS, Area, TILE_TEXELS, TileEntry};
+        use std::sync::atomic::Ordering::Relaxed;
         let state = tree.state.downcast_ref::<State>();
-        let bounds = layout.bounds();
-        let scale = renderer.scale_factor();
-        let warp = self.warp();
+        let node = &state.node;
+        let Some(picture) = node.picture.get() else {
+            return;
+        };
+        let content = picture.geometry.cache_bounds;
+        // Full resolution: the layer's own texels per unit, and an area's
+        // side in layout units.
+        let finest = key.1;
+        let side = TILE_TEXELS / finest;
+        // The areas a rectangle (layout space) overlaps.
+        let areas_over = |rect: Rectangle| {
+            let x0 = ((rect.x - content.x) / side).floor() as i32;
+            let y0 = ((rect.y - content.y) / side).floor() as i32;
+            let x1 = ((rect.x + rect.width - content.x) / side).ceil() as i32;
+            let y1 = ((rect.y + rect.height - content.y) / side).ceil() as i32;
+            let (columns, rows) = (
+                (content.width / side).ceil() as i32,
+                (content.height / side).ceil() as i32,
+            );
+            (y0.max(0)..y1.min(rows))
+                .flat_map(move |y| (x0.max(0)..x1.min(columns)).map(move |x| (x, y)))
+                .collect::<Vec<_>>()
+        };
 
-        // No grid lands on the device's under perspective: `Snap` takes the
-        // single bilinear tap, as it does under a rotation.
-        let filter = {
-            let filter = self.filter.unwrap_or_else(|| renderer.filter_quality());
-            let minifies = warp.is_live() || self.is_morphing();
-            if filter.snaps() || minifies {
-                FilterQuality::Bilinear
-            } else {
-                filter
+        // What changed. A new size or scale starts over; `invalidate` makes
+        // every tile and area stale (areas are drawn again and their bytes
+        // compared before anything is reduced); `invalidate_region` only
+        // those it overlaps.
+        let damage = if fresh || state.tiled.get() != Some(key) || node.tiles_released.take() {
+            let _ = self.cache.take_damage();
+            // Starting over: no area and no tile of an earlier tiling may
+            // stand — a coarse tile remembers its areas by their content
+            // counts, which a new area restarts and could match.
+            node.areas.borrow_mut().clear();
+            node.tiles.borrow_mut().clear();
+            // And the surface tiles recorded from them: their stamps name the
+            // old tiles by key and generation, which the new ones restart.
+            node.surface_tiles.borrow_mut().clear();
+            Some(None)
+        } else {
+            self.cache.take_damage()
+        };
+        let changed = damage.is_some();
+        match &damage {
+            Some(None) => {
+                node.tile_version
+                    .set(node.tile_version.get().wrapping_add(1));
+                state.tiled.set(Some(key));
             }
-        };
-        let composite = self.projective_geometry(state, bounds, scale);
-
-        let morph = self.morph_frame(composite.content_bounds);
-        if morph.is_some_and(MorphFrame::is_empty) {
-            return;
+            Some(Some(rects)) => {
+                for rect in rects {
+                    for at in areas_over(*rect) {
+                        if let Some(area) = node.areas.borrow_mut().get_mut(&at) {
+                            area.checked = u64::MAX;
+                        }
+                    }
+                    for (key, entry) in node.tiles.borrow_mut().iter_mut() {
+                        if scene_node::tile_of(&picture, *key)
+                            .is_some_and(|tile| tile.texture.intersection(rect).is_some())
+                        {
+                            entry.version = u64::MAX;
+                        }
+                    }
+                }
+            }
+            None => {}
         }
-        let placement = self.placement(bounds).to_matrix();
-        let (drawn_map, crop) = match morph {
-            Some(morph) => (
-                placement * Matrix3d::from(Affine::from(morph.transform())),
-                morph.crop,
-            ),
-            None => (placement, composite.cache_bounds),
+        let version = node.tile_version.get();
+        // The plan's tiles, as the picture recorded now lays them out: a
+        // plan made for an earlier picture (another size, or before the layer
+        // left tiles and came back) names keys, not their old rectangles.
+        let wanted: Vec<scene_node::Tile> = node
+            .wanted
+            .borrow()
+            .1
+            .iter()
+            .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
+            .collect();
+        node.tiles
+            .borrow_mut()
+            .retain(|key, _| wanted.iter().any(|tile| tile.key == *key));
+        // Content drawn at full resolution into `cache`, `physical` texels
+        // over `area` (in layout space), at `scale` texels per unit.
+        let draw = |renderer: &mut Renderer,
+                    cache: &TextureCache,
+                    area: Rectangle,
+                    physical: Size<u32>,
+                    scale: f32| {
+            let origin = Vector::new(-area.x, -area.y);
+            cache.invalidate();
+            let _ = renderer.record(cache, physical, scale, |r| {
+                r.with_translation(origin, |r| {
+                    #[cfg(test)]
+                    TRAVERSALS.with(|count| count.set(count.get() + 1));
+                    let _ = scene_node::CONTENT_DRAWS.fetch_add(1, Relaxed);
+                    // The layers inside are drawn by the scene, not here;
+                    // they join this layer in the membership pass below.
+                    layer_context::with_frame(Frame::Skip, || {
+                        self.content.as_widget().draw(
+                            &tree.children[0],
+                            r,
+                            theme,
+                            style,
+                            layout,
+                            cursor,
+                            &area,
+                        );
+                    });
+                });
+            });
         };
-        let clip = geometry::projective_clip(drawn_map.flatten(), crop, viewport);
-        let in_place = || {
-            let transform = stand_in(flat, bounds)?;
-            InPlace::new(transform, morph, warp, bounds, &composite, viewport, scale)
-        };
-        if clip.is_none() && in_place().is_none() {
-            return;
-        }
-
-        let cursor = self.content_cursor(cursor, bounds, flat, state, renderer);
-        let record = self.record(tree, renderer, theme, style, layout, cursor, &composite);
-
-        match (record, morph, clip) {
-            (Record::Fresh | Record::Reused, _, None) => {}
-            (Record::Fresh | Record::Reused, Some(morph), Some(clip)) => {
-                // Off the axes the crop is left to the mask, as under a
-                // rotation: a square frame is cut by a hair of a radius.
-                let corners = morph.corners();
-                let corners = if has_corners(corners) {
-                    corners
+        let frame = scene_node::next_frame(node);
+        // A transient full-resolution texture an area is drawn into.
+        let chunk = TextureCache::new();
+        let full = Size::new(TILE_TEXELS as u32, TILE_TEXELS as u32);
+        // Area `at`'s reduction at `level`, drawn, verified and reduced as
+        // little as it needs: kept reductions are reused; an area not
+        // verified since the content changed is drawn again and, if its
+        // bytes are the same, keeps them; a level missing is reduced from
+        // the finest one kept, or from a new draw.
+        let reduction =
+            |renderer: &mut Renderer, at: (i32, i32), level: u32| -> Option<TextureCache> {
+                let rect = Rectangle::new(
+                    Point::new(
+                        content.x + at.0 as f32 * side,
+                        content.y + at.1 as f32 * side,
+                    ),
+                    Size::new(side, side),
+                );
+                let mut areas = node.areas.borrow_mut();
+                let area = areas.entry(at).or_insert_with(|| Area {
+                    checked: u64::MAX,
+                    ..Area::default()
+                });
+                area.used = frame;
+                // Drawn again (not yet verified since the content changed):
+                // its hash says whether its reductions change — known now on
+                // the CPU; on wgpu decided on the GPU, which gates the
+                // reductions below, so they are all passed again.
+                let mut gated = false;
+                let mut drawn = false;
+                if area.checked != version {
+                    draw(renderer, &chunk, rect, full, finest);
+                    let _ = AREA_DRAWS.fetch_add(1, Relaxed);
+                    drawn = true;
+                    match renderer.hash_area(&chunk, &area.slot) {
+                        Some(false) if !area.levels.is_empty() => {}
+                        Some(_) => {
+                            area.levels.clear();
+                            area.content = area.content.wrapping_add(1);
+                        }
+                        None => {
+                            gated = true;
+                            area.content = area.content.wrapping_add(1);
+                        }
+                    }
+                    area.checked = version;
+                }
+                if gated {
+                    // Every level kept, again from the new draw, each written
+                    // only if the GPU found the area changed.
+                    let mut from = chunk.clone();
+                    let kept: Vec<(u32, TextureCache)> =
+                        area.levels.iter().map(|(l, t)| (*l, t.clone())).collect();
+                    let mut from_level = 0;
+                    for (kept_level, texture) in kept {
+                        if kept_level != from_level + 1 {
+                            break;
+                        }
+                        let size = (TILE_TEXELS as u32 >> kept_level).max(1);
+                        let _ = renderer.reduce(
+                            &from,
+                            &texture,
+                            1,
+                            (0, 0),
+                            Size::new(size, size),
+                            finest / (1_u32 << kept_level) as f32,
+                            Some(&area.slot),
+                        );
+                        let _ = AREA_REDUCTIONS.fetch_add(1, Relaxed);
+                        from = texture;
+                        from_level = kept_level;
+                    }
+                    // A level past a gap is forgotten: it is made again
+                    // below when needed.
+                    area.levels.retain(|l, _| *l <= from_level);
+                }
+                if let Some(texture) = area.levels.get(&level) {
+                    return Some(texture.clone());
+                }
+                // From the finest kept level below, else from full resolution.
+                let below = area
+                    .levels
+                    .range(..level)
+                    .next_back()
+                    .map(|(l, t)| (*l, t.clone()));
+                let (mut from_level, mut from) = if let Some(found) = below {
+                    found
                 } else {
-                    border::Radius::from(1e-3)
+                    if !drawn {
+                        draw(renderer, &chunk, rect, full, finest);
+                        let _ = AREA_DRAWS.fetch_add(1, Relaxed);
+                    }
+                    (0, chunk.clone())
                 };
-                renderer.draw_cached(
-                    &self.cache,
-                    composite.cache_bounds,
-                    morph.crop,
-                    clip,
-                    Composite::new(filter)
-                        .transform(drawn_map)
-                        .opacity(opacity)
-                        .corners(corners),
-                );
-            }
-            (Record::Fresh | Record::Reused, None, Some(clip)) => {
-                renderer.draw_cached(
-                    &self.cache,
-                    composite.cache_bounds,
-                    composite.content_bounds,
-                    clip,
-                    Composite::new(filter)
-                        .transform(drawn_map)
-                        .opacity(opacity)
-                        .corners(self.corners)
-                        .warp(warp),
-                );
-            }
-            (Record::Uncacheable, ..) => {
-                if let Some(in_place) = in_place() {
-                    self.draw_in_place(
-                        state, in_place, tree, renderer, theme, style, layout, cursor,
+                while from_level < level {
+                    let next = from_level + 1;
+                    let texture = TextureCache::new();
+                    let size = (TILE_TEXELS as u32 >> next).max(1);
+                    let _ = renderer.reduce(
+                        &from,
+                        &texture,
+                        1,
+                        (0, 0),
+                        Size::new(size, size),
+                        finest / (1_u32 << next) as f32,
+                        None,
                     );
+                    let _ = AREA_REDUCTIONS.fetch_add(1, Relaxed);
+                    let _ = area.levels.insert(next, texture.clone());
+                    from = texture;
+                    from_level = next;
+                }
+                Some(from)
+            };
+        for tile in &wanted {
+            let scale = tile.scale;
+            let level = tile.key.0;
+            let physical = Size::new(
+                (tile.texture.width * scale).round().max(1.0) as u32,
+                (tile.texture.height * scale).round().max(1.0) as u32,
+            );
+            let entry = {
+                let mut tiles = node.tiles.borrow_mut();
+                let entry = tiles.entry(tile.key).or_insert_with(TileEntry::new);
+                if entry.version == version {
+                    continue;
+                }
+                entry.clone()
+            };
+            let mut generation = entry.generation;
+            let mut assembled = entry.areas;
+            if level == 0 {
+                draw(renderer, &entry.cache, tile.texture, physical, scale);
+                generation += 1;
+            } else {
+                // A coarser level is assembled from the reductions of the
+                // full-resolution areas under it — its gutter included —
+                // each a whole area's, on the level's grid: every embedded
+                // image filtered over its whole footprint, whatever iced
+                // samples it with.
+                use std::hash::{Hash, Hasher};
+                let areas = areas_over(tile.texture);
+                let textures: Vec<((i32, i32), Option<TextureCache>)> = areas
+                    .iter()
+                    .map(|at| (*at, reduction(renderer, *at, level)))
+                    .collect();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for (at, _) in &textures {
+                    at.hash(&mut hasher);
+                    node.areas
+                        .borrow()
+                        .get(at)
+                        .map(|area| area.content)
+                        .hash(&mut hasher);
+                }
+                let stamp = hasher.finish();
+                if stamp != entry.areas || entry.cache.record_count() == 0 {
+                    // Where the tile's texture starts, in full-resolution
+                    // texels from the layer's corner.
+                    let origin = (
+                        ((tile.texture.x - content.x) * finest).round() as i32,
+                        ((tile.texture.y - content.y) * finest).round() as i32,
+                    );
+                    let per = TILE_TEXELS as i32;
+                    let mut first = true;
+                    for (at, texture) in &textures {
+                        let Some(texture) = texture else {
+                            continue;
+                        };
+                        let offset = (
+                            (at.0 * per - origin.0) >> level,
+                            (at.1 * per - origin.1) >> level,
+                        );
+                        if first {
+                            // A clean texture: what no area covers is clear.
+                            entry.cache.invalidate();
+                            let _ = renderer.record(&entry.cache, physical, scale, |_| {});
+                            first = false;
+                        }
+                        let _ = renderer.reduce(
+                            texture,
+                            &entry.cache,
+                            0,
+                            offset,
+                            physical,
+                            scale,
+                            None,
+                        );
+                    }
+                    if first {
+                        entry.cache.invalidate();
+                        let _ = renderer.record(&entry.cache, physical, scale, |_| {});
+                    }
+                    generation += 1;
+                    assembled = stamp;
+                }
+            }
+            if let Some(stored) = node.tiles.borrow_mut().get_mut(&tile.key) {
+                stored.version = version;
+                stored.areas = assembled;
+                if stored.generation != generation {
+                    stored.generation = generation;
+                    scene_node::TILE_LEVELS.fetch_or(1 << level.min(31), Relaxed);
+                    node.changed();
                 }
             }
         }
+        scene_node::evict_areas(node);
+        node.needs_tiles.set(false);
+        if changed {
+            renderer.with_primitives(false, |r| {
+                let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
+            });
+        }
     }
 
-    /// Draws content too large for a texture in place, clipped to where
-    /// that picture lands (the clip is opened in the enclosing layout
-    /// space, outside the user transform, because iced's clip layers do not
-    /// intersect with their parent). Group opacity cannot be applied
-    /// without a texture, and neither can the genie: the software backend's
-    /// affine approximation stands in, so the content still collapses and
-    /// the pointer mapping agrees with what is drawn. A morph keeps its
-    /// scale and its crop, square-cornered. The viewport is that clip in
-    /// the content's space, so huge content still culls.
+    /// Keeps the content as a display list, if it is stale: drawn with the
+    /// layers inside joining this one as members. Returns whether the list
+    /// can stand in for the content; when it cannot (it holds a text
+    /// editor's buffer or a canvas's geometry, which cannot be kept), a
+    /// warning is logged once and the caller records a texture instead.
     #[allow(clippy::too_many_arguments)]
-    fn draw_in_place(
+    fn keep_content(
         &self,
-        state: &State,
-        in_place: InPlace,
         tree: &Tree,
         renderer: &mut Renderer,
         theme: &Theme,
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-    ) {
-        let InPlace {
-            transformation: transform,
-            clip,
-            upright,
-        } = in_place;
-        if upright && !state.warned_approximation.replace(true) {
+        key: (Size<u32>, f32),
+    ) -> bool {
+        let state = tree.state.downcast_ref::<State>();
+        let node = &state.node;
+        let told = self.cache.generation() == state.propagated_generation;
+        let invalidated = self.cache.take_invalidated();
+        let stale = invalidated
+            || node.list.borrow().is_none()
+            || state.listed.get() != Some(key)
+            || node.uncovered.get();
+        if stale {
+            if !told {
+                node.untold.set(node.untold.get().wrapping_add(1));
+            }
+            // The content for a culled viewport when its reports allow
+            // (what is in view, and the way to every member that shows
+            // there: `crate::discovery`), else all of it; captured again in
+            // full when the culled pass turns out unsound.
+            let culling = Self::culling(tree, layout, renderer.frame());
+            let mut sound = true;
+            let mut list = renderer.capture(|r| {
+                sound =
+                    self.draw_own_plane(tree, r, theme, style, layout, cursor, culling.as_ref());
+            });
+            let covered = if sound {
+                culling.map(|culling| culling.viewport)
+            } else {
+                list = renderer.capture(|r| {
+                    let _ = self.draw_own_plane(tree, r, theme, style, layout, cursor, None);
+                });
+                None
+            };
+            node.covered.set(covered);
+            *node.list.borrow_mut() = Some(list);
+            node.list_version
+                .set(node.list_version.get().wrapping_add(1));
+            node.changed();
+            node.pending.set(false);
+            state.listed.set(Some(key));
+        } else if node.pending.get() {
+            node.pending.set(false);
+            self.reach(tree, renderer, theme, style, layout, cursor);
+        }
+        let replayable = node
+            .list
+            .borrow()
+            .as_ref()
+            .is_some_and(crate::DisplayList::is_replayable);
+        if !replayable && !state.warned_unkept.replace(true) {
             log::warn!(
-                "{} is too large for a texture and is drawn in place, where its rotation \
-                 or skew cannot be drawn; it is shown upright at the same centre and area",
+                "{} holds content that cannot be kept as a display list (a text editor or \
+                 a canvas): it is drawn from a texture rather than live",
                 self.cache.id()
             );
         }
-        let content_viewport = clip * transform.inverse();
-        renderer.with_layer(clip, |r| {
-            r.with_transformation(transform, |r| {
+        // Not kept: the layer falls back to its texture, which must still
+        // see the invalidation this took.
+        if !replayable && invalidated {
+            self.cache.invalidate();
+        }
+        replayable
+    }
+
+    /// Reaches the members inside whose textures need recording: the
+    /// content drawn with every primitive dropped, the layers inside joining
+    /// this one again on the way.
+    #[allow(clippy::too_many_arguments)]
+    fn reach(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        renderer.with_primitives(false, |r| {
+            let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
+        });
+    }
+
+    /// Draws the layer's own plane: its content, the layers inside joining
+    /// it as members instead of drawing — for the layer's box, or, under
+    /// `culling`, for its culled viewport (`crate::discovery`). Returns
+    /// whether the pass was sound (always, for a full one); an unsound one
+    /// leaves its content untrusted until it reports something new.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_own_plane(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        culling: Option<&discovery::Culling>,
+    ) -> bool {
+        #[cfg(test)]
+        TRAVERSALS.with(|count| count.set(count.get() + 1));
+        let node = &tree.state.downcast_ref::<State>().node;
+        let before = std::mem::take(&mut *node.members.borrow_mut());
+        node.changed();
+        // Every pass that joins members draws the content for its own box,
+        // whatever part of it the pass needs: a layer the content opens
+        // over its viewport (a stock iced `Stack`'s), which clips members,
+        // then clips them alike in every pass — recorded, captured, reached
+        // or drawn live — as a fresh window's first frame does (measured:
+        // the differential test's seeds 3, 12, 17 and 28 differ with each
+        // pass's own viewport, the stack's clip following it). A culled pass
+        // draws for less, only where every container reported how it draws:
+        // a clip opened there cuts members as it does for the box
+        // (`report::clip`).
+        let viewport = culling.map_or_else(|| layout.bounds(), |culling| culling.viewport);
+        let parent = layer_context::Parent {
+            node: Rc::clone(node),
+            origin: renderer.transformation(),
+            depth: renderer.clip_depth(),
+            perspective: self.perspective_matrix(layout.bounds()),
+        };
+        let sound = discovery::with_pass(node, culling, || {
+            layer_context::with_frame(Frame::Exclude(parent), || {
                 self.content.as_widget().draw(
                     &tree.children[0],
-                    r,
+                    renderer,
                     theme,
                     style,
                     layout,
                     cursor,
-                    &content_viewport,
+                    &viewport,
                 );
             });
         });
+        // A member this pass did not find (culled out of view) holds
+        // textures nothing draws any more: they are freed once a frame
+        // passes unused, and recorded again if it is found again.
+        for dropped in &before {
+            if !node
+                .members
+                .borrow()
+                .iter()
+                .any(|member| Rc::ptr_eq(member, dropped))
+            {
+                scene_node::release_dropped(dropped, renderer);
+            }
+        }
+        if sound {
+            node.joined_under
+                .set(culling.map(|culling| culling.viewport));
+            node.joined.set(true);
+            node.uncovered.set(false);
+        } else {
+            node.untrusted.set(true);
+        }
+        sound
+    }
+
+    /// Draws the layer's own plane for its culled viewport when its content
+    /// reports how it draws (see [`Self::draw_own_plane`]); when that pass
+    /// is unsound, finds the members again in full, primitives dropped (what
+    /// the culled pass drew of its own plane stands: it drew what is in
+    /// view). Returns the viewport the members were found for, `None` for
+    /// the box.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_own_plane_culled(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) -> Option<Rectangle> {
+        let culling = Self::culling(tree, layout, renderer.frame());
+        if self.draw_own_plane(
+            tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            culling.as_ref(),
+        ) {
+            return culling.map(|culling| culling.viewport);
+        }
+        renderer.with_primitives(false, |r| {
+            let _ = self.draw_own_plane(tree, r, theme, style, layout, cursor, None);
+        });
+        None
+    }
+
+    /// The culled pass this layer's content can be drawn for now, if any:
+    /// what is in view is known this frame, the layer is not in or a 3D
+    /// rendering context, no pane of glass reads it or a layer around it
+    /// (a blur reads past what is in view), and its content reported how it
+    /// draws.
+    fn culling(tree: &Tree, layout: Layout<'_>, frame: u64) -> Option<discovery::Culling> {
+        if !discovery::enabled() {
+            return None;
+        }
+        let node = &tree.state.downcast_ref::<State>().node;
+        let (at, visible) = node.visible.get()?;
+        if at != frame || !discovery::may_cull(node) {
+            return None;
+        }
+        discovery::Culling::new(node, layout.bounds(), visible)
+    }
+
+    /// The pointer as this layer's own content sees it inside a 3D
+    /// rendering context whose pointer is over `hit`: on its box where it is
+    /// over this layer's plane, nowhere otherwise.
+    fn hit_cursor(&self, cursor: mouse::Cursor, hit: Hit) -> mouse::Cursor {
+        match hit {
+            Some((id, local)) if id == self.cache.id() => match cursor {
+                mouse::Cursor::Levitating(_) => mouse::Cursor::Levitating(local),
+                _ => mouse::Cursor::Available(local),
+            },
+            _ => mouse::Cursor::Unavailable,
+        }
+    }
+
+    /// The cursor this layer's content sees, and the frame its content is
+    /// updated in, from the frame this layer is updated in.
+    fn update_frame(
+        &self,
+        state: &State,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        renderer: &Renderer,
+    ) -> (mouse::Cursor, Frame) {
+        let (perspective, hit) = layer_context::updating();
+        let own = self.perspective_matrix(bounds);
+        match hit {
+            // A plane of a 3D rendering context: the context says where the
+            // pointer is.
+            Some(hit) => {
+                self.inherited.set(None);
+                let frame = Frame::Updating {
+                    perspective: own,
+                    hit: self.preserves().then_some(hit),
+                };
+                (self.hit_cursor(cursor, hit), frame)
+            }
+            None if self.preserves() => {
+                self.inherited.set(perspective);
+                let hit = cursor
+                    .position()
+                    .and_then(|point| scene_node::context_hit(&state.node, point));
+                let frame = Frame::Updating {
+                    perspective: own,
+                    hit: Some(hit),
+                };
+                (self.hit_cursor(cursor, hit), frame)
+            }
+            None => {
+                self.inherited.set(perspective);
+                let transform = self.flat_map(bounds, renderer.scale_factor());
+                let cursor = self.content_cursor(cursor, bounds, transform, state, renderer);
+                let frame = Frame::Updating {
+                    perspective: own,
+                    hit: None,
+                };
+                (cursor, frame)
+            }
+        }
     }
 
     /// Records the content into the texture if it is stale, at the place
@@ -1075,19 +1863,59 @@ where
         composite: &geometry::CompositeGeometry,
     ) -> Record {
         let bounds = layout.bounds();
-        let content = &self.content;
-        let content_tree = &tree.children[0];
         // The content's layout origin lands `BLEED` texels into the texture,
         // whatever the texture is composited at: with `LayoutOnly` that is
         // the snapped origin, which displaces the image by the snap delta
-        // (up to ½ device pixel) instead of resampling it. The viewport is
-        // the texture's extent in the content's own space.
+        // (up to ½ device pixel) instead of resampling it. The content is
+        // drawn in full, for its box (`draw_own_plane`): the texture holds
+        // all of it.
         let origin = Vector::new(BLEED as f32 - bounds.x, BLEED as f32 - bounds.y);
-        let record_viewport = Rectangle {
-            x: bounds.x - BLEED as f32,
-            y: bounds.y - BLEED as f32,
-            ..composite.cache_bounds
+
+        // `test_resolution` of a power of two below one: the texture is the
+        // content at full resolution halved that many times, as a tiled
+        // layer's coarser levels are.
+        let halvings = if self.test_resolution < 1.0 {
+            (1.0 / self.test_resolution).log2().round().max(0.0) as u32
+        } else {
+            0
         };
+        let full_physical = Size::new(
+            (composite.cache_bounds.width * composite.texture_scale * (1_u32 << halvings) as f32)
+                .round() as u32,
+            (composite.cache_bounds.height * composite.texture_scale * (1_u32 << halvings) as f32)
+                .round() as u32,
+        );
+        if halvings > 0 && renderer.fits(full_physical) {
+            let full = &tree.state.downcast_ref::<State>().test_full;
+            if self.cache.take_invalidated() {
+                full.invalidate();
+            }
+            let scale = composite.texture_scale * (1_u32 << halvings) as f32;
+            let physical = Size::new(
+                (composite.cache_bounds.width * scale).round() as u32,
+                (composite.cache_bounds.height * scale).round() as u32,
+            );
+            let record = renderer.record(full, physical, scale, |r| {
+                r.with_translation(origin, |r| {
+                    let _ = discovery::recording(|| {
+                        self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+                    });
+                });
+            });
+            if matches!(record, Record::Fresh) || self.cache.record_count() == 0 {
+                let _ = renderer.reduce(
+                    full,
+                    &self.cache,
+                    halvings,
+                    (0, 0),
+                    composite.physical,
+                    composite.texture_scale,
+                    None,
+                );
+                return Record::Fresh;
+            }
+            return record;
+        }
 
         renderer.record(
             &self.cache,
@@ -1096,15 +1924,9 @@ where
             |r| {
                 // Texture space: `(0, 0)` is the (padded, possibly snapped) origin.
                 r.with_translation(origin, |r| {
-                    content.as_widget().draw(
-                        content_tree,
-                        r,
-                        theme,
-                        style,
-                        layout,
-                        cursor,
-                        &record_viewport,
-                    );
+                    let _ = discovery::recording(|| {
+                        self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+                    });
                 });
             },
         )
@@ -1124,6 +1946,16 @@ where
     /// content laid out at `bounds`, its transform resolved against that
     /// box.
     fn placement(&self, bounds: Rectangle) -> Transform {
+        let own = self.own_placement(bounds);
+        match self.inherited.get() {
+            None => own,
+            Some(perspective) => Transform::from(perspective * own.to_matrix()),
+        }
+    }
+
+    /// This layer's own placement, without the perspective of a layer
+    /// around it.
+    fn own_placement(&self, bounds: Rectangle) -> Transform {
         geometry::effective_transform(
             self.translate.get(),
             self.scale.get(),
@@ -1131,6 +1963,31 @@ where
             self.origin.get(),
             bounds,
         )
+    }
+
+    /// The perspective this layer's members are seen through, in its layout
+    /// space; `None` for `perspective: none`.
+    fn perspective_matrix(&self, bounds: Rectangle) -> Option<Matrix3d> {
+        let distance = self.perspective.get();
+        if !(distance.is_finite() && distance >= 0.0) {
+            return None;
+        }
+        let origin = self.perspective_origin.get().resolve(bounds);
+        Some(Matrix3d::with_perspective(Some(distance)).around([origin.x, origin.y, 0.0]))
+    }
+
+    /// Whether a grouping property forces this layer flat.
+    fn grouped(&self) -> bool {
+        self.opacity.get() < 1.0
+            || has_corners(self.corners)
+            || self.warp().is_live()
+            || self.is_morphing()
+    }
+
+    /// Whether this layer keeps its members in 3D: see
+    /// [`transform_style`](Self::transform_style).
+    fn preserves(&self) -> bool {
+        self.transform_style == TransformStyle::Preserve3d && !self.grouped()
     }
 
     /// The map the content is drawn under this frame, before any snapping:
@@ -1147,7 +2004,7 @@ where
         scale: f32,
     ) -> geometry::CompositeGeometry {
         let supersample = geometry::record_supersample(
-            self.supersample,
+            self.supersample * self.test_resolution,
             self.supersample_in_motion,
             state.at_rest,
         );
@@ -1171,7 +2028,12 @@ where
     }
 
     fn flat_map(&self, bounds: Rectangle, scale: f32) -> Homography {
-        let flat = self.placement(bounds).flatten();
+        self.flat_map_of(self.placement(bounds), bounds, scale)
+    }
+
+    /// [`flat_map`](Self::flat_map) of `placement`.
+    fn flat_map_of(&self, placement: Transform, bounds: Rectangle, scale: f32) -> Homography {
+        let flat = placement.flatten();
         geometry::nearly_affine(flat, self.drawn_extent(bounds), scale)
             .map_or(flat, Homography::from)
     }
@@ -1211,37 +2073,6 @@ where
         state: &State,
         renderer: &Renderer,
     ) -> mouse::Cursor {
-        // Content too large for a texture is drawn under the closest map
-        // iced can express to the whole map, morph or warp included; the
-        // pointer goes back through that same map, and lands on the content
-        // only where the picture shows it: inside the morph's crop, or inside
-        // the bounds a live warp collapses.
-        if self.cache.is_uncacheable() {
-            let morph = self.morph_frame(bounds);
-            let warp = self.warp();
-            let Some(transform) = stand_in(transform, bounds) else {
-                return mouse::Cursor::Unavailable;
-            };
-            let Some(map) = InPlace::map(transform, morph, warp, bounds) else {
-                return mouse::Cursor::Unavailable;
-            };
-            let Some(drawn) = geometry::closest_transformation(map, bounds) else {
-                return mouse::Cursor::Unavailable;
-            };
-            let drawn = Affine::from(drawn);
-            let shown = |point: Point| match morph {
-                Some(morph) => morph.crop.contains(point),
-                None => !warp.is_live() || bounds.contains(point),
-            };
-            return match geometry::map_cursor(cursor, drawn) {
-                mouse::Cursor::Available(point) if shown(point) => mouse::Cursor::Available(point),
-                mouse::Cursor::Levitating(point) if shown(point) => {
-                    mouse::Cursor::Levitating(point)
-                }
-                _ => mouse::Cursor::Unavailable,
-            };
-        }
-
         // Under perspective the pointer finds only what is drawn: the part of
         // the drawn quad in front of the cut at the eye's plane, the one
         // condition both renderers draw by (see `Homography::is_in_front`).
@@ -1278,74 +2109,87 @@ where
     }
 }
 
-/// How content too large for a texture is drawn in place; see
-/// [`InPlace::new`].
-#[derive(Debug, Clone, Copy)]
-struct InPlace {
-    transformation: iced_core::Transformation,
-    /// Where it lands, cut to the viewport.
-    clip: Rectangle,
-    /// Whether the map was a rotation or a skew, drawn upright instead.
-    upright: bool,
+#[cfg(test)]
+thread_local! {
+    /// How many times any layer on this thread drew its own content: what a
+    /// retained scene keeps to changes.
+    pub(crate) static TRAVERSALS: Cell<usize> = const { Cell::new(0) };
 }
 
-impl InPlace {
-    /// The whole map content too large for a texture stands in for:
-    /// `transform` composed with the morph, or with the warp's affine
-    /// stand-in. Drawing and the pointer both take the closest map iced can
-    /// express to *this*, never `transform` approximated first and the rest
-    /// composed after: under a rotation or a skew the two place the picture
-    /// differently whenever the morph or the warp moves its centre. `None`
-    /// once the warp has closed to nothing.
-    fn map(
-        transform: Affine,
-        morph: Option<MorphFrame>,
-        warp: Warp,
-        bounds: Rectangle,
-    ) -> Option<Affine> {
-        Some(match morph {
-            Some(morph) => transform * Affine::from(morph.transform()),
-            None => transform * Affine::from(warp.affine_transform(bounds)?),
-        })
+/// Carries the layer whose tree is `tree` by `by`, as its holder draws it
+/// (see `Node::carried`). Returns whether it changed. A no-op for a tree
+/// that is not a layer's.
+///
+/// `moving` says the holder is carrying it somewhere (a slide in progress):
+/// the layer is then not at rest, whatever this frame's translation.
+pub(crate) fn carry(tree: &Tree, by: Vector, moving: bool) -> bool {
+    if tree.tag != tree::Tag::of::<State>() {
+        return false;
     }
+    let node = &tree.state.downcast_ref::<State>().node;
+    let changed = node.carried.get() != by;
+    node.carried.set(by);
+    node.carried_moving.set(moving);
+    changed
+}
 
-    /// How content too large for a texture is drawn in place: under the
-    /// closest map iced can express to [`map`](Self::map), and clipped to
-    /// where that lands in `viewport`. iced's transformations only
-    /// translate and scale uniformly, so a rotation or a skew is drawn
-    /// upright, with the same centre and area. `None` once the warp has
-    /// closed to nothing, or when the picture misses `viewport`.
-    fn new(
-        transform: Affine,
-        morph: Option<MorphFrame>,
-        warp: Warp,
-        bounds: Rectangle,
-        composite: &geometry::CompositeGeometry,
-        viewport: &Rectangle,
-        scale: f32,
-    ) -> Option<Self> {
-        let map = Self::map(transform, morph, warp, bounds)?;
-        let drawn = morph.map_or(composite.cache_bounds, |morph| morph.crop);
-        // No finite stand-in, or none that lands anywhere finite, draws
-        // nothing: see `closest_transformation`.
-        let transformation = geometry::closest_transformation(map, bounds)?;
-        let landed = Affine::from(transformation).bounds_of(drawn);
-        if !geometry::is_finite(landed) {
-            return None;
+/// How many times the layer whose tree is `tree` has recorded its texture;
+/// `None` when `tree` is not a layer's.
+#[cfg(all(test, feature = "tiny-skia"))]
+pub(crate) fn record_count(tree: &Tree) -> Option<u64> {
+    if tree.tag != tree::Tag::of::<State>() {
+        return None;
+    }
+    Some(
+        tree.state
+            .downcast_ref::<State>()
+            .node
+            .own
+            .borrow()
+            .record_count(),
+    )
+}
+
+/// Leaving the tree: the layer around must reach its content again, or it
+/// keeps drawing this one as a member.
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(parent) = self.node.parent.borrow().upgrade() {
+            parent
+                .members
+                .borrow_mut()
+                .retain(|member| !Rc::ptr_eq(member, &self.node));
+            parent.pending.set(true);
+            parent.mark_pending();
+            parent.changed();
         }
-        let clip = landed.intersection(viewport)?;
-
-        Some(Self {
-            transformation,
-            clip,
-            upright: geometry::expressible(map, bounds, scale).is_none(),
-        })
     }
 }
 
 #[derive(Debug)]
 struct State {
     cache_id: TextureCacheId,
+    /// Whether the layer was given its cache; see [`Layer::cache`].
+    explicit: bool,
+    /// The layer's own texture when it was given none.
+    own: TextureCache,
+    /// The layer in the retained scene: its picture, its members, its
+    /// surface.
+    node: Rc<Node>,
+    /// Whether the layer was a member of another when it was last drawn.
+    member: Cell<bool>,
+    /// The size and scale its texture was last recorded at.
+    recorded: Cell<Option<(Size<u32>, f32)>>,
+    /// The size and scale its content was last kept at, as a display list.
+    listed: Cell<Option<(Size<u32>, f32)>>,
+    /// The size and scale its tiles were last recorded at.
+    tiled: Cell<Option<(Size<u32>, f32)>>,
+    /// For [`Layer::test_resolution`]: the content at full resolution, which
+    /// the layer's texture is reduced from.
+    test_full: TextureCache,
+    /// Whether the warning that content which cannot be kept draws as a
+    /// texture has been logged. Once per widget.
+    warned_unkept: Cell<bool>,
     activity: Activity,
     /// The child's `mouse::Interaction` on the previous frame. A change means
     /// its cursor-dependent appearance changed, even when it was the layer
@@ -1353,6 +2197,9 @@ struct State {
     last_interaction: mouse::Interaction,
     /// The effective transform seen on the previous `RedrawRequested`.
     last_transform: Option<Homography>,
+    /// The translation the holder carried the layer by on the previous
+    /// `RedrawRequested`: a carried layer is moving too.
+    last_carried: Option<Vector>,
     /// The layout bounds seen on the previous `RedrawRequested`.
     ///
     /// A `Cached` with no animation of its own can still be moving: an
@@ -1384,31 +2231,42 @@ struct State {
     /// Starts `true`, so a layer that is moving from its very first frame
     /// records afresh even with a cache that holds another tree's picture.
     live: bool,
-    /// Whether the warning that content too large for a texture is drawn
-    /// unrotated has been logged. Once per widget.
-    warned_approximation: Cell<bool>,
 }
 
 impl State {
-    fn new(cache_id: TextureCacheId) -> Self {
+    fn new(cache: &TextureCache, explicit: bool) -> Self {
+        let own = if explicit {
+            cache.clone()
+        } else {
+            TextureCache::new()
+        };
         Self {
-            cache_id,
+            cache_id: own.id(),
+            explicit,
+            own,
+            node: Node::new(cache.clone()),
+            member: Cell::new(false),
+            recorded: Cell::new(None),
+            listed: Cell::new(None),
+            tiled: Cell::new(None),
+            test_full: TextureCache::new(),
+            warned_unkept: Cell::new(false),
             activity: Activity::default(),
             last_interaction: mouse::Interaction::None,
             last_transform: None,
             last_bounds: None,
+            last_carried: None,
             snap_anchor: None,
             at_rest: false,
             propagated_generation: 0,
             last_composite: None,
             live: true,
-            warned_approximation: Cell::new(false),
         }
     }
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for Cached<'_, Message, Theme, Renderer>
+    for Layer<'_, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
@@ -1417,7 +2275,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::new(self.cache.id()))
+        tree::State::new(State::new(&self.cache, self.explicit))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -1425,7 +2283,8 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
-        if tree.state.downcast_ref::<State>().cache_id != self.cache.id() {
+        let state = tree.state.downcast_ref::<State>();
+        if state.explicit != self.explicit || (self.explicit && state.cache_id != self.cache.id()) {
             tree.state = self.state();
         }
         tree.diff_children(std::slice::from_ref(&self.content));
@@ -1445,6 +2304,11 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        // A layer without a cache of its own draws with the one its state
+        // keeps; every rebuilt widget is laid out before it is drawn.
+        if !self.explicit {
+            self.cache = tree.state.downcast_ref::<State>().own.clone();
+        }
         self.content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits)
@@ -1457,11 +2321,26 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        // A layer reports itself, through `Operation::custom`: the walk of
+        // the layer around takes it for a member and goes no further
+        // (`crate::discovery`); any other operation traverses its content.
+        let node = Rc::clone(&tree.state.downcast_ref::<State>().node);
+        report::announce(
+            operation,
+            layout.bounds(),
+            report::Announcement::Layer(node),
+        );
+        operation.traverse(&mut |operation| {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                operation,
+            );
+        });
     }
 
+    #[allow(clippy::too_many_lines)] // one event, read top to bottom
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -1474,14 +2353,9 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
+        let (cursor, frame) =
+            self.update_frame(tree.state.downcast_ref::<State>(), cursor, bounds, renderer);
         let user_transform = self.flat_map(bounds, renderer.scale_factor());
-        let cursor = self.content_cursor(
-            cursor,
-            bounds,
-            user_transform,
-            tree.state.downcast_ref::<State>(),
-            renderer,
-        );
 
         let redraw_now = match event {
             Event::Window(window::Event::RedrawRequested(now)) => Some(*now),
@@ -1499,11 +2373,15 @@ where
             // same frame cannot flip the snap decision.
             // The first observed frame counts as rest: nothing has moved yet,
             // so it must not pay a supersample-in-motion record.
+            let carried = state.node.carried.get();
             state.at_rest = !self.is_moving()
                 && state
                     .last_transform
                     .is_none_or(|last| last == user_transform)
-                && state.last_bounds.is_none_or(|last| last == bounds);
+                && state.last_bounds.is_none_or(|last| last == bounds)
+                && state.last_carried.is_none_or(|last| last == carried)
+                && !state.node.carried_moving.get();
+            state.last_carried = Some(carried);
             state.last_transform = Some(user_transform);
             state.last_bounds = Some(bounds);
             // Which part of the origin is the discrete one depends on where
@@ -1521,28 +2399,99 @@ where
             // was drawn live, so the first moving frame must record afresh.
             // Tracked whatever the option says now: switching it off leaves
             // live drawing as well.
-            let live = self.draws_live(bounds, renderer.scale_factor());
+            // Carried by a moving ancestor, a layer is not at rest either.
+            let live = state.at_rest && self.draws_live(bounds, renderer.scale_factor());
             if state.live && !live {
                 self.cache.invalidate();
             }
             state.live = live;
+
+            // The picture the scene draws this frame, and whether a layer
+            // around must reach this one to record it.
+            let picture = self.picture(
+                state,
+                bounds,
+                renderer.scale_factor(),
+                renderer.filter_quality(),
+            );
+            *state.node.own.borrow_mut() = self.cache.clone();
+            state.node.set_picture(Some(&picture));
+            let geometry = (picture.geometry.physical, picture.geometry.texture_scale);
+            // Stale by what the layer's strategy keeps: its texture, or its
+            // display list.
+            // (Tiles record under `recorded` too: see `prepare`.)
+            let kept = match state.node.strategy.get() {
+                scene_node::Strategy::Texture | scene_node::Strategy::Tiled => state.recorded.get(),
+                scene_node::Strategy::Live => state.listed.get(),
+            };
+            let stale = self.cache.is_invalidated() || kept != Some(geometry);
+            if stale && !picture.hidden && state.member.get() {
+                state.node.mark_pending();
+            }
+        }
+
+        // New in the tree (never joined a layer around): the layer around
+        // must reach its content to find it, this frame. (One that leaves
+        // the tree tells it when its state drops.) Asked once: a layer the
+        // reach does not find (culled where its parent's content is drawn)
+        // waits for a change that could bring it in — a layout change, an
+        // invalidation, a refresh — rather than asking every frame.
+        if state.node.parent.borrow().upgrade().is_none()
+            && let Some(enclosing) = ancestors::enclosing_layer()
+        {
+            let at = Rc::as_ptr(&enclosing) as usize;
+            if state.node.asked.replace(at) != at {
+                enclosing.pending.set(true);
+                enclosing.mark_pending();
+                enclosing.changed();
+            }
         }
 
         let mut local_messages = Vec::new();
         let mut local = Shell::new(&mut local_messages);
 
-        ancestors::with_ancestor(&self.cache, || {
-            self.content.as_widget_mut().update(
-                content_tree,
-                event,
-                layout,
-                cursor,
-                renderer,
-                clipboard,
-                &mut local,
-                viewport,
-            );
+        let surface = state.node.surface_peek();
+        // How a region of a member reaches the layers further out: this
+        // layer's node as last drawn (see `ancestors::with_layer`).
+        ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
+            layer_context::with_frame(frame.clone(), || {
+                self.content.as_widget_mut().update(
+                    content_tree,
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    &mut local,
+                    viewport,
+                );
+            });
         });
+
+        // What its content reports of how it draws (a walk, nothing drawn),
+        // once a frame, after the content took its events: when that
+        // changes — layout, structure, a scroll offset, a report's
+        // generation — the members a culled pass found are found again.
+        if redraw_now.is_some() && discovery::enabled() {
+            let found = discovery::discover(bounds, |operation| {
+                self.content
+                    .as_widget_mut()
+                    .operate(content_tree, layout, renderer, operation);
+            });
+            let node = &state.node;
+            if node.discovery.borrow().as_deref() != Some(&found) {
+                *node.discovery.borrow_mut() = Some(Rc::new(found));
+                node.untrusted.set(false);
+                // Found again whether the last pass was culled or full: a
+                // change no older invalidation covers (members reordered
+                // with nothing else changed) leaves a full one stale too.
+                if node.joined.get() {
+                    node.uncovered.set(true);
+                    node.pending.set(true);
+                    node.mark_pending();
+                }
+            }
+        }
 
         if self.auto_invalidate {
             // A cursor-driven appearance change the child applies silently on
@@ -1553,13 +2502,15 @@ where
             let worth_checking = redraw_now.is_some()
                 && (cursor.is_over(bounds) || state.last_interaction != mouse::Interaction::None);
             let interaction_changed = worth_checking && {
-                let interaction = self.content.as_widget().mouse_interaction(
-                    content_tree,
-                    layout,
-                    cursor,
-                    viewport,
-                    renderer,
-                );
+                let interaction = layer_context::with_frame(frame, || {
+                    self.content.as_widget().mouse_interaction(
+                        content_tree,
+                        layout,
+                        cursor,
+                        viewport,
+                        renderer,
+                    )
+                });
                 let changed = state.last_interaction != interaction;
                 state.last_interaction = interaction;
                 changed
@@ -1570,9 +2521,29 @@ where
             }
         }
 
+        // Invalidated by its own content's update (or the observation just
+        // above), after the check before it: the layer around must still
+        // reach this one this frame, or the frame shows what it held.
+        if self.cache.is_invalidated()
+            && state.member.get()
+            && state
+                .node
+                .picture
+                .get()
+                .is_some_and(|picture| !picture.hidden)
+        {
+            state.node.mark_pending();
+        }
+
         // Our texture is baked into every ancestor's: tell them once per
-        // invalidation, not once per event while we are hidden.
-        let _ = ancestors::propagate(&self.cache, &mut state.propagated_generation);
+        // invalidation, not once per event while we are hidden. A region of
+        // it changed: every ancestor learns where, carried by our map (as
+        // last drawn) and then by each one's own.
+        let _ = ancestors::propagate_from_layer(
+            &self.cache,
+            &mut state.propagated_generation,
+            &ancestors::Source::of(&state.node),
+        );
 
         // A composite change (a genie, a morph, a fade or a move) changes our
         // picture without invalidating our texture: the ancestors must
@@ -1586,7 +2557,7 @@ where
                 self.morph_progress.get(),
             );
             if state.last_composite.is_some_and(|last| last != composite) {
-                ancestors::invalidate_ancestors();
+                ancestors::invalidate_from_layer(Some(&state.node));
             }
             state.last_composite = Some(composite);
         }
@@ -1603,21 +2574,18 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let cursor = self.content_cursor(
-            cursor,
-            bounds,
-            self.flat_map(bounds, renderer.scale_factor()),
-            tree.state.downcast_ref::<State>(),
-            renderer,
-        );
+        let (cursor, frame) =
+            self.update_frame(tree.state.downcast_ref::<State>(), cursor, bounds, renderer);
 
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
+        layer_context::with_frame(frame, || {
+            self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        })
     }
 
     fn overlay<'b>(
@@ -1658,23 +2626,81 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if self.draws_live(layout.bounds(), renderer.scale_factor()) {
-            self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
-        } else {
-            self.leave_live(tree.state.downcast_ref::<State>());
-            self.draw_composited(tree, renderer, theme, style, layout, cursor, viewport);
+        let role = layer_context::role();
+        if matches!(role, Role::Skip) {
+            return;
+        }
+        let state = tree.state.downcast_ref::<State>();
+        let node = Rc::clone(&state.node);
+        *node.own.borrow_mut() = self.cache.clone();
+        state.member.set(matches!(role, Role::Member(_)));
+        self.inherited.set(match &role {
+            Role::Member(parent) => parent.perspective,
+            Role::Own | Role::Skip => None,
+        });
+        let (bounds, scale) = (layout.bounds(), renderer.scale_factor());
+        let picture = self.picture(state, bounds, scale, renderer.filter_quality());
+        node.set_picture(Some(&picture));
+
+        match role {
+            Role::Skip => {}
+            // A member of the layer drawing its own content: it joins it,
+            // and records its own texture if that is stale. The scene draws
+            // it.
+            Role::Member(parent) => {
+                parent.join(&node, renderer);
+                // What of it is in view, from what of the parent is.
+                let frame = renderer.frame();
+                if let Some((at, around)) = parent.node.visible.get()
+                    && at == frame
+                {
+                    let shown = discovery::member_visible(around, parent.perspective, &node)
+                        .unwrap_or(Rectangle::INFINITE);
+                    scene_node::note_visible(&node, frame, shown, false);
+                }
+                if !picture.hidden {
+                    self.leave_live(state);
+                    // Its own drawing is no part of the parent's pass.
+                    let _ = discovery::outside(|| {
+                        self.prepare(tree, renderer, theme, style, layout, cursor)
+                    });
+                }
+            }
+            Role::Own => {
+                let shown = scene_node::visible_part(&picture, &picture.composite, *viewport);
+                scene_node::note_visible(&node, renderer.frame(), shown, true);
+                if state.at_rest && self.draws_live(bounds, scale) && !picture.preserves {
+                    self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
+                    return;
+                }
+                self.leave_live(state);
+                if picture.hidden {
+                    return;
+                }
+                // Plan what the scene needs (the tiles it will show), record
+                // it, and plan again: a member that just joined, or a layer
+                // that just turned out too large for one texture, is planned
+                // in the same frame.
+                scene_node::plan(&node, renderer, *viewport);
+                let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
+                scene_node::plan(&node, renderer, *viewport);
+                if node.pending.get() || node.needs_tiles.get() {
+                    let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
+                }
+                scene_node::render(&node, renderer, None, None, None, *viewport);
+            }
         }
     }
 }
 
-impl<'a, Message, Theme, Renderer> From<Cached<'a, Message, Theme, Renderer>>
+impl<'a, Message, Theme, Renderer> From<Layer<'a, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: 'a,
     Renderer: renderer::Renderer + TextureRenderer + 'a,
 {
-    fn from(cached: Cached<'a, Message, Theme, Renderer>) -> Self {
+    fn from(cached: Layer<'a, Message, Theme, Renderer>) -> Self {
         Element::new(cached)
     }
 }
@@ -1684,7 +2710,8 @@ where
 mod tests {
     use super::*;
     use crate::test_support::Harness;
-    use iced::widget::{button, column, row, scrollable, space};
+    use crate::{button, column, row, scrollable};
+    use iced::widget::space;
     use iced_animate::widget::shape;
     use iced_core::Color;
     use iced_core::time::Instant;
@@ -1805,8 +2832,10 @@ mod tests {
         assert_eq!(harness.into_messages(), vec![Message::Go]);
     }
 
+    /// Changed in M3: a member layer is not in its parent's texture, so its
+    /// invalidation re-records it alone.
     #[test]
-    fn an_inner_cache_invalidation_reaches_its_ancestors() {
+    fn an_inner_cache_invalidation_re_records_only_the_inner() {
         let outer = TextureCache::new();
         let inner = TextureCache::new();
         let inner_el: crate::Element<'_, Message> =
@@ -1842,12 +2871,13 @@ mod tests {
         );
 
         // An explicit inner invalidation (as an app would do in `update`)
-        // reaches the outer on the next event.
+        // re-records the inner, and leaves the outer's texture alone.
         inner.invalidate();
-        harness.redraw(now);
-        assert!(
-            outer.is_invalidated(),
-            "explicit inner invalidate reaches the outer"
+        harness.frame(now);
+        assert_eq!(
+            (outer.record_count(), inner.record_count()),
+            (settled.0, settled.1 + 1),
+            "explicit inner invalidate re-records the inner only"
         );
     }
 
@@ -1930,7 +2960,7 @@ mod tests {
 
     #[test]
     fn collapsed_content_is_not_clickable_where_it_used_to_be() {
-        use iced::widget::container;
+        use crate::container;
 
         let cache = TextureCache::new();
         let build = |progress: f32| -> crate::Element<'_, Message> {
@@ -2033,6 +3063,207 @@ mod tests {
             harness.click_at(point);
             assert_eq!(harness.into_messages(), expected, "{point:?}");
         }
+    }
+
+    const RED_: Color = Color::from_rgb(1.0, 0.0, 0.0);
+    const BLUE_: Color = Color::from_rgb(0.0, 0.0, 1.0);
+
+    fn block<'a, M: 'a>(size: f32, color: Color) -> crate::Element<'a, M> {
+        shape().width(size).height(size).fill(color).into()
+    }
+
+    /// A parent layer: a blue 100×40 band, with a red 20×20 member layer
+    /// laid out over its left end, moved right by `dx`.
+    fn parent_and_member<'a>(
+        outer: &TextureCache,
+        inner: &TextureCache,
+        dx: f32,
+    ) -> crate::Element<'a, ()> {
+        cached(
+            outer.clone(),
+            crate::stack![
+                shape().width(100.0).height(40.0).fill(BLUE_),
+                cached(inner.clone(), block::<()>(20.0, RED_)).translate(Vector::new(dx, 0.0)),
+            ],
+        )
+        .into()
+    }
+
+    /// M3: a layer's texture holds its own plane only, so moving a member
+    /// re-records neither texture; the member is drawn where it went.
+    #[test]
+    fn a_member_layer_moves_without_re_recording_anything() {
+        let (outer, inner) = (TextureCache::new(), TextureCache::new());
+        let mut harness = Harness::new(
+            Size::new(120.0, 40.0),
+            parent_and_member(&outer, &inner, 0.0),
+        );
+        let now = Instant::now();
+        harness.frame(now);
+        harness.frame(now);
+        assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
+        let shot = harness.screenshot(1.0);
+        assert_eq!(&shot.pixel(10, 10)[..3], &[255, 0, 0]);
+
+        let mut harness = harness.rebuild(parent_and_member(&outer, &inner, 50.0));
+        for _ in 0..3 {
+            harness.frame(now);
+        }
+        assert_eq!(
+            (outer.record_count(), inner.record_count()),
+            (1, 1),
+            "a move re-records nothing"
+        );
+        let shot = harness.screenshot(1.0);
+        assert_eq!(&shot.pixel(60, 10)[..3], &[255, 0, 0], "the member moved");
+        assert_eq!(
+            &shot.pixel(10, 10)[..3],
+            &[0, 0, 255],
+            "the parent's plane shows"
+        );
+    }
+
+    /// M3: membership lives in the layer tree, not in a recording: frame
+    /// after frame with the parent's texture reused, the member is drawn.
+    #[test]
+    fn a_member_is_drawn_while_its_parents_texture_is_reused() {
+        let (outer, inner) = (TextureCache::new(), TextureCache::new());
+        let mut harness = Harness::new(
+            Size::new(120.0, 40.0),
+            parent_and_member(&outer, &inner, 30.0),
+        );
+        let now = Instant::now();
+        for _ in 0..4 {
+            harness.frame(now);
+            let shot = harness.screenshot(1.0);
+            assert_eq!(&shot.pixel(40, 10)[..3], &[255, 0, 0]);
+        }
+        assert_eq!(outer.record_count(), 1);
+    }
+
+    /// M3, a deliberate change of paint order: a member is composited after
+    /// its parent's whole plane — CSS's order for a transformed box — so the
+    /// parent's content drawn after it in the tree lies beneath it.
+    #[test]
+    fn a_member_is_drawn_over_its_parents_whole_plane() {
+        let (outer, inner) = (TextureCache::new(), TextureCache::new());
+        let view = cached(
+            outer.clone(),
+            crate::stack![
+                cached(inner.clone(), block::<()>(40.0, RED_)),
+                block::<()>(40.0, BLUE_),
+            ],
+        );
+        let mut harness = Harness::new(Size::new(60.0, 60.0), view);
+        harness.frame(Instant::now());
+        let shot = harness.screenshot(1.0);
+        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 0, 0]);
+    }
+
+    /// M3: a fading parent groups its members with its own plane in its
+    /// surface; moving a member re-composites the surface but re-records
+    /// neither texture, and the member shows faded with the parent.
+    #[test]
+    fn a_group_surface_is_re_composited_not_re_recorded() {
+        let (outer, inner) = (TextureCache::new(), TextureCache::new());
+        let view = |dx: f32| -> crate::Element<'_, ()> {
+            cached(
+                outer.clone(),
+                crate::stack![
+                    shape().width(100.0).height(40.0).fill(BLUE_),
+                    cached(inner.clone(), block::<()>(20.0, RED_)).translate(Vector::new(dx, 0.0)),
+                ],
+            )
+            .opacity(0.5)
+            .into()
+        };
+        let mut harness = Harness::new(Size::new(120.0, 40.0), view(0.0));
+        let now = Instant::now();
+        harness.frame(now);
+        let mut harness = harness.rebuild(view(50.0));
+        for _ in 0..3 {
+            harness.frame(now);
+        }
+        assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
+        let shot = harness.screenshot(1.0);
+        let member = shot.pixel(60, 10);
+        // Red at half opacity over white: one blend of the group, not red
+        // over half-blue.
+        assert!(
+            member[0] > 250 && (120..136).contains(&member[1]),
+            "{member:?}"
+        );
+        let plane = shot.pixel(10, 10);
+        assert!(
+            plane[2] > 250 && (120..136).contains(&plane[0]),
+            "{plane:?}"
+        );
+    }
+
+    /// M3: under a map iced cannot draw (a rotation), members are composited
+    /// with the parent's plane through its surface: they turn with it.
+    #[test]
+    fn a_member_turns_with_its_parent() {
+        use crate::transform::TransformList;
+        let (outer, inner) = (TextureCache::new(), TextureCache::new());
+        let view = cached(
+            outer.clone(),
+            crate::stack![
+                shape().width(60.0).height(60.0).fill(BLUE_),
+                crate::container(cached(inner.clone(), block::<()>(20.0, RED_)))
+                    .padding(iced::Padding::default().left(40.0)),
+            ],
+        )
+        .transform(TransformList::new().rotate(iced_core::Degrees(90.0)));
+        let mut harness = Harness::new(Size::new(60.0, 60.0), view);
+        harness.frame(Instant::now());
+        let shot = harness.screenshot(1.0);
+        // The member's top-right corner (40..60, 0..20) turns a quarter
+        // clockwise about the centre to the bottom-right (40..60, 40..60).
+        assert_eq!(&shot.pixel(50, 50)[..3], &[255, 0, 0]);
+        assert_eq!(&shot.pixel(50, 10)[..3], &[0, 0, 255]);
+    }
+
+    /// A content stack sliding inside a layer only re-composites: the slide
+    /// is a translation retained on each page's node, so no layer draws its
+    /// content again once the pages are recorded.
+    #[test]
+    fn a_content_stack_slides_inside_a_layer_without_traversing_anything() {
+        use iced::widget::text;
+        use iced_animate::Motion;
+        use std::time::Duration;
+
+        let motion = Motion::new();
+        let outer = TextureCache::new();
+        let build = |current: usize| -> crate::Element<'_, ()> {
+            let pages = crate::content_stack([text("first"), text("second")])
+                .current(current)
+                .motion(motion.clone())
+                .width(200.0);
+            motion.host(cached(outer.clone(), pages)).into()
+        };
+        let mut harness = Harness::new(Size::new(300.0, 100.0), build(0));
+        let start = Instant::now();
+        harness.frame(start);
+        harness.frame(start);
+        let mut harness = harness.rebuild(build(1));
+        // The first frames of the slide record the pages that leave live
+        // drawing; from then on nothing is drawn but composites.
+        let mut frame = 0;
+        for _ in 0..3 {
+            frame += 1;
+            harness.frame(start + Duration::from_millis(16 * frame));
+        }
+        let before = TRAVERSALS.with(Cell::get);
+        for _ in 0..6 {
+            frame += 1;
+            harness.frame(start + Duration::from_millis(16 * frame));
+        }
+        assert_eq!(
+            TRAVERSALS.with(Cell::get) - before,
+            0,
+            "content drawn during the slide"
+        );
     }
 
     /// Red on the left half, blue on the right: 100 by 50 at the origin.
@@ -2146,7 +3377,7 @@ mod tests {
 
     #[test]
     fn layout_only_snap_records_once_and_draws() {
-        use iced::widget::container;
+        use crate::container;
         let cache = TextureCache::new();
         let red: crate::Element<'_, ()> = square(Color::from_rgb(1.0, 0.0, 0.0));
         let mut harness = Harness::new(
@@ -2220,8 +3451,10 @@ mod tests {
         assert_eq!(cache.record_count(), 1, "the default is unchanged");
     }
 
+    /// Changed in M3: a genie is the member's own composite, so the layer
+    /// around it never re-records while it runs.
     #[test]
-    fn a_genie_inside_another_cache_re_records_the_outer_until_it_settles() {
+    fn a_genie_inside_another_layer_never_re_records_the_outer() {
         use iced_animate::curves::SMOOTH;
         use iced_animate::{Motion, MotionKey};
 
@@ -2237,18 +3470,9 @@ mod tests {
         let mut clock = Instant::now();
         run(&mut harness, &mut clock, 3);
         let early = outer.record_count();
-        run(&mut harness, &mut clock, 3);
-        assert!(outer.record_count() > early, "the outer follows the genie");
-
         run(&mut harness, &mut clock, 300);
         assert!(!progress.is_animating(), "the genie has collapsed");
-        let settled = outer.record_count();
-        run(&mut harness, &mut clock, 3);
-        assert_eq!(
-            outer.record_count(),
-            settled,
-            "at rest the outer stops re-recording"
-        );
+        assert_eq!(outer.record_count(), early, "the outer never re-records");
         let shot = harness.screenshot(1.0);
         assert_eq!(
             &shot.pixel(10, 10)[..3],
@@ -2362,7 +3586,7 @@ mod tests {
 
     #[test]
     fn the_first_frame_is_at_rest_so_supersample_in_motion_records_once() {
-        use iced::widget::container;
+        use crate::container;
         let cache = TextureCache::new();
         let mut harness = Harness::new(
             Size::new(100.0, 60.0),
@@ -2382,7 +3606,10 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_pager_re_records_its_ancestor_while_sliding_and_stops_after() {
+    /// Changed with Pager on Layer: each page is a layer, a member of the
+    /// layer around the pager, so a slide moves the pages without the
+    /// enclosing texture being recorded again.
+    fn a_nested_pager_slides_without_re_recording_its_ancestor() {
         use iced::widget::text;
         use iced_animate::Motion;
         use std::time::Duration;
@@ -2404,16 +3631,17 @@ mod tests {
 
         let mut harness = harness.rebuild(build(1));
         let mut frame = 0;
-        let mut previous = outer.record_count();
+        frame += 1;
+        harness.frame(start + Duration::from_millis(16 * frame));
+        let sliding = outer.record_count();
         for _ in 0..4 {
             frame += 1;
             harness.frame(start + Duration::from_millis(16 * frame));
-            let count = outer.record_count();
-            assert!(
-                count > previous,
-                "frame {frame}: the outer follows the slide"
+            assert_eq!(
+                outer.record_count(),
+                sliding,
+                "frame {frame}: the slide records nothing around it"
             );
-            previous = count;
         }
         // Let the slide arrive and the trailing frames settle.
         for _ in 0..300 {
@@ -2433,10 +3661,11 @@ mod tests {
     }
 
     #[test]
-    fn uncacheable_content_is_drawn_under_its_translate() {
-        // 17 000 logical px tall: uncacheable on the software backend. The
-        // content is laid out at x = 100 and translated by -100, so it is
-        // drawn from x = 0 to 100 and nothing to the right.
+    fn oversized_content_is_drawn_under_its_translate() {
+        // 17 000 logical px tall: too large for one texture on the software
+        // backend, so it is recorded in tiles. The content is laid out at
+        // x = 100 and translated by -100, so it is drawn from x = 0 to 100
+        // and nothing to the right.
         let cache = TextureCache::new();
         let tall: crate::Element<'_, ()> = shape()
             .width(100.0)
@@ -2451,7 +3680,7 @@ mod tests {
         let mut harness = Harness::new(Size::new(300.0, 60.0), root);
         harness.redraw(Instant::now());
         let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "nothing was recorded");
+        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
         assert_eq!(&shot.pixel(50, 20)[..3], &[255, 0, 0], "translated left");
         assert_eq!(
             &shot.pixel(150, 20)[..3],
@@ -2461,7 +3690,7 @@ mod tests {
     }
 
     #[test]
-    fn uncacheable_content_stays_inside_the_parent_clip() {
+    fn oversized_content_stays_inside_the_parent_clip() {
         let cache = TextureCache::new();
         let wide: crate::Element<'_, ()> = shape()
             .width(17_000.0)
@@ -2470,7 +3699,7 @@ mod tests {
             .into();
         let content = row![space().width(100.0), cached(cache.clone(), wide)];
         // A 150 px wide clipping parent (a horizontal scrollable lets the
-        // content overflow it): the fallback must not paint past it.
+        // content overflow it): the tiles must not paint past it.
         let root = scrollable(content)
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::default(),
@@ -2480,7 +3709,7 @@ mod tests {
         let mut harness = Harness::new(Size::new(300.0, 60.0), root);
         harness.redraw(Instant::now());
         let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "nothing was recorded");
+        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
         assert_eq!(
             &shot.pixel(120, 20)[..3],
             &[255, 0, 0],
@@ -2494,10 +3723,10 @@ mod tests {
     }
 
     #[test]
-    fn uncacheable_content_is_drawn_in_place() {
+    fn oversized_content_is_drawn_at_its_layout_position() {
         // 17 000 logical px exceeds the software backend's 16 384 px texture
-        // limit, so the renderer refuses to cache it and the widget must draw
-        // it itself, at its layout position.
+        // limit, so the content is recorded in tiles, drawn at its layout
+        // position.
         let cache = TextureCache::new();
         let wide: crate::Element<'_, ()> = shape()
             .width(17_000.0)
@@ -2514,7 +3743,7 @@ mod tests {
         let mut harness = Harness::new(Size::new(300.0, 60.0), root);
         harness.redraw(Instant::now());
         let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "nothing was recorded");
+        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
         assert_eq!(
             &shot.pixel(150, 20)[..3],
             &[255, 0, 0],
@@ -2528,10 +3757,11 @@ mod tests {
     }
 
     #[test]
-    fn uncacheable_content_collapses_and_takes_clicks_where_it_is_drawn() {
-        // Too large for a texture, the content is drawn in place and no
-        // shader can warp it: the affine approximation stands in, and the
-        // pointer follows it rather than the genie the shader would draw.
+    fn oversized_content_collapses_and_takes_clicks_where_it_is_drawn() {
+        // Too large for a texture, the content is recorded in tiles and
+        // warped as one layer. The software backend draws a genie as its
+        // affine stand-in (it has no shader for the neck), and the pointer
+        // follows the picture.
         let cache = TextureCache::new();
         let build = |progress: f32| -> crate::Element<'_, Message> {
             let wide = row![
@@ -2558,7 +3788,7 @@ mod tests {
         // Fully collapsed: nothing is drawn, and nothing is clickable.
         let mut harness = Harness::new(Size::new(300.0, 60.0), build(0.0));
         harness.frame(now);
-        assert_eq!(cache.record_count(), 0, "nothing was recorded");
+        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
         let shot = harness.screenshot(1.0);
         assert_eq!(&shot.pixel(250, 20)[..3], &[255, 255, 255], "gone");
         harness.click("go");

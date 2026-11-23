@@ -12,8 +12,214 @@ The first release. What each crate provides:
 
 ### Changed
 
+- `iced_texture_cache::Cached` is now `Layer` (`Cached` remains as a type
+  alias, `cached(cache, content)` as `layer(content).cache(cache)`), and a
+  layer's texture holds its **own plane** only: the layers inside its
+  content are its members, composited separately, after it, under its map
+  composed with theirs. Two deliberate behaviour changes follow:
+  - Paint order: a member is drawn over its parent's whole plane, including
+    the parent's content laid out after it (CSS's order for a transformed
+    box), where it used to be baked into the parent's texture in tree
+    order.
+  - Re-recording: a member's move, turn, fade, warp or morph re-records
+    nothing, and its content invalidation re-records only its own texture;
+    the enclosing layer's texture is no longer invalidated by either.
+  - Pages: `Pager` and `ContentStack` make each page a layer, so a layer
+    inside a page is a member of the page's layer rather than baked into
+    a texture of the pager's; a slide inside a layer no longer re-records
+    the layer around.
+  - Content too large for one texture is recorded in tiles of its visible
+    part through its own drawing, text editors and canvases included, and
+    drawn as one layer — transformed, clipped, faded, warped, morphed,
+    ordered in 3D and hit-tested as a whole, with no seam between tiles —
+    instead of upright in place (or, as a member, not at all). Tiles that
+    come into view are recorded the same frame; those that leave are
+    dropped. Far or minified parts (perspective, a genie, a morph) take
+    coarser levels of detail, so any visible region fits 64 tiles; a tiled
+    group's surface is in tiles too, recorded only where it comes into
+    view or changes.
+  - Composites on wgpu read their textures at each fragment's own device
+    position, on whole-pixel primitives. A tile, or a surface of part of a
+    layer, is read texel by texel (`textureLoad`, `f32` weights), so the
+    same layer drawn from two textures is the same picture bit for bit; a
+    texture that is all of its layer still uses the hardware's filtering,
+    within 2/255 of the texel-by-texel read (measured on three adapters).
+  - Coarser levels of detail are built from the content at full
+    resolution by 2×2 area averages in linear light, premultiplied, the
+    same bytes on both backends, so images inside are filtered over their
+    whole footprint; a member in a coarse group-surface tile is prefiltered
+    the same way. The reductions are kept between frames (64 MiB per
+    layer) and updated incrementally. A tiled group's surface tiles each
+    keep their own stamp (perspective included), and glass blurs a tiled
+    layer across its tiles, in parts of the pane with gutters as wide as
+    the blur reads, in the frame it is drawn. The inputs are cells of a
+    grid anchored at the layer's corner, at a level (64 to 512 texels a
+    side) chosen by the pane's footprint and by what is kept, with
+    hysteresis; they are kept between frames and shared by panes with the
+    same blur: a cell is recorded and blurred again only when its
+    footprint, the layer's map or the tiles and members under it change.
+  - `TextureCache::invalidate_region(rect)`: only that part of a layer's
+    content changed; a tiled layer re-draws only the tiles and areas it
+    overlaps, and the region reaches every layer around it, grown at each
+    resampling composite by three texels of the coarsest level shown there
+    and carried through each one's map (translation, scale, rotation,
+    perspective: the bounds of the carried region, cut at the eye's plane),
+    or "everything" past a map that is not invertible; a tiled group
+    records again only the surface tiles the region meets. More than 64
+    regions count as the whole.
+  - A tiled group accounts for each member's change on its own: a member
+    that changed with no region for it (told "everything", a record nobody
+    was told of, a move or resize) re-records its whole old and new
+    footprint, whatever regions other members report the same frame.
+  - `invalidate()` on a tiled layer hashes every redrawn area (128 bits,
+    identical on both backends); on wgpu the hash is computed and compared
+    in a compute pass, the reductions are gated on the result on the GPU,
+    and only a few bytes are read back asynchronously — no frame waits.
+  - A member's attachment clip no longer depends on which pass drew its
+    parent: overflow is visible, and a member is clipped only by explicit
+    clips. A layer's content is drawn for its viewport grown by 1/16 px,
+    so the layers iced's `Stack` opens over the viewport it is handed
+    clip nothing, while a scrollable exactly the layer's size clips its
+    members' overflow (it used to be taken for a `Stack`'s layer).
+  - Retained-scene fixes from a review: resting content-stack pages past
+    the first show; a member invalidated by its own update shows that
+    frame; flattened live layers keep their content; a morph outside its
+    clip shows nothing; glass reads a source's members from its first
+    frame and drops tiled registrations when the source leaves tiles;
+    overflow survives group opacity, flattening and live drawing; `Snap`
+    reads alike on both backends; display-list capture keeps enclosing
+    layers and transformations; concurrent invalidations are atomic; the
+    GPU area hash of an
+    sRGB texture hashes its stored bytes; members added to or removed from
+    the tree are found without an invalidation; a strategy change starts
+    over.
+  - Glass over a tiled layer gives the same picture, byte for byte, at
+    every cell level, after any history, and as over the layer in one
+    texture: inputs are read as windows of the layer's texel grid, and the
+    GPU blur chain reads texels with exact weights instead of filtered
+    fetches (which also makes its halving the 2×2 box the CPU uses).
+  - wgpu: composites in one batch lay their uniform blocks on the device's
+    offset alignment (512 bytes at 256), where two or more in one batch
+    failed validation.
+  - Clips between a layer and its members have no fixed complexity limit:
+    a nest of turned clips of any depth intersects to the polygon it is
+    (the 16-vertex cap, and the enclosing polygon past it that let more
+    through at its corners, are gone), rendered consistently across the
+    supported backends within available resources and numerical
+    precision. On wgpu a frame's clip edges live in a storage buffer that
+    grows as it needs to, or, on a device without storage buffers in the
+    fragment stage (WebGL2), in a float texture read texel by texel — the
+    same bytes either way. A clip is immutable shared data: cloning a
+    composite or retaining a display list shares it, and an unchanged
+    clip reuses its allocation frame after frame. No clip clips nothing;
+    an empty clip (an intersection with no area) draws nothing.
+  - A live layer with members stays live (its list replayed, no texture
+    recorded). The renderer no longer hands the backend empty layers: on
+    `iced_wgpu` 0.14 the layer merge could move the composites after an
+    empty layer into it, cut to its bounds — a member cut to the live
+    layer's box, a later sibling not drawn.
+  - A group too large for one texture with its members' overflow, and a
+    tiled group, draw their surface in tiles covering the members'
+    footprints, so overflow shows with the group's opacity applied once;
+    it is cut only by explicit clips.
+  - `iced_texture_cache::Stack` (`stack`, `stack!`; re-exported by
+    `iced_luminate`): iced's `Stack`, its layers opened through the new
+    `TextureRenderer::with_stacking_layer` (default: a plain layer). Every
+    other layer is a clip: a stock `iced::widget::Stack` inside a layer's
+    content now cuts overflowing members at its viewport (it used to be
+    taken for a pass-through by its bounds); luminate's lets them overflow.
+    The 1/16 px sentinel viewport is gone. Luminate's widgets, examples
+    and tests use luminate's stack.
+  - Culled member discovery. A layer drawn live, in tiles, or reached for a
+    member whose texture is stale used to draw its whole content, out of
+    view included, to find its members. A layer whose content reports how
+    it draws now draws it for a *culled viewport*: the part in view,
+    widened by the layout boxes on the way to every member whose
+    transformed footprint (its own extent and its members', grown by their
+    reach) is in view, cut to the layer's box. A clip opened under it cuts
+    members exactly as in a full traversal, never by the narrower culled
+    viewport. Every culled pass is checked as it runs (members joining as
+    predicted, in order, at the predicted translation, with no clip of
+    unknown provenance between; viewports handed down as predicted) and
+    falls back to a full traversal otherwise. Measured: a 2 000 px live
+    list in a 100 px scrollable prepares 3 rows of text on its first
+    frame instead of 40; tiled, the pass that finds members generates 3
+    of 40 canvases (the tiles in view still record whole tiles). A member
+    laid out far from where its transform shows it widens the pass by
+    every row between: up to the cost of a full traversal. Layers in or
+    making a 3D context, and layers a pane of glass reads (or inside one),
+    always traverse in full. See `docs/design/3d-transforms.md`.
+  - Luminate's own containers, which report how they draw:
+    `iced_texture_cache::{Column, Row, Grid, keyed::Column, Container,
+    Button, Scrollable}` (`column`, `row`, `grid`, `keyed::column`,
+    `container`, `button`, `scrollable`; `column!`, `row!`; re-exported by
+    `iced_luminate`), adapted from `iced_widget` 0.14 with iced's API and
+    iced's style types (`Catalog`, `Style`, `Status`, …, re-exported), and
+    their own `scrollable::{Direction, Scrollbar, Anchor, Viewport}` (iced's
+    keep their fields private). Every stock iced container still works
+    inside a layer and falls back to a full traversal. Luminate's widgets,
+    examples and tests use luminate's containers; `FadingScrollable`
+    wraps luminate's `Scrollable` and needs a `TextureRenderer`.
+  - `iced_texture_cache::Stack` reports how it draws; its clip, when asked
+    to clip, cuts members by the viewport of a full traversal.
+  - `TextureRenderer::raw_clips_since` (default `true`: provenance unknown)
+    and `TextureRenderer::with_reported_layer` (default a plain layer).
+  - `Layer` reports itself through `Operation::custom` and traverses its
+    content in `operate` (other operations see it as any container).
+  - A layer its container culls (past the layer around's box) asks to be
+    reached once, not every frame: it no longer makes the layer around redraw
+    its content, and a live member there re-record, on every frame at rest.
+  - Textures no way of drawing uses are freed: the store notes when each
+    texture was last recorded, composited or read, and frees one a layer
+    marked evictable (`TextureRenderer::set_evictable`, default a no-op)
+    once a whole frame passes without such a use — a live or tiled layer's
+    own texture, a surface, surface tiles — drawn or not. The handle, the
+    application's own included, stays valid and records again when next
+    needed. Tiles of a layer tiled no more, prefiltered levels and glass
+    inputs unused for a frame are dropped too. A window back in an earlier
+    state holds the same textures as a fresh one.
+  - Glass over a layer whose flattened picture with its members' overflow
+    is too large for one texture reads it in parts, overflow included, as
+    over a tiled layer; glass over a context at rest reads its planes as
+    drawn, not as a planning pass collected them.
+  - Retained-scene fixes from a second review: a preserve-3d member's
+    overflow shows under its parent's group opacity (its bounds were taken
+    for "unknown" and dropped); a flattened plane too large for one texture
+    with its overflow is drawn in surface tiles instead of cut to its own
+    extent; an explicit clip larger than the viewport clips (only a layer
+    whose bounds equal the sentinel viewport passes through); an offscreen
+    live layer still draws its members that are in view; glass no longer
+    reads a context's planes, or a tiled or flattened registration, after
+    the layer stopped being drawn that way; `Element::new(content_stack(..))`
+    is the same widget as `.into()`; a clip with no area is empty; removed
+    3D contexts let their textures go whether or not glass read them, and a
+    layer lets go of its surface and surface tiles a frame after it stops
+    using them; clips are held only by what carries them (no global table:
+    a long animation with unique clips keeps no more than are alive); glass
+    over a context at rest records and blurs nothing again.
+  - Retained-scene fixes found by a differential test (retained frames
+    against fresh builds, both backends): glass over a layer registered
+    from inside a recording maps it through where that recording is
+    placed; the planes of a 3D context note their placement, so glass
+    does not read a 2D placement of an earlier frame; a tiled layer's
+    plan reads its tiles at their current extent after a resize; a tiled
+    group's surface tiles start over with its tiles.
+  - On wgpu a raster image is loaded before it is drawn: a layer recorded
+    in the frame an image first appears no longer keeps it blank (iced
+    uploads a large raster on a later frame otherwise).
+  - `ContentStack` pages are live at rest, like a pager's, and a slide is
+    a translation the scene carries the page by: sliding re-composites
+    without visiting the widget tree.
+- `iced_texture_cache::TextureRenderer` gains required methods:
+  `with_primitives`, `note_flattened`, `transformation`, `clip_depth`,
+  `clip_since`, `capture`, `replay`, `draw_context`, `fits`, `reduce`
+  (with a `gate`), `hash_area`, `note_window` and `note_placed`. A third-party
+  implementor must add them.
 - Licensed the workspace under LGPL 2.1 or later. The bundled Inter font
   remains under the SIL Open Font License 1.1.
+- `iced_texture_cache::Composite` is `Clone` but no longer `Copy`: it may
+  carry a clip of any number of vertices, shared between its clones
+  (`Arc`). Code that copied a composite implicitly clones it instead.
 - `iced_texture_cache::Composite` is `#[non_exhaustive]` and carries the
   composite's map as a new `transform: Transform` field; build it with
   `Composite::new(filter)` and the setters `transform`, `opacity`, `filter`,
@@ -92,6 +298,28 @@ The first release. What each crate provides:
 
 ### Added
 
+- `iced_texture_cache::report`: the reporting contract a container meets for
+  a layer to draw its content culled — `DrawReport`, `ChildReport` (per
+  child: `culled_by`, `narrowed_to`, `narrowed_or_kept`, `clipped_to`,
+  `translated_by`; a `generation` as the explicit invalidation hook), the
+  `DrawReporting` trait reached through `report::operate` (which
+  announces the report through `Operation::custom`), the drawing helpers
+  `report::hand`, `report::clip` and `report::clip_to_viewport`, and the
+  `Reported` wrapper (`reported(content)`: `.clip(bool)`, `.translate(v)`,
+  `.forwards_unchanged()`, `.generation(n)`) which does what it reports.
+  A missing report means a full traversal. Not caught: a wrapper hidden
+  from every walk (forwarding its tree and `operate` to its content) whose
+  effect is nothing under the culled viewport but something under the full
+  one.
+- `iced_texture_cache::testing::{DiscoveryCounts, discovery_counts,
+  reset_discovery_counts, cull_members}` (diagnostics; the counts tell
+  texture records and layers wholly in view apart from full passes).
+- `iced_texture_cache::scrollable::Scrollbar`'s settings are readable as
+  fields (`width`, `margin`, `scroller_width`, `alignment`, `spacing`;
+  `#[non_exhaustive]`, built with iced's builders), and
+  `scrollable::Anchor` converts to and from iced's. Luminate's scrollable
+  answers iced's `scroll_to`, `snap_to` and `scroll_by` operations by `Id`,
+  and reports the same viewports as iced's on the same input.
 - 2D affine transforms on composites, the CSS way, on both backends; see
   the two crate sections below and `docs/design/affine-transforms.md`.
 - 3D transform arithmetic, the CSS way (CSS Transforms 2), backend-free in
@@ -274,16 +502,45 @@ The first release. What each crate provides:
 
 #### iced_texture_cache
 
+- 3D rendering contexts on both backends: `Layer::perspective`,
+  `perspective_origin`, `transform_style` and `backface_visibility`. A
+  `Preserve3d` layer and the members it keeps in 3D are ordered exactly by
+  `transform::scene::order`, intersecting planes cut where they meet, every
+  edge inside covered by four samples per pixel (multisampled on wgpu, the
+  same algorithm on the CPU), translucent planes blended back to front per
+  sample, and the pointer finds the plane in front by `scene::front_most`
+  over the same geometry. `ContextPlane` and
+  `TextureRenderer::draw_context` (required; with `transformation`) draw
+  one; the `transform3d` example shows crossing cards.
+- The retained compositing scene: each `Layer` keeps a node holding its
+  picture, its members and where each lies in its content (translation and
+  clip). The scene is drawn from the nodes, with no traversal of the
+  widget tree unless a member's content needs recording. Members are
+  composited directly under their ancestors' maps — rotations, skews and
+  perspective included — clipped by convex polygons luminate applies
+  itself, with the same edge coverage on both backends, the near-plane cut
+  included; surfaces only for group opacity, corner masks, warps, morphs
+  and glass. Rendering strategies per layer: a texture; live
+  (`live_at_rest` members replay a kept `DisplayList` at their place); or
+  tiled (content larger than one texture records the tiles of its visible
+  part through its widget's own drawing).
+- `iced_texture_cache::DisplayList`: a layer's content kept by
+  `TextureRenderer::capture` and drawn again by `replay`.
+- Headless wgpu renderers serialise instance and adapter creation in the
+  process, so parallel tests no longer crash the Vulkan loader.
+- `Layer` and `layer(content)`: a compositing layer that keeps its texture in
+  the widget tree unless given one with `Layer::cache`. A layer that must be
+  drawn as one picture with its members — faded, rounded, warped, morphed,
+  or under a map iced cannot express — composites them into its *surface*
+  first, re-composited (never re-rasterised) when a member changes; a pane
+  of glass over a layer reads its own plane and its members, flattened.
 - `Cached::transform(impl Into<Anim<TransformList>>)` and
   `Cached::transform_origin(impl Into<Anim<TransformOrigin>>)`: rotate,
   skew, mirror, scale non-uniformly and apply matrices to a composite, about
   an origin, at `Tier::Composite`. Both backends resample through the
   configured `FilterQuality`, anti-alias the quad's edges and corners across
   one device pixel — a fractional axis-aligned edge included — and map the
-  pointer through the inverse; nested transformed caches compose. Content
-  too large for a texture is drawn upright under a rotation or a skew, and
-  culled and clipped by that upright picture, and the pointer goes back
-  through the same map, morph included. Rounded corners, and a frosted
+  pointer through the inverse; nested transformed caches compose. Rounded corners, and a frosted
   pane's edges, ramp across one device pixel under any stretch or skew, with
   distances to sides and vertices measured on screen. Whether a map counts
   as a translation, as axis-aligned or as something iced can draw live is

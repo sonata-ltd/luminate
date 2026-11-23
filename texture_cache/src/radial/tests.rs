@@ -32,8 +32,10 @@ fn degenerate_geometry_is_invisible() {
 #[cfg(feature = "tiny-skia")]
 mod software_tests {
     use super::*;
+    use crate::stack;
     use crate::{TextureCache, cached, test_support::Harness};
-    use iced::widget::{button, container, stack, text};
+    use crate::{button, container};
+    use iced::widget::text;
     use iced_core::time::Instant;
 
     fn fill() -> Radial {

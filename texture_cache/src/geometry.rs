@@ -111,6 +111,7 @@ pub(crate) fn map_cursor_through(cursor: mouse::Cursor, map: Homography) -> mous
 /// [`composite_clip`] for a quad drawn through perspective: the bounds of
 /// the part in front of the eye, grown for the edge ramp, within
 /// `viewport`. `None` when nothing finite is in front of the eye.
+#[cfg(test)]
 pub(crate) fn projective_clip(
     map: Homography,
     rect: Rectangle,
@@ -418,6 +419,79 @@ pub(crate) fn content_shape(bounds: Rectangle, content: Rectangle) -> Rectangle 
     }
 }
 
+/// What the rounded corners of a box of `size` take away at `point` (in the
+/// box's own units, from its top-left), as a factor on the straight-edge
+/// coverage a rasteriser already gives: `1` outside every corner's square;
+/// inside one, [`rounded_coverage`]'s value over the straight edges' own,
+/// both measured through `from_device`'s Jacobian along their normals, so
+/// that the rasteriser's coverage times this factor is the rounded
+/// coverage — without covering a straight edge twice. `radii` are clamped
+/// as there.
+///
+/// `context.wgsl`'s `corner_coverage` is the same; keep the two in step.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn corner_coverage(
+    point: Point,
+    size: Size,
+    radii: [f32; 4],
+    from_device: Affine,
+) -> f32 {
+    let (width, height) = (size.width, size.height);
+    let [top_left, top_right, bottom_right, bottom_left] = clamp_radii(size, radii);
+    let (x, y) = (point.x, point.y);
+    let [xx, yx, xy, yy, _, _] = from_device.to_array();
+    let corners = [
+        (top_left, top_left, top_left, x < top_left && y < top_left),
+        (
+            top_right,
+            width - top_right,
+            top_right,
+            x > width - top_right && y < top_right,
+        ),
+        (
+            bottom_right,
+            width - bottom_right,
+            height - bottom_right,
+            x > width - bottom_right && y > height - bottom_right,
+        ),
+        (
+            bottom_left,
+            bottom_left,
+            height - bottom_left,
+            x < bottom_left && y > height - bottom_left,
+        ),
+    ];
+    let mut arc = f32::NEG_INFINITY;
+    for (radius, centre_x, centre_y, within) in corners {
+        if radius > 0.0 && within {
+            let (away_x, away_y) = (x - centre_x, y - centre_y);
+            let reach = away_x.hypot(away_y);
+            if reach > 0.0 {
+                let (nx, ny) = (away_x / reach, away_y / reach);
+                let per_pixel = (xx * nx + yx * ny).hypot(xy * nx + yy * ny);
+                if per_pixel > 0.0 {
+                    arc = arc.max((reach - radius) / per_pixel);
+                }
+            }
+        }
+    }
+    if arc == f32::NEG_INFINITY {
+        return 1.0;
+    }
+    let (across_x, across_y) = (xx.hypot(xy), yx.hypot(yy));
+    let sides = (-x / across_x)
+        .max((x - width) / across_x)
+        .max(-y / across_y)
+        .max((y - height) / across_y);
+    let straight = (0.5 - sides).clamp(0.0, 1.0);
+    let rounded = (0.5 - sides.max(arc)).clamp(0.0, 1.0);
+    if straight > 0.0 {
+        rounded / straight
+    } else {
+        0.0
+    }
+}
+
 /// Scales `radii` down together until no two on the same side exceed it.
 ///
 /// Both backends clamp through this: the software mask per pixel, the wgpu
@@ -657,6 +731,19 @@ pub(crate) fn composite_clip(
         bounds.expand(1.0)
     };
     bounds.intersection(viewport)
+}
+
+/// Where a tile's texture, laid out at `bounds`, lies in the texel grid of
+/// its layer, laid out at `layer` at `scale` texels per unit: the whole-texel
+/// offset of its first texel, then the layer's size in texels — a fraction
+/// at a coarser level of detail, whose texels need not divide the layer.
+pub(crate) fn tile_window(bounds: Rectangle, layer: Rectangle, scale: f32) -> [f32; 4] {
+    [
+        ((bounds.x - layer.x) * scale).round(),
+        ((bounds.y - layer.y) * scale).round(),
+        layer.width * scale,
+        layer.height * scale,
+    ]
 }
 
 #[cfg(test)]

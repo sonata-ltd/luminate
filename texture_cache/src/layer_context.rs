@@ -1,0 +1,178 @@
+//! The scoped traversal context of the layer tree: which [`Layer`] a layer
+//! is drawn or updated inside of.
+//!
+//! A layer's texture holds its own plane only: the layers inside its content
+//! are its *members*, stored in its [`Node`] and composited from there. While
+//! a layer draws its own content — into its texture, live, or to reach a
+//! member whose texture needs recording — it pushes [`Frame::Exclude`]: a
+//! layer reached there draws nothing into it; it records where it lies
+//! (the translations and clips of the content between) and joins the
+//! parent's members.
+//!
+//! Any other texture — a [`Pager`](crate::Pager)'s page, a content stack's —
+//! is a [`Frame::Barrier`]: a layer inside it is drawn into it.
+//!
+//! The stack is thread-local because iced draws one widget tree on one
+//! thread, re-entrantly. It owns nothing that outlives a traversal: each
+//! frame is pushed and popped around one call, under a guard that pops on
+//! unwinding too.
+//!
+//! [`Layer`]: crate::Layer
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use iced_animate::transform::Matrix3d;
+use iced_core::{Point, Transformation};
+
+use crate::node::{Attachment, Node};
+use crate::record::TextureRenderer;
+use crate::texture_cache::TextureCacheId;
+
+/// A layer drawing its own content, which the layers inside join.
+#[derive(Debug, Clone)]
+pub(crate) struct Parent {
+    /// Its node.
+    pub(crate) node: Rc<Node>,
+    /// The renderer's transformation at the origin of its layout space.
+    pub(crate) origin: Transformation,
+    /// How many clip layers were open there.
+    pub(crate) depth: usize,
+    /// The perspective its members are seen through.
+    pub(crate) perspective: Option<Matrix3d>,
+}
+
+impl Parent {
+    /// Makes `member` a member of this layer, where the renderer stands now.
+    pub(crate) fn join<R: TextureRenderer>(&self, member: &Rc<Node>, renderer: &R) {
+        let to_parent = self.origin.inverse();
+        // Every layer opened past the parent's depth is a clip, but those
+        // that only stack (`TextureRenderer::with_stacking_layer`).
+        let attachment = Attachment {
+            relative: to_parent * renderer.transformation(),
+            clip: renderer.clip_since(self.depth).map(|clip| clip * to_parent),
+        };
+        crate::discovery::note_join(
+            &self.node,
+            member,
+            attachment.relative,
+            renderer.raw_clips_since(self.depth),
+        );
+        if member.attachment.get() != attachment {
+            member.attachment.set(attachment);
+            self.node.changed();
+        }
+        *member.parent.borrow_mut() = Rc::downgrade(&self.node);
+        member.asked.set(0);
+        self.node.members.borrow_mut().push(Rc::clone(member));
+    }
+}
+
+/// How the content being drawn or updated relates to the layer around it.
+#[derive(Debug, Clone)]
+pub(crate) enum Frame {
+    /// The content of a layer's own plane: the layers inside are members.
+    Exclude(Parent),
+    /// The content is recorded into some other texture, which draws the
+    /// layers inside it.
+    Barrier,
+    /// A part of a layer's own plane drawn again (a tile, an area of its
+    /// content): the layers inside are its members already, kept by the
+    /// scene, and are neither drawn here nor joined again.
+    Skip,
+    /// Around a layer's content during `update` and `mouse_interaction`:
+    /// its perspective, and inside a 3D rendering context the plane the
+    /// pointer is over.
+    Updating {
+        perspective: Option<Matrix3d>,
+        hit: Option<Hit>,
+    },
+}
+
+/// Which plane of a 3D rendering context the pointer is over, and where on
+/// its box; `None` when it is over none.
+pub(crate) type Hit = Option<(TextureCacheId, Point)>;
+
+/// How a layer is to draw itself, from the frame it is drawn in.
+#[derive(Debug, Clone)]
+pub(crate) enum Role {
+    /// Not a member: drawn where it is reached, as any widget.
+    Own,
+    /// A member of the layer drawing its own content.
+    Member(Parent),
+    /// Inside a part of a layer's own plane drawn again: nothing to do.
+    Skip,
+}
+
+thread_local! {
+    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` inside `frame`.
+pub(crate) fn with_frame<R>(frame: Frame, f: impl FnOnce() -> R) -> R {
+    /// Pops on the way out, unwinding included.
+    struct Pop;
+
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            FRAMES.with(|frames| {
+                let _ = frames.borrow_mut().pop();
+            });
+        }
+    }
+
+    FRAMES.with(|frames| frames.borrow_mut().push(frame));
+    let _guard = Pop;
+    f()
+}
+
+/// The role of a layer drawn now.
+pub(crate) fn role() -> Role {
+    FRAMES.with(|frames| match frames.borrow().last() {
+        Some(Frame::Exclude(parent)) => Role::Member(parent.clone()),
+        Some(Frame::Skip) => Role::Skip,
+        _ => Role::Own,
+    })
+}
+
+/// During `update` and `mouse_interaction`: the perspective of the layer
+/// around, and the hit of the 3D rendering context it extends, if any.
+pub(crate) fn updating() -> (Option<Matrix3d>, Option<Hit>) {
+    FRAMES.with(|frames| match frames.borrow().last() {
+        Some(Frame::Updating {
+            perspective, hit, ..
+        }) => (*perspective, *hit),
+        _ => (None, None),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texture_cache::TextureCache;
+
+    #[test]
+    fn a_layer_is_a_member_only_directly_inside_another() {
+        assert!(matches!(role(), Role::Own));
+        let parent = Parent {
+            node: Node::new(TextureCache::new()),
+            origin: Transformation::IDENTITY,
+            depth: 0,
+            perspective: None,
+        };
+        with_frame(Frame::Exclude(parent), || {
+            assert!(matches!(role(), Role::Member(_)));
+            with_frame(Frame::Barrier, || assert!(matches!(role(), Role::Own)));
+        });
+        assert!(matches!(role(), Role::Own));
+    }
+
+    #[test]
+    fn a_panic_inside_a_frame_still_pops() {
+        let result = std::panic::catch_unwind(|| {
+            with_frame(Frame::Barrier, || panic!("boom"));
+        });
+        assert!(result.is_err());
+        assert!(matches!(role(), Role::Own));
+    }
+}

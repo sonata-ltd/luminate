@@ -14,12 +14,13 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
-use iced::widget::{container, row, stack};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::stack;
 use iced_texture_cache::testing::{blur_count, derived_len, headless_tiny_skia};
 use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
+use iced_texture_cache::{container, row};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const FRAME: Duration = Duration::from_millis(16);
@@ -376,4 +377,44 @@ fn glass_finds_a_source_nested_in_a_translated_cache() {
     assert!(r > 200 && g > 30, "the seam is blurred: {r}, {g}");
     // ...and draws nothing where the source would sit untranslated.
     assert_eq!(pixel(&rgba, width, 20, 20), [255, 255, 255, 255]);
+}
+
+/// M3: a layer's texture holds its own plane only, but a pane of glass over
+/// it reads what it shows: its own plane and its member layers, flattened.
+/// A blue band whose right half is a red member layer, under an opaque white
+/// sheet; the glass over the member reads red.
+#[test]
+fn glass_reads_a_layers_members_too() {
+    let (source, member) = (TextureCache::new(), TextureCache::new());
+    let view = || -> El<'_> {
+        stack![
+            cached(
+                source.clone(),
+                row![
+                    shape()
+                        .width(40.0)
+                        .height(40.0)
+                        .fill(Color::from_rgb(0.0, 0.0, 1.0)),
+                    cached(member.clone(), shape().width(40.0).height(40.0).fill(RED)),
+                ],
+            ),
+            // An opaque white sheet between the source and the glass: only
+            // what the glass reads shows.
+            shape().width(80.0).height(40.0).fill(Color::WHITE),
+            frosted(source.clone()).radius(1.0).width(80.0).height(40.0),
+        ]
+        .into()
+    };
+    let mut harness = Harness::new(WINDOW);
+    let mut rgba = Vec::new();
+    for _ in 0..3 {
+        rgba = harness.frame(view());
+    }
+    let over_member = pixel(&rgba, WINDOW.width as u32, 60, 20);
+    assert!(
+        over_member[0] > 240 && over_member[2] < 15,
+        "the glass over the member reads red: {over_member:?}"
+    );
+    let over_plane = pixel(&rgba, WINDOW.width as u32, 20, 20);
+    assert!(over_plane[2] > 240 && over_plane[0] < 15, "{over_plane:?}");
 }

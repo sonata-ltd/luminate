@@ -2,10 +2,10 @@
 //! `NavigationOptions` to the inputs page.
 
 use iced::Alignment;
-use iced::widget::row;
+use iced_luminate::column;
 use iced_luminate::descriptor::{Button, ButtonHierarchy, ButtonSize};
-use iced_luminate::iced::widget::column;
 use iced_luminate::router::{Action, Page, Registry};
+use iced_luminate::row;
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 use crate::assets::{ARROW_RIGHT, DOWNLOAD_03, SETTINGS_02};

@@ -11,13 +11,14 @@ use std::time::Duration;
 use iced::advanced::Renderer as _;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
-use iced::widget::{column, container, pick_list, text};
+use iced::widget::{pick_list, text};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, mouse, window};
 use iced_animate::Motion;
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{Renderer, TextureCache, cached, pager};
+use iced_texture_cache::{column, container};
 
 // Tall enough for a pick list menu to open below its list (see the last test).
 const SIZE: Size = Size::new(300.0, 300.0);
@@ -116,8 +117,10 @@ fn a_hidden_inner_cache_does_not_keep_its_parent_re_recording() {
     assert_eq!(inner.record_count(), 0);
 }
 
+/// Changed in M3: the inner layer is a member of the outer, not part of its
+/// texture.
 #[test]
-fn an_inner_invalidation_re_records_the_parent_exactly_once() {
+fn an_inner_invalidation_re_records_the_inner_alone() {
     let mut h = Harness::new();
     let outer = TextureCache::new();
     let inner = TextureCache::new();
@@ -128,8 +131,8 @@ fn an_inner_invalidation_re_records_the_parent_exactly_once() {
     h.frames(view, 3);
     assert_eq!(
         (outer.record_count(), inner.record_count()),
-        (2, 2),
-        "one propagation, one re-record each"
+        (1, 2),
+        "the inner re-records once, the outer not at all"
     );
 }
 

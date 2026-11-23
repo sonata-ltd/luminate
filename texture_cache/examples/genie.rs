@@ -16,10 +16,11 @@
 //!
 //! `cargo run -p iced_texture_cache --example genie`
 
-use iced::widget::{button, column, container, row, text};
+use iced::widget::text;
 use iced::{Background, Border, Color, Element, Length};
 use iced_texture_cache::iced_animate::{Motion, curves::QUICK, key};
 use iced_texture_cache::{Corner, GenieShape, TextureCache, cached};
+use iced_texture_cache::{button, column, container, row};
 
 fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view).run()
@@ -139,7 +140,7 @@ impl App {
             rows = rows.push(
                 remaining
                     .into_iter()
-                    .fold(row![].spacing(14), iced::widget::Row::push),
+                    .fold(row![].spacing(14), iced_texture_cache::Row::push),
             );
             remaining = rest;
         }
