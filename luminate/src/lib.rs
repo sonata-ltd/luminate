@@ -41,3 +41,18 @@ pub type Element<'a, Message> = iced::Element<'a, Message, Theme, Renderer>;
 /// their context (the default). Pages write
 /// `type Context = Luminate; type Theme = iced_luminate::Theme; type Renderer = iced_luminate::Renderer;`.
 pub type Router<Context = Luminate> = iced_page_router::Router<Context, Theme, Renderer>;
+
+// The widget namespace's `column!` and `row!` (re-exported as
+// `widget::{column, row}`): the reporting containers' macros, reached
+// through `$crate` so that a consumer needs neither `iced_texture_cache` as a
+// dependency nor any import of its own, whatever it renamed this crate to.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __luminate_column {
+    ($($x:tt)*) => { $crate::texture::column![$($x)*] };
+}
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __luminate_row {
+    ($($x:tt)*) => { $crate::texture::row![$($x)*] };
+}

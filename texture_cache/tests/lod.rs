@@ -194,7 +194,11 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Grid {
 
 /// `content` in a scrollable both ways, so that it keeps its size.
 fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     scrollable(content.into())
         .direction(scrollable::Direction::Both {
             vertical: hidden(),

@@ -120,7 +120,11 @@ const STILL: State = State {
 };
 
 fn scene(source: &TextureCache, member: &TextureCache, state: State) -> El<'static> {
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     stack![
         container(
             scrollable(cached(

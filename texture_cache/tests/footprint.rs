@@ -154,7 +154,11 @@ fn scene(case: Case, caches: &Caches, colour: Color) -> El<'static> {
             .perspective_origin(TransformOrigin::TOP_LEFT),
         None => p,
     };
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     container(scrollable(p).direction(scrollable::Direction::Both {
         vertical: hidden(),
         horizontal: hidden(),

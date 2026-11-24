@@ -1,4 +1,4 @@
-use iced::widget::svg::Handle;
+use iced_luminate::widget::svg::Handle;
 use std::sync::LazyLock;
 
 macro_rules! icon {

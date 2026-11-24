@@ -1193,6 +1193,10 @@ impl TextureRenderer for WgpuRenderer {
         scale_factor: f32,
         f: impl FnOnce(&mut Self),
     ) -> Record {
+        // A simulated device limit refuses what the device would.
+        if past_simulated_limit(size) {
+            return Record::Uncacheable;
+        }
         let store = Arc::clone(&self.store);
 
         store.record(cache, size, scale_factor, |inner, viewport| {
@@ -1269,11 +1273,15 @@ impl TextureRenderer for WgpuRenderer {
     }
 
     fn fits(&self, size: Size<u32>) -> bool {
-        self.store.fits(size) && !tiles_forced(size)
+        self.store.fits(size) && !tiles_forced(size) && !past_simulated_limit(size)
     }
 
     fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
         self.store.set_evictable(cache.id(), evictable);
+    }
+
+    fn holds(&self, cache: &TextureCache) -> bool {
+        self.store.holds(cache.id())
     }
 
     fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
@@ -1511,7 +1519,7 @@ impl TextureRenderer for WgpuRenderer {
             crate::node::draw_frosted_tiled(self, &tiled, bounds, clip, transform, opacity, frost);
             return;
         }
-        crate::node::flatten_for_glass(self, source, clip);
+        crate::node::flatten_for_glass(self, source, clip, frost);
         // `frost` is handed over unresolved: the radius is in logical
         // pixels and the blur runs in the pixels of the *source* texture,
         // whose recorded scale (`scale` times that widget's supersample)
@@ -1635,6 +1643,10 @@ impl TextureRenderer for TinySkiaRenderer {
         scale_factor: f32,
         f: impl FnOnce(&mut Self),
     ) -> Record {
+        // A simulated device limit refuses what the device would.
+        if past_simulated_limit(size) {
+            return Record::Uncacheable;
+        }
         let store = Arc::clone(&self.store);
 
         store.record(cache, size, scale_factor, |inner, viewport| {
@@ -1711,11 +1723,15 @@ impl TextureRenderer for TinySkiaRenderer {
     }
 
     fn fits(&self, size: Size<u32>) -> bool {
-        crate::record::fits_cpu(size) && !tiles_forced(size)
+        crate::record::fits_cpu(size) && !tiles_forced(size) && !past_simulated_limit(size)
     }
 
     fn set_evictable(&mut self, cache: &TextureCache, evictable: bool) {
         self.store.set_evictable(cache.id(), evictable);
+    }
+
+    fn holds(&self, cache: &TextureCache) -> bool {
+        self.store.holds(cache.id())
     }
 
     fn with_stacking_layer(&mut self, bounds: Rectangle, f: impl FnOnce(&mut Self)) {
@@ -2007,7 +2023,7 @@ impl TextureRenderer for TinySkiaRenderer {
             crate::node::draw_frosted_tiled(self, &tiled, bounds, clip, transform, opacity, frost);
             return;
         }
-        crate::node::flatten_for_glass(self, source, clip);
+        crate::node::flatten_for_glass(self, source, clip, frost);
         let clip_device = Affine::with_scale(self.scale_factor, self.scale_factor)
             * Affine::from(self.transformations.current());
         let Some(back) = clip_device.inverse() else {
@@ -2133,6 +2149,10 @@ impl TextureRenderer for Renderer {
         scale_factor: f32,
         f: impl FnOnce(&mut Self),
     ) -> Record {
+        // A simulated device limit refuses what the device would.
+        if past_simulated_limit(size) {
+            return Record::Uncacheable;
+        }
         match self {
             Self::Primary(renderer) => {
                 let store = Arc::clone(&renderer.store);
@@ -2284,6 +2304,13 @@ impl TextureRenderer for Renderer {
         match self {
             Self::Primary(renderer) => renderer.set_evictable(cache, evictable),
             Self::Secondary(renderer) => renderer.set_evictable(cache, evictable),
+        }
+    }
+
+    fn holds(&self, cache: &TextureCache) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.holds(cache),
+            Self::Secondary(renderer) => renderer.holds(cache),
         }
     }
 
@@ -2545,6 +2572,20 @@ pub(crate) fn settle_hashes(renderer: &Renderer) {
 }
 
 /// Textures the renderer's store holds. Diagnostics only.
+pub(crate) fn holds_texture(renderer: &Renderer, id: crate::TextureCacheId) -> bool {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.holds(id),
+            Renderer::Secondary(renderer) => renderer.store.holds(id),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.holds(id)
+    }
+}
+
 pub(crate) fn texture_count(renderer: &Renderer) -> usize {
     #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
     {
@@ -2563,6 +2604,17 @@ pub(crate) fn texture_count(renderer: &Renderer) -> usize {
 /// tests can compare tiled content with the same content in one texture.
 pub(crate) static FORCE_TILES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// A simulated maximum texture side, in texels (0: none): see
+/// `testing::simulate_max_texture_size`.
+pub(crate) static SIMULATED_MAX_TEXTURE_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Whether `size` is past the simulated maximum texture side, if any.
+fn past_simulated_limit(size: Size<u32>) -> bool {
+    let max = SIMULATED_MAX_TEXTURE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    max != 0 && (size.width.max(1) > max || size.height.max(1) > max)
+}
 
 /// Whether tiles are forced on: see [`FORCE_TILES`].
 fn tiles_forced(size: Size<u32>) -> bool {

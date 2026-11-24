@@ -130,7 +130,11 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Hard {
 /// The content placed by `map`, read with `filter`: at the window's middle,
 /// so its texture's edges show.
 fn scene(map: TransformList, filter: FilterQuality) -> El<'static> {
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     scrollable(
         layer(canvas(Hard(0.0)).width(60.0).height(60.0))
             .filter_quality(filter)
@@ -239,7 +243,11 @@ fn tiles_never_take_the_fast_path() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     force_tiles(true);
     let tiled = || -> El<'static> {
-        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+        let hidden = || {
+            scrollable::Scrollbar::new()
+                .with_width(0)
+                .with_scroller_width(0)
+        };
         scrollable(
             // The pattern across the boundary of the first two tiles (1022).
             // Turned a little about the layer's corner: 1 000 px along, the

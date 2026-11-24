@@ -281,12 +281,12 @@ fn iced_bar(case: Case) -> scrollable::Scrollbar {
 fn own_bar(case: Case) -> iced_texture_cache::scrollable::Scrollbar {
     use iced_texture_cache::scrollable::{Anchor, Scrollbar};
     let bar = Scrollbar::new()
-        .width(case.width)
-        .margin(case.margin)
-        .scroller_width(case.scroller)
-        .anchor(if case.end { Anchor::End } else { Anchor::Start });
+        .with_width(case.width)
+        .with_margin(case.margin)
+        .with_scroller_width(case.scroller)
+        .with_anchor(if case.end { Anchor::End } else { Anchor::Start });
     match case.spacing {
-        Some(spacing) => bar.spacing(spacing),
+        Some(spacing) => bar.with_spacing(spacing),
         None => bar,
     }
 }
@@ -518,18 +518,18 @@ fn the_anchor_converts_losslessly() {
 #[test]
 fn a_scrollbar_reads_what_it_was_set_to() {
     let bar = iced_texture_cache::scrollable::Scrollbar::new()
-        .width(7)
-        .margin(2)
-        .scroller_width(-3.0)
-        .anchor(iced_texture_cache::scrollable::Anchor::End)
-        .spacing(4);
+        .with_width(7)
+        .with_margin(2)
+        .with_scroller_width(-3.0)
+        .with_anchor(iced_texture_cache::scrollable::Anchor::End)
+        .with_spacing(4);
     assert_eq!(
         (
-            bar.width,
-            bar.margin,
-            bar.scroller_width,
-            bar.alignment,
-            bar.spacing
+            bar.width(),
+            bar.margin(),
+            bar.scroller_width(),
+            bar.anchor(),
+            bar.spacing()
         ),
         (
             7.0,
@@ -541,9 +541,16 @@ fn a_scrollbar_reads_what_it_was_set_to() {
     );
     let defaults = iced_texture_cache::scrollable::Scrollbar::new();
     assert_eq!(
-        (defaults.width, defaults.scroller_width, defaults.spacing),
+        (
+            defaults.width(),
+            defaults.scroller_width(),
+            defaults.spacing()
+        ),
         (10.0, 10.0, None)
     );
+    // Hidden: both widths zero, as iced's.
+    let hidden = iced_texture_cache::scrollable::Scrollbar::hidden();
+    assert_eq!((hidden.width(), hidden.scroller_width()), (0.0, 0.0));
     let _ = Vector::ZERO;
 }
 

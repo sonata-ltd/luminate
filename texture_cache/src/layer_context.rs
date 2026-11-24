@@ -61,6 +61,14 @@ impl Parent {
         if member.attachment.get() != attachment {
             member.attachment.set(attachment);
             self.node.changed();
+            // What of it was noted in view earlier this frame went by where
+            // it was attached before (the scene drawing it ahead of this
+            // pass): that is not where it shows now. Its culled passes go by
+            // what is noted from here on, from where it is attached now.
+            let frame = renderer.frame();
+            if member.visible.get().is_some_and(|(at, _)| at == frame) {
+                member.visible.set(None);
+            }
         }
         *member.parent.borrow_mut() = Rc::downgrade(&self.node);
         member.asked.set(0);

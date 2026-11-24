@@ -424,3 +424,113 @@ where
 {
     Container::new(content)
 }
+
+/// A [`Container`] that fills all the available space and centers its content in it: iced's `center` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn center<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content).center(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available width and centers its content horizontally: iced's `center_x` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn center_x<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content).center_x(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available height and centers its content vertically: iced's `center_y` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn center_y<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content).center_y(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available width and aligns its content to the right: iced's `right` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn right<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content).align_right(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available space and aligns its content to the right, centered vertically: iced's `right_center` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn right_center<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content)
+        .align_right(Length::Fill)
+        .center_y(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available height and aligns its content to the bottom: iced's `bottom` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn bottom<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content).align_bottom(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available space and aligns its content to the bottom, centered horizontally: iced's `bottom_center` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn bottom_center<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content)
+        .center_x(Length::Fill)
+        .align_bottom(Length::Fill)
+}
+
+/// A [`Container`] that fills all the available space and aligns its content to the bottom right: iced's `bottom_right` helper, built on luminate's
+/// container (which reports how it draws).
+#[must_use]
+pub fn bottom_right<'a, Message, Theme, Renderer>(
+    content: impl Into<Element<'a, Message, Theme, Renderer>>,
+) -> Container<'a, Message, Theme, Renderer>
+where
+    Theme: Catalog + 'a,
+    Renderer: core::Renderer,
+{
+    container(content)
+        .align_right(Length::Fill)
+        .align_bottom(Length::Fill)
+}

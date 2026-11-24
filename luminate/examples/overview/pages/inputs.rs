@@ -6,9 +6,9 @@
 //! edited through the same [`Registry`] entry. Compare
 //! [`snapshot`](crate::pages::snapshot), which is dropped and restored.
 
-use iced_luminate::column;
 use iced_luminate::descriptor::Input;
 use iced_luminate::router::{Action, Lifecycle, Page, Registry};
+use iced_luminate::widget::column;
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 use crate::hero::{Hero, category};

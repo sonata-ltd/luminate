@@ -40,6 +40,12 @@ run cargo test -p iced_luminate
 # on macOS/Windows. The doc step catches links to feature-gated items.
 run cargo clippy --all-targets -p iced_luminate --no-default-features --features thread-pool,tiny-skia,x11 -- -D warnings
 RUSTDOCFLAGS="-D warnings" run cargo doc -p iced_luminate --no-deps --no-default-features --features thread-pool,tiny-skia,x11
+# An outside consumer of `iced_luminate::widget` (renamed dependency, no
+# `iced_texture_cache` of its own), alone so nothing unifies features into
+# it: built on each backend with an executor, its tests on tiny-skia.
+run cargo test -p luminate_consumer_check
+run cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
+run cargo build -p luminate_consumer_check --no-default-features --features wgpu
 
 # --- deny --------------------------------------------------------------------
 run cargo deny check

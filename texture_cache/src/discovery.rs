@@ -72,12 +72,15 @@ pub(crate) struct Discovery {
     pub(crate) bounds: Rectangle,
     /// Its candidate members, in drawing order.
     pub(crate) candidates: Vec<Candidate>,
-    /// The reports' generations, summed.
-    pub(crate) generation: u64,
     /// Every report received, hashed (each child's steps, in order): a
     /// scroll offset or a layout change of a reporting container changes
     /// it, members or not.
     pub(crate) reports: u64,
+    /// Where each candidate shows now, as far as its walk could tell
+    /// ([`Node::walked`](crate::node::Node::walked)), hashed in order: a
+    /// member moved into or out of view by its own transform alone changes
+    /// it, so that the members are found again.
+    pub(crate) shown: u64,
 }
 
 thread_local! {
@@ -96,7 +99,6 @@ struct Walk {
     /// on.
     frames: Vec<(DrawReport, Option<usize>)>,
     pending: Pending,
-    generation: u64,
     reports: std::collections::hash_map::DefaultHasher,
 }
 
@@ -128,7 +130,6 @@ impl Operation for Walk {
                 if self.unknown {
                     return;
                 }
-                self.generation = self.generation.wrapping_add(report.generation);
                 hash_report(&report, &mut self.reports);
                 self.frames.push((report, None));
                 operate(self);
@@ -186,12 +187,32 @@ pub(crate) fn discover(bounds: Rectangle, walk: impl FnOnce(&mut dyn Operation))
     walk(&mut operation);
     let candidates = FOUND.with(|found| std::mem::replace(&mut *found.borrow_mut(), outer));
     let _ = WALKS.fetch_add(1, Ordering::Relaxed);
+    let shown = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for candidate in &candidates {
+            match candidate.node.walked.get() {
+                Some(picture) => format!(
+                    "{:?}",
+                    (
+                        picture.composite.transform.to_matrix(),
+                        picture.geometry.cache_bounds,
+                        picture.children,
+                        picture.hidden,
+                    )
+                )
+                .hash(&mut hasher),
+                None => 0_u8.hash(&mut hasher),
+            }
+        }
+        hasher.finish()
+    };
     Discovery {
         eligible: !operation.unknown,
         bounds,
         candidates,
-        generation: operation.generation,
         reports: std::hash::Hasher::finish(&operation.reports),
+        shown,
     }
 }
 
@@ -203,6 +224,9 @@ fn hash_report(report: &DrawReport, hasher: &mut impl std::hash::Hasher) {
             hasher.write_u32(v.to_bits());
         }
     };
+    // Each report's own generation, in order: independent change tokens
+    // must not cancel out (a sum of (0, 1) and of (1, 0) is the same).
+    hasher.write_u64(report.generation);
     hasher.write_usize(report.children.len());
     for child in &report.children {
         hasher.write_usize(child.steps.len());
@@ -382,7 +406,9 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
     if depth > 64 {
         return Footprint::Anywhere;
     }
-    let Some(picture) = node.picture.get() else {
+    // As it shows now where that could be worked out before drawing (its
+    // transform standing still), as last drawn otherwise.
+    let Some(picture) = node.walked.get().or_else(|| node.picture.get()) else {
         return Footprint::Anywhere;
     };
     if picture.hidden {

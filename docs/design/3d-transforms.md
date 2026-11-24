@@ -1253,6 +1253,24 @@ tree tag, state, children and `operate` to their content,
   nothing under the culled viewport but something under the full one, or
   one that reorders children by viewport. That is the contract's limit,
   stated in `report`'s rustdoc.
+- *Trust is opt-in (third review).* A review showed the uncaught case is
+  real: a forwarding wrapper that clips only under a viewport taller than
+  200 px changed 1 360 pixels against a full traversal while every counter
+  stayed clean (`tests/findings.rs`, finding 1). Nothing in iced 0.14's
+  erased interface can tell such a wrapper apart: its tag, state,
+  children, diff, layout and `operate` are its content's, and its draw is
+  observable only through what it hands on, which under the culled
+  viewport is what the reports predicted. So a layer culls only when told
+  its content is trusted: `Layer::culled_discovery(true)`, off by default,
+  whose rustdoc states the promise (no hidden widget drawing differently
+  under a larger viewport than skipping what lies outside it; everything
+  painting within its layout box). Untold, a layer traverses in full,
+  which is always sound. The same review found that an unsound pass's
+  pixels stood (above: "what it drew of its own plane stands"); a live
+  layer's culled pass is now captured and shown only if sound, otherwise
+  discarded and drawn in full (finding 2). Report generations entered the
+  walk as a wrapping sum, so (0, 1) → (1, 0) refreshed nothing; each now
+  enters the ordered report hash (finding 3).
 - *Where it applies.* The passes that find members: a live layer's
   capture (its list then covers the culled viewport: `Node::covered`), a
   reach, a tiled layer's membership pass, a root drawn live. A texture
@@ -1341,8 +1359,10 @@ tree tag, state, children and `operate` to their content,
   only iced's container, button and scrollable catalogs, draws iced's and
   luminate's widgets to the same pixels). The scrollable's own
   `Direction`, `Scrollbar`, `Anchor` and `Viewport` keep iced's cases,
-  defaults, builders and getters; a `Scrollbar`'s settings are readable as
-  fields (`#[non_exhaustive]`, built through the builders, which clamp).
+  defaults and meaning; a `Scrollbar` is read through getters (`width()`)
+  and built through `with_*` builders (`with_width(..)`, which clamp), its
+  fields private — public fields could be mutated to values the builders
+  rule out.
   `Anchor` converts to and from iced's losslessly; no conversion is offered
   from iced's `Scrollbar`, `Direction` or `Viewport`, whose settings cannot
   be read. `the_scrollable_behaves_as_iceds` drives iced's and luminate's
@@ -1393,6 +1413,25 @@ tree tag, state, children and `operate` to their content,
   (seed 20: `A` recorded every frame at rest) and pinned by
   `an_unreached_member_asks_once` (passes at rest: 1 a frame before, 0
   after).
+- *Resources of a removed member* (`tests/culling.rs`,
+  `a_removed_member_lets_its_texture_go`). The cleanup contract, stated on
+  `TextureCache`: a layer removed from the tree drops its handles (its
+  state's, and the scene node's once the layer around finds its members
+  again, that frame); its texture goes at the first frame boundary (a
+  present, a headless screenshot) after the last handle, an application's
+  included, is dropped. A texture whose handles live but that no way of
+  drawing uses any more is freed at the boundary after a whole frame in
+  which nothing used it. The test records a member under an explicit
+  handle, removes it in a frame whose refresh is culled (asserted), drops
+  the handle, draws one more frame and asserts, by the cache's identity
+  (`testing::holds_texture`), that the store no longer holds its texture.
+  It fails with the store's reclamation disabled (`trim` keeping dead
+  entries) and with membership removal disabled — both routes, the state's
+  drop leaving its parent and a culled pass dropping a member it did not
+  find (either alone passes: the other removes it). The control,
+  `a_member_out_of_view_stays_valid`, moves the member 1 500 px out of view
+  and back: it stays the same member, drawn as a fresh build draws it, and
+  keeps its texture (measured: held while out of view).
 - *Differential coverage.* A layer `D` (a 2 000 px list of 40 rows in a 70
   px scrollable, holding a member) in four modes — none, a live member of
   the root, a tiled member of the root, a live layer of its own culled every

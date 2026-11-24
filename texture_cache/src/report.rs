@@ -43,7 +43,8 @@
 //!
 //! # What falls back
 //!
-//! Anything not positively reported. A layer walks its content first; if
+//! Every layer not told its content is trusted (the default), and, in a
+//! trusted one, anything not positively reported. A layer walks its content first; if
 //! any widget in it that has children asks to traverse them without having
 //! announced a report — every stock iced container (`column`, `row`,
 //! `container`, `button`, `scrollable`, `stack`, `pane_grid`, `tooltip`, …),
@@ -55,24 +56,35 @@
 //! [`Button`](crate::Button), [`Scrollable`](crate::Scrollable),
 //! [`Stack`](crate::Stack), [`Layer`](crate::Layer) and [`Reported`] report.
 //!
-//! # The safety net, and its limit
+//! # Trust: why culling is opt-in
 //!
-//! A widget that forwards its tree tag, state and `operate` to its content
-//! (iced's `container`-like wrappers `pin`, `themer`, `mouse_area`,
-//! `sensor`, `float`, `responsive`, `Element::map`, and any third-party one
-//! that does the same) is invisible to any walk. So a culled pass is also
-//! *checked* as it runs: every member that joins must be one the reports
-//! predicted under the culled viewport, in order, at the predicted
-//! translation, with no clip of unknown provenance open between the layer
-//! and it, and every viewport a reporting widget is handed must be the one
-//! the reports predicted. Anything else discards the pass's membership and
-//! the layer traverses its content in full.
+//! A widget can hand its tree tag, state, children, layout, `operate` and
+//! drawing to its content (iced's `container`-like wrappers `pin`,
+//! `themer`, `mouse_area`, `sensor`, `float`, `responsive`, `Element::map`
+//! do, and any third-party widget may). Such a widget is invisible to every
+//! walk and to every observation of a draw: nothing in iced's erased widget
+//! interface tells it apart, and one that clips, translates or draws
+//! differently only under a larger viewport behaves exactly like a
+//! forwarder under a culled one. No check can prove it harmless. So a
+//! [`Layer`](crate::Layer) draws its content culled only when told its
+//! content is trusted — [`Layer::culled_discovery`](crate::Layer::culled_discovery),
+//! off by default, whose documentation states the promise (no hidden
+//! widget whose drawing depends on the viewport beyond skipping what lies
+//! outside it; every widget painting within its layout box). Without it, a
+//! layer traverses its content in full, which is always sound.
 //!
-//! **What the check cannot catch**: a hidden wrapper whose effect is nothing
-//! under the culled viewport but something under the full one (it clips,
-//! translates, narrows or draws differently only when handed a larger
-//! viewport), or one that reorders its children by viewport. Such a wrapper
-//! is outside this contract.
+//! # The safety net
+//!
+//! Within trusted content, a culled pass is still *checked* as it runs:
+//! every member that joins must be one the reports predicted under the
+//! culled viewport, in order, at the predicted translation, with no clip of
+//! unknown provenance open between the layer and it, and every viewport a
+//! reporting widget is handed must be the one the reports predicted.
+//! Anything else discards the whole pass — its membership and its pixels
+//! (a pass drawn on screen is captured first and shown only if sound) —
+//! and the layer draws its content in full. The check catches what the
+//! drawing shows; it cannot catch a hidden widget that behaves differently
+//! only under the full viewport, which is what the trust promises away.
 //!
 //! # Refresh
 //!

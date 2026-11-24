@@ -1,0 +1,28 @@
+[package]
+name = "luminate_consumer_check"
+description = "An outside consumer of iced_luminate's widget namespace; never published"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Renamed on purpose, with no `iced_texture_cache` (nor `iced`) dependency of
+# its own: the namespace's macros must expand through `$crate` paths only.
+# The fewest features an application can run with: one backend, an executor
+# and (on Linux) a platform.
+lum = { package = "iced_luminate", path = "../luminate", default-features = false, features = ["thread-pool", "x11"] }
+
+[features]
+default = ["tiny-skia"]
+tiny-skia = ["lum/tiny-skia"]
+wgpu = ["lum/wgpu"]
+
+[dev-dependencies]
+iced_test.workspace = true

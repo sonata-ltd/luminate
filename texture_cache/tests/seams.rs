@@ -126,7 +126,7 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Grid {
 /// space) in the window, moved by a fraction of a pixel and `turn`ed.
 fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
     use iced_texture_cache::scrollable::{Direction, Scrollbar};
-    let hidden = || Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || Scrollbar::new().with_width(0).with_scroller_width(0);
     let placed = layer(canvas(Checks).width(2000.0).height(2000.0))
         .filter_quality(FilterQuality::CatmullRom)
         .transform(
@@ -228,11 +228,11 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
         iced_texture_cache::scrollable(content)
             .direction(iced_texture_cache::scrollable::Direction::Both {
                 vertical: iced_texture_cache::scrollable::Scrollbar::new()
-                    .width(0)
-                    .scroller_width(0),
+                    .with_width(0)
+                    .with_scroller_width(0),
                 horizontal: iced_texture_cache::scrollable::Scrollbar::new()
-                    .width(0)
-                    .scroller_width(0),
+                    .with_width(0)
+                    .with_scroller_width(0),
             })
             .into()
     };
@@ -291,7 +291,11 @@ fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
             )
             .transform_origin(TransformOrigin::TOP_LEFT)
             .opacity(0.5);
-        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+        let hidden = || {
+            scrollable::Scrollbar::new()
+                .with_width(0)
+                .with_scroller_width(0)
+        };
         let shown: El<'static> = scrollable(group)
             .direction(scrollable::Direction::Both {
                 vertical: hidden(),

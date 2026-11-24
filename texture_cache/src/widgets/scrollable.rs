@@ -2,9 +2,10 @@
 //! scrollbar: `iced_widget` 0.14's `scrollable` (MIT), adapted to report how
 //! it draws (see [`crate::report`]). Its style types are iced's own; its
 //! [`Direction`], [`Scrollbar`], [`Anchor`] and [`Viewport`] are this
-//! module's (iced's keep their fields private): the same cases, defaults,
-//! builders and getters as iced's, with a [`Scrollbar`]'s settings readable
-//! as fields. [`Anchor`] converts to and from iced's losslessly. No
+//! module's (iced's keep their fields private): the same cases, defaults
+//! and meaning as iced's; a [`Scrollbar`] is read through getters (`width()`)
+//! and built through `with_*` builders (`with_width(..)`). [`Anchor`]
+//! converts to and from iced's losslessly. No
 //! conversion is offered from iced's `Scrollbar`, `Direction` or
 //! `Viewport`: their settings cannot be read, so one would lose them.
 //!
@@ -305,27 +306,21 @@ impl Default for Direction {
 }
 
 /// A scrollbar within a [`Scrollable`]: iced's `Scrollbar`, with the same
-/// defaults and builders, its settings readable as fields (iced keeps them
-/// private).
+/// defaults and meaning, read through getters (`width()`) and built through
+/// `with_*` builders (`with_width(..)`). Widths are kept at zero or more:
+/// the settings cannot be set past the builders.
 ///
-/// Build one with [`Scrollbar::new`] (or [`Scrollbar::hidden`]) and the
-/// builders, which clamp widths to zero or more; the fields are for reading
-/// what a scrollbar is set to.
+/// ```compile_fail
+/// let mut bar = iced_texture_cache::scrollable::Scrollbar::new();
+/// bar.width = -1.0;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
 pub struct Scrollbar {
-    /// The width of the rail, in logical pixels (default 10).
-    pub width: f32,
-    /// The margin around the rail, in logical pixels (default 0).
-    pub margin: f32,
-    /// The width of the scroller, in logical pixels (default 10).
-    pub scroller_width: f32,
-    /// Where the scroller rests when the content fits: the start or the end
-    /// of the [`Viewport`] (default [`Anchor::Start`]).
-    pub alignment: Anchor,
-    /// The spacing between an embedded scrollbar and the content; `None`
-    /// (the default) floats the scrollbar over the content.
-    pub spacing: Option<f32>,
+    width: f32,
+    margin: f32,
+    scroller_width: f32,
+    alignment: Anchor,
+    spacing: Option<f32>,
 }
 
 impl Default for Scrollbar {
@@ -341,54 +336,86 @@ impl Default for Scrollbar {
 }
 
 impl Scrollbar {
-    /// Creates new [`Scrollbar`] for use in a [`Scrollable`].
+    /// A [`Scrollbar`] with iced's defaults: rail and scroller 10 px wide,
+    /// no margin, anchored at the start, floating over the content.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Create a [`Scrollbar`] with zero width to allow a [`Scrollable`] to scroll without a visible
-    /// scroller.
+    /// A [`Scrollbar`] of zero width: the [`Scrollable`] scrolls without a
+    /// visible scroller.
     #[must_use]
     pub fn hidden() -> Self {
-        Self::default().width(0).scroller_width(0)
+        Self::default().with_width(0).with_scroller_width(0)
     }
 
-    /// Sets the scrollbar width of the [`Scrollbar`] .
+    /// The width of the rail, in logical pixels.
     #[must_use]
-    pub fn width(mut self, width: impl Into<Pixels>) -> Self {
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// The margin around the rail, in logical pixels.
+    #[must_use]
+    pub fn margin(&self) -> f32 {
+        self.margin
+    }
+
+    /// The width of the scroller, in logical pixels.
+    #[must_use]
+    pub fn scroller_width(&self) -> f32 {
+        self.scroller_width
+    }
+
+    /// Where the scroller rests when the content fits: the start or the
+    /// end of the [`Viewport`].
+    #[must_use]
+    pub fn anchor(&self) -> Anchor {
+        self.alignment
+    }
+
+    /// The spacing between an embedded scrollbar and the content; `None`
+    /// when the scrollbar floats over the content.
+    #[must_use]
+    pub fn spacing(&self) -> Option<f32> {
+        self.spacing
+    }
+
+    /// With a rail `width` wide (negative widths are taken as zero).
+    #[must_use]
+    pub fn with_width(mut self, width: impl Into<Pixels>) -> Self {
         self.width = width.into().0.max(0.0);
         self
     }
 
-    /// Sets the scrollbar margin of the [`Scrollbar`] .
+    /// With a `margin` around the rail.
     #[must_use]
-    pub fn margin(mut self, margin: impl Into<Pixels>) -> Self {
+    pub fn with_margin(mut self, margin: impl Into<Pixels>) -> Self {
         self.margin = margin.into().0;
         self
     }
 
-    /// Sets the scroller width of the [`Scrollbar`] .
+    /// With a scroller `scroller_width` wide (negative widths are taken as
+    /// zero).
     #[must_use]
-    pub fn scroller_width(mut self, scroller_width: impl Into<Pixels>) -> Self {
+    pub fn with_scroller_width(mut self, scroller_width: impl Into<Pixels>) -> Self {
         self.scroller_width = scroller_width.into().0.max(0.0);
         self
     }
 
-    /// Sets the [`Anchor`] of the [`Scrollbar`] .
+    /// With the scroller anchored at `alignment`.
     #[must_use]
-    pub fn anchor(mut self, alignment: Anchor) -> Self {
+    pub fn with_anchor(mut self, alignment: Anchor) -> Self {
         self.alignment = alignment;
         self
     }
 
-    /// Sets whether the [`Scrollbar`] should be embedded in the [`Scrollable`], using
-    /// the given spacing between itself and the contents.
-    ///
-    /// An embedded [`Scrollbar`] will always be displayed, will take layout space,
-    /// and will not float over the contents.
+    /// Embedded in the [`Scrollable`], `spacing` from the content: an
+    /// embedded scrollbar is always shown, takes layout space and does not
+    /// float over the content.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+    pub fn with_spacing(mut self, spacing: impl Into<Pixels>) -> Self {
         self.spacing = Some(spacing.into().0);
         self
     }

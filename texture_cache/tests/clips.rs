@@ -109,7 +109,11 @@ fn nest(depth: usize, step: f32, side: f32) -> El<'static> {
         let clip = side - 2.0 * level as f32;
         // A scrollable clips its content in a clip layer of its own (a
         // container's `clip` only narrows the viewport it hands down).
-        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+        let hidden = || {
+            scrollable::Scrollbar::new()
+                .with_width(0)
+                .with_scroller_width(0)
+        };
         // Its content a pixel larger to the right and below, so it
         // overflows: iced clips a scrollable only then.
         let overflowing = container(inner).padding(Padding::default().right(1).bottom(1));

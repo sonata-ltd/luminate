@@ -162,7 +162,11 @@ fn scene(caches: &Caches, colours: (Color, Color)) -> El<'static> {
         ],
     )
     .opacity(0.5);
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     scrollable(group)
         .direction(scrollable::Direction::Both {
             vertical: hidden(),

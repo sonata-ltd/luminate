@@ -8,13 +8,20 @@
 //! reached through `iced_luminate` paths (`iced_luminate::iced`,
 //! `iced_luminate::router`, `iced_luminate::descriptor`, …): an application needs
 //! one dependency line.
+//!
+//! Widgets come from `iced_luminate::widget`: iced's names, with Luminate's
+//! containers (which report how they draw, so a layer around them can skip
+//! what is out of view) for `column`, `row`, `container`, `button`,
+//! `scrollable` and `stack`. The import does not change widgets built
+//! elsewhere: an `iced::widget::column` stays iced's, and a layer holding
+//! one draws its content in full, correctly.
 
 use iced_luminate::descriptor::{Axis, Button, ButtonHierarchy, Sidebar};
-use iced_luminate::iced::widget::{container, row, text};
 use iced_luminate::iced::{self, Length, Subscription, Task};
 use iced_luminate::router::{Registry, RouteMessage};
 use iced_luminate::theme::typography::FONT;
 use iced_luminate::widget::fading_scrollable::fading_scrollable;
+use iced_luminate::widget::{container, row, text};
 use iced_luminate::{Element, Luminate, Router, Theme};
 use iced_texture_cache::{FilterQuality, set_filter_quality};
 use luminate_examples_support::bench::Bench;

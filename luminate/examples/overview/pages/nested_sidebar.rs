@@ -6,9 +6,9 @@
 //! the outer router.
 
 use iced_luminate::descriptor::{Axis, Button, ButtonHierarchy, Sidebar};
-use iced_luminate::iced::widget::{container, row, text};
 use iced_luminate::iced::{Length, Padding, Subscription};
 use iced_luminate::router::{Action, Page, Registry, RouteMessage};
+use iced_luminate::widget::{container, row, text};
 use iced_luminate::{Element, Luminate, Renderer, Router, Theme};
 
 use crate::hero::Hero;

@@ -163,6 +163,44 @@ the usual way in. Sidebar and Header share their implementation in
 `widget::collapsible_bar`; the former has an inner trailing-edge shade, while
 the latter has an external edge-directed shadow.
 
+`iced_luminate::widget` is also the namespace to build views from: iced's
+widget names, with Luminate's own `column`, `row`, `grid`, `keyed::column`,
+`container`, `button`, `scrollable` and `stack` (and `column!`, `row!`,
+`stack!`), which report how they draw so that a layer around them can skip
+what is out of view; every other iced widget is re-exported by name.
+Layers and compositing live in `widget::compositing`.
+
+### Migrating from `iced::widget`
+
+Change the import; the code stays:
+
+```rust
+// Before: use iced::widget::{button, column, container, row, scrollable, text};
+use iced_luminate::widget::{button, column, container, row, scrollable, text};
+use iced_luminate::Element;
+
+# #[derive(Debug, Clone)] enum Message { Go }
+fn view<'a>() -> Element<'a, Message> {
+    container(scrollable(column![
+        row![text("a"), button("go").on_press(Message::Go)],
+        text("b"),
+    ]))
+    .padding(8)
+    .into()
+}
+```
+
+Styles are iced's types (`widget::button::Style`, `widget::container::Catalog`,
+…), so closures and themes carry over. Differences: the scrollable's
+`Direction`, `Scrollbar`, `Anchor` and `Viewport` are Luminate's own types
+(`Scrollbar` is built with `with_width(..)`, `with_margin(..)`, … and read
+with `width()`, …; `Anchor` converts to and from iced's); `progress_bar` and
+`table` are Luminate's widgets; the containers need a renderer implementing
+`iced_texture_cache::TextureRenderer` (Luminate's `Renderer` does).
+Widgets built elsewhere through `iced::widget` keep working inside layers,
+which then draw their content in full. A layer culls only when told its
+content is trusted: `layer(content).culled_discovery(true)`.
+
 ## Feature flags
 
 | Feature | Default | Effect |

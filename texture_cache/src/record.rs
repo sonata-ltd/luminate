@@ -509,6 +509,16 @@ pub trait TextureRenderer: iced_core::Renderer {
     #[must_use]
     fn fits(&self, size: Size<u32>) -> bool;
 
+    /// Whether the store holds a texture for `cache` now: `false` once an
+    /// evictable texture was freed (see [`set_evictable`](Self::set_evictable)),
+    /// so that what keeps the handle records it again before reading it.
+    /// The default, for a renderer that frees nothing, is `true`.
+    #[must_use]
+    fn holds(&self, cache: &TextureCache) -> bool {
+        let _ = cache;
+        true
+    }
+
     /// Whether `cache`'s texture is freed once a whole frame passes in
     /// which nothing recorded, composited or read it — for a layer whose
     /// way of drawing does not keep that texture (drawn live, or in tiles).
@@ -1675,6 +1685,11 @@ mod gpu {
             self.entries.frame.load(Ordering::Relaxed)
         }
 
+        /// Whether the store holds a texture of `id`. Diagnostics only.
+        pub(crate) fn holds(&self, id: Id) -> bool {
+            self.entries.lock().contains_key(&id)
+        }
+
         /// Textures the store is holding. Diagnostics only.
         pub(crate) fn texture_count(&self) -> usize {
             self.entries.lock().len()
@@ -2436,6 +2451,11 @@ mod cpu {
         /// Frame boundaries so far.
         pub(crate) fn frame(&self) -> u64 {
             self.entries.frame.load(Ordering::Relaxed)
+        }
+
+        /// Whether the store holds a texture of `id`. Diagnostics only.
+        pub(crate) fn holds(&self, id: Id) -> bool {
+            self.entries.lock().contains_key(&id)
         }
 
         /// Textures the store is holding. Diagnostics only.

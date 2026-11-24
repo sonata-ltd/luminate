@@ -9,8 +9,8 @@
 use std::any::Any;
 
 use iced_luminate::descriptor::Button;
-use iced_luminate::iced::widget::{column, text};
 use iced_luminate::router::{Action, Page, Registry};
+use iced_luminate::widget::{column, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 use crate::hero::Hero;

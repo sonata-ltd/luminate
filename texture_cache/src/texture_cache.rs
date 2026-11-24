@@ -77,6 +77,50 @@ pub(crate) struct Inner {
 /// handles where the lifetime of the content is: application state for a
 /// long-lived panel, widget state for something that comes and goes.
 ///
+/// A [`Layer`](crate::Layer) removed from the widget tree drops its own
+/// handles (its state's, and those of the scene's node, once the layer
+/// around has found its members again — that frame); its texture goes at
+/// the first frame boundary after the *last* handle, an application's
+/// included, is dropped. While handles live, a texture that no way of
+/// drawing uses any more — a layer drawn live or in tiles, a member a culled
+/// pass of the layer around no longer found, a surface no longer drawn — is
+/// freed at the frame boundary after a whole frame passes in which nothing
+/// recorded, composited or read it; the handle stays valid and records
+/// again when next needed.
+///
+/// The exact rule. The store stamps a texture with the frame it was last
+/// recorded, composited or read in (glass, a context, a reduction, a
+/// placement); a frame boundary (a `present` or a screenshot, before the
+/// frame drawn is rendered) frees an evictable texture whose stamp is older
+/// than the frame that just ended — one nothing used throughout that frame.
+/// What the frame drew holds its own references (GPU views, CPU handles),
+/// so freeing never takes anything from work already drawn. Making a
+/// texture evictable does not touch its stamp: a texture used earlier in
+/// the frame it becomes evictable in stays past that frame's boundary.
+///
+/// Out of view, a member is *kept* or *released* by whether the pass that
+/// finds the members of the layer around reaches it:
+///
+/// * Kept, its textures held as its way of drawing holds them: every member of a layer traversed
+///   in full (the default, or content not reporting how it draws); under
+///   culled discovery, a member whose layout box is in the culled viewport
+///   (in view, or on the way to a member in view), or whose transformed
+///   footprint is in view, though its box is not.
+/// * Released: a member a culled pass does not reach. Its textures, its
+///   members', and their prefiltered levels, glass inputs and tiles become
+///   evictable, and go by the rule above — at the boundary of the frame the
+///   pass ran in when nothing used them in it, later if something did (a
+///   pane of glass reading it). Drawn again, it records what was freed
+///   before anything reads it; its handles stay valid throughout.
+///
+/// Selection goes by where a member shows now: its attachment from the
+/// pass's own position, its picture as written when it was last updated,
+/// and, when its transform stands still, a change of that picture finds
+/// the members again in that frame. While its transform moves, no change
+/// finds them again (the picture before drawing is sampled at another
+/// moment than the one drawn): it stays a member, kept, until it stands
+/// still and the next pass refreshes the selection.
+///
 /// # Examples
 ///
 /// ```no_run

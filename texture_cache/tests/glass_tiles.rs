@@ -76,7 +76,11 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Pattern {
 }
 
 fn scene(source: &TextureCache) -> El<'static> {
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     stack![
         container(
             scrollable(cached(

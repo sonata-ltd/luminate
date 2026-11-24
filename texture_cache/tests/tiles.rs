@@ -125,9 +125,9 @@ fn stripes(width: f32) -> El<'static> {
 fn unbounded(content: El<'_>, horizontal: bool) -> El<'_> {
     use iced_texture_cache::scrollable::{Direction, Scrollbar};
     let direction = if horizontal {
-        Direction::Horizontal(Scrollbar::new().width(0).scroller_width(0))
+        Direction::Horizontal(Scrollbar::new().with_width(0).with_scroller_width(0))
     } else {
-        Direction::Vertical(Scrollbar::new().width(0).scroller_width(0))
+        Direction::Vertical(Scrollbar::new().with_width(0).with_scroller_width(0))
     };
     iced_texture_cache::scrollable(content)
         .direction(direction)
@@ -219,8 +219,8 @@ fn assert_a_huge_editor_draws_as_a_small_one(renderer: fn() -> Renderer, placeme
     let clipped = iced_texture_cache::scrollable(editor(&content, 300.0))
         .direction(iced_texture_cache::scrollable::Direction::Vertical(
             iced_texture_cache::scrollable::Scrollbar::new()
-                .width(0)
-                .scroller_width(0),
+                .with_width(0)
+                .with_scroller_width(0),
         ))
         .height(296.0);
     let reference = Harness::new(renderer()).frame(place(clipped.into(), placement, false));

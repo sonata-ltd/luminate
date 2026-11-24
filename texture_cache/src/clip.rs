@@ -161,6 +161,13 @@ impl ClipPolygon {
         Self::new(&map.clip_quad(rect))
     }
 
+    /// This polygon through the projective `map`; `None` when a vertex has
+    /// no image (behind the eye) or the image is degenerate.
+    pub(crate) fn map_homography(&self, map: Homography) -> Option<Self> {
+        let points: Option<Vec<Point>> = self.points().iter().map(|p| map.map_point(*p)).collect();
+        Self::new(&points?)
+    }
+
     /// This polygon through the affine `map`.
     pub(crate) fn map_affine(&self, map: Affine) -> Option<Self> {
         let points: Vec<Point> = self.points().iter().map(|p| map.map_point(*p)).collect();

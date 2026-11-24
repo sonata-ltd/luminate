@@ -24,11 +24,18 @@ use iced::{Color, Degrees, Event, Length, Padding, Point, Rectangle, Size, Vecto
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::report::{self, ChildReport, DrawReport, DrawReporting};
 use iced_texture_cache::testing::{
-    DiscoveryCounts, cull_members, discovery_counts, exact_sampling, force_tiles,
-    headless_tiny_skia, reset_discovery_counts,
+    DiscoveryCounts, cull_members, derived_textures, discovery_counts, exact_sampling, force_tiles,
+    glass_records, headless_tiny_skia, holds_texture, reset_discovery_counts,
 };
 use iced_texture_cache::transform::TransformList;
-use iced_texture_cache::{Renderer, layer, stack};
+use iced_texture_cache::{Renderer, TextureCache, stack};
+
+/// A layer whose content is trusted to report how it draws: culled
+/// discovery allowed (`Layer::culled_discovery`), as every layer in these
+/// tests is.
+fn layer<'a>(content: impl Into<El<'a>>) -> iced_texture_cache::Layer<'a, ()> {
+    iced_texture_cache::layer(content).culled_discovery(true)
+}
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -109,8 +116,8 @@ fn canvas_cell(i: usize) -> El<'static> {
 fn hidden() -> iced_texture_cache::scrollable::Direction {
     iced_texture_cache::scrollable::Direction::Vertical(
         iced_texture_cache::scrollable::Scrollbar::new()
-            .width(0)
-            .scroller_width(0),
+            .with_width(0)
+            .with_scroller_width(0),
     )
 }
 
@@ -1117,6 +1124,458 @@ fn assert_an_unreached_member_asks_once(renderer: fn() -> Renderer) {
     assert_eq!(at_rest, 0, "passes at rest: {work:?}");
 }
 
+// A member removed from the tree during a culled refresh lets its texture
+// go: at the first frame boundary (a present, or a headless screenshot)
+// after its last handle is dropped — `TextureCache`'s documented contract.
+// The control: a member that only moves out of view stays a valid member.
+
+/// A live list (culled) whose row 0 holds a member drawn into `cache`,
+/// moved by `by`, or no member at all.
+fn list_with_member(member: Option<(TextureCache, Vector)>) -> El<'static> {
+    let top: El<'static> = match member {
+        Some((cache, by)) => {
+            iced_texture_cache::row![layer(solid(ORANGE, 40.0, 40.0)).cache(cache).translate(by)]
+                .height(50.0)
+                .into()
+        }
+        None => iced_texture_cache::row![space().width(40.0)]
+            .height(50.0)
+            .into(),
+    };
+    live_list(top, 1, true)
+}
+
+fn fresh_shot(renderer: fn() -> Renderer, scene: El<'static>) -> Vec<u8> {
+    cull_members(false);
+    let shot = Window::new(renderer()).frame(scene);
+    cull_members(true);
+    shot
+}
+
+fn assert_a_removed_member_lets_its_texture_go(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let mut handle = Some(TextureCache::new());
+    let id = handle.as_ref().map(TextureCache::id).expect("set above");
+    let mut window = Window::new(renderer());
+    for frame in 0..3 {
+        let cache = handle.clone().expect("held until removed");
+        let shot = window.frame(list_with_member(Some((cache.clone(), Vector::ZERO))));
+        let reference = fresh_shot(
+            renderer,
+            list_with_member(Some((TextureCache::new(), Vector::ZERO))),
+        );
+        assert_eq!(differing(&shot, &reference), 0, "frame {frame}");
+    }
+    assert!(
+        holds_texture(&window.renderer, id),
+        "the member's texture was recorded"
+    );
+    // Frame 3: the member leaves the tree; its parent finds its members
+    // again, culled.
+    reset_discovery_counts();
+    let shot = window.frame(list_with_member(None));
+    let work = discovery_counts();
+    assert_eq!(
+        differing(&shot, &fresh_shot(renderer, list_with_member(None))),
+        0,
+        "frame 3"
+    );
+    assert!(
+        work.culled_passes >= 1,
+        "the refresh was not culled: {work:?}"
+    );
+    assert_eq!(work.fallbacks, 0, "{work:?}");
+    // The last external handle goes; the next frame boundary frees it.
+    handle = None;
+    let _ = handle;
+    let _ = window.frame(list_with_member(None));
+    assert!(
+        !holds_texture(&window.renderer, id),
+        "the removed member's texture is still held one frame boundary after its last handle"
+    );
+}
+
+fn assert_a_member_out_of_view_stays_valid(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    let cache = TextureCache::new();
+    let mut window = Window::new(renderer());
+    // In view, then moved 1 500 px down (out of view) at frame 3, then back
+    // at frame 6: the same member, drawn as a fresh build draws it.
+    for frame in 0..8 {
+        let by = if (3..6).contains(&frame) {
+            Vector::new(0.0, 1500.0)
+        } else {
+            Vector::ZERO
+        };
+        reset_discovery_counts();
+        let shot = window.frame(list_with_member(Some((cache.clone(), by))));
+        let work = discovery_counts();
+        let reference = fresh_shot(renderer, list_with_member(Some((TextureCache::new(), by))));
+        assert_eq!(differing(&shot, &reference), 0, "frame {frame}: {work:?}");
+        assert_eq!(work.fallbacks, 0, "frame {frame}: {work:?}");
+        // Its box stays in row 0, in view: every pass reaches it, it stays a
+        // member and keeps its texture while drawn out of view.
+        assert!(
+            holds_texture(&window.renderer, cache.id()),
+            "frame {frame}: a member the pass reaches keeps its texture"
+        );
+    }
+    assert!(
+        holds_texture(&window.renderer, cache.id()),
+        "back in view, drawn from its texture"
+    );
+}
+
+// The other side: what happens to a member's texture when culled passes of
+// the layer around stop reaching it. The rule (`TextureCache`, *Memory*): a
+// dropped member's textures are freed at the first frame boundary ending a
+// whole frame in which nothing used them; dropping never erases a use; a
+// member is selected by where it is attached now, so a jump out of view
+// drops it in the frame of the jump; and a handle back in view records
+// again before it is drawn.
+
+/// Left to right: a pane of glass over `cache` (when `glass`), and in a root
+/// layer (not invalidating itself on events) a live list scrolled by the
+/// wheel whose row 0 holds a member drawn into `cache`.
+fn list_with_released(cache: TextureCache, glass: bool, reference: bool) -> El<'static> {
+    let top: El<'static> =
+        iced_texture_cache::row![layer(solid(ORANGE, 40.0, 40.0)).cache(cache.clone())]
+            .height(50.0)
+            .into();
+    let mut rows = vec![top];
+    rows.extend((1..40).map(cell));
+    let list =
+        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+            .direction(hidden())
+            .height(100.0);
+    let pane: El<'static> = if glass {
+        iced_texture_cache::frosted(cache)
+            .radius(2.0)
+            .width(30.0)
+            .height(30.0)
+            .into()
+    } else {
+        space().width(30.0).into()
+    };
+    // The pane outside the root layer: drawn, and reading, every frame.
+    iced_texture_cache::row![pane, layer(list).auto_invalidate(reference)].into()
+}
+
+/// Frames of `scene` (built around a cache) with `events`, each compared
+/// with a window drawn in full given the same events (around a cache of its
+/// own); the texture of the cache held after each frame.
+fn held_after_each_frame(
+    renderer: fn() -> Renderer,
+    frames: usize,
+    cache: &TextureCache,
+    scene: &dyn Fn(TextureCache, usize, bool) -> El<'static>,
+    events: &dyn Fn(usize) -> Vec<Event>,
+) -> Vec<bool> {
+    let kept_in_full = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let mut fresh = Window::new(renderer());
+    let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
+    let mut held = Vec::new();
+    for frame in 0..frames {
+        let events = events(frame);
+        reset_discovery_counts();
+        let shot = window.frame_with(scene(cache.clone(), frame, false), &events, cursor);
+        let work = discovery_counts();
+        cull_members(false);
+        let reference = fresh.frame_with(scene(kept_in_full.clone(), frame, true), &events, cursor);
+        cull_members(true);
+        assert_eq!(differing(&shot, &reference), 0, "frame {frame}: {work:?}");
+        assert_eq!(work.fallbacks, 0, "frame {frame}: {work:?}");
+        held.push(holds_texture(&window.renderer, cache.id()));
+    }
+    held
+}
+
+/// The wheel: 1 000 px down at frame 3, back up at frame 7.
+fn away_and_back(frame: usize) -> Vec<Event> {
+    match frame {
+        3 => vec![wheel(-1000.0)],
+        7 => vec![wheel(1000.0)],
+        _ => Vec::new(),
+    }
+}
+
+fn assert_a_member_culled_away_is_released(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Last used in frame 2; the culled pass of frame 3 (after the scroll)
+    // does not reach it, and nothing uses it in frame 3: freed at that
+    // frame's boundary, its handle still held. Back in view at frame 7, it
+    // records into the same cache again.
+    let held = held_after_each_frame(
+        renderer,
+        10,
+        &TextureCache::new(),
+        &|cache, _, reference| list_with_released(cache, false, reference),
+        &away_and_back,
+    );
+    assert_eq!(
+        held,
+        [
+            true, true, true, false, false, false, false, true, true, true
+        ],
+        "texture held after each frame"
+    );
+}
+
+fn assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // A pane of glass ahead of the list reads the member's texture in
+    // frames 0–3, the frame of the drop included: it stays past frame 3's
+    // boundary for that use, and goes at frame 4's, the first frame it is
+    // not used in.
+    let held = held_after_each_frame(
+        renderer,
+        6,
+        &TextureCache::new(),
+        &|cache, frame, reference| list_with_released(cache, frame <= 3, reference),
+        &away_and_back,
+    );
+    assert_eq!(
+        held,
+        [true, true, true, true, false, false],
+        "texture held after each frame"
+    );
+}
+
+/// A live list whose row 30 (1 500 px down) holds a member drawn into
+/// `cache`, moved up by `lift`: 1 500 shows it at the top.
+fn lifted_member(cache: TextureCache, lift: f32, reference: bool) -> El<'static> {
+    lifted_by(
+        cache,
+        iced_animate::Anim::from(Vector::new(60.0, -lift)),
+        reference,
+    )
+}
+
+/// [`lifted_member`] moved by `offset`, which may be animated.
+fn lifted_by(
+    cache: TextureCache,
+    offset: iced_animate::Anim<Vector>,
+    reference: bool,
+) -> El<'static> {
+    let mut rows: Vec<El<'static>> = (0..40).map(cell).collect();
+    rows[30] = iced_texture_cache::row![
+        layer(solid(ORANGE, 40.0, 40.0))
+            .cache(cache)
+            .translate(offset)
+    ]
+    .height(50.0)
+    .into();
+    layer(
+        iced_texture_cache::scrollable(
+            layer(iced_texture_cache::column(rows))
+                .live_at_rest(true)
+                .auto_invalidate(reference),
+        )
+        .direction(hidden())
+        .height(100.0),
+    )
+    .auto_invalidate(reference)
+    .into()
+}
+
+fn assert_a_visible_transformed_member_stays_selected(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Its layout box far out of view, its transform shows it at the top:
+    // every pass reaches it (by its transformed footprint), and it stays a
+    // member with its texture, recorded once.
+    let cache = TextureCache::new();
+    let held = held_after_each_frame(
+        renderer,
+        6,
+        &cache,
+        &|cache, _, reference| lifted_member(cache, 1500.0, reference),
+        &|_| Vec::new(),
+    );
+    assert_eq!(held, [true; 6], "texture held after each frame");
+    assert_eq!(cache.record_count(), 1, "recorded once, then kept");
+}
+
+fn assert_a_member_moved_away_by_its_transform_is_released_that_frame(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Shown at the top by its transform for frames 0–2; at frame 3 the
+    // transform (standing still, so the walk can say where it shows) takes
+    // it back to its box, 1 500 px down: the walk sees it leave the view,
+    // the pass of frame 3 does not reach it, and nothing uses it in frame 3:
+    // freed at that frame's boundary. Back at frame 7, recorded again.
+    let held = held_after_each_frame(
+        renderer,
+        10,
+        &TextureCache::new(),
+        &|cache, frame, reference| {
+            let lift = if (3..7).contains(&frame) { 0.0 } else { 1500.0 };
+            lifted_member(cache, lift, reference)
+        },
+        &|_| Vec::new(),
+    );
+    assert_eq!(
+        held,
+        [
+            true, true, true, false, false, false, false, true, true, true
+        ],
+        "texture held after each frame"
+    );
+}
+
+fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    // Shown at the top by its transform; from frame 3 it moves (a spring,
+    // 200 ms) back to its box, 1 500 px down. While it moves the walk cannot
+    // say where it shows (it is sampled when drawn), so it stays selected
+    // where it was last drawn and keeps its texture; once it stands still
+    // the walk sees it out of view, the pass after drops it, and its texture
+    // goes at the boundary of the first frame nothing used it in.
+    let curve = iced_animate::Curve::spring(iced_animate::SpringParams::new(
+        0.0,
+        Duration::from_millis(200),
+    ));
+    let cache = TextureCache::new();
+    let kept_in_full = TextureCache::new();
+    let (motion, motion_in_full) = (iced_animate::Motion::new(), iced_animate::Motion::new());
+    let mut window = Window::new(renderer());
+    let mut fresh = Window::new(renderer());
+    let target = |frame: usize| {
+        let lift = if frame < 3 { 1500.0 } else { 0.0 };
+        Vector::new(60.0, -lift)
+    };
+    let mut held = Vec::new();
+    let mut moving = Vec::new();
+    for frame in 0..30 {
+        let offset = motion.to(iced_animate::key!(), curve, target(frame));
+        let shot = window.frame(
+            motion
+                .host(lifted_by(cache.clone(), offset.clone(), false))
+                .into(),
+        );
+        // Still moving once this frame's tick is done.
+        moving.push(offset.is_animating());
+        let offset = motion_in_full.to(iced_animate::key!(), curve, target(frame));
+        cull_members(false);
+        let reference = fresh.frame(
+            motion_in_full
+                .host(lifted_by(kept_in_full.clone(), offset, true))
+                .into(),
+        );
+        cull_members(true);
+        assert_eq!(differing(&shot, &reference), 0, "frame {frame}");
+        held.push(holds_texture(&window.renderer, cache.id()));
+    }
+    let settled = moving
+        .iter()
+        .rposition(|moving| *moving)
+        .map_or(0, |last| last + 1);
+    assert!(
+        (4..28).contains(&settled),
+        "the motion settles in the run: {moving:?}"
+    );
+    assert!(
+        held[..settled].iter().all(|held| *held),
+        "kept while moving: {held:?}"
+    );
+    // `settled`: the first frame whose tick left it standing still; the
+    // walk of the next frame sees it out of view and its pass drops it, with
+    // nothing using it that frame: freed at its boundary.
+    assert!(
+        held[settled + 1..].iter().all(|held| !held),
+        "released once it stands still and a pass ran: {held:?} (settled at {settled})"
+    );
+}
+
+/// [`list_with_released`] with the member 1 100 px tall, so that with tiles
+/// forced it is drawn in tiles, and glass over it reads its tiles through
+/// glass inputs it keeps.
+fn list_with_tiled(cache: TextureCache, glass: bool, reference: bool) -> El<'static> {
+    let top: El<'static> =
+        iced_texture_cache::row![layer(solid(ORANGE, 40.0, 1100.0)).cache(cache.clone())].into();
+    let mut rows = vec![top];
+    rows.extend((1..40).map(cell));
+    let list =
+        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+            .direction(hidden())
+            .height(100.0);
+    let pane: El<'static> = if glass {
+        iced_texture_cache::frosted(cache)
+            .radius(2.0)
+            .width(30.0)
+            .height(30.0)
+            .into()
+    } else {
+        space().width(30.0).into()
+    };
+    iced_texture_cache::row![pane, layer(list).auto_invalidate(reference)].into()
+}
+
+fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> Renderer) {
+    let _alone = alone();
+    force_tiles(true);
+    let cache = TextureCache::new();
+    let kept_in_full = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let mut fresh = Window::new(renderer());
+    let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
+    // Glass reads the member through its tiles in frames 0–4 and 7–8; the
+    // list scrolls it out of view at frame 3 and back at frame 9.
+    let glass = |frame: usize| !(5..7).contains(&frame);
+    let events = |frame: usize| match frame {
+        3 => vec![wheel(-2500.0)],
+        9 => vec![wheel(2500.0)],
+        _ => Vec::new(),
+    };
+    let mut rows = Vec::new();
+    for frame in 0..11 {
+        let records = glass_records();
+        let shot = window.frame_with(
+            list_with_tiled(cache.clone(), glass(frame), false),
+            &events(frame),
+            cursor,
+        );
+        let recorded = glass_records() - records;
+        let derived = derived_textures(&window.renderer, &cache);
+        cull_members(false);
+        let reference = fresh.frame_with(
+            list_with_tiled(kept_in_full.clone(), glass(frame), true),
+            &events(frame),
+            cursor,
+        );
+        cull_members(true);
+        assert_eq!(differing(&shot, &reference), 0, "frame {frame}");
+        rows.push((recorded, derived));
+    }
+    force_tiles(false);
+    // (glass inputs recorded that frame, (derived handles kept, held)) after
+    // each frame.
+    let (_, (kept, held)) = rows[2];
+    assert!(kept >= 2 && held == kept, "in view, read: {rows:?}");
+    // Frame 3: glass reads the member (its glass input), then the list's
+    // pass drops it. The input, used that frame, stays past its boundary;
+    // its tiles, which nothing used in frame 3, go at it.
+    let (_, (kept, held)) = rows[3];
+    assert!(
+        held >= 1 && held < kept,
+        "used in the frame of the drop: {rows:?}"
+    );
+    // Frame 5: nothing reads it; at frame 5's boundary every derived
+    // texture is freed, the handles kept until the next read.
+    assert_eq!(rows[5].1.1, 0, "freed after a frame unused: {rows:?}");
+    // Frame 7: glass over it again: the freed input is recorded again
+    // before it is read (the picture above matched the full traversal).
+    assert!(
+        rows[7].0 >= 1 && rows[7].1.1 >= 1,
+        "recorded again: {rows:?}"
+    );
+}
+
+fn wheel(y: f32) -> Event {
+    Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+    })
+}
+
 // 6. Scrolling: a member joined under a culled viewport, in a scrollable
 // reaching past it, is cut by the scrollable's clip as a full traversal
 // opens it — not by the culled viewport — when the view moves on.
@@ -1535,4 +1994,17 @@ both! {
     refresh_outer_scroll => assert_refresh_outer_scroll;
     refresh_coverage => assert_refresh_coverage;
     an_unreached_member_asks_once => assert_an_unreached_member_asks_once;
+    a_removed_member_lets_its_texture_go => assert_a_removed_member_lets_its_texture_go;
+    a_member_out_of_view_stays_valid => assert_a_member_out_of_view_stays_valid;
+    a_member_culled_away_is_released => assert_a_member_culled_away_is_released;
+    a_member_used_in_the_frame_it_is_dropped_stays_for_it =>
+        assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it;
+    a_dropped_members_derived_textures_follow_the_rule =>
+        assert_a_dropped_members_derived_textures_follow_the_rule;
+    a_visible_transformed_member_stays_selected =>
+        assert_a_visible_transformed_member_stays_selected;
+    a_stale_selection_expires_after_the_refresh =>
+        assert_a_stale_selection_expires_after_the_refresh;
+    a_member_moved_away_by_its_transform_is_released_that_frame =>
+        assert_a_member_moved_away_by_its_transform_is_released_that_frame;
 }

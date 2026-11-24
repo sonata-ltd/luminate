@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support"]
+members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check"]
 
 [workspace.package]
 version = "0.1.0"

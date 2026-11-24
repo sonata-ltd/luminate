@@ -35,8 +35,16 @@ See `RELEASING.md` for the publish order.
 - Library code uses `iced_core`/`iced_runtime`/`iced_graphics`; only
   `iced_luminate` and the examples use the `iced` facade. Everything builds on
   Linux, macOS and Windows; `x11`/`wayland` are pass-throughs only.
-- `with_*` names a constructor; builder setters are unprefixed; no `is_*`
-  setters. Constructors, builders and pure getters are `#[must_use]`.
+- Names for a value that is both read and configured: `width()` reads it,
+  `with_width(v)` is a consuming builder, `set_width(v)` mutates through
+  `&mut self` where that is needed. No `current_width()`, `width_value()` or
+  similar workarounds. `with_*` also names constructors (`with_children`).
+  Where no getter takes the plain name, builder setters stay unprefixed, as
+  iced's are (`.padding(..)`, `.width(..)`). No `is_*` setters.
+  Constructors, builders and pure getters are `#[must_use]`.
+- Widgets for applications live in `iced_luminate::widget`: a reporting
+  container is exported there under iced's name; any other iced widget is
+  re-exported by name, never by a wildcard.
 - Prose is British ("colour"), identifiers follow iced ("Color").
 
 ## Errors and logging

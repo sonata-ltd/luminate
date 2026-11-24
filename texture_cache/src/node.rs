@@ -329,6 +329,10 @@ pub(crate) struct Node {
     released_in: Cell<Option<u64>>,
     mips_used: Cell<bool>,
     glass_used: Cell<bool>,
+    /// A pass of its parent no longer found it (see [`release_dropped`]):
+    /// its textures, its prefiltered levels, glass inputs and tiles
+    /// included, are evictable in the store until it is drawn again.
+    dropped: Cell<bool>,
     /// Its tiles were let go of (see [`Node::release_unused`]): the next
     /// tiling starts over.
     pub(crate) tiles_released: Cell<bool>,
@@ -338,6 +342,12 @@ pub(crate) struct Node {
     pub(crate) surface_in_tiles: Cell<bool>,
     /// Its picture, as last written.
     pub(crate) picture: PictureCell,
+    /// Its picture as its widget would draw it now, worked out when it was
+    /// last walked (`operate`) since it was last drawn, and only when its
+    /// transform is not moving: what the walk of the layer around selects
+    /// it by (`crate::discovery`). `None` once it is drawn (the picture
+    /// drawn is then as current), or when it could not be said.
+    pub(crate) walked: PictureCell,
     /// Where it lies in its parent's content.
     pub(crate) attachment: Cell<Attachment>,
     /// Its members, in paint order, as its content was last drawn.
@@ -424,6 +434,9 @@ pub(crate) struct Node {
     /// The layer around it it asked to be reached by while it had not
     /// joined (as a pointer; 0 for none): it asks once.
     pub(crate) asked: Cell<usize>,
+    /// The surface glass reads over this 3D context (all of its parts, in
+    /// the space the pane is drawn in) and the stamp it was recorded under.
+    pub(crate) glass_context: RefCell<(TextureCache, Option<(u64, u64)>)>,
     /// What the last walk of its content found (`crate::discovery`).
     pub(crate) discovery: RefCell<Option<Rc<crate::discovery::Discovery>>>,
     /// What of its layout space is in view, and the frame that was found
@@ -467,9 +480,11 @@ impl Node {
             released_in: Cell::new(None),
             mips_used: Cell::new(false),
             glass_used: Cell::new(false),
+            dropped: Cell::new(false),
             tiles_released: Cell::new(false),
             surface_in_tiles: Cell::new(false),
             picture: PictureCell::default(),
+            walked: PictureCell::default(),
             attachment: Cell::new(Attachment::default()),
             members: RefCell::new(Vec::new()),
             parent: RefCell::new(Weak::new()),
@@ -502,6 +517,7 @@ impl Node {
             tile_version: Cell::new(0),
             needs_tiles: Cell::new(false),
             discovery: RefCell::new(None),
+            glass_context: RefCell::new((TextureCache::new(), None)),
             asked: Cell::new(0),
             visible: Cell::new(None),
             joined_under: Cell::new(None),
@@ -623,23 +639,67 @@ impl Node {
         }
     }
 
-    /// Its textures and its members', no longer drawn: see
-    /// [`release_dropped`].
+    /// Its textures and its members', no longer drawn: every one of them
+    /// evictable in the store, which frees each at the first frame
+    /// boundary that ends a whole frame without a use of it — usage the
+    /// store tracks per texture, which this does not touch: a texture used
+    /// earlier in the frame it is dropped in stays for that frame, and one
+    /// still read (by glass, say) stays while it is. The handles stay, and
+    /// [`Node::forget_evicted`] lets go of those the store freed before
+    /// anything reads them. See [`release_dropped`].
     fn release_all<R: TextureRenderer>(&self, renderer: &mut R) {
+        self.dropped.set(true);
+        self.set_derived_evictable(renderer, true);
         renderer.set_evictable(&self.own.borrow().clone(), true);
         renderer.set_evictable(&self.surface.borrow().clone(), true);
         for (cache, _) in self.surface_tiles.borrow().values() {
             renderer.set_evictable(cache, true);
         }
-        self.mips.borrow_mut().clear();
-        self.glass_inputs.borrow_mut().clear();
-        if !self.tiles.borrow().is_empty() {
+        for member in self.members.borrow().iter() {
+            member.release_all(renderer);
+        }
+    }
+
+    /// Its prefiltered levels, glass inputs and tiles, (not) evictable.
+    fn set_derived_evictable<R: TextureRenderer>(&self, renderer: &mut R, evictable: bool) {
+        for (cache, _) in self.mips.borrow().values() {
+            renderer.set_evictable(cache, evictable);
+        }
+        for input in self.glass_inputs.borrow().values() {
+            renderer.set_evictable(&input.cache, evictable);
+        }
+        for entry in self.tiles.borrow().values() {
+            renderer.set_evictable(&entry.cache, evictable);
+        }
+    }
+
+    /// Before anything reads what it keeps: a dropped layer lets go of the
+    /// handles whose textures the store freed (a tiling with a tile gone
+    /// starts over), so that each is recorded again before it is read; and
+    /// drawn again (`drawn`), it is dropped no more.
+    pub(crate) fn forget_evicted<R: TextureRenderer>(&self, renderer: &mut R, drawn: bool) {
+        if !self.dropped.get() {
+            return;
+        }
+        self.mips
+            .borrow_mut()
+            .retain(|_, (cache, _)| renderer.holds(cache));
+        self.glass_inputs
+            .borrow_mut()
+            .retain(|_, input| renderer.holds(&input.cache));
+        let tile_gone = self
+            .tiles
+            .borrow()
+            .values()
+            .any(|entry| !renderer.holds(&entry.cache));
+        if tile_gone {
             self.tiles.borrow_mut().clear();
             self.areas.borrow_mut().clear();
             self.tiles_released.set(true);
         }
-        for member in self.members.borrow().iter() {
-            member.release_all(renderer);
+        if drawn {
+            self.dropped.set(false);
+            self.set_derived_evictable(renderer, false);
         }
     }
 
@@ -717,6 +777,7 @@ pub(crate) fn render<R: TextureRenderer>(
     clip: Option<&ClipPolygon>,
     viewport: Rectangle,
 ) {
+    node.forget_evicted(renderer, true);
     node.release_unused(renderer);
     let Some(picture) = node.picture.get() else {
         forget_context(node);
@@ -1025,9 +1086,10 @@ fn record_list<R: TextureRenderer>(node: &Node, picture: &Picture, renderer: &mu
 }
 
 /// A member a pass of its parent did not find (culled out of view): its
-/// textures, and its members', are freed once a frame passes in which
-/// nothing uses them, as a fresh window would never have recorded them; it
-/// records again if found again (drawing it marks its own texture kept).
+/// textures, and its members', are freed at the first frame boundary that
+/// ends a whole frame in which nothing used them, as a fresh window would
+/// never have recorded them; it records again if found again (drawing it
+/// marks its own texture kept). See [`Node::release_all`].
 pub(crate) fn release_dropped<R: TextureRenderer>(node: &Rc<Node>, renderer: &mut R) {
     node.release_all(renderer);
     node.released_in.set(None);
@@ -1423,6 +1485,7 @@ fn flatten_context_for_glass<R: TextureRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     pane: Rectangle,
+    frost: crate::record::Frost,
 ) -> bool {
     let Some(context) = CONTEXTS.with(|contexts| {
         let mut contexts = contexts.borrow_mut();
@@ -1440,60 +1503,64 @@ fn flatten_context_for_glass<R: TextureRenderer>(
     let Some(back) = current.inverse() else {
         return true;
     };
-    // The part under the pane: the one whose picture, where its space lies
-    // on the device, meets the pane most.
-    let pane = current.bounds_of(pane);
-    let chosen = {
-        let parts = node.context_parts.borrow();
-        let mut best: Option<(usize, f32, Rectangle, Homography)> = None;
-        for (at, part) in parts.iter().enumerate() {
-            let Some(extent) = context_extent(&part.planes, part.viewport) else {
-                continue;
-            };
-            let Some(to_device) = resolve(renderer, part.to_device, part.space) else {
-                continue;
-            };
-            let Some(shown) =
-                ClipPolygon::mapped_rect(to_device, extent).map(|shown| shown.bounds())
-            else {
-                continue;
-            };
-            let overlap = shown.intersection(&pane).map_or(0.0, |meet| meet.area());
-            if best.as_ref().is_none_or(|(_, area, _, _)| overlap > *area) {
-                best = Some((at, overlap, extent, to_device));
-            }
-        }
-        best
-    };
-    let Some((at, _, extent, to_device)) = chosen else {
+    // Every part of the context (a group surface in tiles shows it in
+    // several), each carried from its own space into the space the pane is
+    // drawn in and cut to the region it shows there (parts are disjoint),
+    // drawn into one surface: a pane over several parts reads them all.
+    let pieces = context_pieces(&node, renderer, back);
+    let Some(extent) = pieces
+        .iter()
+        .map(|(_, shown)| shown.bounds())
+        .reduce(|a, b| a.union(&b))
+    else {
         return true;
     };
-    let (planes, surface, stamp_held) = {
-        let parts = node.context_parts.borrow();
-        let part = &parts[at];
-        (part.planes.clone(), part.surface.clone(), part.stamp)
-    };
-    let origin = Vector::new(-extent.x, -extent.y);
     let scale = renderer.scale_factor();
-    let physical = Size::new(
-        (extent.width * scale).ceil().max(1.0) as u32,
-        (extent.height * scale).ceil().max(1.0) as u32,
-    );
-    let shifted: Vec<ContextPlane> = planes
+    let physical_of = |extent: Rectangle| {
+        Size::new(
+            (extent.width * scale).ceil().max(1.0) as u32,
+            (extent.height * scale).ceil().max(1.0) as u32,
+        )
+    };
+    // Too large for one texture (the parts are tiles of something larger
+    // than a texture): only what the pane reads, the pane and as far
+    // around it as the blur reads.
+    let extent = if renderer.fits(physical_of(extent)) {
+        extent
+    } else {
+        let gutter = crate::blur::Blur::resolve(frost.radius, scale, frost.downscale)
+            .map_or(0.0, |blur| blur.gutter() as f32 / scale);
+        let Some(read) = pane.expand(gutter).intersection(&extent) else {
+            return true;
+        };
+        read
+    };
+    let physical = physical_of(extent);
+    let shift = Matrix3d::with_translation(-extent.x, -extent.y, 0.0);
+    let to_texture =
+        iced_animate::transform::Affine::with_translation(Vector::new(-extent.x, -extent.y));
+    let drawn: Vec<Vec<ContextPlane>> = pieces
         .iter()
-        .map(|plane| {
-            let mut plane = plane.clone();
-            plane.transform = Matrix3d::with_translation(origin.x, origin.y, 0.0) * plane.transform;
-            plane.clip = plane.clip.and_then(|clip| {
-                clip.map_affine(iced_animate::transform::Affine::with_translation(origin))
-            });
-            plane
+        .map(|(planes, shown)| {
+            planes
+                .iter()
+                .filter_map(|plane| {
+                    let clip = match &plane.clip {
+                        Some(clip) => clip.intersect(shown)?,
+                        None => shown.clone(),
+                    };
+                    let mut plane = plane.clone();
+                    plane.transform = shift * plane.transform;
+                    plane.clip = Some(clip.map_affine(to_texture)?);
+                    Some(plane)
+                })
+                .collect()
         })
         .collect();
     // Recorded again only when what it shows changed: the planes (their
     // maps, clips, shapes, and their textures' contents), the extent and
     // the scale — or when something else recorded the surface since. Every
-    // pane over this part, this frame and later, reads that one record.
+    // pane over the context, this frame and later, reads that one record.
     let stamp = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1504,35 +1571,78 @@ fn flatten_context_for_glass<R: TextureRenderer>(
             scale.to_bits(),
         )
             .hash(&mut hasher);
-        for plane in &shifted {
-            format!("{plane:?}").hash(&mut hasher);
-            (
-                plane.cache.id(),
-                plane.cache.record_count(),
-                plane.cache.generation(),
-            )
-                .hash(&mut hasher);
+        for planes in &drawn {
+            planes.len().hash(&mut hasher);
+            for plane in planes {
+                format!("{plane:?}").hash(&mut hasher);
+                (
+                    plane.cache.id(),
+                    plane.cache.record_count(),
+                    plane.cache.generation(),
+                )
+                    .hash(&mut hasher);
+            }
         }
         hasher.finish()
     };
+    let (surface, stamp_held) = node.glass_context.borrow().clone();
     if stamp_held != Some((stamp, surface.record_count())) {
         surface.invalidate();
     }
     renderer.set_evictable(&surface, true);
     let record = renderer.record(&surface, physical, scale, |r| {
-        r.draw_context(&shifted, Rectangle::new(Point::ORIGIN, extent.size()));
+        for planes in &drawn {
+            r.draw_context(planes, Rectangle::new(Point::ORIGIN, extent.size()));
+        }
     });
     let held = (!matches!(record, Record::Uncacheable)).then(|| (stamp, surface.record_count()));
-    if let Some(part) = node.context_parts.borrow_mut().get_mut(at) {
-        part.stamp = held;
-    }
+    node.glass_context.borrow_mut().1 = held;
     if held.is_none() {
         return true;
     }
-    let placed = Transform::from(matrix_of_homography(Homography::from(back) * to_device));
     let _ = renderer.note_flattened(source, Some(&surface));
-    renderer.note_placed(&surface, extent, placed);
+    renderer.note_placed(&surface, extent, Transform::from(Matrix3d::IDENTITY));
     true
+}
+
+/// The parts of a context as drawn last, in the space a pane is drawn in
+/// (`back` takes device pixels there): each part's planes carried from its
+/// own space, and the region the part shows there, as a polygon.
+fn context_pieces<R: TextureRenderer>(
+    node: &Node,
+    renderer: &R,
+    back: iced_animate::transform::Affine,
+) -> Vec<(Vec<ContextPlane>, ClipPolygon)> {
+    let parts = node.context_parts.borrow();
+    let mut pieces = Vec::new();
+    for part in parts.iter() {
+        let Some(extent) = context_extent(&part.planes, part.viewport) else {
+            continue;
+        };
+        let Some(to_device) = resolve(renderer, part.to_device, part.space) else {
+            continue;
+        };
+        let to_current = Homography::from(back) * to_device;
+        let Some(shown) = ClipPolygon::mapped_rect(to_current, extent) else {
+            continue;
+        };
+        let map = matrix_of_homography(to_current);
+        let planes = part
+            .planes
+            .iter()
+            .filter_map(|plane| {
+                let mut plane = plane.clone();
+                plane.transform = map * plane.transform;
+                plane.clip = match &plane.clip {
+                    Some(clip) => Some(clip.map_homography(to_current)?),
+                    None => None,
+                };
+                Some(plane)
+            })
+            .collect();
+        pieces.push((planes, shown));
+    }
+    pieces
 }
 
 /// A map noted while drawing (`to_pixels`, into the pixels of `space`'s
@@ -1567,8 +1677,9 @@ pub(crate) fn flatten_for_glass<R: TextureRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     viewport: Rectangle,
+    frost: crate::record::Frost,
 ) {
-    if flatten_context_for_glass(renderer, source, viewport) {
+    if flatten_context_for_glass(renderer, source, viewport, frost) {
         return;
     }
     let Some(flat) = FLAT.with(|flat| {
@@ -1581,6 +1692,7 @@ pub(crate) fn flatten_for_glass<R: TextureRenderer>(
     let Some(node) = flat.node.upgrade() else {
         return;
     };
+    node.forget_evicted(renderer, false);
     // A group's surface is its flattened picture, noted where it is drawn
     // — unless it is drawn in surface tiles, which no pane reads whole.
     // (A surface freed while unused — `Node::release_unused` — holds no
@@ -1617,6 +1729,36 @@ pub(crate) fn flatten_for_glass<R: TextureRenderer>(
 }
 
 /// The tiled layer whose own texture is `id`, if one was drawn and lives.
+/// The derived textures (prefiltered levels, glass inputs, tiles) of the
+/// tiled layer drawing into `id` the node keeps handles to, and how many of
+/// those the renderer's store holds a texture for. Diagnostics only.
+pub(crate) fn derived_held<R: TextureRenderer>(renderer: &R, id: TextureCacheId) -> (usize, usize) {
+    let Some(node) = TILED.with(|tiled| tiled.borrow().get(&id).and_then(|s| s.node.upgrade()))
+    else {
+        return (0, 0);
+    };
+    let mut caches: Vec<TextureCache> = node
+        .mips
+        .borrow()
+        .values()
+        .map(|(c, _)| c.clone())
+        .collect();
+    caches.extend(
+        node.glass_inputs
+            .borrow()
+            .values()
+            .map(|input| input.cache.clone()),
+    );
+    caches.extend(
+        node.tiles
+            .borrow()
+            .values()
+            .map(|entry| entry.cache.clone()),
+    );
+    let held = caches.iter().filter(|cache| renderer.holds(cache)).count();
+    (caches.len(), held)
+}
+
 pub(crate) fn tiled_source(id: TextureCacheId) -> Option<TiledSource> {
     TILED.with(|tiled| {
         let mut tiled = tiled.borrow_mut();
@@ -1705,6 +1847,7 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
     let Some(node) = source.node.upgrade() else {
         return;
     };
+    node.forget_evicted(renderer, false);
     // Read over its flattened picture's grid: the layer's, grown to hold
     // what its members overflow it by (unless they are planes of a context
     // it keeps them in).
@@ -2212,6 +2355,7 @@ fn mip<R: TextureRenderer>(
         geometry.physical.height.div_ceil(1 << level),
     );
     let version = node.own.borrow().record_count();
+    node.forget_evicted(renderer, false);
     let texture = {
         node.mips_used.set(true);
         let mut mips = node.mips.borrow_mut();
@@ -2919,11 +3063,6 @@ fn build_surface<R: TextureRenderer>(
         render_members(node, renderer, None, picture.perspective, None, region);
         return Some(region);
     }
-    // A live layer may hold its content only as a display list: into its
-    // texture first, which the surface copies.
-    if node.strategy.get() == Strategy::Live && !record_list(node, picture, renderer) {
-        return None;
-    }
     let version = node.total_version();
     if node.surface_built.get() != version
         || node.surface_region.get() != region
@@ -2933,13 +3072,26 @@ fn build_surface<R: TextureRenderer>(
     }
     node.surface_keeps.set(Some(false));
     let origin = Vector::new(-region.x, -region.y);
+    // A live layer may hold its content only as a display list: into its
+    // texture first, which the surface copies — only when the surface is
+    // recorded, so that an unchanged surface leaves that texture unused
+    // (and freed) rather than recording it again (`kept`).
+    let mut kept = true;
     let record = renderer.record(&node.surface(), physical, scale, |r| {
+        if node.strategy.get() == Strategy::Live && !record_list(node, picture, r) {
+            kept = false;
+            return;
+        }
         r.with_translation(origin, |r| {
             draw_own(r);
             // The layer's own map is applied to the surface as a whole.
             render_members(node, r, None, picture.perspective, None, region);
         });
     });
+    if !kept {
+        node.surface().invalidate();
+        return None;
+    }
     node.surface_built.set(version);
     node.surface_in_tiles.set(false);
     node.surface_region.set(region);
@@ -3126,6 +3278,7 @@ fn collect<R: TextureRenderer>(
     // The root was let go of in `render` already, this frame; anything else
     // is a plane, establishing no context of its own.
     if !root {
+        node.forget_evicted(renderer, true);
         node.release_unused(renderer);
         forget_context(node);
     }
@@ -3381,11 +3534,6 @@ fn build_flat_surface<R: TextureRenderer>(
         draw(renderer);
         return renderer.fits(physical).then_some(region);
     }
-    // A live layer may hold its content only as a display list: into its
-    // texture first, which the surface copies.
-    if node.strategy.get() == Strategy::Live && !record_list(node, picture, renderer) {
-        return None;
-    }
     let version = node.total_version();
     if node.surface_built.get() != version
         || node.surface_region.get() != region
@@ -3394,9 +3542,22 @@ fn build_flat_surface<R: TextureRenderer>(
         node.surface().invalidate();
     }
     let origin = Vector::new(-region.x, -region.y);
+    // A live layer may hold its content only as a display list: into its
+    // texture first, which the surface copies — only when the surface is
+    // recorded, so that an unchanged surface leaves that texture unused
+    // (and freed) rather than recording it again (`kept`).
+    let mut kept = true;
     let record = renderer.record(&node.surface(), physical, scale, |r| {
+        if node.strategy.get() == Strategy::Live && !record_list(node, picture, r) {
+            kept = false;
+            return;
+        }
         r.with_translation(origin, |r| draw(r));
     });
+    if !kept {
+        node.surface().invalidate();
+        return None;
+    }
     node.surface_built.set(version);
     node.surface_in_tiles.set(false);
     node.surface_region.set(region);

@@ -10,6 +10,16 @@ break the API; every break is listed under **Changed** or **Removed**.
 
 The first release. What each crate provides:
 
+> **Note on commit `b10b809`** ("retained compositing scene, preserve-3d and
+> culled discovery"): its message says `TextureRenderer` gained "record and
+> reduce variants". `record` already existed. What it actually added:
+> the required methods `with_primitives`, `note_flattened`,
+> `transformation`, `clip_depth`, `clip_since`, `draw_context`, `reduce`,
+> `hash_area`, `note_window`, `recording`, `placement_of`, `note_placed`,
+> `fits`, `capture` and `replay`, and the provided methods
+> `with_stacking_layer`, `with_reported_layer`, `raw_clips_since`,
+> `set_evictable` and `frame`.
+
 ### Changed
 
 - `iced_texture_cache::Cached` is now `Layer` (`Cached` remains as a type
@@ -132,16 +142,22 @@ The first release. What each crate provides:
     and tests use luminate's stack.
   - Culled member discovery. A layer drawn live, in tiles, or reached for a
     member whose texture is stale used to draw its whole content, out of
-    view included, to find its members. A layer whose content reports how
-    it draws now draws it for a *culled viewport*: the part in view,
+    view included, to find its members, and still does by default. A layer
+    told its content is trusted (`Layer::culled_discovery(true)`: no hidden
+    widget in it draws differently under a larger viewport, every widget
+    paints within its layout box), whose content reports how it draws, now
+    draws it for a *culled viewport*: the part in view,
     widened by the layout boxes on the way to every member whose
     transformed footprint (its own extent and its members', grown by their
     reach) is in view, cut to the layer's box. A clip opened under it cuts
     members exactly as in a full traversal, never by the narrower culled
     viewport. Every culled pass is checked as it runs (members joining as
     predicted, in order, at the predicted translation, with no clip of
-    unknown provenance between; viewports handed down as predicted) and
-    falls back to a full traversal otherwise. Measured: a 2 000 px live
+    unknown provenance between; viewports handed down as predicted);
+    otherwise the pass is discarded whole, pixels included (a pass drawn on
+    screen is captured and shown only if sound), and the content is drawn
+    in full. Report generations enter the walk's ordered hash one by one,
+    so changes that cancel in a sum still refresh discovery. Measured: a 2 000 px live
     list in a 100 px scrollable prepares 3 rows of text on its first
     frame instead of 40; tiled, the pass that finds members generates 3
     of 40 canvases (the tiles in view still record whole tiles). A member
@@ -204,6 +220,13 @@ The first release. What each crate provides:
     does not read a 2D placement of an earlier frame; a tiled layer's
     plan reads its tiles at their current extent after a resize; a tiled
     group's surface tiles start over with its tiles.
+  - Retained-scene fixes from a third review: glass over a 3D context that
+    is drawn in several parts (a group surface in tiles) reads every part
+    the pane overlaps, each carried by its own map and cut to the region it
+    shows, in compositing order (it read the one part meeting the pane
+    most); a flattened live layer whose surface is unchanged no longer
+    records its own texture again every frame (it is recorded only when
+    the surface is).
   - On wgpu a raster image is loaded before it is drawn: a layer recorded
     in the frame an image first appears no longer keeps it blank (iced
     uploads a large raster on a later frame otherwise).
@@ -298,6 +321,33 @@ The first release. What each crate provides:
 
 ### Added
 
+- `iced_luminate::widget` is the canonical widget namespace. Luminate's
+  reporting containers under iced's names, with iced's constructor, type
+  and module paths: `column`/`Column`/`column!`, `row`/`Row`/`row!`,
+  `grid`/`Grid`, `keyed::column`/`keyed::Column` (also `keyed_column`),
+  `container`/`Container` with iced's alignment helpers (`center`,
+  `center_x`, `center_y`, `right`, `right_center`, `bottom`,
+  `bottom_center`, `bottom_right`, built on luminate's container),
+  `button`/`Button`, `scrollable`/`Scrollable`, `stack`/`Stack`/`stack!`;
+  `widget::button::Style`, `widget::scrollable::Direction` and the like.
+  Their types default to Luminate's `Theme` and `Renderer`; any theme
+  implementing iced's Catalogs and any renderer implementing
+  `TextureRenderer` still work. The macros expand through `$crate` only
+  (no `iced_texture_cache` dependency or import needed, renamed
+  dependencies work). Other iced widgets are re-exported by name (`text`,
+  `checkbox`, `slider`, `tooltip`, `pane_grid`, `mouse_area`, … and, behind
+  `image`/`canvas`, `image`/`canvas`), never by wildcard; iced's
+  `progress_bar` and `table` are not, since Luminate's own take those
+  names. Layers and compositing are in `widget::compositing` (`layer`,
+  `Layer`, `cached`, `frosted`, `pager`, `content_stack`, `report`, …).
+  Importing the namespace does not change widgets built elsewhere (an
+  `iced::widget::column` stays iced's and makes a layer traverse in full).
+  The root re-exports (`iced_luminate::{column, Column, …}`) remain.
+- `iced_texture_cache::{center, center_x, center_y, right, right_center,
+  bottom, bottom_center, bottom_right}`: iced's alignment helpers on the
+  reporting container.
+- `Layer::culled_discovery(bool)`: opt-in culled member discovery (see
+  **Changed**).
 - `iced_texture_cache::report`: the reporting contract a container meets for
   a layer to draw its content culled — `DrawReport`, `ChildReport` (per
   child: `culled_by`, `narrowed_to`, `narrowed_or_kept`, `clipped_to`,
@@ -307,17 +357,43 @@ The first release. What each crate provides:
   `report::hand`, `report::clip` and `report::clip_to_viewport`, and the
   `Reported` wrapper (`reported(content)`: `.clip(bool)`, `.translate(v)`,
   `.forwards_unchanged()`, `.generation(n)`) which does what it reports.
-  A missing report means a full traversal. Not caught: a wrapper hidden
-  from every walk (forwarding its tree and `operate` to its content) whose
-  effect is nothing under the culled viewport but something under the full
-  one.
+  A missing report means a full traversal. A wrapper hidden from every
+  walk (forwarding its tree, layout, `operate` and drawing to its content)
+  cannot be detected by any check in iced's widget interface, so culling
+  is opt-in per layer: `Layer::culled_discovery(true)` states that the
+  content holds no such wrapper whose drawing depends on the viewport
+  (beyond skipping what lies outside it). Without it a layer traverses its
+  content in full.
 - `iced_texture_cache::testing::{DiscoveryCounts, discovery_counts,
   reset_discovery_counts, cull_members}` (diagnostics; the counts tell
   texture records and layers wholly in view apart from full passes).
-- `iced_texture_cache::scrollable::Scrollbar`'s settings are readable as
-  fields (`width`, `margin`, `scroller_width`, `alignment`, `spacing`;
-  `#[non_exhaustive]`, built with iced's builders), and
-  `scrollable::Anchor` converts to and from iced's. Luminate's scrollable
+- `iced_texture_cache::scrollable::Scrollbar` is read through getters
+  (`width()`, `margin()`, `scroller_width()`, `anchor()`, `spacing()`) and
+  built through `with_*` builders (`with_width(..)`, `with_margin(..)`,
+  `with_scroller_width(..)`, `with_anchor(..)`, `with_spacing(..)`), its
+  fields private; this replaces iced's builder names (`width(..)` and so
+  on) for luminate's `Scrollbar` only. `scrollable::Anchor` converts to and
+  from iced's.
+- `iced_texture_cache::testing::holds_texture` (diagnostics): whether the
+  store holds one cache's texture. `testing::simulate_max_texture_size(Some(n))`
+  (diagnostics) simulates a device limit on both backends: `fits` says no
+  past `n` texels a side and `record` refuses
+  (`Record::Uncacheable`); `force_tiles` still only forces the tiled path. `testing::derived_textures` (diagnostics): how
+  many derived textures (prefiltered levels, glass inputs, tiles) a tiled
+  layer keeps handles to, and how many the store holds.
+- `TextureRenderer::holds` (provided; default `true`): whether the store
+  still holds a cache's texture, so that a handle whose evictable texture
+  was freed records again before it is read.
+- Dropped members, exactly: a member a culled pass no longer reaches has its
+  textures — prefiltered levels, glass inputs and tiles included, which it
+  used to drop at once — made evictable, and each is freed at the first
+  frame boundary ending a frame throughout which nothing used it; dropping
+  never erases a use earlier in the frame. Selection goes by where a member
+  shows now: a member's attachment noted from a pass replaces what was
+  noted from where it was attached before (a scroll no longer keeps it one
+  frame longer), and a member moved into or out of view by its own
+  transform, standing still, finds the members again that frame. See
+  `TextureCache`'s *Memory*. Luminate's scrollable
   answers iced's `scroll_to`, `snap_to` and `scroll_by` operations by `Id`,
   and reports the same viewports as iced's on the same input.
 - 2D affine transforms on composites, the CSS way, on both backends; see

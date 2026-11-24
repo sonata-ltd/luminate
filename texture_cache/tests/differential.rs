@@ -33,7 +33,20 @@ use iced_texture_cache::stack;
 use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
-use iced_texture_cache::{Morph, Renderer, TextureCache, cached, content_stack, frosted, layer};
+use iced_texture_cache::{Morph, Renderer, TextureCache, content_stack, frosted};
+
+/// Every layer in the scene is trusted to report how its content draws
+/// (`Layer::culled_discovery`): culled discovery is what is under test.
+fn layer<'a>(content: impl Into<El<'a>>) -> iced_texture_cache::Layer<'a, ()> {
+    iced_texture_cache::layer(content).culled_discovery(true)
+}
+
+fn cached<'a>(
+    cache: TextureCache,
+    content: impl Into<El<'a>>,
+) -> iced_texture_cache::Layer<'a, ()> {
+    iced_texture_cache::cached(cache, content).culled_discovery(true)
+}
 
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -304,8 +317,8 @@ fn hidden_both() -> (
     let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     let own = || {
         iced_texture_cache::scrollable::Scrollbar::new()
-            .width(0)
-            .scroller_width(0)
+            .with_width(0)
+            .with_scroller_width(0)
     };
     (
         scrollable::Direction::Both {
@@ -450,8 +463,8 @@ fn scene(state: State, caches: &Caches) -> El<'static> {
         scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(0).scroller_width(0)),
         iced_texture_cache::scrollable::Direction::Horizontal(
             iced_texture_cache::scrollable::Scrollbar::new()
-                .width(0)
-                .scroller_width(0),
+                .with_width(0)
+                .with_scroller_width(0),
         ),
         120.0,
         None,

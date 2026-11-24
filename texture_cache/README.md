@@ -515,25 +515,29 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   members. Their styles are iced's own types, so an existing theme styles
   them without adapters; the scrollable's `Direction`, `Scrollbar`,
   `Anchor` and `Viewport` are its own (iced's keep their fields private),
-  with iced's builders and semantics, and it answers iced's scroll
+  with iced's semantics (a `Scrollbar` read through `width()` and built
+  through `with_width(..)`), and it answers iced's scroll
   operations by `Id`. A custom container opts in through `report::DrawReporting` and
   `report::operate`, or wraps its content in `report::reported`; a culled
   pass is checked as it runs and falls back to a full one when anything
   unreported shows up. Discovery is redone when the content's layout,
   structure, a scroll offset or a report's `generation` changes, and when a
   member comes into view; a member laid out far from where its transform
-  shows it can make that cost a full traversal's. Not caught: a wrapper
-  hidden from every walk whose effect is nothing under the culled viewport
-  but something under the full one.
+  shows it can make that cost a full traversal's. Culling is opt-in per
+  layer, `Layer::culled_discovery(true)`: a widget can forward its tree,
+  layout, `operate` and drawing to its content and so be invisible to
+  every check, so the layer must be told its content holds no such widget
+  whose drawing depends on the viewport. Without it the layer traverses in
+  full. A culled pass found unsound is discarded, pixels included.
 
   ```rust
   use iced_texture_cache::{column, layer, scrollable};
 
-  // Forty rows in a live layer in a scrollable: the first frame draws the
-  // rows in view, not all forty.
+  // Forty rows in a live layer in a scrollable, its content trusted: the
+  // first frame draws the rows in view, not all forty.
   let rows = column((0..40).map(|i| iced::widget::text(i).height(50).into()));
-  let _: iced_texture_cache::Element<'_, ()> =
-      layer(scrollable(layer(rows).live_at_rest(true)).height(100)).into();
+  let list = layer(rows).live_at_rest(true).culled_discovery(true);
+  let _: iced_texture_cache::Element<'_, ()> = layer(scrollable(list).height(100)).into();
   ```
 * Clips between a layer and its members have no fixed complexity limit:
   any nest of turned clips intersects to the polygon it is, rendered

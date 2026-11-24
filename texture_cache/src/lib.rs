@@ -65,7 +65,10 @@ pub use pager::{Pager, pager};
 pub use stack::{Stack, stack};
 pub use widgets::button::{self, Button, button};
 pub use widgets::column::{self, Column, column};
-pub use widgets::container::{self, Container, container};
+pub use widgets::container::{
+    self, Container, bottom, bottom_center, bottom_right, center, center_x, center_y, container,
+    right, right_center,
+};
 pub use widgets::grid::{self, Grid, grid};
 pub use widgets::row::{self, Row, row};
 pub use widgets::scrollable::{self, Scrollable, scrollable};
@@ -291,12 +294,49 @@ pub mod testing {
         crate::renderer::texture_count(renderer)
     }
 
+    /// Whether the renderer's store holds a texture for `id`: the liveness
+    /// of one cache's texture, which a total count can hide. Diagnostics
+    /// only.
+    #[must_use]
+    pub fn holds_texture(renderer: &crate::Renderer, id: crate::TextureCacheId) -> bool {
+        crate::renderer::holds_texture(renderer, id)
+    }
+
     /// Makes every texture larger than one tile count as too large for the
-    /// backend, process-wide, so that tiled content can be compared with the
-    /// same content drawn from one texture. Diagnostics only; a test that
+    /// backend's [`fits`](crate::TextureRenderer::fits), process-wide, so
+    /// that tiled content can be compared with the same content drawn from
+    /// one texture. It exercises the tiled path only: a texture that does
+    /// not ask `fits` first is still recorded (see
+    /// [`simulate_max_texture_size`] for a limit that refuses it). Diagnostics only; a test that
     /// sets it must run alone (it is global).
     pub fn force_tiles(on: bool) {
         crate::renderer::FORCE_TILES.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Of the derived textures (prefiltered levels, glass inputs, tiles)
+    /// the tiled layer drawing into `cache` keeps handles to: how many there
+    /// are, and how many the store holds a texture for. Diagnostics only.
+    #[must_use]
+    pub fn derived_textures(
+        renderer: &crate::Renderer,
+        cache: &crate::TextureCache,
+    ) -> (usize, usize) {
+        crate::node::derived_held(renderer, cache.id())
+    }
+
+    /// Simulates a device whose largest texture side is `max` texels
+    /// (`None`: the backend's own limit), process-wide, on both backends:
+    /// [`fits`](crate::TextureRenderer::fits) says no past it, and a
+    /// [`record`](crate::TextureRenderer::record) past it is refused
+    /// ([`Record::Uncacheable`](crate::Record::Uncacheable)), as the device
+    /// would refuse the allocation — so that the paths that fall back when
+    /// a texture is too large can be tested at small sizes. Below a tile
+    /// with its gutters (1 032 texels) tiled content cannot be recorded
+    /// either, as on a device that small. Diagnostics only; a test that
+    /// sets it must run alone.
+    pub fn simulate_max_texture_size(max: Option<u32>) {
+        crate::renderer::SIMULATED_MAX_TEXTURE_SIZE
+            .store(max.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The levels of detail layers' tiles were recorded at since the last

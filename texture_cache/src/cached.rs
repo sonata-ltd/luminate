@@ -268,6 +268,8 @@ where
     auto_invalidate: bool,
     /// See [`Cached::live_at_rest`].
     live_at_rest: bool,
+    /// Whether its content may be drawn culled: see [`Layer::culled_discovery`].
+    culled_discovery: bool,
     pixel_snap: PixelSnap,
     supersample_in_motion: bool,
     /// `None` inherits the renderer's tier; see [`Cached::filter_quality`].
@@ -378,6 +380,7 @@ where
             opacity: Anim::constant(1.0),
             auto_invalidate: true,
             live_at_rest: false,
+            culled_discovery: false,
             pixel_snap: PixelSnap::LayoutOnly,
             supersample_in_motion: false,
             filter: None,
@@ -610,6 +613,42 @@ where
     #[must_use]
     pub fn live_at_rest(mut self, enabled: bool) -> Self {
         self.live_at_rest = enabled;
+        self
+    }
+
+    /// Lets this layer find its members by drawing its content only for
+    /// what is in view and the way to each member in view (a *culled*
+    /// pass), where its content reports how it draws; see
+    /// [`report`](crate::report). Off by default: the layer then draws all
+    /// of its content whenever it finds its members, which is always sound.
+    ///
+    /// Turning it on is a promise about the content, which the layer cannot
+    /// check: a widget can hand its tree tag, state, children, layout,
+    /// `operate` and drawing to its content and stay invisible to every walk
+    /// and every observation, while drawing differently under the viewport
+    /// of a full traversal. With `true`, the application states that its
+    /// content
+    /// - holds no such hidden widget whose drawing depends on the viewport
+    ///   beyond skipping what lies outside it (clipping, translating,
+    ///   narrowing the viewport or drawing differently by it); widgets that
+    ///   report how they draw (luminate's containers, [`report::Reported`],
+    ///   any [`report::DrawReporting`] widget) and widgets that report
+    ///   themselves as unknown (every stock iced container: the layer then
+    ///   traverses in full) are fine;
+    /// - paints every widget within its layout box, so that a widget
+    ///   skipped because its box lies outside the culled viewport paints
+    ///   nothing in view (a drop shadow past the box breaks this).
+    ///
+    /// Where the promise holds, the culled pass draws what a full traversal
+    /// draws in view; where it does not, it may not. What the layer can
+    /// check it still checks as it draws, and redraws in full when it finds
+    /// something unexpected (`report`'s safety net).
+    ///
+    /// [`report::Reported`]: crate::report::Reported
+    /// [`report::DrawReporting`]: crate::report::DrawReporting
+    #[must_use]
+    pub fn culled_discovery(mut self, trusted: bool) -> Self {
+        self.culled_discovery = trusted;
         self
     }
 
@@ -902,7 +941,7 @@ where
         if let Some(clip) = own_clip {
             renderer.with_layer(clip, |r| {
                 r.with_transformation(transform, |r| {
-                    let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
+                    self.draw_own_plane_shown(tree, r, theme, style, layout, cursor);
                 });
             });
         } else {
@@ -1601,7 +1640,7 @@ where
             // (what is in view, and the way to every member that shows
             // there: `crate::discovery`), else all of it; captured again in
             // full when the culled pass turns out unsound.
-            let culling = Self::culling(tree, layout, renderer.frame());
+            let culling = self.culling(tree, layout, renderer.frame());
             let mut sound = true;
             let mut list = renderer.capture(|r| {
                 sound =
@@ -1755,7 +1794,7 @@ where
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) -> Option<Rectangle> {
-        let culling = Self::culling(tree, layout, renderer.frame());
+        let culling = self.culling(tree, layout, renderer.frame());
         if self.draw_own_plane(
             tree,
             renderer,
@@ -1773,13 +1812,45 @@ where
         None
     }
 
+    /// Draws the layer's own plane where it is seen (drawn live): for its
+    /// culled viewport when it may be, captured first and shown only if the
+    /// pass turns out sound — an unsound pass is discarded whole, pixels
+    /// included, and the content drawn again for its box. A culled pass
+    /// that is sound but holds content a display list cannot keep (a
+    /// canvas) is drawn again directly, culled.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_own_plane_shown(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        let Some(culling) = self.culling(tree, layout, renderer.frame()) else {
+            let _ = self.draw_own_plane(tree, renderer, theme, style, layout, cursor, None);
+            return;
+        };
+        let mut sound = true;
+        let list = renderer.capture(|r| {
+            sound = self.draw_own_plane(tree, r, theme, style, layout, cursor, Some(&culling));
+        });
+        if !sound {
+            let _ = self.draw_own_plane(tree, renderer, theme, style, layout, cursor, None);
+        } else if !renderer.replay(&list) {
+            let _ =
+                self.draw_own_plane(tree, renderer, theme, style, layout, cursor, Some(&culling));
+        }
+    }
+
     /// The culled pass this layer's content can be drawn for now, if any:
     /// what is in view is known this frame, the layer is not in or a 3D
     /// rendering context, no pane of glass reads it or a layer around it
     /// (a blur reads past what is in view), and its content reported how it
     /// draws.
-    fn culling(tree: &Tree, layout: Layout<'_>, frame: u64) -> Option<discovery::Culling> {
-        if !discovery::enabled() {
+    fn culling(&self, tree: &Tree, layout: Layout<'_>, frame: u64) -> Option<discovery::Culling> {
+        if !self.culled_discovery || !discovery::enabled() {
             return None;
         }
         let node = &tree.state.downcast_ref::<State>().node;
@@ -2324,7 +2395,19 @@ where
         // A layer reports itself, through `Operation::custom`: the walk of
         // the layer around takes it for a member and goes no further
         // (`crate::discovery`); any other operation traverses its content.
-        let node = Rc::clone(&tree.state.downcast_ref::<State>().node);
+        let state = tree.state.downcast_ref::<State>();
+        let node = Rc::clone(&state.node);
+        // Where it shows now, for the walk of the layer around to select it
+        // by: its picture as drawn now, when its transform stands still (a
+        // moving one is sampled when drawn, not here).
+        node.walked.set((!self.is_moving()).then(|| {
+            self.picture(
+                state,
+                layout.bounds(),
+                renderer.scale_factor(),
+                renderer.filter_quality(),
+            )
+        }));
         report::announce(
             operation,
             layout.bounds(),
@@ -2472,7 +2555,7 @@ where
         // once a frame, after the content took its events: when that
         // changes — layout, structure, a scroll offset, a report's
         // generation — the members a culled pass found are found again.
-        if redraw_now.is_some() && discovery::enabled() {
+        if redraw_now.is_some() && self.culled_discovery && discovery::enabled() {
             let found = discovery::discover(bounds, |operation| {
                 self.content
                     .as_widget_mut()
@@ -2632,6 +2715,9 @@ where
         }
         let state = tree.state.downcast_ref::<State>();
         let node = Rc::clone(&state.node);
+        // Drawn by a pass again: what it let go of while dropped is
+        // recorded again before it is read.
+        node.forget_evicted(renderer, true);
         *node.own.borrow_mut() = self.cache.clone();
         state.member.set(matches!(role, Role::Member(_)));
         self.inherited.set(match &role {
@@ -2641,6 +2727,7 @@ where
         let (bounds, scale) = (layout.bounds(), renderer.scale_factor());
         let picture = self.picture(state, bounds, scale, renderer.filter_quality());
         node.set_picture(Some(&picture));
+        node.walked.set(None);
 
         match role {
             Role::Skip => {}

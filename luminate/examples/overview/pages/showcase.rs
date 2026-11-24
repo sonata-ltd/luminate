@@ -8,8 +8,8 @@ use iced_luminate::descriptor::{
     Axis, Button, ButtonHierarchy, Input, Pager, ProgressBar, Sidebar,
 };
 use iced_luminate::iced::Length;
-use iced_luminate::iced::widget::{column, container, row, text};
 use iced_luminate::router::{Action, Page, Registry};
+use iced_luminate::widget::{column, container, row, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 /// Steps of the standalone pager.

@@ -1,14 +1,14 @@
 use iced::font::Weight;
 use iced::{Alignment, Color, Length, Padding};
 use iced_animate::widget::shape;
-use iced_luminate::column;
 use iced_luminate::router::{Page, Registry};
 use iced_luminate::theme::typography::styled_text;
+use iced_luminate::widget::column;
+use iced_luminate::widget::{container, row};
 use iced_luminate::{
     Element, Luminate, Renderer, Theme,
     theme::typography::{DisplaySize, TextSize, TextStyle},
 };
-use iced_luminate::{container, row};
 use iced_page_router::Action;
 
 use crate::hero::Hero;

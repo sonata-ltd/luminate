@@ -22,10 +22,10 @@
 use iced::Length;
 use iced_luminate::iced::Alignment;
 use iced_luminate::iced::font::Weight;
-use iced_luminate::iced::widget::{column, row, slider};
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::theme::typography::{DisplaySize, TextSize, TextStyle, styled_text};
 use iced_luminate::widget::animated_text::animated_text;
+use iced_luminate::widget::{column, row, slider};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 use crate::hero::Hero;

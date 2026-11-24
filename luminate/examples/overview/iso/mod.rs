@@ -17,8 +17,11 @@ pub(crate) mod scenes_flat;
 mod shade;
 mod shape;
 
-use iced_luminate::iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced_luminate::iced::{Color, Length, Point, Rectangle, Size, mouse};
+// Through `iced` directly: the example enables `canvas` on its `iced`
+// dev-dependency, not on `iced_luminate` (whose `widget::canvas` exists only
+// with its own `canvas` feature).
+use iced_luminate::iced::widget::canvas::{Canvas, Frame, Geometry, Path, Program};
 use iced_luminate::{Element, Renderer, Theme};
 
 use project::{Fit, project};

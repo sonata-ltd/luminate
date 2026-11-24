@@ -402,8 +402,12 @@ fn assert_glass_follows_a_source_that_leaves_tiles(renderer: fn() -> Renderer) {
             container(
                 scrollable(cached(source.clone(), solid(colour, side, side))).direction(
                     scrollable::Direction::Both {
-                        vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
-                        horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
+                        vertical: scrollable::Scrollbar::new()
+                            .with_width(0)
+                            .with_scroller_width(0),
+                        horizontal: scrollable::Scrollbar::new()
+                            .with_width(0)
+                            .with_scroller_width(0),
                     }
                 )
             )
@@ -469,8 +473,12 @@ fn assert_an_unchanged_tiled_member_draws_nothing(renderer: fn() -> Renderer) {
             canvas(Counting).width(10.0).height(10.0),
             scrollable(layer(canvas(Counting).width(2000.0).height(150.0))).direction(
                 scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
-                    horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
+                    vertical: scrollable::Scrollbar::new()
+                        .with_width(0)
+                        .with_scroller_width(0),
+                    horizontal: scrollable::Scrollbar::new()
+                        .with_width(0)
+                        .with_scroller_width(0),
                 }
             ),
         ])
@@ -633,7 +641,11 @@ fn overflowing_group(wide: bool) -> El<'static> {
     let group = container(group)
         .width(if wide { 1500.0 } else { 100.0 })
         .height(60.0);
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     layer(stack![
         solid(GREEN, 400.0, 100.0),
         // The scrollable spans the window: its clip is not the group's box.
@@ -695,7 +707,11 @@ fn overflowing_member() -> El<'static> {
 /// A scrollable exactly `side` square whose content is a pixel larger (iced
 /// clips a scrollable only when its content overflows).
 fn scrolled(content: El<'static>, side: f32) -> El<'static> {
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     scrollable(container(content).padding(Padding::default().right(1).bottom(1)))
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -1555,7 +1571,11 @@ fn tall(live: bool) -> El<'static> {
             .into()
     }));
     // In a scrollable 100 px tall: the layer's box is the whole 2 000 px.
-    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    let hidden = || {
+        scrollable::Scrollbar::new()
+            .with_width(0)
+            .with_scroller_width(0)
+    };
     layer(stack![
         solid(GREEN, 200.0, 100.0),
         scrollable(layer(column).live_at_rest(live))
@@ -1742,7 +1762,9 @@ fn assert_a_minified_tiled_layer_settles_on_its_first_frame(renderer: fn() -> Re
         layer(stack![
             solid(Color::WHITE, 160.0, 120.0),
             scrollable(wide).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(0).scroller_width(0),
+                scrollable::Scrollbar::new()
+                    .with_width(0)
+                    .with_scroller_width(0),
             )),
         ])
         .into()
