@@ -118,7 +118,8 @@ impl Decomposed {
             }
         }
 
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        // In `f64`, saturated: see `track::lerp`.
+        let lerp = |a: f32, b: f32| crate::track::lerp(a, b, t);
         let lerp_vector = |a: Vector, b: Vector| Vector::new(lerp(a.x, b.x), lerp(a.y, b.y));
 
         Self {

@@ -209,6 +209,61 @@ box. Every handle on the key shares the ends behind a lock-free `ArcSwap`,
 so a handle kept from before a retarget follows the new transition without
 a jump.
 
+### Values and gradients
+
+`values` holds the CSS value types that resolve against a box: `Length`
+(absolute) and `LengthPercentage`, which is an allocation-free affine
+`Offset` (`calc(px + %)`) or a `min()`/`max()`/`clamp()` expression. Each is
+resolved against a reference length its consumer supplies, and blends as CSS
+Values 4 mixes.
+
+`gradient` is CSS gradients as backend-free arithmetic: linear, radial and
+conic, repeating, hints, every CSS Color 4 interpolation space, missing
+components, and gamut mapping. `Resolved::pixel` gives the box-filtered
+colour of a destination pixel. `iced_texture_cache` paints these on both of
+its backends. `docs/design/gradient.md` pins the CSS drafts the semantics
+follow and lists every extension and departure.
+
+```
+use iced_animate::gradient::{Gradient, Side};
+use iced_core::{Color, Size};
+
+let line = Gradient::linear(Side::Right)
+    .stop(Color::BLACK)
+    .stop(Color::WHITE)
+    .resolve(Size::new(100.0, 10.0))
+    .unwrap();
+// Half way along, mid grey (sRGB, the default for iced colours).
+let grey = line.sample(50.0);
+assert!((grey[0] - 0.5).abs() < 1e-6);
+```
+
+Structured values — a `LengthPercentage` expression, a
+`transform::TransformOrigin`, a `Gradient` — animate under `Motion::to`
+number by number (*structured springs*): each number is its own spring (or
+ease) and keeps its velocity across a retarget; parts a new target lacks fade
+their coefficient to zero and are removed exactly once they rest there; parts
+new in it enter at zero. Gradients follow CSS Images 4 §7.4: corresponding
+gradients move stop by stop, repeating ones meet in their common cycle, and
+the rest cross-fade, each weight a spring whose rendered value is clamped to
+[0, 1] (so under overshoot the blend can hold still, then move back).
+`Motion::gradient` adds the gradient box, a space for stop colours, and the
+timing of §7.4's abrupt switch.
+
+```
+use iced_animate::gradient::{Gradient, Side};
+use iced_animate::{Motion, curves, key};
+use iced_core::{Color, Degrees};
+
+let motion = Motion::new();
+let from = Gradient::linear(Side::Right).stop(Color::BLACK).stop(Color::WHITE);
+let to = Gradient::linear(Degrees(45.0)).stop(Color::WHITE).stop(Color::BLACK);
+let _ = motion.to(key!(), curves::SMOOTH, from);
+// The handle reads a `GradientMix`: here one gradient, moving leaf by leaf.
+let fill = motion.to(key!(), curves::SMOOTH, to);
+assert!(fill.get().as_single().is_some());
+```
+
 ## Feature flags
 
 - `geometry` — the `path()` widget (draws through `iced_graphics::geometry`).

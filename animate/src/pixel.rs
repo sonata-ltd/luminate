@@ -21,6 +21,10 @@
 //! With several windows at different scale factors the last one presented
 //! wins; a widget that can reach its own renderer's factor should prefer it,
 //! as `iced_luminate`'s animated text does.
+//!
+//! A test can put a factor in force on its own thread alone
+//! (`testing::scale_factor_on_this_thread`), so that tests drawing at other
+//! factors in parallel do not move its grid.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -28,10 +32,24 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// logical one.
 static SCALE_FACTOR: AtomicU32 = AtomicU32::new(0x3F80_0000);
 
+thread_local! {
+    /// A factor in force on this thread alone, over the process-wide one:
+    /// see `testing::scale_factor_on_this_thread`.
+    static ON_THIS_THREAD: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The number of device pixels per logical pixel, as last set.
 #[must_use]
 pub fn scale_factor() -> f32 {
-    f32::from_bits(SCALE_FACTOR.load(Ordering::Relaxed))
+    ON_THIS_THREAD
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| f32::from_bits(SCALE_FACTOR.load(Ordering::Relaxed)))
+}
+
+/// Puts `scale_factor` in force on this thread alone (`None`: the
+/// process-wide one again); returns what was in force here before.
+pub(crate) fn set_on_this_thread(scale_factor: Option<f32>) -> Option<f32> {
+    ON_THIS_THREAD.with(|on| on.replace(scale_factor))
 }
 
 /// Records how many device pixels there are per logical pixel. Anything not

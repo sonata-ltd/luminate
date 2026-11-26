@@ -8,10 +8,12 @@
 //! footprint and by what is kept: a full-width pane takes 512 (three cells
 //! across this 1 300 × 80 window), a small one a small level. Panes with
 //! the same blur over the same layer share cells. Tiles are forced; the
-//! counters are process-wide, so one test at a time.
+//! settings and counters are the test's thread's (see `testing`), so the
+//! tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::Padding;
@@ -29,8 +31,6 @@ use iced_texture_cache::testing::{
 };
 use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
 use iced_texture_cache::{container, scrollable};
-
-static ALONE: Mutex<()> = Mutex::new(());
 
 const WINDOW: Size = Size::new(1300.0, 80.0);
 
@@ -229,7 +229,7 @@ impl Window {
         );
         self.cache = ui.into_cache();
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 
     /// Glass inputs recorded and blurs run by `frame(state)`.
@@ -265,19 +265,15 @@ fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
     (worst, pixels)
 }
 
-fn setup() -> std::sync::MutexGuard<'static, ()> {
-    let alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn setup() {
     exact_sampling(true);
     force_tiles(true);
-    alone
 }
 
 /// A static pane over static content records and blurs nothing after it
 /// settles.
 fn assert_a_static_pane_reblurs_nothing(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let mut window = Window::new(renderer());
     let (_, first) = window.counted(STILL);
     let _ = window.frame(STILL);
@@ -293,7 +289,7 @@ fn assert_a_static_pane_reblurs_nothing(renderer: fn() -> Renderer) {
 /// A change of the member under the first cell records and blurs only that
 /// cell's input; the picture is the from-scratch one.
 fn assert_a_member_change_reblurs_only_its_part(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let mut window = Window::new(renderer());
     for _ in 0..3 {
         let _ = window.frame(STILL);
@@ -325,7 +321,7 @@ fn cells(x0: f32, x1: f32, side: f32) -> std::ops::Range<i64> {
 /// the level it keeps; moved back, nothing; the picture is the from-scratch
 /// one.
 fn assert_moving_the_pane_reblurs_only_new_parts(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let mut window = Window::new(renderer());
     let left = State {
         pane: (0.0, 600.0),
@@ -373,7 +369,7 @@ fn assert_moving_the_pane_reblurs_only_new_parts(renderer: fn() -> Renderer) {
 /// `4 · (1.25 · max(64, 2F) + 2(g + d))²` texels — and
 /// under half of one cell of a fixed 512 grid.
 fn assert_a_small_pane_records_bounded_work(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let mut window = Window::new(renderer());
     let small = State {
         pane: (300.0, 16.0),
@@ -416,7 +412,7 @@ fn assert_a_small_pane_records_bounded_work(renderer: fn() -> Renderer) {
 /// two sizes; and the pictures equal the uncached ones (every input
 /// recorded every frame, on the same cells).
 fn assert_resizing_across_a_level_does_not_thrash(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let narrow = State {
         pane: (100.0, 200.0),
         rows: (10.0, 60.0),
@@ -485,7 +481,7 @@ fn assert_resizing_across_a_level_does_not_thrash(renderer: fn() -> Renderer) {
 /// the same place record and blur what one does; two overlapping, the
 /// union of their cells.
 fn assert_panes_share_cells(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let one = State {
         pane: (0.0, 600.0),
         ..STILL
@@ -518,7 +514,7 @@ fn assert_panes_share_cells(renderer: fn() -> Renderer) {
 /// twelve cells and their parts down to one — is the same picture, byte
 /// for byte, and that of a fresh window choosing for itself.
 fn assert_every_level_gives_the_same_picture(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let state = State {
         pane: (100.0, 300.0),
         rows: (10.0, 60.0),
@@ -546,7 +542,7 @@ fn assert_every_level_gives_the_same_picture(renderer: fn() -> Renderer) {
 /// reads at pixel centres, so a one-pixel part needs only the input around
 /// one point, which its cell holds.
 fn assert_a_minified_layer_reads_alike_at_every_level(renderer: fn() -> Renderer) {
-    let _alone = setup();
+    setup();
     let shots: Vec<Vec<u8>> = [64.0, 512.0]
         .into_iter()
         .map(|side| {

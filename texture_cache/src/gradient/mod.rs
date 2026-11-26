@@ -1,0 +1,1103 @@
+//! Gradient paint: a CSS gradient ([`iced_animate::gradient`]) filling a
+//! rounded rectangle, on both backends.
+//!
+//! The arithmetic is backend-free (`iced_animate::gradient`): the
+//! footprint-filtered colour of each destination pixel, the painted shape's
+//! coverage, dithering and quantisation. The software backend runs it per
+//! pixel into a retained image; the GPU runs the same code as a shader
+//! (`shader/gradient.wgsl`), with the gradient's segments in a storage
+//! buffer. See `docs/design/gradient.md`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use iced_animate::gradient::paint::{self, DeviceShape};
+use iced_animate::gradient::{Encoding, Gradient, GradientMix, MixTerm, Resolved};
+use iced_animate::{Anim, Tier};
+use iced_core::widget::{Tree, Widget, tree};
+use iced_core::{
+    Element, Event, Length, Rectangle, Shell, Size, Vector, border, layout, mouse, renderer,
+};
+
+#[cfg(feature = "wgpu")]
+pub(crate) mod gpu;
+pub(crate) mod mix;
+pub(crate) use mix::{PaintTerm, SnapshotRaster};
+#[cfg(feature = "tiny-skia")]
+pub(crate) mod software;
+
+/// Each corner's radii `(rx, ry)` in logical pixels: CSS `border-radius`
+/// with elliptical corners. Radii that overlap are scaled down together
+/// (CSS Backgrounds 3, "Overlapping Curves"); an infinite radius is the
+/// largest that fits (four make a capsule), and a NaN or negative one is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Corners {
+    /// Top left.
+    pub top_left: Vector,
+    /// Top right.
+    pub top_right: Vector,
+    /// Bottom right.
+    pub bottom_right: Vector,
+    /// Bottom left.
+    pub bottom_left: Vector,
+}
+
+impl Corners {
+    /// Every corner `rx` wide and `ry` tall.
+    #[must_use]
+    pub fn uniform(rx: f32, ry: f32) -> Self {
+        let r = Vector::new(rx, ry);
+        Self {
+            top_left: r,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        }
+    }
+
+    fn to_array(self) -> [[f32; 2]; 4] {
+        [
+            self.top_left,
+            self.top_right,
+            self.bottom_right,
+            self.bottom_left,
+        ]
+        .map(|v| [v.x, v.y])
+    }
+}
+
+impl From<border::Radius> for Corners {
+    /// Circular corners.
+    fn from(radius: border::Radius) -> Self {
+        let r = |v: f32| Vector::new(v, v);
+        Self {
+            top_left: r(radius.top_left),
+            top_right: r(radius.top_right),
+            bottom_right: r(radius.bottom_right),
+            bottom_left: r(radius.bottom_left),
+        }
+    }
+}
+
+impl From<f32> for Corners {
+    /// Every corner a circle of this radius.
+    fn from(radius: f32) -> Self {
+        Self::uniform(radius, radius)
+    }
+}
+
+/// One gradient fill, ready for a [`GradientRenderer`]: a resolved gradient
+/// painted over a rounded rectangle.
+///
+/// The **shape** is what is painted (CSS's background-clip area); the
+/// **gradient box** is the image's own box (CSS's background positioning
+/// area). The gradient is evaluated in gradient-box coordinates and drawn
+/// once, over the box (CSS `no-repeat`): inside the shape and outside the
+/// box nothing is painted. Both rectangles are in the renderer's logical
+/// coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientPaint {
+    /// The cross-fade's terms (one, for a plain gradient), weights summing
+    /// to 1.
+    terms: Arc<[(f32, PaintTerm)]>,
+    shape: Rectangle,
+    corners: Corners,
+    gradient_box: Rectangle,
+    opacity: f32,
+    dither: bool,
+    visible: Option<Rectangle>,
+}
+
+impl GradientPaint {
+    /// `resolved` filling `shape`, with the gradient box the shape itself,
+    /// square corners, full opacity and dithering on.
+    #[must_use]
+    pub fn new(resolved: Arc<Resolved>, shape: Rectangle) -> Self {
+        Self::mixed(Arc::from([(1.0, PaintTerm::Gradient(resolved))]), shape)
+    }
+
+    /// A cross-fade of `terms` filling `shape`.
+    pub(crate) fn mixed(terms: Arc<[(f32, PaintTerm)]>, shape: Rectangle) -> Self {
+        Self {
+            terms,
+            shape,
+            corners: Corners::default(),
+            gradient_box: shape,
+            opacity: 1.0,
+            dither: true,
+            visible: None,
+        }
+    }
+
+    /// The same paint, drawn only where it meets `visible` (a hint, as a
+    /// widget's viewport: pixels outside it are not computed). The painted
+    /// shape and its edges are unchanged.
+    #[must_use]
+    pub fn with_visible(mut self, visible: Rectangle) -> Self {
+        self.visible = Some(visible);
+        self
+    }
+
+    /// The visible area, when one was given.
+    #[must_use]
+    pub fn visible(&self) -> Option<Rectangle> {
+        self.visible
+    }
+
+    /// The same paint with these corners.
+    #[must_use]
+    pub fn with_corners(mut self, corners: impl Into<Corners>) -> Self {
+        self.corners = corners.into();
+        self
+    }
+
+    /// The same paint with this gradient box.
+    #[must_use]
+    pub fn with_gradient_box(mut self, gradient_box: Rectangle) -> Self {
+        self.gradient_box = gradient_box;
+        self
+    }
+
+    /// The same paint at `opacity` (clamped to `0..=1`).
+    #[must_use]
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    /// The same paint, dithered or not.
+    #[must_use]
+    pub fn with_dither(mut self, dither: bool) -> Self {
+        self.dither = dither;
+        self
+    }
+
+    /// The resolved gradient, when the paint is one gradient (not a
+    /// cross-fade).
+    #[must_use]
+    pub fn resolved(&self) -> Option<&Arc<Resolved>> {
+        match &*self.terms {
+            [(_, PaintTerm::Gradient(resolved))] => Some(resolved),
+            _ => None,
+        }
+    }
+
+    /// The cross-fade's terms and weights.
+    pub(crate) fn terms(&self) -> &Arc<[(f32, PaintTerm)]> {
+        &self.terms
+    }
+
+    /// The painted rectangle.
+    #[must_use]
+    pub fn shape(&self) -> Rectangle {
+        self.shape
+    }
+
+    /// Its corners.
+    #[must_use]
+    pub fn corners(&self) -> Corners {
+        self.corners
+    }
+
+    /// The gradient box.
+    #[must_use]
+    pub fn gradient_box(&self) -> Rectangle {
+        self.gradient_box
+    }
+
+    /// The opacity.
+    #[must_use]
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    /// Whether it is dithered.
+    #[must_use]
+    pub fn dither(&self) -> bool {
+        self.dither
+    }
+
+    /// Whether anything is painted at all.
+    pub(crate) fn drawable(&self) -> bool {
+        let finite = |r: Rectangle| [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite());
+        self.terms.iter().any(|(_, term)| match term {
+            PaintTerm::Gradient(resolved) => !resolved.is_empty(),
+            PaintTerm::Snapshot(_) => true,
+        }) && self.opacity.is_finite()
+            && self.opacity > 0.0
+            && finite(self.shape)
+            && finite(self.gradient_box)
+            && self.shape.width > 0.0
+            && self.shape.height > 0.0
+    }
+
+    /// The paint in device pixels, the logical rectangle `logical` mapping
+    /// to `device` by `d = p·scale + offset`.
+    pub(crate) fn device(&self, scale: f32, offset: [f32; 2]) -> Option<Device> {
+        if !self.drawable() || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let map = |r: Rectangle| {
+            [
+                r.x * scale + offset[0],
+                r.y * scale + offset[1],
+                (r.x + r.width) * scale + offset[0],
+                (r.y + r.height) * scale + offset[1],
+            ]
+        };
+        let shape = map(self.shape);
+        let boxed = map(self.gradient_box);
+        // Painted only inside the shape and inside the single tile (the box).
+        let rect = [
+            shape[0].max(boxed[0]),
+            shape[1].max(boxed[1]),
+            shape[2].min(boxed[2]),
+            shape[3].min(boxed[3]),
+        ];
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return None;
+        }
+        let radii =
+            paint::normalise_radii(self.shape.width, self.shape.height, self.corners.to_array())
+                .map(|r| r.map(|v| v * scale));
+        Some(Device {
+            shape: DeviceShape { rect, radii },
+            // The shape's own edges carry the corners; clipping to the box
+            // only moves the straight edges.
+            corners_rect: shape,
+            origin: [boxed[0], boxed[1]],
+            box_logical: [self.gradient_box.x, self.gradient_box.y],
+            offset,
+            box_size: self.gradient_box.size(),
+            scale,
+            pixels: [
+                rect[0].floor() as i32,
+                rect[1].floor() as i32,
+                rect[2].ceil() as i32,
+                rect[3].ceil() as i32,
+            ],
+            // From the box's corner placed in `f64` (as `box_origin`):
+            // `boxed`, rounded to `f32`, can be off by whole pixels where
+            // the corner is past 2²⁴ and the scale not a power of two.
+            anchor: [0, 1].map(|i| {
+                dither_phase(
+                    f64::from([self.gradient_box.x, self.gradient_box.y][i]) * f64::from(scale)
+                        + f64::from(offset[i]),
+                )
+            }),
+            squares: [0, 1].map(|i| {
+                square_phase(
+                    f64::from([self.gradient_box.x, self.gradient_box.y][i]) * f64::from(scale)
+                        + f64::from(offset[i]),
+                )
+            }),
+            opacity: self.opacity.min(1.0),
+            dither: self.dither,
+        })
+    }
+}
+
+/// A paint placed in device pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Device {
+    /// The painted area's straight edges (shape ∩ box) and the shape's
+    /// corner radii, in device pixels.
+    pub(crate) shape: DeviceShape,
+    /// The shape's own rectangle, which the corners are measured from.
+    pub(crate) corners_rect: [f32; 4],
+    /// The gradient box's top-left corner, in device pixels.
+    pub(crate) origin: [f32; 2],
+    /// The same corner in logical pixels, and the map's offset: where
+    /// [`localise`](Self::localise) places a point of the box.
+    pub(crate) box_logical: [f32; 2],
+    pub(crate) offset: [f32; 2],
+    /// The gradient box's size, in logical pixels (what a snapshot's
+    /// raster is stretched over).
+    pub(crate) box_size: Size,
+    /// Device pixels per logical pixel.
+    pub(crate) scale: f32,
+    /// The whole device pixels touched: `[left, top, right, bottom)`.
+    pub(crate) pixels: [i32; 4],
+    /// The dither pattern's anchor: the phase of the box's rounded origin
+    /// in the noise's period (`0..64`; see [`dither_phase`]).
+    pub(crate) anchor: [i32; 2],
+    /// The phase of the box's rounded origin in [`SQUARE`] (see
+    /// [`square_phase`]): where the squares the software path measures
+    /// each from its own point start ([`Device::square`]).
+    pub(crate) squares: [i32; 2],
+    pub(crate) opacity: f32,
+    pub(crate) dither: bool,
+}
+
+impl Device {
+    /// The paint's `terms` measured for drawing near the device point
+    /// `near` (review round 8): each gradient term measured afresh
+    /// ([`Resolved::measured_from`]) from the whole device pixel nearest
+    /// `near` — the point is that pixel's `f32` position, and its place in
+    /// the box is computed from that very value in `f64`, so a pixel's
+    /// offset from it (`f32`, exact for the pixel centres near it) and the
+    /// gradient's positions measured from it agree exactly. Positions are
+    /// subtracted in `f64` before they are narrowed: the stops near what is
+    /// drawn keep `f32`'s precision however far the line's other stops,
+    /// its start or the box's corner are. A gradient whose origin cannot
+    /// move (radial, conic: their centre) is measured from its own field
+    /// origin, placed on the device in `f64` (review round 6, finding 3).
+    /// The shader is handed the same points and gradients.
+    pub(crate) fn localise(&self, terms: &[(f32, PaintTerm)], near: [f64; 2]) -> Local {
+        // Saturating: a point past `f32` measures nothing anyway (the
+        // shader's range check, `shader_safe`, refuses it).
+        let point = near.map(|v| v.round() as f32);
+        let in_box = [0, 1].map(|i| {
+            (f64::from(point[i]) - f64::from(self.offset[i])) / f64::from(self.scale)
+                - f64::from(self.box_logical[i])
+        });
+        let mut local = Local {
+            terms: Vec::with_capacity(terms.len()),
+            origins: Vec::with_capacity(terms.len()),
+        };
+        for (weight, term) in terms {
+            let (term, origin) = match term {
+                PaintTerm::Gradient(resolved) => match resolved.measured_from(in_box) {
+                    Some(measured) => (PaintTerm::Gradient(Arc::new(measured)), point),
+                    None => (
+                        PaintTerm::Gradient(Arc::clone(resolved)),
+                        self.device_point(resolved.field().origin())
+                            .map(|v| v as f32),
+                    ),
+                },
+                PaintTerm::Snapshot(raster) => (PaintTerm::Snapshot(Arc::clone(raster)), [0.0; 2]),
+            };
+            local.terms.push((*weight, term));
+            local.origins.push(origin);
+        }
+        local
+    }
+
+    /// The square of [`SQUARE`] device pixels holding pixel `(x, y)`,
+    /// `[left, top, right, bottom)` in `i64`: the squares are anchored to
+    /// the gradient box's corner (`squares`), so a paint scrolled by whole
+    /// pixels takes its squares, and the points they are measured from,
+    /// with it.
+    pub(crate) fn square(&self, x: i64, y: i64) -> [i64; 4] {
+        let start = |v: i64, phase: i32| {
+            let phase = i64::from(phase);
+            phase + (v - phase).div_euclid(SQUARE) * SQUARE
+        };
+        let (left, top) = (start(x, self.squares[0]), start(y, self.squares[1]));
+        [left, top, left + SQUARE, top + SQUARE]
+    }
+
+    /// [`localise`](Self::localise) for the pixels of `square`: measured
+    /// from its centre.
+    pub(crate) fn localise_square(&self, terms: &[(f32, PaintTerm)], square: [i64; 4]) -> Local {
+        let centre = |a: i64, b: i64| f64::midpoint(a as f64, b as f64);
+        self.localise(
+            terms,
+            [centre(square[0], square[2]), centre(square[1], square[3])],
+        )
+    }
+
+    /// The box's top-left corner on the device, in `f64` (what a
+    /// snapshot's texels are placed from: `origin` is it rounded to
+    /// `f32`, which far from the screen is whole pixels off).
+    pub(crate) fn box_origin(&self) -> [f64; 2] {
+        self.device_point([0.0, 0.0])
+    }
+
+    /// The box's logical width (`k` 0) or height (1).
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+    pub(crate) fn box_size_side(&self, k: usize) -> f32 {
+        if k == 0 {
+            self.box_size.width
+        } else {
+            self.box_size.height
+        }
+    }
+
+    /// The device position of the point `o` of the box (logical, from its
+    /// corner), in `f64`.
+    fn device_point(&self, o: [f32; 2]) -> [f64; 2] {
+        self.device_point_f64(o.map(f64::from))
+    }
+
+    /// [`device_point`](Self::device_point) of a point given in `f64`.
+    fn device_point_f64(&self, o: [f64; 2]) -> [f64; 2] {
+        [0, 1].map(|i| {
+            (f64::from(self.box_logical[i]) + o[i]) * f64::from(self.scale)
+                + f64::from(self.offset[i])
+        })
+    }
+
+    // The software path's; the GPU computes the same in its shader.
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    /// The share of the square of side `size` centred at `centre` that
+    /// the painted area covers (shape ∩ box, with the shape's corners).
+    fn cover(&self, centre: [f32; 2], size: f32) -> f32 {
+        let corners = DeviceShape {
+            rect: self.corners_rect,
+            radii: self.shape.radii,
+        };
+        let straight = DeviceShape {
+            rect: self.shape.rect,
+            radii: [[0.0; 2]; 4],
+        };
+        paint::coverage(&straight, centre, size).min(paint::coverage(&corners, centre, size))
+    }
+
+    /// The stored bytes (premultiplied) of device pixel `(x, y)` of the
+    /// cross-fade `terms`: each term's footprint-filtered colour, weighted,
+    /// summed in premultiplied colour (CSS Images 4 §7.1).
+    ///
+    /// A pixel the painted area covers in part is integrated in sub-pixels
+    /// (4×4, finer for a fine repeating pattern; see
+    /// [`edge_subdivisions`]), each its own colour times its own coverage:
+    /// the colour of the covered part, not of the whole pixel, where the
+    /// colour varies across an edge. The shader sums in the same order:
+    /// terms outside, sub-pixels inside.
+    #[allow(clippy::many_single_char_names)] // pixel coordinates, the CSS-style geometry
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    pub(crate) fn shade_local(&self, local: &Local, x: i32, y: i32) -> [u8; 4] {
+        let terms = &local.terms;
+        let centre = [x as f32 + 0.5, y as f32 + 0.5];
+        let cover = self.cover(centre, 1.0);
+        if cover <= 0.0 {
+            return [0; 4];
+        }
+        let inverse = 1.0 / self.scale;
+        // A point relative to a gradient's field origin, device pixel `c`.
+        let field_point = |c: [f32; 2], origin: [f32; 2]| {
+            [(c[0] - origin[0]) * inverse, (c[1] - origin[1]) * inverse]
+        };
+        let jacobian = [[inverse, 0.0], [0.0, inverse]];
+        let n = if cover < 1.0 {
+            terms
+                .iter()
+                .zip(&local.origins)
+                .map(|((_, term), origin)| match term {
+                    PaintTerm::Gradient(resolved) => {
+                        edge_subdivisions(resolved, field_point(centre, *origin), inverse)
+                    }
+                    PaintTerm::Snapshot(_) => 4,
+                })
+                .max()
+                .unwrap_or(4)
+        } else {
+            1
+        };
+        let sub = 1.0 / n as f32;
+        let sub_jacobian = [[inverse * sub, 0.0], [0.0, inverse * sub]];
+        let mut color = [0.0_f32; 4];
+        for ((weight, term), origin) in terms.iter().zip(&local.origins) {
+            let (grid, origin) = match term {
+                PaintTerm::Snapshot(raster) => (Some(raster.grid(self.scale)), [0.0; 2]),
+                PaintTerm::Gradient(_) => (None, *origin),
+            };
+            let mut sum = [0.0_f32; 4];
+            for j in 0..n {
+                for i in 0..n {
+                    let c = if n == 1 {
+                        centre
+                    } else {
+                        [
+                            x as f32 + (i as f32 + 0.5) * sub,
+                            y as f32 + (j as f32 + 0.5) * sub,
+                        ]
+                    };
+                    let k = if n == 1 { 1.0 } else { self.cover(c, sub) };
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let value = match (term, &grid) {
+                        (_, Some(grid)) => {
+                            grid.sample_device(c, self.box_origin(), self.scale, self.box_size)
+                        }
+                        (PaintTerm::Gradient(resolved), None) => {
+                            resolved.pixel_local(field_point(c, origin), sub_jacobian)
+                        }
+                        (PaintTerm::Snapshot(_), None) => unreachable!("a snapshot has a grid"),
+                    };
+                    let w = k * sub * sub;
+                    for ch in 0..4 {
+                        sum[ch] += value[ch] * w;
+                    }
+                }
+            }
+            for ch in 0..4 {
+                color[ch] += sum[ch] * weight;
+            }
+        }
+        let color = color.map(|c| c * self.opacity);
+        let flat = terms
+            .iter()
+            .zip(&local.origins)
+            .all(|((_, term), origin)| match term {
+                PaintTerm::Gradient(resolved) => {
+                    resolved.is_flat_local(field_point(centre, *origin), jacobian)
+                }
+                PaintTerm::Snapshot(_) => false,
+            });
+        let noise = (self.dither && !flat).then(|| {
+            let (u, v) = (
+                pixel_phase(x, self.anchor[0]),
+                pixel_phase(y, self.anchor[1]),
+            );
+            [0, 1, 2, 3].map(|c| paint::noise(u, v, c))
+        });
+        paint::quantise(color, noise)
+    }
+
+    /// [`shade_local`](Self::shade_local) of pixel `(x, y)`, measured from
+    /// its square's centre, as [`shade_rect`](Self::shade_rect) draws it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn shade(&self, terms: &[(f32, PaintTerm)], x: i32, y: i32) -> [u8; 4] {
+        let square = self.square(i64::from(x), i64::from(y));
+        self.shade_local(&self.localise_square(terms, square), x, y)
+    }
+
+    /// The stored bytes of the device pixels `rect` (`[left, top, right,
+    /// bottom)`, non-empty), rows top to bottom: each [`SQUARE`] it meets
+    /// measured from its own centre (round 8: a visible area as wide as
+    /// `i32` allows keeps `f32`'s precision near every pixel), the
+    /// squares anchored to the box. Both backends' CPU rasters draw this.
+    #[cfg_attr(not(any(feature = "tiny-skia", feature = "wgpu")), allow(dead_code))]
+    pub(crate) fn shade_rect(&self, terms: &[(f32, PaintTerm)], rect: [i32; 4]) -> Vec<[u8; 4]> {
+        let width = usize::try_from(i64::from(rect[2]) - i64::from(rect[0])).unwrap_or(0);
+        let height = usize::try_from(i64::from(rect[3]) - i64::from(rect[1])).unwrap_or(0);
+        let mut out = vec![[0_u8; 4]; width * height];
+        let (right, bottom) = (i64::from(rect[2]), i64::from(rect[3]));
+        let mut top = i64::from(rect[1]);
+        while top < bottom {
+            let mut left = i64::from(rect[0]);
+            let rows = self.square(left, top);
+            while left < right {
+                let square = self.square(left, top);
+                let local = self.localise_square(terms, square);
+                for y in top..square[3].min(bottom) {
+                    for x in left..square[2].min(right) {
+                        // Within `rect`: `i32`, and an index of `out`.
+                        let (xi, yi) = (x as i32, y as i32);
+                        let at = (y - i64::from(rect[1])) as usize * width
+                            + (x - i64::from(rect[0])) as usize;
+                        out[at] = self.shade_local(&local, xi, yi);
+                    }
+                }
+                left = square[2];
+            }
+            top = rows[3];
+        }
+        out
+    }
+}
+
+/// A paint's terms measured for drawing near a point (see
+/// [`Device::localise`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Local {
+    /// The terms, each gradient measured from its point.
+    pub(crate) terms: Vec<(f32, PaintTerm)>,
+    /// Per term: the device position of the point a gradient is measured
+    /// from (a snapshot's is unused).
+    pub(crate) origins: Vec<[f32; 2]>,
+}
+
+/// The side, in device pixels, of the squares the CPU rasters measure
+/// each from its own point ([`Device::shade_rect`]): `f32` holds a
+/// pixel's offset from its square's centre to `2^-17` of a pixel.
+pub(crate) const SQUARE: i64 = 256;
+
+/// The phase, in `0..SQUARE`, of the device coordinate `origin` (`f64`)
+/// rounded to a whole pixel: where the squares start along that axis. As
+/// [`dither_phase`], exact for every finite `origin`; 0 otherwise.
+pub(crate) fn square_phase(origin: f64) -> i32 {
+    let phase = origin.round().rem_euclid(SQUARE as f64);
+    if phase.is_finite() { phase as i32 } else { 0 }
+}
+
+/// The period, in device pixels along each axis, of the dither's blue
+/// noise (`paint::BLUE_NOISE` is 64×64).
+const NOISE_PERIOD: i32 = 64;
+
+/// The dither's anchor along one axis: the phase, in `0..64`, of the
+/// device coordinate `origin` (placed in `f64`) rounded to a whole pixel.
+/// The noise repeats every 64 pixels, so the phase is all of the anchor
+/// that matters, and it is exact for every finite `origin`, where an
+/// `i32` would saturate. Not finite (no such paint draws): 0. The shader
+/// receives this phase, so its integer arithmetic stays small too.
+pub(crate) fn dither_phase(origin: f64) -> i32 {
+    let phase = origin.round().rem_euclid(f64::from(NOISE_PERIOD));
+    if phase.is_finite() { phase as i32 } else { 0 }
+}
+
+/// Device pixel `x`'s position in the noise's period, measured from the
+/// anchor phase `anchor` (`0..64`): `(x − anchor) mod 64`, which no `x`
+/// overflows. The shader computes the same from its pixel index (a
+/// framebuffer coordinate, small and non-negative) minus this phase,
+/// reduced by its Euclidean `% 64`.
+pub(crate) fn pixel_phase(x: i32, anchor: i32) -> i32 {
+    (x.rem_euclid(NOISE_PERIOD) - anchor).rem_euclid(NOISE_PERIOD)
+}
+
+/// The logical rectangle of the device rectangle `rect` under `d = p·scale +
+/// offset`. Its size is measured in `i64`: a rectangle spanning more than
+/// `i32` holds (any two `i32` edges) never overflows.
+pub(crate) fn logical(rect: [i32; 4], scale: f32, offset: [f32; 2]) -> Rectangle {
+    let x = (rect[0] as f32 - offset[0]) / scale;
+    let y = (rect[1] as f32 - offset[1]) / scale;
+    let span = |a: i32, b: i32| (i64::from(b) - i64::from(a)) as f32;
+    Rectangle {
+        x,
+        y,
+        width: span(rect[0], rect[2]) / scale,
+        height: span(rect[1], rect[3]) / scale,
+    }
+}
+
+/// `a ∩ b` of two `[left, top, right, bottom)` rectangles, if non-empty.
+pub(crate) fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// The device pixels a logical clip rectangle covers.
+pub(crate) fn device_rect(clip: Rectangle, scale: f32, offset: [f32; 2]) -> [i32; 4] {
+    [
+        (clip.x * scale + offset[0]).floor() as i32,
+        (clip.y * scale + offset[1]).floor() as i32,
+        ((clip.x + clip.width) * scale + offset[0]).ceil() as i32,
+        ((clip.y + clip.height) * scale + offset[1]).ceil() as i32,
+    ]
+}
+
+/// How finely a partly covered pixel is split: 4×4, and finer (up to 32×32)
+/// while one sub-pixel would still span more than a quarter of the
+/// period of a repeating gradient, so the colour of
+/// the covered part is resolved where a fine pattern meets an edge. `rel`
+/// is the pixel's centre relative to the field's origin. The shader
+/// computes the same.
+pub(crate) fn edge_subdivisions(resolved: &Resolved, rel: [f32; 2], inverse: f32) -> i32 {
+    let mut n = 4;
+    let Some(period) = resolved.period() else {
+        return n;
+    };
+    let g = resolved.field().gradient_at(rel);
+    // `t` per device pixel along each device axis.
+    let span = (g[0].abs() + g[1].abs()) * inverse;
+    while n < 32 && span / n as f32 > 0.25 * period {
+        n *= 2;
+    }
+    n
+}
+
+/// The storage encoding of the active iced build.
+#[must_use]
+pub(crate) fn encoding() -> Encoding {
+    if iced_graphics::color::GAMMA_CORRECTION {
+        Encoding::Linear
+    } else {
+        Encoding::Srgb
+    }
+}
+
+/// Backend operations required by [`GradientLayer`]. Separate from
+/// [`crate::TextureRenderer`], so third-party renderer wrappers delegate
+/// only what they support.
+pub trait GradientRenderer: renderer::Renderer {
+    /// Draws `paint`, under the renderer's current clip and transformation.
+    /// `cache` belongs to the drawing widget (or the display list that
+    /// captured it) and may retain a software raster.
+    fn draw_gradient(&mut self, paint: &GradientPaint, cache: &GradientCache);
+
+    /// While drawing into a layer's texture, the map from the current space
+    /// into that layer's layout space (scrolls and transformations between
+    /// included): where a fill tells its layer it painted. `None` (the
+    /// default) when unknown; the fill then invalidates what it is drawn
+    /// into whole.
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        None
+    }
+}
+
+/// Per-widget raster storage for [`GradientRenderer`] implementations: a
+/// software renderer retains its last image here. Cloning shares it.
+#[derive(Debug, Clone, Default)]
+pub struct GradientCache {
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    pub(crate) raster: Rc<RefCell<Option<RasterSlot>>>,
+}
+
+/// A retained software raster.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+pub(crate) struct RasterSlot {
+    #[cfg(feature = "tiny-skia")]
+    pub(crate) raster: software::Raster,
+}
+
+/// A decorative, non-interactive gradient fill: a CSS gradient over a
+/// rounded rectangle. Compose it with `stack`: put size-defining content
+/// first and this fill second to overlay it, or a sized fill first to make
+/// a background.
+///
+/// Its gradient and opacity are read in `draw` and marked
+/// [`Tier::Paint`]: an animated gradient requests frames only while it
+/// moves, and a change invalidates only its own area of an enclosing
+/// [`crate::Layer`]'s texture.
+#[derive(Debug, Clone)]
+pub struct GradientLayer {
+    gradient: Anim<GradientMix>,
+    opacity: Anim<f32>,
+    corners: Corners,
+    gradient_box: Option<Rectangle>,
+    dither: bool,
+    width: Length,
+    height: Length,
+}
+
+/// A gradient fill layer. No events are captured and no messages emitted.
+///
+/// ```no_run
+/// use iced::{Color, widget::{container, text}};
+/// use iced_texture_cache::{gradient, stack};
+/// use iced_texture_cache::iced_animate::gradient::{Gradient, Side};
+/// let fill = Gradient::linear(Side::Right)
+///     .stop(Color::from_rgb(0.1, 0.8, 0.3))
+///     .stop(Color::TRANSPARENT);
+/// let _: iced_texture_cache::Element<'_, ()> = stack![
+///     gradient(fill).width(320).height(180).border_radius(20.0),
+///     container(text("Ready to play")).padding(24),
+/// ].into();
+/// ```
+///
+/// It takes a [`Gradient`], a [`GradientMix`] (a cross-fade), or a handle
+/// on either: [`Motion::to`](iced_animate::Motion::to) of a gradient
+/// animates it (CSS Images 4 §7.4, cross-fading what does not
+/// interpolate).
+#[must_use]
+pub fn gradient(gradient: impl Into<Anim<GradientMix>>) -> GradientLayer {
+    GradientLayer {
+        gradient: gradient.into(),
+        opacity: 1.0.into(),
+        corners: Corners::default(),
+        gradient_box: None,
+        dither: true,
+        width: Length::Fill,
+        height: Length::Fill,
+    }
+}
+
+impl GradientLayer {
+    /// Animated opacity. Non-finite or non-positive opacity paints nothing.
+    #[must_use]
+    pub fn opacity(mut self, opacity: impl Into<Anim<f32>>) -> Self {
+        self.opacity = opacity.into();
+        self.opacity.mark_tier(Tier::Paint);
+        self
+    }
+
+    /// Circular corner radii in logical pixels. Does not clip siblings.
+    #[must_use]
+    pub fn border_radius(mut self, radius: impl Into<border::Radius>) -> Self {
+        self.corners = radius.into().into();
+        self
+    }
+
+    /// Elliptical corner radii in logical pixels.
+    #[must_use]
+    pub fn corners(mut self, corners: Corners) -> Self {
+        self.corners = corners;
+        self
+    }
+
+    /// The gradient box, relative to the layer's top-left corner; the
+    /// layer's own bounds by default. The gradient is drawn once over it
+    /// (CSS `no-repeat`), clipped to the layer's rounded rectangle.
+    #[must_use]
+    pub fn gradient_box(mut self, gradient_box: Rectangle) -> Self {
+        self.gradient_box = Some(gradient_box);
+        self
+    }
+
+    /// Whether to dither (on by default). Dithering is deterministic: a
+    /// fixed blue-noise pattern anchored to the gradient box.
+    #[must_use]
+    pub fn dither(mut self, dither: bool) -> Self {
+        self.dither = dither;
+        self
+    }
+
+    /// Width; defaults to [`Length::Fill`].
+    #[must_use]
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
+        self
+    }
+
+    /// Height; defaults to [`Length::Fill`].
+    #[must_use]
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    fn paint(&self, state: &State, bounds: Rectangle) -> Option<GradientPaint> {
+        let gradient = self.gradient.get();
+        let local = self
+            .gradient_box
+            .unwrap_or(Rectangle::with_size(bounds.size()));
+        let gradient_box = Rectangle {
+            x: bounds.x + local.x,
+            y: bounds.y + local.y,
+            ..local
+        };
+        let terms = state.resolve(&gradient, gradient_box.size())?;
+        let opacity = self.opacity.get();
+        if !opacity.is_finite() || opacity <= 0.0 {
+            return None;
+        }
+        let paint = GradientPaint::mixed(terms, bounds)
+            .with_corners(self.corners)
+            .with_gradient_box(gradient_box)
+            .with_opacity(opacity.min(1.0))
+            .with_dither(self.dither);
+        paint.drawable().then_some(paint)
+    }
+}
+
+/// The widget's state: the gradient last resolved (and for what), the paint
+/// last drawn, and the software raster.
+#[derive(Debug, Default)]
+struct State {
+    /// The layer this fill is baked into, while it paints anything: the
+    /// layer a removed fill tells where it was last drawn (`drawn`, see
+    /// `Drop`).
+    painted: Option<crate::TextureCache>,
+    /// At the last draw: the map into the enclosing layer's layout space,
+    /// and the region painted there (both `None` when not drawn into a
+    /// layer's texture). Everything that later tells the layer where this
+    /// fill was — a change, a removal — reads it here, so it is always the
+    /// latest draw's.
+    drawn: std::cell::Cell<Option<(iced_core::Transformation, Rectangle)>>,
+    /// The gradients last resolved, and for what box: a cross-fade's
+    /// terms that do not move are resolved once.
+    resolved: RefCell<Vec<(Gradient, Size, Arc<Resolved>)>>,
+    /// The snapshots of the cross-fade last drawn, rasterised once each.
+    snapshots: RefCell<Vec<Arc<SnapshotRaster>>>,
+    /// `None` before the first update; then the paint, or `None` when
+    /// nothing is painted.
+    #[allow(clippy::option_option)]
+    paint: Option<Option<GradientPaint>>,
+    cache: GradientCache,
+}
+
+/// A fill removed from its layer's content tells that layer the region it
+/// painted at its last draw, as a changed one does: nothing else redraws a
+/// baked texture, and no application invalidation is needed. The ancestors
+/// further out learn of it from the layer's own invalidation when it next
+/// updates.
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(cache) = self.painted.take() {
+            match self.drawn.get() {
+                Some((_, region)) => cache.invalidate_region(region),
+                None => cache.invalidate(),
+            }
+        }
+    }
+}
+
+impl State {
+    /// `mix`'s terms, resolved for a gradient box of `size`; `None` when
+    /// nothing in it resolves.
+    fn resolve(&self, mix: &GradientMix, size: Size) -> Option<Arc<[(f32, PaintTerm)]>> {
+        let mut resolved = self.resolved.borrow_mut();
+        let mut snapshots = self.snapshots.borrow_mut();
+        let mut kept_resolved = Vec::with_capacity(mix.terms().len());
+        let mut kept_snapshots = Vec::new();
+        let mut terms = Vec::with_capacity(mix.terms().len());
+        for (weight, term) in mix.terms() {
+            match term {
+                MixTerm::Gradient(gradient) => {
+                    let known = resolved
+                        .iter()
+                        .find(|(g, s, _)| *s == size && g == gradient)
+                        .map(|(_, _, r)| Arc::clone(r));
+                    let made = known.or_else(|| match gradient.resolve_for(size, encoding()) {
+                        Ok(r) => Some(Arc::new(r)),
+                        Err(error) => {
+                            debug_assert!(false, "an invalid gradient: {error}");
+                            log::error!("an invalid gradient paints nothing: {error}");
+                            None
+                        }
+                    });
+                    if let Some(r) = made {
+                        kept_resolved.push((gradient.clone(), size, Arc::clone(&r)));
+                        terms.push((*weight, PaintTerm::Gradient(r)));
+                    }
+                }
+                MixTerm::Snapshot(snapshot) => {
+                    let known = snapshots
+                        .iter()
+                        .find(|raster| raster.id == snapshot.id())
+                        .cloned();
+                    let made = known
+                        .or_else(|| SnapshotRaster::new(snapshot, size, encoding()).map(Arc::new));
+                    if let Some(raster) = made {
+                        kept_snapshots.push(Arc::clone(&raster));
+                        terms.push((*weight, PaintTerm::Snapshot(raster)));
+                    }
+                }
+            }
+        }
+        *resolved = kept_resolved;
+        *snapshots = kept_snapshots;
+        if terms.is_empty() {
+            return None;
+        }
+        iced_animate::gradient::motion::normalise(&mut terms);
+        terms.retain(|(w, _)| *w > 0.0);
+        (!terms.is_empty()).then(|| terms.into())
+    }
+}
+
+impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer>
+    for GradientLayer
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, self.height)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, self.width, self.height)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        _: &Event,
+        layout: layout::Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn iced_core::Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
+        let paint = self.paint(state, bounds);
+        if state.paint.as_ref() != Some(&paint) {
+            // Only what this fill covers is stale, before and after, in
+            // the enclosing layer's own space: where it was painted at the
+            // last draw, and where it will be under the same map. With no
+            // map known (never drawn into a layer), everything is.
+            match state.drawn.get() {
+                Some((map, old)) => {
+                    crate::ancestors::invalidate_ancestors_region(old.union(&(bounds * map)));
+                }
+                None => crate::ancestors::invalidate_ancestors_whole(),
+            }
+            state.paint = Some(paint);
+            shell.request_redraw();
+        }
+        // Into which layer it is painted: kept for a removal, which tells
+        // it the region of the latest draw.
+        state.painted = if matches!(state.paint, Some(Some(_))) {
+            crate::ancestors::innermost_cache()
+        } else {
+            None
+        };
+        if self.gradient.is_animating() || self.opacity.is_animating() {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: layout::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.intersection(viewport).is_none() {
+            return;
+        }
+        let state = tree.state.downcast_ref::<State>();
+        if let Some(paint) = self.paint(state, bounds) {
+            renderer.draw_gradient(&paint.with_visible(*viewport), &state.cache);
+            state
+                .drawn
+                .set(renderer.to_layer().map(|map| (map, bounds * map)));
+        }
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer: GradientRenderer + 'a> From<GradientLayer>
+    for Element<'a, Message, Theme, Renderer>
+{
+    fn from(layer: GradientLayer) -> Self {
+        Self::new(layer)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    /// Review round 6, class audit: the dither's anchor and the field's
+    /// origin are placed from the box's logical corner in `f64`, not from
+    /// its device corner rounded to `f32` (whole pixels off past 2²⁴ at a
+    /// scale that is not a power of two). A box at x = 33 554 436 under
+    /// 1.5×: its corner is at device 50 331 654 exactly, phase 6 in the
+    /// noise's 64 (rounded to `f32`, 50 331 652 or 56: phase 4 or 8).
+    #[test]
+    fn far_corners_are_placed_exactly() {
+        let g = iced_animate::gradient::Gradient::linear(iced_animate::gradient::Side::Right)
+            .stop(iced_core::Color::BLACK)
+            .stop(iced_core::Color::WHITE);
+        let resolved = Arc::new(g.resolve(Size::new(100.0, 10.0)).unwrap());
+        let shape = Rectangle::new(
+            iced_core::Point::new(33_554_436.0, 0.0),
+            Size::new(100.0, 10.0),
+        );
+        let device = GradientPaint::new(Arc::clone(&resolved), shape)
+            .device(1.5, [0.0, 0.0])
+            .expect("drawable");
+        assert_eq!(device.anchor, [6, 0]);
+        assert_eq!(device.squares, [6, 0]);
+        assert_eq!(device.box_origin(), [50_331_654.0, 0.0]);
+        // Measured from a whole device pixel near the point asked for,
+        // which `f32` holds; its place in the box from the exact corner.
+        let terms = [(1.0, PaintTerm::Gradient(Arc::clone(&resolved)))];
+        let local = device.localise(&terms, [50_331_700.4, 3.0]);
+        assert_eq!(local.origins, [[50_331_700.0, 3.0]]);
+        let PaintTerm::Gradient(measured) = &local.terms[0].1 else {
+            unreachable!("a gradient")
+        };
+        let along = (50_331_700.0 - 50_331_654.0) / 1.5;
+        assert!(
+            (measured.origin_t() - along).abs() < 1e-6,
+            "{}",
+            measured.origin_t()
+        );
+    }
+}

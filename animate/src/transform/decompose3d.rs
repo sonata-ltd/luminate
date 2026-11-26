@@ -336,7 +336,8 @@ impl Decomposed3d {
     /// `0..=1` extrapolates.
     #[must_use]
     pub fn interpolate(self, to: Self, t: f32) -> Self {
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        // In `f64`, saturated: see `track::lerp`.
+        let lerp = |a: f32, b: f32| crate::track::lerp(a, b, t);
         let lerp3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|i| lerp(a[i], b[i]));
         Self {
             translation: lerp3(self.translation, to.translation),

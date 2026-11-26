@@ -8,11 +8,12 @@
 //! byte for byte, either way.
 //!
 //! Run on each local adapter (`VK_LOADER_DRIVERS_SELECT`); `--nocapture`
-//! prints what was measured. The settings are process-wide: one test at a
-//! time.
+//! prints what was measured. The settings are the test's thread's (see
+//! `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -26,8 +27,6 @@ use iced_texture_cache::scrollable;
 use iced_texture_cache::testing::{exact_sampling, force_tiles};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{FilterQuality, Renderer, layer};
-
-static ALONE: Mutex<()> = Mutex::new(());
 
 const WINDOW: Size = Size::new(96.0, 96.0);
 
@@ -80,7 +79,7 @@ fn shot(root: &impl Fn() -> El<'static>) -> Vec<u8> {
         cache = ui.into_cache();
     }
     let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-    renderer.screenshot(physical, 1.0, Color::from_rgb(0.2, 0.6, 0.3))
+    crate::digest::note(renderer.screenshot(physical, 1.0, Color::from_rgb(0.2, 0.6, 0.3)))
 }
 
 /// One-pixel checks, a hard edge, a translucent ramp and a transparent hole:
@@ -210,9 +209,6 @@ fn maps() -> Vec<(String, TransformList)> {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn the_fast_path_keeps_the_contract() {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (filter, tolerance) in [
         (FilterQuality::Bilinear, BILINEAR),
         (FilterQuality::CatmullRom, CATMULL_ROM),
@@ -238,9 +234,6 @@ fn the_fast_path_keeps_the_contract() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn tiles_never_take_the_fast_path() {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     force_tiles(true);
     let tiled = || -> El<'static> {
         let hidden = || {

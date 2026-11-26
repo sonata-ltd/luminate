@@ -14,7 +14,7 @@ use iced_wgpu::primitive::{Pipeline, Primitive};
 use iced_animate::transform::{Affine, Homography};
 
 use crate::filter::FilterQuality;
-use crate::geometry::clamp_radii;
+use crate::geometry::{Cut, clamp_radii};
 use crate::warp::Warp;
 
 const SHADER: &str = include_str!("shader/composite.wgsl");
@@ -120,6 +120,15 @@ struct Params {
     /// `[1, …]` when the texture may be read through the hardware's
     /// filtering: see [`fast_sampling`].
     sampling: [f32; 4],
+    /// For a clip drawn from a coverage mask (`clip[2]` is `1`): the device
+    /// pixels `[x0, y0, x1, y1)` the bound mask tile covers. See
+    /// [`ClipStorage`]'s mask fallback.
+    clip_mask: [f32; 4],
+    /// The shape the composite is cut to in place of the quad's edges, its
+    /// rectangles in the layer's `uv` as `[u0, v0, u1, v1]`; the first
+    /// `sampling[1]` of them are used (none: the quad's edges). See
+    /// [`CutUv`].
+    cut: [[f32; 4]; Cut::MAX_RECTS],
 }
 
 /// Whether a composite may read its texture through the hardware's
@@ -133,22 +142,19 @@ struct Params {
 /// `tests/sampling.rs`), and it is a seam only where two textures of one
 /// layer meet — they round apart. So the rule is: the texture is all of
 /// its layer (`window` is empty: not a tile, not a surface of part of a
-/// layer), and nothing has asked for exact reads (`testing::exact_sampling`).
+/// layer), and nothing has asked for exact reads (`testing::exact_sampling`,
+/// which the primitive carries: see `CompositePrimitive::prepare`).
 /// Rotation, scaling, perspective, transparency and the texture's edges
 /// are all within the contract.
 pub(crate) fn fast_sampling(window: [f32; 4]) -> bool {
-    window[2] == 0.0 && !EXACT_SAMPLING.load(std::sync::atomic::Ordering::Relaxed)
+    window[2] == 0.0
 }
-
-/// Set to read every texture texel by texel: see [`fast_sampling`].
-pub(crate) static EXACT_SAMPLING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// `owned` and `window` for a composite of a whole texture.
 pub(crate) const EVERYTHING: [[f32; 4]; 2] = [[1.0, 0.0, 0.0, 1.0], [0.0; 4]];
 
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 304, "the WGSL `Params` struct is 304 bytes");
+const _: () = assert!(PARAMS_SIZE == 448, "the WGSL `Params` struct is 448 bytes");
 
 /// The byte stride between instances in a params buffer under a device's
 /// `min_uniform_buffer_offset_alignment`.
@@ -500,9 +506,64 @@ impl Params {
             ],
             // Exact as `f32` below 2^24 planes, far past any clip storage.
             clip: [clip.0 as f32, clip.1 as f32, 0.0, 0.0],
+            clip_mask: [0.0; 4],
+            cut: [[0.0; 4]; Cut::MAX_RECTS],
             owned: owned[0],
             window: owned[1],
             sampling: [f32::from(u8::from(fast_sampling(owned[1]))), 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// A [`Cut`] as the shader takes it: each rectangle in the `uv` of the
+/// layer's rectangle the composite is drawn through, and how many there are
+/// (none: the quad's own edges ramp, and the texture is clamped to the
+/// layer's grid as before).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CutUv {
+    rects: [[f32; 4]; Cut::MAX_RECTS],
+    count: usize,
+}
+
+impl CutUv {
+    /// No cut.
+    pub(crate) const NONE: Self = Self {
+        rects: [[0.0; 4]; Cut::MAX_RECTS],
+        count: 0,
+    };
+
+    /// `cut` in the `uv` of `layer`: each edge measured from its origin in
+    /// `f64`, then held within `±10⁶` layer lengths so it stays finite, as
+    /// the part a tile owns is (an edge that far is past every point
+    /// drawn).
+    pub(crate) fn new(cut: Option<&Cut>, layer: Rectangle) -> Self {
+        let Some(cut) = cut else {
+            return Self::NONE;
+        };
+        let along = |edge: f64, origin: f32, length: f32| {
+            ((edge - f64::from(origin)) / f64::from(length)).clamp(-1e6, 1e6) as f32
+        };
+        let mut rects = [[0.0; 4]; Cut::MAX_RECTS];
+        for (uv, r) in rects.iter_mut().zip(cut.rects()) {
+            *uv = [
+                along(r[0], layer.x, layer.width),
+                along(r[1], layer.y, layer.height),
+                along(r[2], layer.x, layer.width),
+                along(r[3], layer.y, layer.height),
+            ];
+        }
+        Self {
+            rects,
+            count: cut.rects().len().min(Cut::MAX_RECTS),
+        }
+    }
+
+    /// Writes it into an instance's `params`.
+    fn apply(self, params: &mut Params) {
+        params.cut = self.rects;
+        #[allow(clippy::cast_precision_loss)] // at most `Cut::MAX_RECTS`
+        {
+            params.sampling[1] = self.count as f32;
         }
     }
 }
@@ -535,10 +596,23 @@ pub(crate) struct CompositePrimitive {
     clip: Vec<[f32; 3]>,
     /// The part of the texture a tile owns, in its `uv`; see `Params`.
     owned: [[f32; 4]; 2],
+    /// The shape it is cut to; see [`CutUv`].
+    cut: CutUv,
     /// The instance `prepare` assigned, read back by `draw`. Stored on the
     /// primitive so `draw` does not depend on being called in preparation
     /// order.
     instance: AtomicU32,
+    /// The clip storage page `prepare` put its planes in.
+    clip_page: AtomicU32,
+    /// For a clip with more planes than a page holds: its coverage mask's
+    /// tiles, each an instance and the bind group of its tile, drawn in
+    /// this composite's own slot (see `ClipStorage::mask`).
+    masked: std::sync::Mutex<Vec<(u32, wgpu::BindGroup)>>,
+    /// The test settings it was drawn under, and the drawing thread's
+    /// counters (see `diagnostics`): the pipeline follows the one and
+    /// counts in the other.
+    settings: crate::diagnostics::GpuSettings,
+    counters: Arc<crate::diagnostics::Gpu>,
 }
 
 impl CompositePrimitive {
@@ -569,12 +643,25 @@ impl CompositePrimitive {
             projection,
             clip,
             owned,
+            cut: CutUv::NONE,
             instance: AtomicU32::new(0),
+            clip_page: AtomicU32::new(0),
+            masked: std::sync::Mutex::new(Vec::new()),
+            settings: crate::diagnostics::settings().gpu,
+            counters: crate::diagnostics::gpu(),
         }
     }
 }
 
 impl CompositePrimitive {
+    /// Cuts the composite to `cut` in place of its quad's edges; see
+    /// [`CutUv`].
+    #[must_use]
+    pub(crate) fn cut(mut self, cut: CutUv) -> Self {
+        self.cut = cut;
+        self
+    }
+
     /// Whether every number this instance would upload is finite.
     ///
     /// A non-finite uniform does not fail on the GPU; it draws garbage, or
@@ -583,7 +670,7 @@ impl CompositePrimitive {
     /// degenerate composite reaches, such as one of zero size, whose
     /// projection divides by it.
     pub(crate) fn is_finite(&self) -> bool {
-        let params = Params::new(
+        let mut params = Params::new(
             self.opacity,
             self.filter,
             self.mask,
@@ -593,6 +680,7 @@ impl CompositePrimitive {
             (0, 0),
             self.owned,
         );
+        self.cut.apply(&mut params);
         bytemuck::cast_slice::<Params, f32>(std::slice::from_ref(&params))
             .iter()
             .chain(self.clip.iter().flatten())
@@ -644,22 +732,25 @@ fn assign_instance(
 /// Shared GPU pipeline for all [`CompositePrimitive`]s. Created once by
 /// `iced_wgpu` via [`Pipeline::new`].
 pub(crate) struct CompositePipeline {
-    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     /// Byte stride between instances in a binding's params buffer.
     stride: u64,
     /// Keyed by [`texture_key`].
     bindings: HashMap<usize, Binding>,
+    /// What depends on where clips are kept, built by the first `prepare`
+    /// (and again when its primitives' settings change it).
+    clipped: Option<Clipped>,
+}
+
+/// The parts of the composite pipeline that depend on where its clips are
+/// kept: the storage, and the shader that reads it.
+struct Clipped {
+    pipeline: wgpu::RenderPipeline,
     /// Every clip's half-planes this frame.
     clips: ClipStorage,
 }
-
-/// Whether the next composite pipeline keeps its clips in a texture even
-/// where storage buffers exist: the path of a device without them (WebGL2),
-/// forced so tests can compare the two on one adapter.
-pub(crate) static FORCE_CLIP_TEXTURE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// The half-planes of every clip composited this frame, one after another,
 /// in storage that grows as it needs to: a clip has any number of edges.
@@ -673,15 +764,89 @@ pub(crate) static FORCE_CLIP_TEXTURE: std::sync::atomic::AtomicBool =
 /// bytes (`tests/clips.rs` compares them). Not several passes: `iced_wgpu`
 /// draws a primitive that needs its own passes after every other primitive
 /// of its layer, which would reorder the composites.
+///
+/// One storage holds at most what the device allows (`max_storage_buffer_
+/// binding_size`, or `max_texture_dimension_2d` rows); a frame with more
+/// planes than that fills further storages, *pages*, and each composite
+/// binds the page holding its run. A single clip with more planes than a
+/// whole page could hold is not drawn (logged); no clip comes near that.
 struct ClipStorage {
     texture: bool,
+    /// A simulated limit on the planes one storage holds
+    /// (`testing::simulate_clip_plane_limit`; `u32::MAX`: none).
+    simulated: u32,
+    /// The side of a coverage-mask tile, at most
+    /// (`testing::simulate_clip_mask_tile`; 2 048 by default).
+    mask_tile: u32,
+    /// Where allocations are counted: the drawing thread's counters.
+    counters: Arc<crate::diagnostics::Gpu>,
     layout: wgpu::BindGroupLayout,
-    /// Planes the storage holds.
+    /// The pages, kept across frames; this frame fills them from the first.
+    pages: Vec<ClipPage>,
+    /// The page this frame is filling.
+    current: usize,
+    /// A 1×1 mask bound where no mask is used (every bind group of the
+    /// layout has one).
+    empty_mask: wgpu::TextureView,
+    /// Coverage masks, by the clip's planes (their bits) and the device
+    /// rectangle a tile covers, kept while a frame uses them.
+    masks: HashMap<(u64, [i32; 4]), MaskTile>,
+}
+
+/// One tile of a clip's coverage mask.
+struct MaskTile {
+    view: wgpu::TextureView,
+    used: bool,
+}
+
+/// The side of a coverage-mask tile, at most (the device's limit too),
+/// unless a test simulates a smaller one.
+const CLIP_MASK_TILE: u32 = 2048;
+
+/// An `R32Float` texture of `width × height` for a coverage mask.
+fn mask_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("iced_texture_cache composite clip mask"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+/// The coverage of the pixel centred on `(x, y)` (device pixels) by the
+/// half-planes `planes`, exactly as `composite.wgsl`'s `clip_coverage`
+/// computes it: the product, in order, of each `clamp(0.5 + a·x + b·y + c)`,
+/// in `f32`.
+fn plane_coverage(planes: &[[f32; 3]], x: f32, y: f32) -> f32 {
+    let mut covered = 1.0_f32;
+    for [a, b, c] in planes {
+        covered *= (0.5 + a * x + b * y + c).clamp(0.0, 1.0);
+    }
+    covered
+}
+
+/// One storage of [`ClipStorage`].
+struct ClipPage {
+    /// Planes the page holds.
     capacity: u32,
     buffer: Option<wgpu::Buffer>,
     image: Option<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
-    /// What this frame's instances wrote, so a larger storage can be filled
+    /// What this frame's instances wrote, so a larger page can be filled
     /// again.
     shadow: Vec<[f32; 4]>,
 }
@@ -691,9 +856,15 @@ struct ClipStorage {
 const CLIP_TEXTURE_WIDTH: u32 = 1024;
 
 impl ClipStorage {
-    fn new(device: &wgpu::Device) -> Self {
-        let texture = FORCE_CLIP_TEXTURE.load(std::sync::atomic::Ordering::Relaxed)
-            || device.limits().max_storage_buffers_per_shader_stage == 0;
+    /// A storage for `device` as `settings` ask (in a texture where the
+    /// device has no storage buffers, or a test forces it), counting in
+    /// `counters`.
+    fn new(
+        device: &wgpu::Device,
+        settings: &crate::diagnostics::GpuSettings,
+        counters: Arc<crate::diagnostics::Gpu>,
+    ) -> Self {
+        let texture = Self::wants_texture(device, settings);
         let ty = if texture {
             wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -709,19 +880,85 @@ impl ClipStorage {
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_texture_cache composite clips layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty,
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty,
+                    count: None,
+                },
+                // A clip's coverage mask (the fallback for a clip with more
+                // planes than a store holds), `R32Float`, read texel by texel.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let (buffer, image, bind_group) =
-            Self::allocate(device, &layout, texture, CLIP_TEXTURE_WIDTH);
-        Self {
+        let empty_mask = mask_texture(device, 1, 1).1;
+        let mut storage = Self {
             texture,
+            simulated: settings.clip_plane_limit.unwrap_or(u32::MAX),
+            mask_tile: settings.clip_mask_tile.unwrap_or(CLIP_MASK_TILE),
+            counters,
             layout,
-            capacity: CLIP_TEXTURE_WIDTH,
+            pages: Vec::new(),
+            current: 0,
+            empty_mask,
+            masks: HashMap::new(),
+        };
+        let first = storage.page(device, CLIP_TEXTURE_WIDTH.min(storage.limit(device)));
+        storage.pages.push(first);
+        storage
+    }
+
+    /// Whether clips are kept in a texture on `device` under `settings`.
+    fn wants_texture(device: &wgpu::Device, settings: &crate::diagnostics::GpuSettings) -> bool {
+        settings.clip_texture || device.limits().max_storage_buffers_per_shader_stage == 0
+    }
+
+    /// Whether this storage is the one `settings` ask for on `device`.
+    fn matches(&self, device: &wgpu::Device, settings: &crate::diagnostics::GpuSettings) -> bool {
+        self.texture == Self::wants_texture(device, settings)
+            && self.simulated == settings.clip_plane_limit.unwrap_or(u32::MAX)
+    }
+
+    /// The most planes one page can hold on `device` (whole rows, for a
+    /// texture).
+    fn limit(&self, device: &wgpu::Device) -> u32 {
+        let limits = device.limits();
+        let own = if self.texture {
+            CLIP_TEXTURE_WIDTH.saturating_mul(limits.max_texture_dimension_2d)
+        } else {
+            let bytes =
+                u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            u32::try_from(bytes / 16).unwrap_or(u32::MAX)
+        };
+        let limit = own.min(self.simulated);
+        if self.texture {
+            (limit / CLIP_TEXTURE_WIDTH).max(1) * CLIP_TEXTURE_WIDTH
+        } else {
+            limit.max(1)
+        }
+    }
+
+    /// An empty page of `capacity` planes.
+    fn page(&self, device: &wgpu::Device, capacity: u32) -> ClipPage {
+        let (buffer, image, bind_group) = Self::allocate(
+            device,
+            &self.layout,
+            (self.texture, self.simulated, &self.counters),
+            capacity,
+            &self.empty_mask,
+        );
+        ClipPage {
+            capacity,
             buffer,
             image,
             bind_group,
@@ -729,13 +966,155 @@ impl ClipStorage {
         }
     }
 
+    /// A bind group of the first page's planes with `mask` bound: what a
+    /// mask tile's draw uses (its planes unread).
+    fn mask_group(&self, device: &wgpu::Device, mask: &wgpu::TextureView) -> wgpu::BindGroup {
+        let page = &self.pages[0];
+        let view;
+        let resource = match (&page.buffer, &page.image) {
+            (Some(buffer), _) => buffer.as_entire_binding(),
+            (None, Some(image)) => {
+                view = image.create_view(&wgpu::TextureViewDescriptor::default());
+                wgpu::BindingResource::TextureView(&view)
+            }
+            (None, None) => unreachable!("a page holds a buffer or an image"),
+        };
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_texture_cache composite clip mask"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(mask),
+                },
+            ],
+        })
+    }
+
+    /// The tiles a coverage mask over the device pixels `region` (`[x0,
+    /// y0, x1, y1)`, within the target) is cut into: none larger than the
+    /// device's texture limit; they partition the region.
+    fn mask_tiles(&self, device: &wgpu::Device, region: [i32; 4]) -> Vec<[i32; 4]> {
+        let side = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(self.mask_tile)
+            .max(1);
+        let side = i32::try_from(side).unwrap_or(i32::MAX);
+        let mut tiles = Vec::new();
+        let mut top = region[1];
+        while top < region[3] {
+            let bottom = top.saturating_add(side).min(region[3]);
+            let mut left = region[0];
+            while left < region[2] {
+                let right = left.saturating_add(side).min(region[2]);
+                tiles.push([left, top, right, bottom]);
+                left = right;
+            }
+            top = bottom;
+        }
+        tiles
+    }
+
+    /// The bind group for one tile `rect` of the coverage mask of `planes`
+    /// (see [`mask_tiles`](Self::mask_tiles)), rasterised now unless kept:
+    /// tiles are kept across frames by the planes' bits and their
+    /// rectangle, so a clip that does not change is rasterised once, and a
+    /// moved or changed one (any transform, scale or geometry: all are in
+    /// its device planes) is a new key. Each texel is the coverage of its
+    /// pixel centre by exactly the shader's rule, in `f32` (`R32Float`):
+    /// no rounding is added.
+    fn mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: &[[f32; 3]],
+        rect: [i32; 4],
+    ) -> wgpu::BindGroup {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for plane in planes {
+            for v in plane {
+                v.to_bits().hash(&mut hasher);
+            }
+        }
+        planes.len().hash(&mut hasher);
+        let key = (hasher.finish(), rect);
+        let [left, top, right, bottom] = rect;
+        let tile = self.masks.entry(key).or_insert_with(|| {
+            crate::diagnostics::count(&self.counters.clip_masks_made);
+            #[allow(clippy::cast_sign_loss)] // a non-empty tile: right > left, bottom > top
+            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+            let (texture, view) = mask_texture(device, width, height);
+            let mut texels = Vec::with_capacity((width * height) as usize);
+            for y in top..bottom {
+                for x in left..right {
+                    #[allow(clippy::cast_precision_loss)] // device pixels
+                    texels.push(plane_coverage(planes, x as f32 + 0.5, y as f32 + 0.5));
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            MaskTile { view, used: false }
+        });
+        tile.used = true;
+        let view = tile.view.clone();
+        self.mask_group(device, &view)
+    }
+
+    /// The bind group of `page`.
+    fn bind_group(&self, page: u32) -> Option<&wgpu::BindGroup> {
+        self.pages.get(page as usize).map(|page| &page.bind_group)
+    }
+
+    /// A new frame: every page empty, filled from the first again; the
+    /// mask tiles no frame used since the last are dropped.
+    fn clear(&mut self) {
+        for page in &mut self.pages {
+            page.shadow.clear();
+        }
+        self.current = 0;
+        self.masks.retain(|_, tile| std::mem::take(&mut tile.used));
+    }
+
+    /// A page's storage: in a texture or a buffer, under a simulated
+    /// limit, counted in the counters given.
     fn allocate(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        texture: bool,
+        (texture, simulated, counters): (bool, u32, &crate::diagnostics::Gpu),
         capacity: u32,
+        mask: &wgpu::TextureView,
     ) -> (Option<wgpu::Buffer>, Option<wgpu::Texture>, wgpu::BindGroup) {
-        CLIP_STORAGE_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::count(&counters.clip_storage_allocations);
+        // What `wgpu`'s validation does past the device's limit, for a
+        // simulated one.
+        let floor = if texture { CLIP_TEXTURE_WIDTH } else { 1 };
+        assert!(
+            capacity <= simulated.max(floor),
+            "clip storage of {capacity} planes exceeds the (simulated) limit of {simulated}"
+        );
         if texture {
             let image = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("iced_texture_cache composite clips"),
@@ -755,10 +1134,16 @@ impl ClipStorage {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iced_texture_cache composite clips"),
                 layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(mask),
+                    },
+                ],
             });
             (None, Some(image), bind_group)
         } else {
@@ -771,47 +1156,99 @@ impl ClipStorage {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iced_texture_cache composite clips"),
                 layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(mask),
+                    },
+                ],
             });
             (Some(buffer), None, bind_group)
         }
     }
 
-    /// Appends `planes`, growing the storage if it must; returns their run.
+    /// Appends `planes`: into the page being filled, grown if it must and
+    /// can be, else into the next page. Returns the page and the run in it,
+    /// or `None` for a run no page could hold.
     fn push(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         planes: &[[f32; 3]],
-    ) -> (u32, u32) {
+    ) -> Option<(u32, (u32, u32))> {
         if planes.is_empty() {
-            return (0, 0);
+            return Some((u32::try_from(self.current).unwrap_or(0), (0, 0)));
         }
-        let start = self.shadow.len();
-        self.shadow
+        let limit = self.limit(device);
+        let count = u32::try_from(planes.len()).unwrap_or(u32::MAX);
+        if count > limit {
+            log::error!(
+                "A clip of {count} planes is more than the GPU's clip storage holds \
+                 ({limit}); the composite it clips is not drawn"
+            );
+            return None;
+        }
+        let held = |page: &ClipPage| u32::try_from(page.shadow.len()).unwrap_or(u32::MAX);
+        // The page being filled, if the run fits it once grown to the limit;
+        // else the next (kept from an earlier frame, or new).
+        if held(&self.pages[self.current]) + count > limit {
+            self.current += 1;
+            if self.current == self.pages.len() {
+                let page = self.page(device, CLIP_TEXTURE_WIDTH.min(limit));
+                self.pages.push(page);
+                crate::diagnostics::count(&self.counters.clip_pages);
+            }
+        }
+        let (texture, layout, empty_mask) = (self.texture, &self.layout, &self.empty_mask);
+        let storage = (self.texture, self.simulated, &*self.counters);
+        let page = &mut self.pages[self.current];
+        let start = page.shadow.len();
+        page.shadow
             .extend(planes.iter().map(|[a, b, c]| [*a, *b, *c, 0.0]));
-        let end = self.shadow.len();
-        let needed = u32::try_from(end).expect("fewer than u32::MAX clip planes a frame");
-        if needed > self.capacity {
+        let end = page.shadow.len();
+        let needed = held(page);
+        if needed > page.capacity {
             // Whole rows of the texture; written again from the shadow, as
             // instances already prepared this frame keep their runs.
-            let capacity = needed.next_power_of_two().max(CLIP_TEXTURE_WIDTH);
+            let mut capacity = needed
+                .next_power_of_two()
+                .max(CLIP_TEXTURE_WIDTH)
+                .min(limit);
+            if texture {
+                capacity = capacity.div_ceil(CLIP_TEXTURE_WIDTH) * CLIP_TEXTURE_WIDTH;
+            }
             let (buffer, image, bind_group) =
-                Self::allocate(device, &self.layout, self.texture, capacity);
-            self.capacity = capacity;
-            self.buffer = buffer;
-            self.image = image;
-            self.bind_group = bind_group;
-            self.write(queue, 0, end);
+                Self::allocate(device, layout, storage, capacity, empty_mask);
+            page.capacity = capacity;
+            page.buffer = buffer;
+            page.image = image;
+            page.bind_group = bind_group;
+            page.write(queue, 0, end);
         } else {
-            self.write(queue, start, end);
+            page.write(queue, start, end);
         }
-        (start as u32, (end - start) as u32)
+        Some((
+            u32::try_from(self.current).unwrap_or(u32::MAX),
+            (start as u32, (end - start) as u32),
+        ))
     }
 
+    /// The shader for this storage: `composite.wgsl` with its clip storage
+    /// declared as a buffer or as a texture.
+    fn shader(&self) -> String {
+        if self.texture {
+            clip_texture_shader()
+        } else {
+            SHADER.to_owned()
+        }
+    }
+}
+
+impl ClipPage {
     /// Uploads the shadow's planes `start..end`.
     fn write(&self, queue: &wgpu::Queue, start: usize, end: usize) {
         if let Some(buffer) = &self.buffer {
@@ -853,22 +1290,7 @@ impl ClipStorage {
             );
         }
     }
-
-    /// The shader for this storage: `composite.wgsl` with its clip storage
-    /// declared as a buffer or as a texture.
-    fn shader(&self) -> String {
-        if self.texture {
-            clip_texture_shader()
-        } else {
-            SHADER.to_owned()
-        }
-    }
 }
-
-/// Clip storages allocated (created or grown) since the process started.
-/// Diagnostics only.
-pub(crate) static CLIP_STORAGE_ALLOCATIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 /// `composite.wgsl` reading its clips from a texture: the declaration
 /// between its `clip storage` markers replaced.
@@ -951,14 +1373,75 @@ impl CompositePipeline {
     }
 }
 
-impl Pipeline for CompositePipeline {
-    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let clips = ClipStorage::new(device);
+impl CompositePipeline {
+    /// Builds what depends on where clips are kept, unless it is built
+    /// already as `settings` ask: the first `prepare` builds it, and a
+    /// change of the settings its primitives carry builds it again — at a
+    /// frame's first `prepare`, as a frame's primitives are drawn under the
+    /// same settings. Allocations are counted in `counters`.
+    fn adopt(
+        &mut self,
+        device: &wgpu::Device,
+        settings: &crate::diagnostics::GpuSettings,
+        counters: &Arc<crate::diagnostics::Gpu>,
+    ) {
+        if let Some(clipped) = &mut self.clipped
+            && clipped.clips.matches(device, settings)
+        {
+            clipped.clips.mask_tile = settings.clip_mask_tile.unwrap_or(CLIP_MASK_TILE);
+            if !Arc::ptr_eq(&clipped.clips.counters, counters) {
+                clipped.clips.counters = Arc::clone(counters);
+            }
+            return;
+        }
+        let clips = ClipStorage::new(device, settings, Arc::clone(counters));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache composite shader"),
             source: wgpu::ShaderSource::Wgsl(clips.shader().into()),
         });
 
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iced_texture_cache composite pipeline layout"),
+            bind_group_layouts: &[&self.layout, &clips.layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("iced_texture_cache composite pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    // iced_wgpu renders premultiplied output, so composite premultiplied.
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        self.clipped = Some(Clipped { pipeline, clips });
+    }
+}
+
+impl Pipeline for CompositePipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_texture_cache composite bind group layout"),
             entries: &[
@@ -991,42 +1474,6 @@ impl Pipeline for CompositePipeline {
             ],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iced_texture_cache composite pipeline layout"),
-            bind_group_layouts: &[&layout, &clips.layout],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_texture_cache composite pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // iced_wgpu renders premultiplied output, so composite premultiplied.
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
         // No mip chain: minified composites (`Cached::scale` well below 1)
         // alias; documented in the README's limitations.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1041,17 +1488,17 @@ impl Pipeline for CompositePipeline {
         });
 
         // Every instance's dynamic offset must be a multiple of the
-        // alignment: the params rounded up to it (304 bytes take 512 at the
+        // alignment: the params rounded up to it (320 bytes take 512 at the
         // usual 256), not the larger of the two.
         let stride = params_stride(device.limits().min_uniform_buffer_offset_alignment);
 
         Self {
-            pipeline,
+            format,
             sampler,
             layout,
             stride,
             bindings: HashMap::new(),
-            clips,
+            clipped: None,
         }
     }
 
@@ -1064,7 +1511,102 @@ impl Pipeline for CompositePipeline {
             binding.shadow.clear();
             Arc::strong_count(&binding.view) > 1
         });
-        self.clips.shadow.clear();
+        if let Some(clipped) = &mut self.clipped {
+            clipped.clips.clear();
+        }
+    }
+}
+
+impl CompositePrimitive {
+    /// `prepare` for a clip no page holds: see `ClipStorage::mask`. The
+    /// region is the composite's bounds in device pixels (rounded outwards)
+    /// within the target; every pixel the composite can draw lies in it, so
+    /// the tiles, which partition it, draw each such pixel exactly once.
+    fn prepare_masked(
+        &self,
+        pipeline: &mut CompositePipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: usize,
+        bounds: &Rectangle,
+        viewport: &Viewport,
+    ) {
+        let scale = viewport.scale_factor();
+        let size = viewport.physical_size();
+        #[allow(clippy::cast_possible_truncation)] // clamped to the target first
+        let to_device = |v: f32, top: u32, up: bool| {
+            let v = if up {
+                (v * scale).ceil()
+            } else {
+                (v * scale).floor()
+            };
+            v.clamp(0.0, top as f32) as i32
+        };
+        let region = [
+            to_device(bounds.x, size.width, false),
+            to_device(bounds.y, size.height, false),
+            to_device(bounds.x + bounds.width, size.width, true),
+            to_device(bounds.y + bounds.height, size.height, true),
+        ];
+        let mut draws = Vec::new();
+        let Some(clipped) = &pipeline.clipped else {
+            return;
+        };
+        for rect in clipped.clips.mask_tiles(device, region) {
+            // Room for one more instance (as `prepare`).
+            let full = pipeline
+                .bindings
+                .get(&key)
+                .is_some_and(|binding| binding.shadow.len() as u32 >= binding.capacity);
+            if full {
+                let Some(old) = pipeline.bindings.remove(&key) else {
+                    return;
+                };
+                let mut binding =
+                    pipeline.create_binding(device, self.view.clone(), old.capacity * 2);
+                binding.shadow = old.shadow;
+                pipeline.upload_all(queue, &binding);
+                let _ = pipeline.bindings.insert(key, binding);
+            }
+            let Some(clipped) = &mut pipeline.clipped else {
+                return;
+            };
+            let group = clipped.clips.mask(device, queue, &self.clip, rect);
+            let Some(binding) = pipeline.bindings.get_mut(&key) else {
+                return;
+            };
+            let index = assign_instance(
+                &mut binding.shadow,
+                self.opacity,
+                self.filter,
+                self.mask,
+                self.warp,
+                self.frame,
+                self.projection,
+                (0, 0),
+                self.owned,
+            );
+            let params = &mut binding.shadow[index as usize];
+            self.cut.apply(params);
+            params.clip[2] = 1.0;
+            if self.settings.exact_sampling {
+                params.sampling[0] = 0.0;
+            }
+            #[allow(clippy::cast_precision_loss)] // device pixels
+            {
+                params.clip_mask = rect.map(|v| v as f32);
+            }
+            queue.write_buffer(
+                &binding.params,
+                pipeline.stride * u64::from(index),
+                bytemuck::bytes_of(&binding.shadow[index as usize]),
+            );
+            draws.push((index, group));
+        }
+        *self
+            .masked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = draws;
     }
 }
 
@@ -1076,10 +1618,16 @@ impl Primitive for CompositePrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
-        _viewport: &Viewport,
+        bounds: &Rectangle,
+        viewport: &Viewport,
     ) {
+        pipeline.adopt(device, &self.settings, &self.counters);
         let key = texture_key(&self.view);
+        let mut masked = self
+            .masked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        masked.clear();
 
         if !pipeline.bindings.contains_key(&key) {
             let binding = pipeline.create_binding(device, self.view.clone(), INITIAL_INSTANCES);
@@ -1103,7 +1651,19 @@ impl Primitive for CompositePrimitive {
             let _ = pipeline.bindings.insert(key, binding);
         }
 
-        let clip = pipeline.clips.push(device, queue, &self.clip);
+        let Some(clipped) = &mut pipeline.clipped else {
+            return;
+        };
+        let Some((page, clip)) = clipped.clips.push(device, queue, &self.clip) else {
+            // More planes than a page holds: the clip's coverage, computed
+            // per pixel by the same rule on the CPU, from a mask over the
+            // part of the target this composite can draw, in tiles; each
+            // tile one instance drawn in this composite's slot.
+            drop(masked);
+            self.prepare_masked(pipeline, device, queue, key, bounds, viewport);
+            return;
+        };
+        self.clip_page.store(page, Ordering::Relaxed);
         let Some(binding) = pipeline.bindings.get_mut(&key) else {
             return;
         };
@@ -1119,6 +1679,10 @@ impl Primitive for CompositePrimitive {
             clip,
             self.owned,
         );
+        self.cut.apply(&mut binding.shadow[index as usize]);
+        if self.settings.exact_sampling {
+            binding.shadow[index as usize].sampling[0] = 0.0;
+        }
         queue.write_buffer(
             &binding.params,
             pipeline.stride * u64::from(index),
@@ -1131,6 +1695,27 @@ impl Primitive for CompositePrimitive {
         let Some(binding) = pipeline.bindings.get(&texture_key(&self.view)) else {
             return false;
         };
+        let masked = self
+            .masked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(clipped) = &pipeline.clipped else {
+            return false;
+        };
+        if !masked.is_empty() {
+            render_pass.set_pipeline(&clipped.pipeline);
+            for (index, group) in masked.iter() {
+                if *index as usize >= binding.shadow.len() {
+                    continue;
+                }
+                let offset = u32::try_from(pipeline.stride * u64::from(*index)).unwrap_or(u32::MAX);
+                render_pass.set_bind_group(0, &binding.bind_group, &[offset]);
+                render_pass.set_bind_group(1, group, &[]);
+                render_pass.draw(0..3, 0..1);
+            }
+            return true;
+        }
+        drop(masked);
 
         let index = self.instance.load(Ordering::Relaxed);
         if index as usize >= binding.shadow.len() {
@@ -1139,9 +1724,15 @@ impl Primitive for CompositePrimitive {
 
         let offset = u32::try_from(pipeline.stride * u64::from(index)).unwrap_or(u32::MAX);
 
-        render_pass.set_pipeline(&pipeline.pipeline);
+        render_pass.set_pipeline(&clipped.pipeline);
         render_pass.set_bind_group(0, &binding.bind_group, &[offset]);
-        render_pass.set_bind_group(1, &pipeline.clips.bind_group, &[]);
+        let Some(clips) = clipped
+            .clips
+            .bind_group(self.clip_page.load(Ordering::Relaxed))
+        else {
+            return true;
+        };
+        render_pass.set_bind_group(1, clips, &[]);
         render_pass.draw(0..3, 0..1);
 
         true
@@ -1153,7 +1744,7 @@ mod tests {
     #[test]
     fn instances_lie_on_the_offset_alignment() {
         assert_eq!(params_stride(256), 512);
-        assert_eq!(params_stride(64), 320);
+        assert_eq!(params_stride(64), 448);
         assert_eq!(params_stride(1024), 1024);
         assert_eq!(params_stride(256) % 256, 0);
     }
@@ -1248,6 +1839,62 @@ mod tests {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(40.0, 20.0));
         let frame = Frame::new(bounds, bounds, border::Radius::from(1000.0), 1.0);
         assert_eq!(frame.corners, [10.0; 4]);
+    }
+
+    /// Review round 6, findings 5 and 6's class: a mask past `1e19` shape
+    /// units squares nothing past `f32` — not a side's length (which made
+    /// a pixel outside a long side measure to its far vertex and lose its
+    /// edge), not an arc's or the genie's reach.
+    #[test]
+    fn huge_masks_keep_their_edges_and_corners() {
+        use crate::geometry::rounded_coverage;
+        use iced_core::Size;
+        let identity = iced_animate::transform::Affine::IDENTITY;
+        let long = Size::new(1e20, 10.0);
+        let edge = rounded_coverage(Point::new(5.0, -0.25), long, [0.0; 4], identity);
+        assert!((edge - 0.25).abs() < 1e-6, "{edge}");
+        let huge = Size::new(1e20, 1e20);
+        // Inside a 5e19 corner, 1e14 in from the left side by its tangent
+        // point (one ulp, 4.4e12, above it): farther in than `reach −
+        // radius` resolves at 5e19, so it measures inside.
+        let below_centre = f32::from_bits((1e20_f32 / 2.0).to_bits() - 1);
+        let at = Point::new(1e14, below_centre);
+        let inside = rounded_coverage(at, huge, [f32::MAX; 4], identity);
+        assert_eq!(inside, 1.0);
+        let outside = rounded_coverage(Point::new(16.0, 16.0), huge, [f32::MAX; 4], identity);
+        assert_eq!(outside, 0.0);
+        // The genie's corner: inside a 1e20 arc, 9e19 from its centre.
+        assert_eq!(
+            crate::warp::corner_alpha(1e19, 1e30, 9.99e19, 1e30, 1e20),
+            1.0
+        );
+    }
+
+    /// Review round 6, finding 5's class: radii whose sum overflows `f32`
+    /// still clamp to the capsule rather than to square corners.
+    #[test]
+    fn corners_summing_past_f32_still_clamp_to_the_capsule() {
+        let pill = Mask::whole(Size::new(40.0, 20.0), border::Radius::from(f32::MAX));
+        let uploaded = Params::new(
+            1.0,
+            FilterQuality::Bilinear,
+            pill,
+            Warp::None,
+            RECT,
+            Projection::IDENTITY,
+            (0, 0),
+            EVERYTHING,
+        );
+        assert_eq!(uploaded.radius, [10.0; 4]);
+
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(40.0, 20.0));
+        let frame = Frame::new(bounds, bounds, border::Radius::from(f32::MAX), 1.0);
+        assert_eq!(frame.corners, [10.0; 4]);
+        let huge = Size::new(f32::MAX, f32::MAX);
+        assert_eq!(
+            crate::geometry::clamp_radii(huge, [f32::MAX; 4]),
+            [f32::MAX / 2.0; 4]
+        );
     }
 
     #[test]
@@ -1542,6 +2189,8 @@ mod tests {
             ("owned", offset_of!(Params, owned)),
             ("window", offset_of!(Params, window)),
             ("sampling", offset_of!(Params, sampling)),
+            ("clip_mask", offset_of!(Params, clip_mask)),
+            ("cut", offset_of!(Params, cut)),
         ];
 
         assert_eq!(members.len(), rust.len(), "the same number of fields");

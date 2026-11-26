@@ -177,6 +177,9 @@ impl HashPipeline {
         encoder.copy_buffer_to_buffer(slot, 0, &staging, 0, SLOT_SIZE);
         let _ = queue.submit(Some(encoder.finish()));
         let mapped = Arc::clone(&staging);
+        // The reading arrives in a later poll, on whichever thread polls:
+        // a change is counted for the thread that asked for the hash.
+        let counters = crate::diagnostics::gpu();
         staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
@@ -194,8 +197,7 @@ impl HashPipeline {
                 };
                 mapped.unmap();
                 if reading.changed {
-                    let _ = crate::node::AREA_CHANGES
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::diagnostics::count(&counters.area_changes);
                 }
                 readings
                     .lock()

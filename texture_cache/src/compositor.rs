@@ -16,6 +16,31 @@ use iced_core::Color;
 use iced_graphics::compositor::{self, Information, SurfaceError};
 use iced_graphics::{Shell, Viewport};
 
+/// What a present makes of the frame's end (`finish_frame`): a frame drawn
+/// for another target than the one presented is not presented. The
+/// renderer has adopted the presented scale; the surface is reported
+/// outdated, on which `iced_winit` (0.14) reconfigures it and requests a
+/// redraw at once, with no input event needed — drawn at the adopted
+/// scale, that frame is presented. So no frame is ever presented at a
+/// scale it was not drawn for; until the redraw lands, the window keeps
+/// its previous frame. `tests/iced_redraw.rs` pins the `iced_winit`
+/// behaviour relied upon.
+#[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
+pub(crate) fn skip_mismatch(finished: Result<(), crate::FrameError>) -> Result<(), SurfaceError> {
+    match finished {
+        Err(
+            error @ (crate::FrameError::ScaleMismatch { .. }
+            | crate::FrameError::TargetMismatch { .. }),
+        ) => {
+            crate::renderer::frame_mismatch(&error);
+            Err(SurfaceError::Outdated)
+        }
+        // A viewport scale that is not positive and finite: iced's
+        // present goes ahead as it always did.
+        _ => Ok(()),
+    }
+}
+
 /// The compositor behind [`Renderer`](crate::Renderer); iced selects it
 /// through `compositor::Default`, so apps never name it.
 #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
@@ -495,8 +520,10 @@ mod gpu {
             background_color: Color,
             on_pre_present: impl FnOnce(),
         ) -> Result<(), SurfaceError> {
+            // Adopts the viewport's scale factor too, before replaying.
+            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
             self.store.begin_frame();
-            renderer.set_scale_factor(viewport.scale_factor());
+            super::skip_mismatch(finished)?;
 
             iced_wgpu::window::compositor::present(
                 renderer.inner_mut(),
@@ -513,8 +540,15 @@ mod gpu {
             viewport: &Viewport,
             background_color: Color,
         ) -> Vec<u8> {
+            // Adopts the viewport's scale factor too, before replaying.
+            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
             self.store.begin_frame();
-            renderer.set_scale_factor(viewport.scale_factor());
+            if super::skip_mismatch(finished).is_err() {
+                // Never an image of a frame drawn for another scale: iced
+                // takes this one from the last frame drawn, without a
+                // redraw.
+                return Vec::new();
+            }
             renderer.inner_mut().screenshot(viewport, background_color)
         }
     }
@@ -719,8 +753,10 @@ mod cpu {
             background_color: Color,
             on_pre_present: impl FnOnce(),
         ) -> Result<(), SurfaceError> {
+            // Adopts the viewport's scale factor too, before replaying.
+            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
             self.store.begin_frame();
-            renderer.set_scale_factor(viewport.scale_factor());
+            super::skip_mismatch(finished)?;
 
             self.inner.present(
                 renderer.inner_mut(),
@@ -737,8 +773,15 @@ mod cpu {
             viewport: &Viewport,
             background_color: Color,
         ) -> Vec<u8> {
+            // Adopts the viewport's scale factor too, before replaying.
+            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
             self.store.begin_frame();
-            renderer.set_scale_factor(viewport.scale_factor());
+            if super::skip_mismatch(finished).is_err() {
+                // Never an image of a frame drawn for another scale: iced
+                // takes this one from the last frame drawn, without a
+                // redraw.
+                return Vec::new();
+            }
             self.inner
                 .screenshot(renderer.inner_mut(), viewport, background_color)
         }
@@ -747,3 +790,57 @@ mod cpu {
 
 #[cfg(feature = "tiny-skia")]
 pub use cpu::TinySkiaCompositor;
+
+#[cfg(all(test, feature = "tiny-skia"))]
+mod tests {
+    use std::sync::Arc;
+
+    use iced_core::{Font, Pixels, Rectangle, Size};
+    use iced_graphics::compositor::SurfaceError;
+
+    use crate::record::TinySkiaCacheStore;
+    use crate::renderer::TinySkiaRenderer;
+
+    /// Two windows of one compositor: two renderers on one store.
+    fn windows() -> (TinySkiaRenderer, TinySkiaRenderer) {
+        let store = Arc::new(TinySkiaCacheStore::new(Font::DEFAULT, Pixels(16.0)));
+        let window = || {
+            TinySkiaRenderer::new(
+                iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0)),
+                Arc::clone(&store),
+                1.0,
+            )
+        };
+        (window(), window())
+    }
+
+    /// What `present` does with a frame of `renderer` for a viewport of
+    /// `scale`, short of the surface.
+    fn present(renderer: &mut TinySkiaRenderer, scale: f32) -> Result<(), SurfaceError> {
+        iced_core::Renderer::reset(renderer, Rectangle::with_size(Size::new(10.0, 10.0)));
+        super::skip_mismatch(renderer.finish_frame(Size::new(20, 20), scale))
+    }
+
+    #[test]
+    fn a_frame_drawn_at_another_scale_is_outdated_once() {
+        let (mut window, _) = windows();
+        assert_eq!(present(&mut window, 1.0), Ok(()));
+        assert_eq!(present(&mut window, 2.0), Err(SurfaceError::Outdated));
+        // The scale is adopted before the error: the redraw is presented.
+        assert_eq!(present(&mut window, 2.0), Ok(()));
+        assert_eq!(present(&mut window, 2.0), Ok(()));
+        assert_eq!(present(&mut window, 1.5), Err(SurfaceError::Outdated));
+        assert_eq!(present(&mut window, 1.5), Ok(()));
+    }
+
+    #[test]
+    fn windows_sharing_a_store_keep_their_own_scale() {
+        let (mut low, mut high) = windows();
+        assert_eq!(present(&mut low, 1.0), Ok(()));
+        assert_eq!(present(&mut high, 2.0), Err(SurfaceError::Outdated));
+        for _ in 0..3 {
+            assert_eq!(present(&mut high, 2.0), Ok(()));
+            assert_eq!(present(&mut low, 1.0), Ok(()));
+        }
+    }
+}

@@ -31,7 +31,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use iced_animate::transform::{Affine, Homography};
 use iced_core::{Point, Rectangle};
@@ -56,26 +56,37 @@ impl Planes {
     }
 }
 
-/// Clips allocated to be carried since the process started: each a clip
-/// that differs from the one its holder carried before (see
-/// [`ClipPolygon::reuse`]). Diagnostics only.
-pub(crate) static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-
-/// Polygons alive now, wherever they are held. Diagnostics only.
-pub(crate) static LIVE: AtomicI64 = AtomicI64::new(0);
+// Clips allocated to be carried — each a clip that differs from the one its
+// holder carried before (see [`ClipPolygon::reuse`]) — are counted per
+// drawing thread (`diagnostics::Local::clip_allocations`).
 
 /// A convex polygon, wound either way, in some space the holder names: any
 /// number of vertices, shared.
 #[derive(Debug, Clone)]
 pub(crate) struct ClipPolygon {
     points: Arc<[Point]>,
+    /// Shared by the polygon's clones, counting it alive while one is.
+    _alive: Arc<Alive>,
 }
 
-impl Drop for ClipPolygon {
+/// One polygon alive, counted in the live clips (`testing::live_clips`) of
+/// the thread that made it: a polygon is shared with the primitives that
+/// carry it and may be dropped on any thread, so it takes its count with
+/// it. Diagnostics only.
+#[derive(Debug)]
+struct Alive(Arc<crate::diagnostics::Gpu>);
+
+impl Alive {
+    fn new() -> Self {
+        let counters = crate::diagnostics::gpu();
+        let _ = counters.live_clips.fetch_add(1, Ordering::Relaxed);
+        Self(counters)
+    }
+}
+
+impl Drop for Alive {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.points) == 1 {
-            LIVE.fetch_sub(1, Ordering::Relaxed);
-        }
+        let _ = self.0.live_clips.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -110,9 +121,9 @@ impl ClipPolygon {
         if area.abs() <= size * 1e-12 {
             return None;
         }
-        LIVE.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             points: Arc::from(points),
+            _alive: Arc::new(Alive::new()),
         })
     }
 
@@ -134,7 +145,7 @@ impl ClipPolygon {
         {
             return Some(kept.clone());
         }
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        crate::diagnostics::add(|local| &local.clip_allocations, 1);
         *held = Some(fresh.clone());
         Some(fresh)
     }
@@ -258,7 +269,11 @@ impl ClipPolygon {
         (0..n)
             .filter_map(|i| {
                 let (p, q) = (points[i], points[(i + 1) % n]);
-                let (dx, dy) = (f64::from(q.x - p.x), f64::from(q.y - p.y));
+                // In `f64`: an edge from −2e38 to 2e38 overflows `f32`.
+                let (dx, dy) = (
+                    f64::from(q.x) - f64::from(p.x),
+                    f64::from(q.y) - f64::from(p.y),
+                );
                 let length = dx.hypot(dy);
                 if length == 0.0 || orientation == 0.0 {
                     return None;
@@ -297,6 +312,25 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rectangle {
         Rectangle::new(Point::new(x, y), Size::new(w, h))
+    }
+
+    /// Review round 6, findings 5 and 6's class: an edge longer than `f32`
+    /// holds (from −2e38 to 2e38) still gives a finite half-plane.
+    #[test]
+    fn edges_past_f32_give_finite_half_planes() {
+        let (a, b) = (-2e38, 2e38);
+        let square = ClipPolygon::new(&[
+            Point::new(a, a),
+            Point::new(b, a),
+            Point::new(b, b),
+            Point::new(a, b),
+        ])
+        .expect("a square");
+        let planes = square.half_planes();
+        assert_eq!(planes.len(), 4);
+        assert!(planes.iter().flatten().all(|v| v.is_finite()), "{planes:?}");
+        assert!(square.contains(Point::ORIGIN));
+        assert_eq!(ClipPolygon::coverage(&planes, Point::ORIGIN), 1.0);
     }
 
     /// `count` squares of half-side 50 about one centre, each turned `step`
@@ -373,14 +407,15 @@ mod tests {
     /// once, leave none alive — however many.
     #[test]
     fn dropped_clips_are_freed() {
-        let before = LIVE.load(Ordering::Relaxed);
+        let live = || crate::diagnostics::gpu().live_clips.load(Ordering::Relaxed);
+        let before = live();
         for k in 0..100_000 {
             let shift = k as f32 * 0.001;
             let clip = ClipPolygon::rect(rect(shift, 0.0, 10.0, 10.0)).unwrap();
             drop(clip);
         }
-        // Other tests may hold clips meanwhile: the count is process-wide.
-        assert!(LIVE.load(Ordering::Relaxed) - before < 1_000, "clips kept");
+        // Counted for this thread: other tests' clips are not in it.
+        assert_eq!(live(), before, "clips kept");
     }
 
     /// Two turned squares sharing only an edge along a diagonal meet in a

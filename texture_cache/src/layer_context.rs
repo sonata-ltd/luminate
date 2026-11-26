@@ -86,8 +86,9 @@ pub(crate) enum Frame {
     Barrier,
     /// A part of a layer's own plane drawn again (a tile, an area of its
     /// content): the layers inside are its members already, kept by the
-    /// scene, and are neither drawn here nor joined again.
-    Skip,
+    /// scene, and are neither drawn here nor joined again. It holds the
+    /// renderer's transformation at the origin of the layer's layout space.
+    Skip(Transformation),
     /// Around a layer's content during `update` and `mouse_interaction`:
     /// its perspective, and inside a 3D rendering context the plane the
     /// pointer is over.
@@ -138,8 +139,21 @@ pub(crate) fn with_frame<R>(frame: Frame, f: impl FnOnce() -> R) -> R {
 pub(crate) fn role() -> Role {
     FRAMES.with(|frames| match frames.borrow().last() {
         Some(Frame::Exclude(parent)) => Role::Member(parent.clone()),
-        Some(Frame::Skip) => Role::Skip,
+        Some(Frame::Skip(_)) => Role::Skip,
         _ => Role::Own,
+    })
+}
+
+/// While a layer's own content is drawn into its texture: the map from the
+/// renderer's current space into the layer's layout space (the space its
+/// cache's regions are in), every translation, scroll and transformation
+/// between included. `None` outside such a drawing (drawn live, or into
+/// another texture), where no region of a layer's texture is known.
+pub(crate) fn to_layer<R: TextureRenderer>(renderer: &R) -> Option<Transformation> {
+    FRAMES.with(|frames| match frames.borrow().last() {
+        Some(Frame::Exclude(parent)) => Some(parent.origin.inverse() * renderer.transformation()),
+        Some(Frame::Skip(origin)) => Some(origin.inverse() * renderer.transformation()),
+        _ => None,
     })
 }
 

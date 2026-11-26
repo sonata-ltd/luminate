@@ -148,7 +148,7 @@ pub(crate) fn effective_transform(
     offset: Vector,
     factor: f32,
     list: &TransformList,
-    origin: TransformOrigin,
+    origin: &TransformOrigin,
     bounds: Rectangle,
 ) -> Transform {
     let translation = Affine::with_translation(offset);
@@ -172,7 +172,7 @@ pub(crate) fn effective_transform(
         return (translation * (scale * list).around(centre)).into();
     }
     let local = Matrix3d::with_scale(factor, factor, 1.0) * list.to_matrix(bounds.size());
-    (Matrix3d::from(translation) * local.around([centre.x, centre.y, origin.z])).into()
+    (Matrix3d::from(translation) * local.around([centre.x, centre.y, origin.z.to_px()])).into()
 }
 
 /// Adjusts `user_transform` so that `origin` (the texture's top-left in
@@ -346,9 +346,13 @@ pub(crate) fn rounded_coverage(
                 let (from, to) = (corners[i], corners[(i + 1) % 4]);
                 let side = on_screen(to.0 - from.0, to.1 - from.1);
                 let away = on_screen(x - from.0, y - from.1);
-                let length = side.0 * side.0 + side.1 * side.1;
+                // Along the side's unit direction over its length: its
+                // squared length overflows past 1.8e19 (review round 6,
+                // findings 5 and 6's class).
+                let length = side.0.hypot(side.1);
                 let along = if length > 0.0 {
-                    ((away.0 * side.0 + away.1 * side.1) / length).clamp(0.0, 1.0)
+                    ((away.0 * (side.0 / length) + away.1 * (side.1 / length)) / length)
+                        .clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -497,12 +501,45 @@ pub(crate) fn corner_coverage(
 /// Both backends clamp through this: the software mask per pixel, the wgpu
 /// composite once per instance before upload, so a radius too large for
 /// its rectangle draws the same capsule on either.
+///
+/// An infinite radius is the limit of a huge one, as CSS takes it: the
+/// scale shrinks as `1 / R`, so each finite radius goes to 0 and each
+/// infinite one to the smallest, over the sides it meets, of the side's
+/// length over the infinite radii on it — every radius infinite is a
+/// capsule (round 7; it was NaN, and the corners square). NaN and
+/// negative radii are 0.
 pub(crate) fn clamp_radii(size: Size, radii: [f32; 4]) -> [f32; 4] {
     let radii = radii.map(|radius| radius.max(0.0));
     let [top_left, top_right, bottom_right, bottom_left] = radii;
 
+    if radii.contains(&f32::INFINITY) {
+        let side = |length: f32, first: f32, second: f32| {
+            let n = u8::from(first == f32::INFINITY) + u8::from(second == f32::INFINITY);
+            if n > 0 {
+                f64::from(length) / f64::from(n)
+            } else {
+                f64::INFINITY
+            }
+        };
+        let largest = side(size.width, top_left, top_right)
+            .min(side(size.width, bottom_left, bottom_right))
+            .min(side(size.height, top_left, bottom_left))
+            .min(side(size.height, top_right, bottom_right)) as f32;
+        return radii.map(|radius| {
+            if radius == f32::INFINITY {
+                largest
+            } else {
+                0.0
+            }
+        });
+    }
+
+    // In `f64`, where two `f32` radii cannot sum past the range (review
+    // round 6, finding 5's class: `f32::MAX + f32::MAX` overflowed, the
+    // scale became zero and the corners square).
     let limit = |available: f32, first: f32, second: f32| {
-        let wanted = first + second;
+        let wanted = f64::from(first) + f64::from(second);
+        let available = f64::from(available);
         if wanted > available {
             available / wanted
         } else {
@@ -515,7 +552,7 @@ pub(crate) fn clamp_radii(size: Size, radii: [f32; 4]) -> [f32; 4] {
         .min(limit(size.height, top_left, bottom_left))
         .min(limit(size.height, top_right, bottom_right));
 
-    radii.map(|radius| radius * scale)
+    radii.map(|radius| (f64::from(radius) * scale) as f32)
 }
 
 /// Where and how large a texture is recorded and composited.
@@ -570,20 +607,35 @@ pub(crate) fn composite_geometry(
         None => (bounds.x, bounds.y),
     };
 
+    // Finite, whatever the layout says (an infinite extent records as the
+    // largest finite one).
     let padded = Size::new(
-        bounds.width.ceil().max(1.0) + 2.0 * bleed as f32,
-        bounds.height.ceil().max(1.0) + 2.0 * bleed as f32,
+        (bounds.width.ceil().max(1.0) + 2.0 * bleed as f32).min(f32::MAX),
+        (bounds.height.ceil().max(1.0) + 2.0 * bleed as f32).min(f32::MAX),
     );
+    // The layer's own resolution, whatever its extent: a tiled layer
+    // addresses a window of this grid around what is in view
+    // (`node::addressed`), so content far away never lowers the resolution
+    // of what is near.
     let texture_scale = scale * supersample;
-    let physical = Size::new(
-        (padded.width * texture_scale).round().max(1.0) as u32,
-        (padded.height * texture_scale).round().max(1.0) as u32,
-    );
+    // Whole texels, rounded as ever; in `f64` past `f32`'s range. A count
+    // past `u32` saturates `physical` only: such a layer is tiled, and its
+    // extent is kept whole.
+    let texels = |length: f32| {
+        let texels = length * texture_scale;
+        if texels.is_finite() {
+            f64::from(texels.round().max(1.0))
+        } else {
+            (f64::from(length) * f64::from(texture_scale)).round()
+        }
+    };
+    let length = |texels: f64| (texels / f64::from(texture_scale)).min(f64::from(f32::MAX)) as f32;
+    let physical = Size::new(texels(padded.width) as u32, texels(padded.height) as u32);
     let cache_bounds = Rectangle {
         x: origin_x - bleed as f32,
         y: origin_y - bleed as f32,
-        width: physical.width as f32 / texture_scale,
-        height: physical.height as f32 / texture_scale,
+        width: length(texels(padded.width)),
+        height: length(texels(padded.height)),
     };
 
     let content_bounds = Rectangle {
@@ -599,6 +651,46 @@ pub(crate) fn composite_geometry(
         cache_bounds,
         content_bounds,
     }
+}
+
+/// The most texels a layer's texel grid has along an axis: `2^24`, the
+/// last integer `f32` counts exactly, so every texel index, tile edge and
+/// window offset of a tiled layer is exact, and a grid of tiles of
+/// [`TILE_TEXELS`](crate::node::TILE_TEXELS) has `2^14` cells a side — one
+/// tile of the coarsest level over all of it.
+pub(crate) const MAX_GRID_TEXELS: f32 = 16_777_216.0;
+
+/// The texels per unit a grid over `extent` is addressed at, asked to be
+/// `scale`: `scale`, or — past [`MAX_GRID_TEXELS`] along either axis —
+/// as many as keep the grid that long, so it is recorded whole at a coarser
+/// resolution rather than in part. Applied only to the window of a layer's
+/// grid around what is in view (`node::addressed`, `node::surface_picture`):
+/// coarser only when what is in view is itself that long. Never zero:
+/// `extent` is finite.
+pub(crate) fn addressable_scale(extent: Size, scale: f32) -> f32 {
+    let longest = f64::from(extent.width.max(extent.height));
+    let limit = f64::from(MAX_GRID_TEXELS);
+    if f64::from(scale) * longest <= limit {
+        return scale;
+    }
+    let mut fitted = (limit / longest) as f32;
+    // Rounded to `f32`, it may land a hair above: step down until it fits.
+    while f64::from(fitted) * longest > limit {
+        fitted = f32::from_bits(fitted.to_bits() - 1);
+    }
+    fitted.max(f32::MIN_POSITIVE)
+}
+
+/// The texels of a grid over `extent` at `scale`, at least one a side:
+/// whole texels, rounded as a texture is recorded, or with `cover` rounded
+/// up, so that a grid made coarser by [`addressable_scale`] (whose texels
+/// may span many units) still reaches the content's far edges.
+pub(crate) fn grid_size(extent: Size, scale: f32, cover: bool) -> Size<u32> {
+    let texels = |length: f32| {
+        let texels = length * scale;
+        if cover { texels.ceil() } else { texels.round() }.max(1.0) as u32
+    };
+    Size::new(texels(extent.width), texels(extent.height))
 }
 
 /// Whether the composited texel grid is snapped to the device grid this
@@ -744,6 +836,125 @@ pub(crate) fn tile_window(bounds: Rectangle, layer: Rectangle, scale: f32) -> [f
         layer.width * scale,
         layer.height * scale,
     ]
+}
+
+/// The shape a composite is cut to, independently of its texture: a union
+/// of rectangles by their edges `[x0, y0, x1, y1]` in `f64`, in the space of
+/// the composite's `bounds` — for a group surface, its layer's extent and
+/// what its members paint past it (overflow is visible). Each rectangle's
+/// edges ramp across one device pixel, as a quad's do, and the shape's
+/// coverage is the largest of theirs. Where a composite has one, it
+/// replaces the quad's own edge ramp, and its texture is read past the
+/// layer's grid as it was recorded there (its gutter) rather than clamped
+/// to the grid's edge: how far the texture reaches, and where its tiles
+/// meet, then decide nothing a pixel shows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Cut(std::sync::Arc<[[f64; 4]]>);
+
+impl Cut {
+    /// The most rectangles a cut holds: the composite shader carries them in
+    /// its uniform. Past it, the two whose union adds the least area are
+    /// merged, by what is painted alone — never by where a texture lies.
+    pub(crate) const MAX_RECTS: usize = 8;
+
+    /// The union of `rects` (`[x0, y0, x1, y1]`), without those another
+    /// holds, merged down to [`MAX_RECTS`](Self::MAX_RECTS). `None` for an
+    /// empty union, or one that is not finite.
+    pub(crate) fn new(rects: impl IntoIterator<Item = [f64; 4]>) -> Option<Self> {
+        let holds = |outer: &[f64; 4], inner: &[f64; 4]| {
+            outer[0] <= inner[0]
+                && outer[1] <= inner[1]
+                && outer[2] >= inner[2]
+                && outer[3] >= inner[3]
+        };
+        let mut kept: Vec<[f64; 4]> = Vec::new();
+        for rect in rects {
+            if !rect.iter().all(|edge| edge.is_finite()) || rect[0] > rect[2] || rect[1] > rect[3] {
+                continue;
+            }
+            if kept.iter().any(|other| holds(other, &rect)) {
+                continue;
+            }
+            kept.retain(|other| !holds(&rect, other));
+            kept.push(rect);
+        }
+        let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+        let union = |a: &[f64; 4], b: &[f64; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        while kept.len() > Self::MAX_RECTS {
+            let mut best = (f64::INFINITY, 0, 1);
+            for i in 0..kept.len() {
+                for j in i + 1..kept.len() {
+                    let added = area(&union(&kept[i], &kept[j])) - area(&kept[i]) - area(&kept[j]);
+                    if added < best.0 {
+                        best = (added, i, j);
+                    }
+                }
+            }
+            let (_, i, j) = best;
+            let merged = union(&kept[i], &kept[j]);
+            let _ = kept.remove(j);
+            kept[i] = merged;
+            kept.retain(|other| *other == merged || !holds(&merged, other));
+        }
+        (!kept.is_empty()).then(|| Self(kept.into()))
+    }
+
+    /// Its rectangles' edges, `[x0, y0, x1, y1]`.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn rects(&self) -> &[[f64; 4]] {
+        &self.0
+    }
+
+    /// The edges of `rect`, exact in `f64`.
+    pub(crate) fn edges_of(rect: Rectangle) -> [f64; 4] {
+        let (x, y) = (f64::from(rect.x), f64::from(rect.y));
+        [x, y, x + f64::from(rect.width), y + f64::from(rect.height)]
+    }
+
+    /// The same cut measured from `origin`, each edge held within `margin`
+    /// of `near` (a rectangle measured from `origin`): an edge farther out
+    /// lies past everything drawn near it, farther than any ramp reaches,
+    /// and is cut there so that every number stays small (see
+    /// `node::draw_tile`).
+    pub(crate) fn moved(&self, origin: (f64, f64), near: [f64; 4], margin: f64) -> Option<Self> {
+        let hold = |value: f64, low: f64, high: f64| value.clamp(low - margin, high + margin);
+        Self::new(self.0.iter().map(|r| {
+            [
+                hold(r[0] - origin.0, near[0], near[2]),
+                hold(r[1] - origin.1, near[1], near[3]),
+                hold(r[2] - origin.0, near[0], near[2]),
+                hold(r[3] - origin.1, near[1], near[3]),
+            ]
+        }))
+    }
+
+    /// Whether it is exactly `rect` alone: a cut that is the quad's own
+    /// edges, which the quad's ramp already draws.
+    pub(crate) fn is_just(&self, rect: Rectangle) -> bool {
+        self.0.len() == 1 && self.0[0] == Self::edges_of(rect)
+    }
+
+    /// The coverage at `local` (local units), each rectangle's edges ramped
+    /// across one device pixel by `edge` (device pixels per unit across the
+    /// vertical edges and across the horizontal ones), the largest of them:
+    /// the shader's `cut_coverage`, as the quad's own edge ramp is computed
+    /// (`resample::Resample::edge_coverage`). Keep the three in step.
+    #[cfg(any(feature = "tiny-skia", test))]
+    pub(crate) fn coverage(&self, local: Point, edge: (f32, f32)) -> f32 {
+        self.0.iter().fold(0.0_f32, |most, r| {
+            let [x0, y0, x1, y1] = r.map(|value| value as f32);
+            let inside_x = (local.x - x0).min(x1 - local.x) * edge.0;
+            let inside_y = (local.y - y0).min(y1 - local.y) * edge.1;
+            most.max((0.5 + inside_x).clamp(0.0, 1.0) * (0.5 + inside_y).clamp(0.0, 1.0))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1011,6 +1222,42 @@ mod tests {
         );
     }
 
+    /// Round 7: an infinite radius is the limit of a huge one, as CSS
+    /// draws it — the largest that fits — where it was NaN, and the
+    /// corner square.
+    #[test]
+    fn an_infinite_radius_is_the_largest_that_fits() {
+        let size = Size::new(100.0, 40.0);
+        let inf = f32::INFINITY;
+        assert_eq!(clamp_radii(size, [inf; 4]), [20.0; 4]);
+        assert_eq!(
+            clamp_radii(size, [inf, 10.0, 5.0, 7.0]),
+            [40.0, 0.0, 0.0, 0.0]
+        );
+        // Two on the 100 px side, one on each 40 px side.
+        assert_eq!(
+            clamp_radii(size, [inf, inf, 0.0, 0.0]),
+            [40.0, 40.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            clamp_radii(size, [f32::NAN, -inf, inf, 3.0]),
+            [0.0, 0.0, 40.0, 0.0]
+        );
+        // The same as a huge finite radius, to `f32`.
+        let huge = clamp_radii(size, [1e30, 10.0, 5.0, 7.0]);
+        assert_eq!(huge[0], 40.0);
+        assert!(huge[1..].iter().all(|&v| v < 1e-20), "{huge:?}");
+        // The capsule's corner pixel is cut, its middle kept.
+        assert_eq!(
+            rounded_coverage(Point::new(0.5, 0.5), size, [inf; 4], Affine::IDENTITY),
+            0.0
+        );
+        assert_eq!(
+            rounded_coverage(Point::new(50.0, 20.0), size, [inf; 4], Affine::IDENTITY),
+            1.0
+        );
+    }
+
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
         Rectangle {
             x,
@@ -1141,7 +1388,7 @@ mod tests {
             offset,
             factor,
             &TransformList::new(),
-            TransformOrigin::CENTRE,
+            &TransformOrigin::CENTRE,
             bounds,
         )
         .to_affine()
@@ -1193,7 +1440,7 @@ mod tests {
             Vector::new(5.0, 0.0),
             1.0,
             &TransformList::new().rotate(iced_core::Degrees(90.0)),
-            TransformOrigin::TOP_LEFT,
+            &TransformOrigin::TOP_LEFT,
             bounds,
         )
         .to_affine()
@@ -1215,7 +1462,7 @@ mod tests {
         for width in [40.0, 400.0] {
             let bounds = rect(0.0, 0.0, width, 10.0);
             let map =
-                effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds)
+                effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTRE, bounds)
                     .to_affine()
                     .expect("2D");
             assert_eq!(map.translation(), Vector::new(-width / 2.0, 0.0));
@@ -1230,7 +1477,7 @@ mod tests {
         let list = TransformList::new()
             .perspective(200.0)
             .rotate_y(iced_core::Degrees(30.0));
-        let map = effective_transform(Vector::ZERO, 1.0, &list, TransformOrigin::CENTRE, bounds);
+        let map = effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTRE, bounds);
         assert_eq!(map.to_affine(), None);
         // The origin stays put; the near (left, for a positive turn) edge
         // grows and the far one shrinks.
@@ -1243,7 +1490,7 @@ mod tests {
         // An origin in depth turns the card about a point in front of it.
         let deep = TransformOrigin::CENTRE.z(50.0);
         let turned = TransformList::new().rotate_y(iced_core::Degrees(90.0));
-        let map = effective_transform(Vector::ZERO, 1.0, &turned, deep, bounds).to_matrix();
+        let map = effective_transform(Vector::ZERO, 1.0, &turned, &deep, bounds).to_matrix();
         let [x, _, z, w] = map.map_point([50.0, 20.0, 0.0]);
         assert!(
             (x / w - 0.0).abs() < 1e-3 && (z / w - 50.0).abs() < 1e-3,

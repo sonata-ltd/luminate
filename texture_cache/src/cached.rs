@@ -1038,6 +1038,7 @@ where
             grouped: self.grouped(),
             backface: self.backface,
             hidden,
+            grown_from: None,
         };
 
         let Some(user_transform) = flat.to_affine() else {
@@ -1225,9 +1226,7 @@ where
             node.covered.set(None);
             let was_tiled =
                 node.strategy.replace(scene_node::Strategy::Tiled) == scene_node::Strategy::Tiled;
-            self.record_tiles(
-                tree, renderer, theme, style, layout, cursor, key, !was_tiled,
-            );
+            self.record_tiles(tree, renderer, theme, style, layout, cursor, !was_tiled);
             state.recorded.set(Some(key));
             if node.pending.get() {
                 node.pending.set(false);
@@ -1275,34 +1274,57 @@ where
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        key: (Size<u32>, f32),
         fresh: bool,
     ) {
-        use scene_node::{AREA_DRAWS, AREA_REDUCTIONS, Area, TILE_TEXELS, TileEntry};
-        use std::sync::atomic::Ordering::Relaxed;
+        use scene_node::{Area, AreaKey, TILE_TEXELS, TileEntry};
         let state = tree.state.downcast_ref::<State>();
         let node = &state.node;
         let Some(picture) = node.picture.get() else {
             return;
         };
+        // The grid its tiles are addressed on: past one grid, the window of
+        // the layer's around what is in view (`node::addressed`). A new
+        // window starts over (`tiles_released`), as a new size or scale
+        // does.
+        let picture = scene_node::addressed(node, &picture);
+        let key = (picture.geometry.physical, picture.geometry.texture_scale);
         let content = picture.geometry.cache_bounds;
-        // Full resolution: the layer's own texels per unit, and an area's
-        // side in layout units.
+        // Full resolution: the layer's own texels per unit; an area drawn
+        // at level `base` has `TILE_TEXELS` texels of `2^base` of those a
+        // side, on a grid from the window's corner. In `f64`: indices and
+        // texel offsets are exact whatever the layer's extent (the grid
+        // addressed is at most `MAX_GRID_TEXELS` a side).
         let finest = key.1;
-        let side = TILE_TEXELS / finest;
-        // The areas a rectangle (layout space) overlaps.
-        let areas_over = |rect: Rectangle| {
-            let x0 = ((rect.x - content.x) / side).floor() as i32;
-            let y0 = ((rect.y - content.y) / side).floor() as i32;
-            let x1 = ((rect.x + rect.width - content.x) / side).ceil() as i32;
-            let y1 = ((rect.y + rect.height - content.y) / side).ceil() as i32;
-            let (columns, rows) = (
-                (content.width / side).ceil() as i32,
-                (content.height / side).ceil() as i32,
-            );
-            (y0.max(0)..y1.min(rows))
-                .flat_map(move |y| (x0.max(0)..x1.min(columns)).map(move |x| (x, y)))
-                .collect::<Vec<_>>()
+        let side =
+            |base: u32| f64::from(TILE_TEXELS) * f64::from(1_u32 << base) / f64::from(finest);
+        // The cells, at level `base`, a rectangle (layout space) overlaps,
+        // as index ranges within the layer.
+        let cells_over = |rect: Rectangle, base: u32| {
+            let side = side(base);
+            let range = |start: f32, length: f32, origin: f32, size: f32| {
+                let index = |value: f64| (value - f64::from(origin)) / side;
+                let first = index(f64::from(start)).floor();
+                let last = index(f64::from(start) + f64::from(length)).ceil();
+                // A NaN is no cell (before `max` and `min`, which drop it).
+                if first.is_nan() || last.is_nan() {
+                    return 0..0;
+                }
+                let (first, last) = (first.max(0.0), last.min((f64::from(size) / side).ceil()));
+                if first >= last {
+                    return 0..0;
+                }
+                first as i32..last as i32
+            };
+            (
+                range(rect.x, rect.width, content.x, content.width),
+                range(rect.y, rect.height, content.y, content.height),
+            )
+        };
+        // The areas at level `base` a rectangle overlaps.
+        let areas_over = |rect: Rectangle, base: u32| -> Vec<AreaKey> {
+            let (columns, rows) = cells_over(rect, base);
+            rows.flat_map(|y| columns.clone().map(move |x| (base, x, y)))
+                .collect()
         };
 
         // What changed. A new size or scale starts over; `invalidate` makes
@@ -1332,8 +1354,11 @@ where
             }
             Some(Some(rects)) => {
                 for rect in rects {
-                    for at in areas_over(*rect) {
-                        if let Some(area) = node.areas.borrow_mut().get_mut(&at) {
+                    // The areas kept that it overlaps, at whatever level they
+                    // are drawn: never every cell under a large region.
+                    for ((base, x, y), area) in node.areas.borrow_mut().iter_mut() {
+                        let (columns, rows) = cells_over(*rect, *base);
+                        if columns.contains(x) && rows.contains(y) {
                             area.checked = u64::MAX;
                         }
                     }
@@ -1375,10 +1400,11 @@ where
                 r.with_translation(origin, |r| {
                     #[cfg(test)]
                     TRAVERSALS.with(|count| count.set(count.get() + 1));
-                    let _ = scene_node::CONTENT_DRAWS.fetch_add(1, Relaxed);
+                    crate::diagnostics::add(|local| &local.content_draws, 1);
                     // The layers inside are drawn by the scene, not here;
                     // they join this layer in the membership pass below.
-                    layer_context::with_frame(Frame::Skip, || {
+                    let origin = r.transformation();
+                    layer_context::with_frame(Frame::Skip(origin), || {
                         self.content.as_widget().draw(
                             &tree.children[0],
                             r,
@@ -1396,20 +1422,24 @@ where
         // A transient full-resolution texture an area is drawn into.
         let chunk = TextureCache::new();
         let full = Size::new(TILE_TEXELS as u32, TILE_TEXELS as u32);
-        // Area `at`'s reduction at `level`, drawn, verified and reduced as
-        // little as it needs: kept reductions are reused; an area not
-        // verified since the content changed is drawn again and, if its
-        // bytes are the same, keeps them; a level missing is reduced from
-        // the finest one kept, or from a new draw.
+        // Area `at`'s reduction `level` levels below the one it is drawn at,
+        // drawn, verified and reduced as little as it needs: kept reductions
+        // are reused; an area not verified since the content changed is
+        // drawn again and, if its bytes are the same, keeps them; a level
+        // missing is reduced from the finest one kept, or from a new draw.
         let reduction =
-            |renderer: &mut Renderer, at: (i32, i32), level: u32| -> Option<TextureCache> {
+            |renderer: &mut Renderer, at: AreaKey, level: u32| -> Option<TextureCache> {
+                let (base, x, y) = at;
+                let units = side(base);
                 let rect = Rectangle::new(
                     Point::new(
-                        content.x + at.0 as f32 * side,
-                        content.y + at.1 as f32 * side,
+                        (f64::from(content.x) + f64::from(x) * units) as f32,
+                        (f64::from(content.y) + f64::from(y) * units) as f32,
                     ),
-                    Size::new(side, side),
+                    Size::new(units as f32, units as f32),
                 );
+                // Its texels per unit.
+                let finest = finest / (1_u32 << base) as f32;
                 let mut areas = node.areas.borrow_mut();
                 let area = areas.entry(at).or_insert_with(|| Area {
                     checked: u64::MAX,
@@ -1424,7 +1454,7 @@ where
                 let mut drawn = false;
                 if area.checked != version {
                     draw(renderer, &chunk, rect, full, finest);
-                    let _ = AREA_DRAWS.fetch_add(1, Relaxed);
+                    crate::diagnostics::add(|local| &local.area_draws, 1);
                     drawn = true;
                     match renderer.hash_area(&chunk, &area.slot) {
                         Some(false) if !area.levels.is_empty() => {}
@@ -1460,7 +1490,7 @@ where
                             finest / (1_u32 << kept_level) as f32,
                             Some(&area.slot),
                         );
-                        let _ = AREA_REDUCTIONS.fetch_add(1, Relaxed);
+                        crate::diagnostics::add(|local| &local.area_reductions, 1);
                         from = texture;
                         from_level = kept_level;
                     }
@@ -1482,7 +1512,7 @@ where
                 } else {
                     if !drawn {
                         draw(renderer, &chunk, rect, full, finest);
-                        let _ = AREA_DRAWS.fetch_add(1, Relaxed);
+                        crate::diagnostics::add(|local| &local.area_draws, 1);
                     }
                     (0, chunk.clone())
                 };
@@ -1499,7 +1529,7 @@ where
                         finest / (1_u32 << next) as f32,
                         None,
                     );
-                    let _ = AREA_REDUCTIONS.fetch_add(1, Relaxed);
+                    crate::diagnostics::add(|local| &local.area_reductions, 1);
                     let _ = area.levels.insert(next, texture.clone());
                     from = texture;
                     from_level = next;
@@ -1521,6 +1551,7 @@ where
                 }
                 entry.clone()
             };
+            crate::diagnostics::add(|local| &local.tile_records, 1);
             let mut generation = entry.generation;
             let mut assembled = entry.areas;
             if level == 0 {
@@ -1528,15 +1559,19 @@ where
                 generation += 1;
             } else {
                 // A coarser level is assembled from the reductions of the
-                // full-resolution areas under it — its gutter included —
-                // each a whole area's, on the level's grid: every embedded
-                // image filtered over its whole footprint, whatever iced
-                // samples it with.
+                // areas under it — its gutter included — each a whole
+                // area's, on the level's grid: every embedded image filtered
+                // over its whole footprint, whatever iced samples it with.
+                // The areas are drawn at full resolution, or for the
+                // coarsest levels a few levels finer than the tile
+                // (`area_level`), so a tile costs a bounded number of draws.
                 use std::hash::{Hash, Hasher};
-                let areas = areas_over(tile.texture);
-                let textures: Vec<((i32, i32), Option<TextureCache>)> = areas
+                let base = scene_node::area_level(level);
+                let below = level - base;
+                let areas = areas_over(tile.texture, base);
+                let textures: Vec<(AreaKey, Option<TextureCache>)> = areas
                     .iter()
-                    .map(|at| (*at, reduction(renderer, *at, level)))
+                    .map(|at| (*at, reduction(renderer, *at, below)))
                     .collect();
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 for (at, _) in &textures {
@@ -1549,21 +1584,30 @@ where
                 }
                 let stamp = hasher.finish();
                 if stamp != entry.areas || entry.cache.record_count() == 0 {
-                    // Where the tile's texture starts, in full-resolution
-                    // texels from the layer's corner.
+                    // Where the tile's texture starts, in texels of the
+                    // areas' level from the layer's corner: in `i64`, exact
+                    // (at most `MAX_GRID_TEXELS`), never overflowing.
+                    let per_unit = f64::from(finest) / f64::from(1_u32 << base);
                     let origin = (
-                        ((tile.texture.x - content.x) * finest).round() as i32,
-                        ((tile.texture.y - content.y) * finest).round() as i32,
+                        ((f64::from(tile.texture.x) - f64::from(content.x)) * per_unit).round()
+                            as i64,
+                        ((f64::from(tile.texture.y) - f64::from(content.y)) * per_unit).round()
+                            as i64,
                     );
-                    let per = TILE_TEXELS as i32;
+                    let per = i64::from(TILE_TEXELS as u32);
+                    // Within the tile (and its neighbour areas): far inside
+                    // `i32`.
+                    let narrow = |value: i64| {
+                        i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
+                    };
                     let mut first = true;
-                    for (at, texture) in &textures {
+                    for ((_, x, y), texture) in &textures {
                         let Some(texture) = texture else {
                             continue;
                         };
                         let offset = (
-                            (at.0 * per - origin.0) >> level,
-                            (at.1 * per - origin.1) >> level,
+                            narrow((i64::from(*x) * per - origin.0) >> below),
+                            narrow((i64::from(*y) * per - origin.1) >> below),
                         );
                         if first {
                             // A clean texture: what no area covers is clear.
@@ -1594,7 +1638,11 @@ where
                 stored.areas = assembled;
                 if stored.generation != generation {
                     stored.generation = generation;
-                    scene_node::TILE_LEVELS.fetch_or(1 << level.min(31), Relaxed);
+                    crate::diagnostics::local(|local| {
+                        local
+                            .tile_levels
+                            .set(local.tile_levels.get() | 1 << level.min(31));
+                    });
                     node.changed();
                 }
             }
@@ -2031,7 +2079,7 @@ where
             self.translate.get(),
             self.scale.get(),
             &self.transform.get().resolve(bounds.size()),
-            self.origin.get(),
+            &self.origin.get(),
             bounds,
         )
     }

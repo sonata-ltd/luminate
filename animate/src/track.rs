@@ -9,7 +9,7 @@ pub use iced_core::animation::Easing;
 
 use crate::repeat::Repeat;
 use crate::slots::{AtomicSlots, Slots};
-use crate::spring::{Spring, SpringParams};
+use crate::spring::{Spring, SpringParams, saturate};
 
 /// How a track gets from its current value to its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +20,16 @@ pub enum CurveKind {
     Spring(SpringParams),
     /// Fixed-duration easing curve. Restarts from the current value on
     /// retarget, which reads as a cut rather than a redirection.
+    ///
+    /// The value is `from + (to − from)·e`, `e` the easing's value at the
+    /// run's progress, formed in `f64` and saturated at `±f32::MAX` (so an
+    /// easing that overshoots, even to an infinity, stops at `f32`'s
+    /// edge). Where the easing returns `NaN` (or the blend is otherwise
+    /// not a number, as `0·∞` is for equal ends), the track **holds the
+    /// value currently shown** — the value the run started from on its
+    /// first frame, else the last one published — until the easing is a
+    /// number again; the run still ends exactly on its target at its end.
+    /// See [`Curve::ease`].
     Ease {
         /// The easing function.
         easing: Easing,
@@ -51,6 +61,13 @@ impl Curve {
     }
 
     /// An easing curve of the given duration, with no delay.
+    ///
+    /// Any [`Easing`] works, a [`Custom`](Easing::Custom) one too: an
+    /// easing may overshoot `[0, 1]` (the value blends past its ends, and
+    /// stops at `±f32::MAX`), and one that returns `NaN` at some progress
+    /// holds the value currently shown there rather than publishing a
+    /// `NaN` (see [`CurveKind::Ease`]). Every run ends exactly on its
+    /// target, whatever the easing returns at its end.
     #[must_use]
     pub const fn ease(easing: Easing, duration: Duration) -> Self {
         Self {
@@ -284,6 +301,25 @@ fn same(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
+/// `from + (to − from)·t`, formed in `f64` and rounded once, saturated at
+/// `±f32::MAX`: ends so far apart that `to − from` is past `f32` still
+/// blend to a finite value, and a `t` that overshoots past `f32` stops at
+/// its edge, as a spring's bounce does. For finite ends, `NaN` only for a
+/// `NaN` `t` (or an infinite one and equal ends).
+///
+/// Every interpolation of the animation paths blends through it: eases,
+/// and the transform functions and decomposed matrices a transition
+/// blends.
+pub(crate) fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    let from = f64::from(from);
+    saturate(from + (f64::from(to) - from) * f64::from(t))
+}
+
+/// `a + b` in `f64`, saturated at `±f32::MAX`.
+fn saturating_add(a: f32, b: f32) -> f32 {
+    saturate(f64::from(a) + f64::from(b))
+}
+
 /// Advances the run in progress by `dt`: the new value, whether the run is
 /// over, and the time the frame ran past its end — always zero for a
 /// spring, whose end is a tolerance rather than an instant.
@@ -329,8 +365,13 @@ fn solve(state: &mut State, dt: f32, current: &[f32]) -> (Slots, bool, f32) {
             };
 
             for (i, value) in next.iter_mut().enumerate() {
-                *value = from[i] + (goals[i] - from[i]) * eased;
+                *value = lerp(from[i], goals[i], eased);
             }
+            // An easing that returns `NaN` holds the value shown, as a
+            // non-finite target does (round 7, decision 1: intended, see
+            // `CurveKind::Ease`); an infinite one saturates in `lerp`, or
+            // between equal ends is `0·∞`, `NaN`, and held.
+            let _ = sanitise(&mut next, current);
 
             (next, progress >= 1.0, (*elapsed - total).max(0.0))
         }
@@ -764,6 +805,82 @@ impl Track {
         self.settled.store(already_there, Ordering::Release);
     }
 
+    /// The velocity of each component, in units per second: a spring's own;
+    /// `0` for an ease (it restarts on retarget and carries none) and while
+    /// a delay holds the value.
+    pub(crate) fn velocity(&self) -> Slots {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Slots::zeroed(self.components);
+        if state.delay_left > 0.0 || self.is_settled() {
+            return out;
+        }
+        if let Solver::Spring { springs, .. } = &state.solver {
+            for (slot, spring) in out.iter_mut().zip(springs.iter()) {
+                *slot = spring.velocity();
+            }
+        }
+        out
+    }
+
+    /// Puts the track at `position` moving at `velocity` (a spring's; an
+    /// ease restarts from `position`), headed for `target` under `curve`:
+    /// how a structured value rebases a leaf (R4.10).
+    pub(crate) fn reseat(&self, curve: Curve, position: &[f32], velocity: &[f32], target: &[f32]) {
+        debug_assert!(position.len() == self.components && target.len() == self.components);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = Slots::from_slice(position);
+        let goal = Slots::from_slice(target);
+        state.solver = Solver::new(curve, &start);
+        state.delay = curve.delay;
+        state.delay_left = 0.0;
+        state.target = goal.clone();
+        self.begin_cycle(&mut state, Repeat::ONCE, start.clone(), goal.clone());
+        let mut moving = !same(&start, &goal);
+        if let Solver::Spring { params, springs } = &mut state.solver {
+            for (i, spring) in springs.iter_mut().enumerate() {
+                *spring = Spring::new(*params, start[i]).with_velocity(velocity[i]);
+                spring.set_target(goal[i]);
+                moving |= velocity[i] != 0.0;
+            }
+        }
+        self.publish(&start);
+        self.settled.store(!moving, Ordering::Release);
+    }
+
+    /// Moves the track and everything it is headed for by `delta`, its
+    /// motion unchanged (see `Spring::shift`): a renormalised hue. Each
+    /// sum is formed in `f64` and saturated at `±f32::MAX`: a far start or
+    /// target the shift takes past `f32` stops at its edge, finite, until
+    /// the retarget that follows a renormalisation.
+    pub(crate) fn shift(&self, delta: &[f32]) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let add = |slots: &mut Slots| {
+            for (slot, d) in slots.iter_mut().zip(delta) {
+                *slot = saturating_add(*slot, *d);
+            }
+        };
+        add(&mut state.target);
+        add(&mut state.origin);
+        add(&mut state.declared);
+        match &mut state.solver {
+            Solver::Spring { springs, .. } => {
+                for (spring, d) in springs.iter_mut().zip(delta) {
+                    spring.shift(*d);
+                }
+            }
+            Solver::Ease { from, .. } => add(from),
+        }
+        let mut value = self.value();
+        add(&mut value);
+        let mut target = Slots::zeroed(self.components);
+        self.target_into(&mut target);
+        add(&mut target);
+        for (slot, component) in self.target.iter().zip(target.iter()) {
+            slot.store(component.to_bits(), Ordering::Relaxed);
+        }
+        self.publish(&value);
+    }
+
     /// Restarts the track from an explicit pose.
     ///
     /// Unlike [`retarget`], this discards current motion, it is how an enter
@@ -927,7 +1044,283 @@ impl Track {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitise;
+    use std::time::Duration;
+
+    use super::{Curve, Easing, Repeat, Track, sanitise};
+
+    /// Every easing `iced` has, and custom ones that overshoot far and
+    /// return nothing finite.
+    fn easings() -> Vec<Easing> {
+        fn far(p: f32) -> f32 {
+            p + 3.0 * (std::f32::consts::PI * p).sin()
+        }
+        fn below(p: f32) -> f32 {
+            p - 3.0 * (std::f32::consts::PI * p).sin()
+        }
+        fn nan(p: f32) -> f32 {
+            if p < 1.0 { f32::NAN } else { 1.0 }
+        }
+        fn infinite(p: f32) -> f32 {
+            if p < 1.0 { f32::INFINITY } else { 1.0 }
+        }
+        vec![
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+            Easing::EaseInQuad,
+            Easing::EaseOutQuad,
+            Easing::EaseInOutQuad,
+            Easing::EaseInCubic,
+            Easing::EaseOutCubic,
+            Easing::EaseInOutCubic,
+            Easing::EaseInQuart,
+            Easing::EaseOutQuart,
+            Easing::EaseInOutQuart,
+            Easing::EaseInQuint,
+            Easing::EaseOutQuint,
+            Easing::EaseInOutQuint,
+            Easing::EaseInExpo,
+            Easing::EaseOutExpo,
+            Easing::EaseInOutExpo,
+            Easing::EaseInCirc,
+            Easing::EaseOutCirc,
+            Easing::EaseInOutCirc,
+            Easing::EaseInBack,
+            Easing::EaseOutBack,
+            Easing::EaseInOutBack,
+            Easing::EaseInElastic,
+            Easing::EaseOutElastic,
+            Easing::EaseInOutElastic,
+            Easing::EaseInBounce,
+            Easing::EaseOutBounce,
+            Easing::EaseInOutBounce,
+            Easing::Custom(far),
+            Easing::Custom(below),
+            Easing::Custom(nan),
+            Easing::Custom(infinite),
+        ]
+    }
+
+    /// Review finding (P2, round 6): an ease from `−f32::MAX` to
+    /// `f32::MAX` formed `from + (goal − from)·eased` in `f32`, and
+    /// `goal − from` is past `f32`: infinite values from the first frame.
+    /// Blended in `f64` and saturated at `±f32::MAX`, every easing (an
+    /// overshooting one too, and repeats either way) publishes finite
+    /// values and ends exactly on its ends; an easing that returns
+    /// nothing finite holds the value shown.
+    #[test]
+    fn eases_across_f32_publish_finite_values() {
+        let repeats = [
+            Repeat::ONCE,
+            Repeat::times(3),
+            Repeat::times(4).alternate(),
+            Repeat::times(3).alternate().gap(Duration::from_millis(30)),
+        ];
+        for easing in easings() {
+            for repeat in repeats {
+                for (from, to) in [
+                    (-f32::MAX, f32::MAX),
+                    (f32::MAX, -f32::MAX),
+                    (0.0, f32::MAX),
+                ] {
+                    let curve = Curve::ease(easing, Duration::from_millis(100)).repeat(repeat);
+                    let track = Track::new(curve, &[from], None, 0);
+                    track.retarget(curve, &[to]);
+                    let mut frames = 0;
+                    while !track.is_settled() {
+                        let _ = track.tick(0.016);
+                        let value = track.value()[0];
+                        assert!(
+                            value.is_finite(),
+                            "{easing:?} {repeat:?} {from} → {to}: frame {frames}: {value}"
+                        );
+                        frames += 1;
+                        assert!(frames < 1000, "{easing:?} {repeat:?}: never settles");
+                    }
+                    let rest = if repeat.rests_at_start() { from } else { to };
+                    assert_eq!(
+                        track.value()[0],
+                        rest,
+                        "{easing:?} {repeat:?} {from} → {to}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A blend that lands inside `f32` is exact to rounding, an overshoot
+    /// past `f32::MAX` saturates there, and one that returns nothing
+    /// finite holds the last value shown.
+    #[test]
+    fn an_ease_past_f32_saturates() {
+        fn twice(p: f32) -> f32 {
+            if p < 1.0 { 2.0 * p } else { 1.0 }
+        }
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        let track = Track::new(curve, &[-f32::MAX], None, 0);
+        track.retarget(curve, &[f32::MAX]);
+        let _ = track.tick(0.025);
+        // A quarter of the way across: −f32::MAX + ¼·2·f32::MAX.
+        let want = -0.5 * f32::MAX;
+        assert!((track.value()[0] - want).abs() <= 1e-6 * want.abs());
+
+        let curve = Curve::ease(Easing::Custom(twice), Duration::from_millis(100));
+        let track = Track::new(curve, &[-f32::MAX], None, 0);
+        track.retarget(curve, &[f32::MAX]);
+        let _ = track.tick(0.08);
+        assert_eq!(track.value()[0], f32::MAX);
+    }
+
+    /// A shift (a renormalised hue) that takes a far target, start or
+    /// value past `f32` saturates it at `±f32::MAX`, the value shown moved
+    /// by exactly the shift; a retarget then runs from that value.
+    #[test]
+    fn a_shift_past_f32_stays_finite() {
+        let spring = Curve::spring(crate::spring::SpringParams::new(
+            0.3,
+            Duration::from_millis(200),
+        ));
+        let ease = Curve::ease(Easing::Linear, Duration::from_millis(200));
+        for curve in [spring, ease] {
+            let track = Track::new(curve, &[-f32::MAX], None, 0);
+            track.retarget(curve, &[f32::MAX]);
+            let _ = track.tick(0.016);
+            let before = track.value()[0];
+            assert!(before < -0.5 * f32::MAX, "{curve:?}: {before}");
+            let delta = 0.5 * f32::MAX;
+            track.shift(&[delta]);
+            let mut target = [0.0];
+            track.target_into(&mut target);
+            assert!(target[0].is_finite(), "{curve:?}: target {}", target[0]);
+            let shifted = track.value()[0];
+            assert_eq!(shifted, before + delta, "{curve:?}");
+            track.retarget(curve, &[0.0]);
+            let mut frames = 0;
+            while !track.is_settled() {
+                let _ = track.tick(0.016);
+                let value = track.value()[0];
+                assert!(value.is_finite(), "{curve:?}: frame {frames}: {value}");
+                assert!(track.velocity()[0].is_finite(), "{curve:?}: frame {frames}");
+                frames += 1;
+                assert!(frames < 1000, "{curve:?}: never settles");
+            }
+            assert_eq!(track.value()[0], 0.0, "{curve:?}");
+        }
+    }
+
+    /// Linear, except `NaN` on `[0.3, 0.6)` of the run.
+    fn nan_window(p: f32) -> f32 {
+        if (0.3..0.6).contains(&p) { f32::NAN } else { p }
+    }
+
+    /// `NaN` until the run's end, then 1.
+    fn nan_until_the_end(p: f32) -> f32 {
+        if p < 1.0 { f32::NAN } else { 1.0 }
+    }
+
+    /// `NaN` everywhere, the end included.
+    fn always_nan(_: f32) -> f32 {
+        f32::NAN
+    }
+
+    /// Round 7, decision 1: an easing that returns `NaN` holds the value
+    /// currently shown — at the run's start (the value it starts from), in
+    /// its middle (the last value published), on every component — and the
+    /// run still ends exactly on its target, at its end. Forward and
+    /// reversed (an alternating repeat's way back), and from a retarget
+    /// mid-flight.
+    #[test]
+    fn an_easing_returning_nan_holds_the_value_shown() {
+        // Progress in exact eighths.
+        let duration = Duration::from_secs(1);
+        let dt = 0.125;
+
+        // In the middle: linear to 0.25, the value shown there held over
+        // [0.3, 0.6) (0.375 and 0.5), linear again from 0.625.
+        let curve = Curve::ease(Easing::Custom(nan_window), duration);
+        let track = Track::new(curve, &[0.0, 10.0], None, 0);
+        track.retarget(curve, &[100.0, -10.0]);
+        let mut shown = track.value();
+        for frame in 1..=8 {
+            let _ = track.tick(dt);
+            let p = frame as f32 / 8.0;
+            let value = track.value();
+            if (0.3..0.6).contains(&p) {
+                assert_eq!(value, shown, "frame {frame} (progress {p}): held");
+            } else if p < 1.0 {
+                assert!(
+                    (value[0] - 100.0 * p).abs() < 1e-3
+                        && (value[1] - (10.0 - 20.0 * p)).abs() < 1e-3,
+                    "frame {frame} (progress {p}): {value:?}"
+                );
+            }
+            shown = value;
+        }
+        assert!(track.is_settled());
+        assert_eq!(&track.value()[..], &[100.0, -10.0]);
+
+        // From the start: the value the run starts from, held until the
+        // end, where it lands on the target.
+        for easing in [nan_until_the_end, always_nan] {
+            let curve = Curve::ease(Easing::Custom(easing), duration);
+            let track = Track::new(curve, &[3.0], None, 0);
+            track.retarget(curve, &[7.0]);
+            for frame in 1..8 {
+                let _ = track.tick(dt);
+                assert_eq!(track.value()[0], 3.0, "frame {frame}");
+                assert!(!track.is_settled(), "frame {frame}");
+            }
+            let _ = track.tick(dt);
+            assert!(track.is_settled());
+            assert_eq!(track.value()[0], 7.0);
+        }
+
+        // A retarget mid-flight: the new run starts from the value shown,
+        // and holds it.
+        let linear = Curve::ease(Easing::Linear, duration);
+        let track = Track::new(linear, &[0.0], None, 0);
+        track.retarget(linear, &[100.0]);
+        let _ = track.tick(0.375);
+        let midway = track.value()[0];
+        assert_eq!(midway, 37.5);
+        let nan = Curve::ease(Easing::Custom(nan_until_the_end), duration);
+        track.retarget(nan, &[-100.0]);
+        for frame in 1..8 {
+            let _ = track.tick(dt);
+            assert_eq!(track.value()[0], midway, "frame {frame}");
+        }
+        let _ = track.tick(dt);
+        assert_eq!(track.value()[0], -100.0);
+
+        // Reversed: an alternating repeat's way back holds too.
+        let curve =
+            Curve::ease(Easing::Custom(nan_window), duration).repeat(Repeat::times(2).alternate());
+        let track = Track::new(curve, &[0.0], None, 0);
+        track.retarget(curve, &[100.0]);
+        for _ in 0..8 {
+            let _ = track.tick(dt);
+        }
+        assert_eq!(track.value()[0], 100.0, "the first run's end");
+        let mut shown = track.value()[0];
+        for frame in 1..=8 {
+            let _ = track.tick(dt);
+            // Reversed time: the easing is read at 1 − progress.
+            let back = 1.0 - frame as f32 / 8.0;
+            let value = track.value()[0];
+            if frame < 8 && (0.3..0.6).contains(&back) {
+                assert_eq!(value, shown, "back, frame {frame}: held");
+            } else if frame < 8 {
+                assert!(
+                    (value - 100.0 * back).abs() < 1e-3,
+                    "back, frame {frame}: {value}"
+                );
+            }
+            shown = value;
+        }
+        assert!(track.is_settled());
+        assert_eq!(track.value()[0], 0.0);
+    }
 
     #[test]
     fn non_finite_components_fall_back_to_the_current_value() {

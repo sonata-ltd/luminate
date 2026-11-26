@@ -7,11 +7,12 @@
 //!
 //! The chain: `A` (a tiled group, half opacity, its members seen through
 //! perspective) holds `B` (turned in 3D) holds `C` (scaled) holds `M`
-//! (translated), whose patch changes. Uses process-wide hooks: one test at a
-//! time.
+//! (translated), whose patch changes. The test hooks act on the test's
+//! thread only (see `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -30,7 +31,10 @@ use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
 use iced_texture_cache::{Renderer, TextureCache, cached};
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Video memory a GPU renderer of a test here is expected to use, in MiB,
+/// where it is more than the file's default (`headless_wgpu`); measured
+/// per test on an RTX 3050 laptop GPU, with a quarter's headroom.
+const GPU_MIB: &[(&str, u64)] = &[("gpu::a_region_reaches_every_ancestor", 320)];
 
 /// How far a change of `M`'s texels reaches once composited (`Node::reach`):
 /// one texture at full resolution, one texel per unit, so three units (one
@@ -241,7 +245,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -391,9 +395,6 @@ fn regions_of(change: &Change, cache: &TextureCache) -> Vec<Option<Vec<Rectangle
 /// and its margin); the picture is the from-scratch one, and what changed
 /// on screen is within what `A` was told.
 fn assert_a_region_reaches_every_ancestor(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     let caches = Caches::new();
     let change = change(renderer, &caches, false);
@@ -456,9 +457,6 @@ fn assert_a_region_reaches_every_ancestor(renderer: fn() -> Renderer) {
 /// everything (`C` still its region); `A` records every surface tile `B`'s
 /// footprint meets, and the picture is the from-scratch one.
 fn assert_a_singular_map_tells_everything(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     let caches = Caches::new();
     let change = change(renderer, &caches, true);
@@ -494,11 +492,13 @@ mod gpu {
     use super::*;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 160, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 

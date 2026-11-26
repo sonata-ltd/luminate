@@ -38,6 +38,29 @@ fn vs_piece(@location(0) position: vec2<f32>) -> @builtin(position) vec4<f32> {
     return vec4<f32>(position.x / size.x * 2.0 - 1.0, 1.0 - position.y / size.y * 2.0, 0.0, 1.0);
 }
 
+// `√(x² + y²)` scaled by the larger magnitude, as `f32::hypot` on the CPU:
+// `length` may square its components, which overflows past 1.8e19 (review
+// round 6, findings 5 and 6's class: a mask that large measured every
+// pixel in a corner's square as infinitely far).
+fn scaled_length(v: vec2<f32>) -> f32 {
+    let m = max(abs(v.x), abs(v.y));
+    if (m == 0.0 || (bitcast<u32>(m) & 0x7f800000u) == 0x7f800000u) {
+        return m;
+    }
+    let u = vec2<f32>(ratio(v.x, m), ratio(v.y, m));
+    return m * sqrt(u.x * u.x + u.y * u.y);
+}
+
+// `x / y`, as the CPU's division, for a `y` past 2^126 too: a GPU may
+// divide as `x · (1 / y)`, and `1 / y` is then subnormal, which it may
+// flush to zero. Both scaled by 2^-64 first, which is exact.
+fn ratio(x: f32, y: f32) -> f32 {
+    if (abs(y) > 1.8446744e19) {
+        return (x * 5.421011e-20) / (y * 5.421011e-20);
+    }
+    return x / y;
+}
+
 // What the box's rounded corners take away at `local` (the plane's layout
 // space), as a factor on the rasteriser's straight-edge coverage: 1 outside
 // every corner's square, else the rounded coverage over the straight
@@ -67,9 +90,9 @@ fn corner_coverage(local: vec2<f32>, gx: vec2<f32>, gy: vec2<f32>) -> f32 {
     for (var i = 0; i < 4; i = i + 1) {
         if (radius[i] > 0.0 && within[i]) {
             let away = p - centre[i];
-            let reach = length(away);
+            let reach = scaled_length(away);
             if (reach > 0.0) {
-                let n = away / reach;
+                let n = vec2<f32>(ratio(away.x, reach), ratio(away.y, reach));
                 let per_pixel = length(n.x * gx + n.y * gy);
                 if (per_pixel > 0.0) {
                     arc = max(arc, (reach - radius[i]) / per_pixel);

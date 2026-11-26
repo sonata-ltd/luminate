@@ -1,0 +1,2283 @@
+//! Gradients animated leaf by leaf: CSS Images 4 §7.4 under any curve
+//! (design note R4.6–R4.10).
+//!
+//! [`Motion::to`](crate::Motion::to) and [`Motion::gradient`] animate a
+//! [`Gradient`] the way the engine animates any structured value: every
+//! number of its explicit form (§7.4) is a leaf with its own spring or
+//! ease. Two gradients that §7.4 interpolates — the same function, the
+//! same number of stops unless both repeat, the same interpolation method
+//! (D2) — *correspond*, and the leaves of one retarget to the other's,
+//! keeping their velocity. Repeating gradients correspond whatever their
+//! stop counts: both lists are indexed through their common cycle (the
+//! lcm of the counts), materialised as leaves. Gradients that do not
+//! correspond cross-fade (§7.1): each is a *term* of the value, weighted
+//! by a spring leaf of its own, the old terms' weights going to 0 and the
+//! new one's rising from 0. A pair that fails only §7.4's third constraint
+//! (a mix of lengths and percentages, D4) switches abruptly, once, on a
+//! monotonic timeline (R4.8).
+//!
+//! What a handle reads is a [`GradientMix`]: the terms and their weights.
+//! Each weight is its spring's value clamped to [0, 1] (cross-fade
+//! percentages cannot leave 0–100%), the weights normalised over the terms.
+//! Under a bouncy spring a weight can overshoot: the blend then holds still
+//! (pinned at 0 or 1) while the spring is beyond the range, and moves back
+//! into range as it returns. The spring itself is never clamped, and the
+//! value is settled only when every spring is (R4.10).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use iced_core::{Degrees, Size};
+
+use super::color::{self, ColorSpace, Component, HueMethod, Interpolation, StopColor};
+use super::{
+    CircleSize, Corner, Direction, EllipseSize, Ending, Gradient, Item, LineOffset, MAX_ITEMS,
+    Position, RadialShape, Shape,
+};
+use crate::structured::{Leaf, Leaves, Reader, Structure};
+use crate::values::LengthPercentage;
+use crate::{Anim, Curve, CurveKind, Easing, Motion, MotionKey, Target};
+
+type LpState = <LengthPercentage as Structure>::State;
+
+/// The most cross-fade terms a gradient value evaluates per pixel; past
+/// it the oldest are frozen into one [`Snapshot`] (N3).
+pub const MAX_TERMS: usize = 8;
+
+/// A leaving term whose displayed weight is below this — a quarter of an
+/// 8-bit step of influence on any channel — is dropped (N3).
+pub const PRUNE_WEIGHT: f32 = 0.25 / 255.0;
+
+/// What an animated gradient shows: one gradient, or a cross-fade of
+/// several (CSS `cross-fade()`, a per-pixel weighted average of the
+/// premultiplied colours). The weights are positive and sum to 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientMix {
+    terms: Arc<[(f32, MixTerm)]>,
+}
+
+/// One term of a [`GradientMix`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixTerm {
+    /// A gradient.
+    Gradient(Gradient),
+    /// A cross-fade of gradients frozen when there were more than
+    /// [`MAX_TERMS`]; a renderer rasterises it once.
+    Snapshot(Snapshot),
+}
+
+/// Gradients frozen into one cross-fade term (N3): a renderer rasterises
+/// it once, at the size it is first drawn, and rescales that raster
+/// afterwards, so its cost per pixel no longer grows with its terms.
+#[derive(Debug, Clone)]
+pub struct Snapshot(Arc<SnapshotInner>);
+
+#[derive(Debug)]
+struct SnapshotInner {
+    id: u64,
+    terms: Vec<(f32, Gradient)>,
+}
+
+/// Snapshots taken since the process started: diagnostics.
+pub static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+impl Snapshot {
+    fn new(terms: Vec<(f32, Gradient)>) -> Self {
+        let id = SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
+        Self(Arc::new(SnapshotInner { id, terms }))
+    }
+
+    /// Identifies the snapshot: a renderer's cache key.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Its gradients and their weights (summing to 1).
+    #[must_use]
+    pub fn terms(&self) -> &[(f32, Gradient)] {
+        &self.0.terms
+    }
+}
+
+impl Snapshot {
+    /// Stands in for a body being replaced; never shown, never counted.
+    fn placeholder() -> Self {
+        Self(Arc::new(SnapshotInner {
+            id: 0,
+            terms: Vec::new(),
+        }))
+    }
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl GradientMix {
+    /// One gradient, alone.
+    #[must_use]
+    pub fn single(gradient: Gradient) -> Self {
+        Self {
+            terms: Arc::from([(1.0, MixTerm::Gradient(gradient))]),
+        }
+    }
+
+    /// A cross-fade of `terms`, their weights normalised to sum to 1;
+    /// non-positive or non-finite weights are left out. A cross-fade with
+    /// no weight left is empty and paints nothing.
+    #[must_use]
+    pub fn new(terms: impl IntoIterator<Item = (f32, Gradient)>) -> Self {
+        Self::with_terms(
+            terms
+                .into_iter()
+                .map(|(weight, gradient)| (weight, MixTerm::Gradient(gradient))),
+        )
+    }
+
+    /// [`new`](Self::new) over terms that may be snapshots.
+    #[must_use]
+    pub fn with_terms(terms: impl IntoIterator<Item = (f32, MixTerm)>) -> Self {
+        let mut terms: Vec<(f32, MixTerm)> = terms
+            .into_iter()
+            .filter(|(weight, _)| weight.is_finite() && *weight > 0.0)
+            .collect();
+        normalise(&mut terms);
+        Self {
+            terms: terms.into(),
+        }
+    }
+
+    /// `terms` frozen into one [`Snapshot`], as a mix bounds itself past
+    /// [`MAX_TERMS`]: what renderers draw from a raster.
+    #[must_use]
+    pub fn frozen(terms: impl IntoIterator<Item = (f32, Gradient)>) -> Self {
+        let mix = Self::new(terms);
+        let terms = mix
+            .terms
+            .iter()
+            .filter_map(|(weight, term)| match term {
+                MixTerm::Gradient(gradient) => Some((*weight, gradient.clone())),
+                MixTerm::Snapshot(_) => None,
+            })
+            .collect();
+        Self {
+            terms: Arc::from([(1.0, MixTerm::Snapshot(Snapshot::new(terms)))]),
+        }
+    }
+
+    /// Its terms and their weights.
+    #[must_use]
+    pub fn terms(&self) -> &[(f32, MixTerm)] {
+        &self.terms
+    }
+
+    /// The gradient, when there is only one.
+    #[must_use]
+    pub fn as_single(&self) -> Option<&Gradient> {
+        match &*self.terms {
+            [(_, MixTerm::Gradient(gradient))] => Some(gradient),
+            _ => None,
+        }
+    }
+}
+
+/// Scales finite positive `weights` to sum to 1, overflow-safe: summed
+/// in `f64` (eight `f32::MAX` terms fit), each then divided there. Weights
+/// that are not finite and positive become 0; none left leaves them all 0.
+pub fn normalise<T>(terms: &mut [(f32, T)]) {
+    let usable = |w: f32| w.is_finite() && w > 0.0;
+    let total: f64 = terms
+        .iter()
+        .filter(|(w, _)| usable(*w))
+        .map(|(w, _)| f64::from(*w))
+        .sum();
+    for (weight, _) in terms {
+        *weight = if usable(*weight) && total > 0.0 {
+            (f64::from(*weight) / total) as f32
+        } else {
+            0.0
+        };
+    }
+}
+
+impl From<Gradient> for GradientMix {
+    fn from(gradient: Gradient) -> Self {
+        Self::single(gradient)
+    }
+}
+
+impl From<Gradient> for Anim<GradientMix> {
+    /// A gradient that never moves.
+    fn from(gradient: Gradient) -> Self {
+        Self::constant(GradientMix::single(gradient))
+    }
+}
+
+impl From<GradientMix> for Anim<GradientMix> {
+    fn from(mix: GradientMix) -> Self {
+        Self::constant(mix)
+    }
+}
+
+impl From<Anim<Gradient>> for Anim<GradientMix> {
+    fn from(gradient: Anim<Gradient>) -> Self {
+        gradient.map(GradientMix::single)
+    }
+}
+
+/// How [`Motion::gradient`] animates.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GradientAnimation {
+    /// The gradient box, when known: keywords whose geometry depends on it
+    /// (`to <corner>`, radial size keywords, a circle's percentage radius)
+    /// then convert to explicit lengths (§7.4) and interpolate. Without
+    /// it, two such keywords that differ cross-fade instead.
+    pub reference: Option<Size>,
+    /// The space stop colours move through.
+    pub stops: StopAnimation,
+    /// How a discrete change (§7.4's abrupt switch) is timed.
+    pub discrete: Discrete,
+}
+
+/// The space a stop's colour moves through from one gradient to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum StopAnimation {
+    /// CSS `<color>` interpolation's default (Color 4 §13.3): Oklab, or
+    /// gamma-encoded sRGB when both colours are legacy. Rectangular: no
+    /// hue route. The gradient's own method governs its colour line, not
+    /// this (R4.7).
+    #[default]
+    Default,
+    /// Another space (an extension of CSS). A polar one gives hue leaves, unwrapped on
+    /// each retarget against their current position by the hue method;
+    /// under a bouncy spring the hue need not move monotonically.
+    In(Interpolation),
+}
+
+/// How a discrete change — §7.4's abrupt switch at 50% for a mix of
+/// lengths and percentages — is timed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Discrete {
+    /// Under a spring: a linear timeline over the spring's perceptual
+    /// duration (plus its delay), switching once at its middle. Under an
+    /// ease: CSS's rule on the curve's own progress (≥ 0.5), which an
+    /// overshooting easing can cross more than once.
+    #[default]
+    Default,
+    /// A timeline of `duration` with `easing`, switching once, at the first
+    /// instant `easing` reaches 0.5 (found once, when it starts).
+    Timeline {
+        /// How long the timeline runs.
+        duration: Duration,
+        /// Its easing.
+        easing: Easing,
+    },
+    /// The switch follows a progress under the caller's curve itself
+    /// (≥ 0.5): a pure threshold, which switches again each time an
+    /// overshooting spring crosses back.
+    SpringThreshold,
+}
+
+impl Motion {
+    /// Animates a gradient toward `target` under `curve`, leaf by leaf;
+    /// see the [module](super::motion). [`to`](Self::to) is this with
+    /// [`GradientAnimation::default`].
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn gradient(
+        &self,
+        key: MotionKey,
+        curve: Curve,
+        target: Gradient,
+        options: GradientAnimation,
+    ) -> Anim<GradientMix> {
+        self.structured(
+            key,
+            curve,
+            Animated {
+                gradient: target,
+                options,
+            },
+        )
+        .0
+    }
+}
+
+impl Target for Gradient {
+    type Output = GradientMix;
+
+    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<GradientMix> {
+        motion.gradient(key, curve, self, GradientAnimation::default())
+    }
+}
+
+/// A gradient and how it animates: what the structured engine holds as
+/// the target.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Animated {
+    pub(crate) gradient: Gradient,
+    pub(crate) options: GradientAnimation,
+}
+
+// ---- the explicit form (§7.4) ----------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Geometry {
+    /// An angle, and whether it came from a `to <side>` keyword.
+    Linear {
+        angle: f32,
+        keyword: bool,
+    },
+    /// `to <corner>` with no box to convert it.
+    Corner(Corner),
+    Radial {
+        center: Position,
+        size: RadialSize,
+    },
+    Conic {
+        from: f32,
+        center: Position,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RadialSize {
+    Radii(LengthPercentage, LengthPercentage),
+    /// A size that needs the box to be lengths, and no box.
+    Fixed(Ending),
+}
+
+/// Which gradients correspond (§7.4, D2): what must be equal.
+#[derive(Debug, Clone, PartialEq)]
+struct Family {
+    kind: u8,
+    repeating: bool,
+    method: (ColorSpace, HueMethod),
+    /// The stop count, for a non-repeating gradient.
+    count: Option<usize>,
+    /// A keyword kept as a keyword: equal on both ends, or no
+    /// correspondence.
+    fixed: Option<Fixed>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Fixed {
+    Corner(Corner),
+    Ending(Ending),
+}
+
+#[derive(Debug, Clone)]
+struct Explicit {
+    family: Family,
+    geometry: Geometry,
+    stops: Vec<(LengthPercentage, StopColor)>,
+    /// One per interval: the hint, or the interval's midpoint.
+    hints: Vec<LengthPercentage>,
+    /// (some position px-only, some %-only, some both): D4.
+    units: (bool, bool, bool),
+}
+
+fn family_of(gradient: &Gradient, geometry: &Geometry, count: usize) -> Family {
+    let kind = match gradient.shape() {
+        Shape::Linear(_) => 0,
+        Shape::Radial(_) => 1,
+        Shape::Conic { .. } => 2,
+    };
+    let fixed = match geometry {
+        Geometry::Corner(corner) => Some(Fixed::Corner(*corner)),
+        Geometry::Radial {
+            size: RadialSize::Fixed(ending),
+            ..
+        } => Some(Fixed::Ending(ending.clone())),
+        _ => None,
+    };
+    Family {
+        kind,
+        repeating: gradient.repeating(),
+        method: gradient.used_interpolation(),
+        count: (!gradient.repeating()).then_some(count),
+        fixed,
+    }
+}
+
+/// Stops (position and colour), a hint per interval, and D4's units
+/// (px-only, %-only, both).
+type ExplicitStops = (
+    Vec<(LengthPercentage, StopColor)>,
+    Vec<LengthPercentage>,
+    (bool, bool, bool),
+);
+
+/// The explicit stop list (§7.4): every position filled as the fix-up
+/// spaces omitted ones between their authored neighbours, and a hint per
+/// interval (its midpoint where none is authored); with D4's units.
+fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
+    let mut positions: Vec<Option<LengthPercentage>> = Vec::new();
+    let mut colors = Vec::new();
+    let mut authored_hints: Vec<Option<LengthPercentage>> = Vec::new();
+    let mut units = (false, false, false);
+    for item in gradient.items() {
+        match item {
+            Item::Stop { color, at } => {
+                if let Some(LineOffset(at)) = at {
+                    match (at.has_length(), at.has_percentage()) {
+                        (true, true) => units.2 = true,
+                        (true, false) => units.0 = true,
+                        (false, true) => units.1 = true,
+                        (false, false) => {}
+                    }
+                }
+                if !positions.is_empty() {
+                    authored_hints.resize(positions.len(), None);
+                }
+                positions.push(at.as_ref().map(|at| at.0.clone()));
+                colors.push(*color);
+            }
+            Item::Hint(LineOffset(at)) => {
+                if !positions.is_empty() {
+                    authored_hints.resize(positions.len() - 1, None);
+                    authored_hints.push(Some(at.clone()));
+                }
+            }
+        }
+    }
+    let count = positions.len();
+    if count > 0 {
+        if positions[0].is_none() {
+            positions[0] = Some(LengthPercentage::ZERO);
+        }
+        if positions[count - 1].is_none() {
+            positions[count - 1] = Some(LengthPercentage::fraction(1.0));
+        }
+        // The fix-up's order (Images 4 §3.5.3): first every position — a
+        // stop's or a hint's — no smaller than any before it, then the
+        // omitted ones spaced between those. Positions of one kind compare
+        // now; mixed ones as `max()`, which resolves exactly as the fix-up
+        // does at any line length.
+        let mut largest: Option<LengthPercentage> = None;
+        let mut clamp = |at: LengthPercentage| {
+            let clamped = match largest.take() {
+                None => at,
+                Some(before) => at_least(at, before),
+            };
+            largest = Some(clamped.clone());
+            clamped
+        };
+        for (i, slot) in positions.iter_mut().enumerate() {
+            if let Some(at) = slot.take() {
+                *slot = Some(clamp(at));
+            }
+            if let Some(Some(hint)) = authored_hints.get_mut(i) {
+                *hint = clamp(hint.clone());
+            }
+        }
+        let mut index = 0;
+        while index < count {
+            if positions[index].is_none() {
+                let start = index - 1;
+                let mut end = index;
+                while positions[end].is_none() {
+                    end += 1;
+                }
+                let (from, to) = (
+                    positions[start].clone().unwrap_or_default(),
+                    positions[end].clone().unwrap_or_default(),
+                );
+                for (k, slot) in positions.iter_mut().enumerate().take(end).skip(index) {
+                    let share = (k - start) as f32 / (end - start) as f32;
+                    *slot = Some(crate::transform::Interpolate::interpolate(
+                        &from, &to, share,
+                    ));
+                }
+                index = end;
+            }
+            index += 1;
+        }
+    }
+    let positions: Vec<LengthPercentage> = positions
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    authored_hints.resize(count.saturating_sub(1), None);
+    // A hint is kept within its interval: as the fix-up places stops, an
+    // omitted one may land before a hint authored earlier, which then
+    // lies past its stop — the same easing limit (D8) as at the stop
+    // itself, and a position no later stop is clamped to.
+    let hints = authored_hints
+        .into_iter()
+        .enumerate()
+        .map(|(i, hint)| match hint {
+            Some(hint) => at_most(
+                at_least(hint, positions[i].clone()),
+                positions[i + 1].clone(),
+            ),
+            None => {
+                crate::transform::Interpolate::interpolate(&positions[i], &positions[i + 1], 0.5)
+            }
+        })
+        .collect();
+    (positions.into_iter().zip(colors).collect(), hints, units)
+}
+
+/// `max(at, before)`: compared at once when both are plain pixels or plain
+/// fractions, otherwise kept as CSS `max()`.
+fn at_least(at: LengthPercentage, before: LengthPercentage) -> LengthPercentage {
+    match (at.as_offset(), before.as_offset()) {
+        (Some(a), Some(b)) if a.fraction == 0.0 && b.fraction == 0.0 => {
+            if a.px >= b.px {
+                at
+            } else {
+                before
+            }
+        }
+        (Some(a), Some(b)) if a.px == 0.0 && b.px == 0.0 => {
+            if a.fraction >= b.fraction {
+                at
+            } else {
+                before
+            }
+        }
+        _ => LengthPercentage::max([at, before]),
+    }
+}
+
+/// `min(at, after)`, as [`at_least`].
+fn at_most(at: LengthPercentage, after: LengthPercentage) -> LengthPercentage {
+    match (at.as_offset(), after.as_offset()) {
+        (Some(a), Some(b)) if a.fraction == 0.0 && b.fraction == 0.0 => {
+            if a.px <= b.px {
+                at
+            } else {
+                after
+            }
+        }
+        (Some(a), Some(b)) if a.px == 0.0 && b.px == 0.0 => {
+            if a.fraction <= b.fraction {
+                at
+            } else {
+                after
+            }
+        }
+        _ => LengthPercentage::min([at, after]),
+    }
+}
+
+fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
+    let (stops, hints, units) = explicit_stops(gradient);
+    let geometry = match gradient.shape() {
+        Shape::Linear(direction) => match direction {
+            Direction::Angle(angle) => Geometry::Linear {
+                angle: angle.0,
+                keyword: false,
+            },
+            Direction::To(_) => Geometry::Linear {
+                angle: super::resolve::linear_angle(*direction, Size::ZERO) as f32,
+                keyword: true,
+            },
+            Direction::ToCorner(corner) => match reference {
+                Some(size) => Geometry::Linear {
+                    angle: super::resolve::linear_angle(*direction, size) as f32,
+                    keyword: true,
+                },
+                None => Geometry::Corner(*corner),
+            },
+        },
+        Shape::Radial(shape) => Geometry::Radial {
+            center: shape.center().clone(),
+            size: radial_size(shape, reference),
+        },
+        Shape::Conic { from, center } => Geometry::Conic {
+            from: from.0,
+            center: center.clone(),
+        },
+    };
+    Explicit {
+        family: family_of(gradient, &geometry, stops.len()),
+        geometry,
+        stops,
+        hints,
+        units,
+    }
+}
+
+/// §7.4: a radial size as two lengths, a circle as an ellipse; with no
+/// box, only what needs none.
+fn radial_size(shape: &RadialShape, reference: Option<Size>) -> RadialSize {
+    match shape.ending() {
+        Ending::Ellipse(EllipseSize::Radii(x, y)) => RadialSize::Radii(x.clone(), y.clone()),
+        Ending::Circle(CircleSize::Radius(r)) if !r.has_percentage() => {
+            RadialSize::Radii(r.clone(), r.clone())
+        }
+        ending => match reference {
+            Some(size) => {
+                let centre = [
+                    f64::from(shape.center().x.resolve(size.width)),
+                    f64::from(shape.center().y.resolve(size.height)),
+                ];
+                match super::resolve::radii(ending, centre, size) {
+                    // Radii past `f32` (a box or centre near its edge)
+                    // stay a keyword: not representable as lengths.
+                    Ok((rx, ry, _)) if (rx as f32).is_finite() && (ry as f32).is_finite() => {
+                        RadialSize::Radii(
+                            LengthPercentage::px(rx as f32),
+                            LengthPercentage::px(ry as f32),
+                        )
+                    }
+                    _ => RadialSize::Fixed(ending.clone()),
+                }
+            }
+            None => RadialSize::Fixed(ending.clone()),
+        },
+    }
+}
+
+/// §7.4's third constraint, over both lists (D4): a position with both a
+/// length and a percentage, or lengths on one and percentages on another.
+fn mixes_units(a: (bool, bool, bool), b: (bool, bool, bool)) -> bool {
+    let px = a.0 || b.0;
+    let pct = a.1 || b.1;
+    a.2 || b.2 || (px && pct)
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// A length's displayed value.
+fn now(leaves: &Leaves<'_>, state: &LpState) -> LengthPercentage {
+    LengthPercentage::read(state, &Live_Now(leaves))
+}
+
+/// Stops (position and colour) and a hint per interval.
+type StopList = (Vec<(LengthPercentage, StopColor)>, Vec<LengthPercentage>);
+
+/// The stop list of a repeating `explicit` form indexed through `count`
+/// stops: stop k is stop k mod n shifted by ⌊k/n⌋ periods (§7.4).
+///
+/// `None` when that list is not representable: the period, or a position
+/// it shifts, past `f32` (each formed in `f64` and rounded once, so only
+/// a value itself past `f32` counts). A period past `f32` draws as not
+/// repeating (`resolve`), and such a cycle has no copies to show.
+fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
+    let n = form.stops.len();
+    if n == 0 || count == n {
+        return Some((form.stops.clone(), form.hints.clone()));
+    }
+    let period = form.stops[n - 1].0.clone() - form.stops[0].0.clone();
+    if !period.is_finite() {
+        return None;
+    }
+    let shifted = |value: &LengthPercentage, turns: f32| {
+        if turns == 0.0 {
+            value.clone()
+        } else {
+            value.shifted(&period, turns)
+        }
+    };
+    let stops: Vec<_> = (0..count)
+        .map(|k| {
+            let (at, color) = &form.stops[k % n];
+            (shifted(at, (k / n) as f32), *color)
+        })
+        .collect();
+    let hints: Vec<_> = (0..count.saturating_sub(1))
+        .map(|k| {
+            let i = k % n;
+            if i + 1 < n {
+                shifted(&form.hints[i], (k / n) as f32)
+            } else {
+                crate::transform::Interpolate::interpolate(&stops[k].0, &stops[k + 1].0, 0.5)
+            }
+        })
+        .collect();
+    let finite =
+        stops.iter().all(|(at, _)| at.is_finite()) && hints.iter().all(LengthPercentage::is_finite);
+    finite.then_some((stops, hints))
+}
+
+// ---- colour leaves ---------------------------------------------------
+
+/// The space a stop's colour leaves are in, and its hue method when it is
+/// polar (opt-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LeafSpace {
+    space: ColorSpace,
+    hue: Option<HueMethod>,
+    /// Read back as a legacy colour (both ends legacy, sRGB).
+    legacy: bool,
+}
+
+fn leaf_space(stops: StopAnimation, a_legacy: bool, b_legacy: bool) -> LeafSpace {
+    match stops {
+        StopAnimation::Default | StopAnimation::In(Interpolation::Default) => {
+            if a_legacy && b_legacy {
+                LeafSpace {
+                    space: ColorSpace::Srgb,
+                    hue: None,
+                    legacy: true,
+                }
+            } else {
+                LeafSpace {
+                    space: ColorSpace::Oklab,
+                    hue: None,
+                    legacy: false,
+                }
+            }
+        }
+        StopAnimation::In(Interpolation::Rectangular(space)) => LeafSpace {
+            space: space.into(),
+            hue: None,
+            legacy: false,
+        },
+        StopAnimation::In(Interpolation::Polar(space, method)) => LeafSpace {
+            space: space.into(),
+            hue: Some(method),
+            legacy: false,
+        },
+    }
+}
+
+/// Color 4's ε below which a hue is powerless (§9.5 and the polar spaces').
+fn powerless(space: ColorSpace, c: [f64; 3]) -> bool {
+    match space {
+        ColorSpace::Oklch => c[1] <= 0.000_004,
+        ColorSpace::Lch => c[1] <= 0.0015,
+        ColorSpace::Hsl => c[1] <= 1e-5,
+        ColorSpace::Hwb => c[1] + c[2] >= 1.0,
+        _ => false,
+    }
+}
+
+/// `color` in `space`, components and alpha, missing as `None`.
+fn components(color: &StopColor, space: ColorSpace) -> ([Option<f64>; 3], Option<f64>) {
+    let converted = color::convert(color, space);
+    (converted.components, converted.alpha)
+}
+
+/// Premultiplied leaves from plain components (the hue, if any, is not
+/// premultiplied).
+fn premultiply(space: ColorSpace, c: [f64; 3], alpha: f64) -> [f32; 4] {
+    let hue = color::hue_index(space);
+    let mut out = [0.0_f32; 4];
+    for i in 0..3 {
+        out[i] = if Some(i) == hue { c[i] } else { c[i] * alpha } as f32;
+    }
+    out[3] = alpha as f32;
+    out
+}
+
+fn unpremultiply(space: ColorSpace, leaves: [f32; 4]) -> ([f64; 3], f64) {
+    let hue = color::hue_index(space);
+    let alpha = f64::from(leaves[3]);
+    let mut c = [0.0; 3];
+    for i in 0..3 {
+        let v = f64::from(leaves[i]);
+        c[i] = if Some(i) == hue || alpha == 0.0 {
+            if Some(i) == hue { v } else { 0.0 }
+        } else {
+            v / alpha
+        };
+    }
+    (c, alpha)
+}
+
+/// Converts premultiplied leaves between spaces (rectangular).
+fn convert_leaves(from: ColorSpace, to: ColorSpace, leaves: [f32; 4]) -> [f32; 4] {
+    if from == to {
+        return leaves;
+    }
+    let (c, alpha) = unpremultiply(from, leaves);
+    let converted = color::from_xyz(to, color::to_xyz(from, c));
+    premultiply(to, converted, alpha)
+}
+
+fn color_of(space: LeafSpace, leaves: [f32; 4]) -> StopColor {
+    let (c, alpha) = unpremultiply(space.space, leaves);
+    let used = |v: f64| Component::Value(v as f32);
+    let comps = [used(c[0]), used(c[1]), used(c[2])];
+    let alpha = Component::Value((alpha as f32).clamp(0.0, 1.0));
+    let made = if space.legacy {
+        StopColor::legacy(space.space, comps, alpha)
+    } else {
+        StopColor::new(space.space, comps, alpha)
+    };
+    made.unwrap_or_else(|_| StopColor::from(iced_core::Color::TRANSPARENT))
+}
+
+// ---- the state -------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct MixState {
+    terms: Vec<Term>,
+}
+
+#[derive(Debug, Clone)]
+struct Term {
+    weight: Leaf,
+    body: Body,
+}
+
+// A live term is the common case; boxing it would cost every read a
+// pointer chase to save memory on the rare switch.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+enum Body {
+    Live(Live),
+    Switch(Box<Switch>),
+    Snapshot(Snapshot),
+    /// A gradient whose leaves are not representable (a stop colour past
+    /// `f32` in its leaf space, say): held whole and shown exactly as
+    /// authored; it moves only by cross-fading.
+    Whole(Gradient),
+}
+
+/// §7.4's abrupt switch, pending: `shown` until the timeline reaches its
+/// threshold, then `next`.
+#[derive(Debug, Clone)]
+struct Switch {
+    shown: Gradient,
+    /// Keeps frames coming, and, with no instant, is what switches.
+    timeline: Leaf,
+    threshold: f32,
+    /// The engine-clock instant of the switch (nanoseconds), computed
+    /// once: a timeline switch does not depend on frame sampling.
+    at: Option<u64>,
+    next: Live,
+}
+
+impl Switch {
+    fn switched(&self, value: f32, clock: u64) -> bool {
+        match self.at {
+            Some(at) => clock >= at,
+            None => value >= self.threshold,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GeometryState {
+    Linear {
+        angle: Leaf,
+        keyword: bool,
+    },
+    Corner(Corner),
+    Radial {
+        x: LpState,
+        y: LpState,
+        size: SizeState,
+    },
+    Conic {
+        from: Leaf,
+        x: LpState,
+        y: LpState,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum SizeState {
+    Radii(LpState, LpState),
+    Fixed(Ending),
+}
+
+#[derive(Debug, Clone)]
+struct StopState {
+    at: LpState,
+    color: [Leaf; 4],
+    space: LeafSpace,
+}
+
+/// One family of corresponding gradients, leaf by leaf.
+#[derive(Debug, Clone)]
+struct Live {
+    /// The last gradient it was pointed at, as authored: what it shows
+    /// once every leaf rests.
+    target: Gradient,
+    units: (bool, bool, bool),
+    family: Family,
+    geometry: GeometryState,
+    stops: Vec<StopState>,
+    hints: Vec<LpState>,
+    options: GradientAnimation,
+}
+
+/// The timeline of a discrete switch and the progress it switches at.
+/// The timeline of a discrete switch, the progress it switches at, and,
+/// for a monotonic timeline, how long after its start it switches.
+fn timeline(curve: Curve, discrete: Discrete) -> (Curve, f32, Option<Duration>) {
+    match (discrete, curve.kind()) {
+        (Discrete::SpringThreshold, _) | (Discrete::Default, CurveKind::Ease { .. }) => {
+            (curve.once(), 0.5, None)
+        }
+        (Discrete::Default, CurveKind::Spring(params)) => (
+            Curve::ease(Easing::Linear, params.duration()).delayed(curve.delay()),
+            0.5,
+            Some(curve.delay() + params.duration() / 2),
+        ),
+        (Discrete::Timeline { duration, easing }, _) => {
+            let half = first_half(easing);
+            (
+                Curve::ease(Easing::Linear, duration).delayed(curve.delay()),
+                half,
+                Some(curve.delay() + duration.mul_f64(f64::from(half))),
+            )
+        }
+    }
+}
+
+fn instant(clock: u64, after: Option<Duration>) -> Option<u64> {
+    after.map(|after| clock.saturating_add(u64::try_from(after.as_nanos()).unwrap_or(u64::MAX)))
+}
+
+/// The first progress at which `easing` reaches 0.5: a scan, then
+/// bisection, once.
+fn first_half(easing: Easing) -> f32 {
+    const STEPS: u32 = 4096;
+    let mut previous = 0.0;
+    for step in 0..=STEPS {
+        let p = step as f32 / STEPS as f32;
+        if easing.value(p) >= 0.5 {
+            let (mut low, mut high) = (previous, p);
+            for _ in 0..32 {
+                let mid = f32::midpoint(low, high);
+                if easing.value(mid) >= 0.5 {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            return high;
+        }
+        previous = p;
+    }
+    1.0
+}
+
+/// `form` as a term: [`Live`] when its leaves are representable,
+/// otherwise [`Body::Whole`].
+fn body_of(
+    form: &Explicit,
+    target: &Gradient,
+    options: GradientAnimation,
+    leaves: &mut Leaves<'_>,
+) -> Body {
+    match Live::rest(form, target, options, leaves) {
+        Some(live) => Body::Live(live),
+        None => Body::Whole(target.clone()),
+    }
+}
+
+impl Live {
+    /// `form` at rest, leaf by leaf; `None`, no leaf made, when a leaf is
+    /// not representable: a number of the form not finite, or a stop's
+    /// colour past `f32` in its leaf space.
+    fn rest(
+        form: &Explicit,
+        target: &Gradient,
+        options: GradientAnimation,
+        leaves: &mut Leaves<'_>,
+    ) -> Option<Self> {
+        let colors: Vec<(LeafSpace, [f32; 4])> = form
+            .stops
+            .iter()
+            .map(|(_, color)| {
+                let space = leaf_space(options.stops, color.is_legacy(), color.is_legacy());
+                let (c, alpha) = components(color, space.space);
+                let values = premultiply(
+                    space.space,
+                    c.map(|v| v.unwrap_or(0.0)),
+                    alpha.unwrap_or(0.0),
+                );
+                (space, values)
+            })
+            .collect();
+        let geometry_finite = match &form.geometry {
+            Geometry::Linear { angle, .. } => angle.is_finite(),
+            Geometry::Corner(_) => true,
+            Geometry::Radial { center, size } => {
+                center.x.is_finite()
+                    && center.y.is_finite()
+                    && match size {
+                        RadialSize::Radii(x, y) => x.is_finite() && y.is_finite(),
+                        RadialSize::Fixed(_) => true,
+                    }
+            }
+            Geometry::Conic { from, center } => {
+                from.is_finite() && center.x.is_finite() && center.y.is_finite()
+            }
+        };
+        let representable = geometry_finite
+            && form.stops.iter().all(|(at, _)| at.is_finite())
+            && form.hints.iter().all(LengthPercentage::is_finite)
+            && colors
+                .iter()
+                .all(|(_, values)| values.iter().all(|v| v.is_finite()));
+        if !representable {
+            return None;
+        }
+        let geometry = match &form.geometry {
+            Geometry::Linear { angle, keyword } => GeometryState::Linear {
+                angle: leaves.rest(*angle),
+                keyword: *keyword,
+            },
+            Geometry::Corner(corner) => GeometryState::Corner(*corner),
+            Geometry::Radial { center, size } => GeometryState::Radial {
+                x: center.x.rest(leaves),
+                y: center.y.rest(leaves),
+                size: match size {
+                    RadialSize::Radii(x, y) => SizeState::Radii(x.rest(leaves), y.rest(leaves)),
+                    RadialSize::Fixed(ending) => SizeState::Fixed(ending.clone()),
+                },
+            },
+            Geometry::Conic { from, center } => GeometryState::Conic {
+                from: leaves.rest(*from),
+                x: center.x.rest(leaves),
+                y: center.y.rest(leaves),
+            },
+        };
+        let stops = form
+            .stops
+            .iter()
+            .zip(colors)
+            .map(|((at, _), (space, values))| StopState {
+                at: at.rest(leaves),
+                color: values.map(|v| leaves.rest(v)),
+                space,
+            })
+            .collect();
+        Some(Self {
+            target: target.clone(),
+            units: form.units,
+            family: form.family.clone(),
+            geometry,
+            stops,
+            hints: form.hints.iter().map(|hint| hint.rest(leaves)).collect(),
+            options,
+        })
+    }
+
+    fn release(self, leaves: &mut Leaves<'_>) {
+        for leaf in self.leaves() {
+            leaves.release(leaf);
+        }
+    }
+
+    /// Every leaf it holds (the LP states' included).
+    /// Every length's retired expression nodes (coefficient at rest at
+    /// exactly 0) go, as a length animated alone prunes them: geometry,
+    /// stop positions and hints alike.
+    fn prune_expressions(&mut self, leaves: &mut Leaves<'_>) {
+        let prune = |state: &mut LpState, leaves: &mut Leaves<'_>| {
+            <LengthPercentage as Structure>::prune(state, leaves);
+        };
+        match &mut self.geometry {
+            GeometryState::Linear { .. } | GeometryState::Corner(_) => {}
+            GeometryState::Radial { x, y, size } => {
+                prune(x, leaves);
+                prune(y, leaves);
+                if let SizeState::Radii(a, b) = size {
+                    prune(a, leaves);
+                    prune(b, leaves);
+                }
+            }
+            GeometryState::Conic { x, y, .. } => {
+                prune(x, leaves);
+                prune(y, leaves);
+            }
+        }
+        for stop in &mut self.stops {
+            prune(&mut stop.at, leaves);
+        }
+        for hint in &mut self.hints {
+            prune(hint, leaves);
+        }
+    }
+
+    fn leaves(&self) -> Vec<Leaf> {
+        let mut out = Vec::new();
+        let lp = |state: &LpState, out: &mut Vec<Leaf>| state.collect(out);
+        match &self.geometry {
+            GeometryState::Linear { angle, .. } => out.push(*angle),
+            GeometryState::Corner(_) => {}
+            GeometryState::Radial { x, y, size } => {
+                lp(x, &mut out);
+                lp(y, &mut out);
+                if let SizeState::Radii(a, b) = size {
+                    lp(a, &mut out);
+                    lp(b, &mut out);
+                }
+            }
+            GeometryState::Conic { from, x, y } => {
+                out.push(*from);
+                lp(x, &mut out);
+                lp(y, &mut out);
+            }
+        }
+        for stop in &self.stops {
+            lp(&stop.at, &mut out);
+            out.extend(stop.color);
+        }
+        for hint in &self.hints {
+            lp(hint, &mut out);
+        }
+        out
+    }
+
+    /// Whether `form` corresponds (§7.4, D2), and is reachable from here.
+    fn corresponds(&self, form: &Explicit) -> bool {
+        let (a, b) = (&self.family, &form.family);
+        if a.kind != b.kind
+            || a.repeating != b.repeating
+            || a.method != b.method
+            || a.count != b.count
+        {
+            return false;
+        }
+        if a.fixed != b.fixed {
+            return false;
+        }
+        if a.repeating {
+            let (n, m) = (self.stops.len(), form.stops.len());
+            if n == 0 || m == 0 {
+                return n == m;
+            }
+            let cycle = n / gcd(n, m) * m;
+            // Stops and hints of the common cycle within one gradient.
+            if 2 * cycle > MAX_ITEMS {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Materialises `count` stops of a repeating state (a multiple of its
+    /// own): stop k becomes stop k mod n shifted by ⌊k/n⌋ periods, at the
+    /// displayed position with the velocity the copy implies.
+    ///
+    /// `false`, the state unchanged, when that is not representable: the
+    /// displayed period, a copy's position (or a hint's), or a velocity
+    /// the copy implies, past `f32` — each formed in `f64` and rounded
+    /// once. Nothing is published before it is all checked: the leaves
+    /// made for the copies go again.
+    #[must_use]
+    fn expand(&mut self, count: usize, leaves: &mut Leaves<'_>) -> bool {
+        let n = self.stops.len();
+        if n == 0 || count <= n {
+            return true;
+        }
+        let period = now(leaves, &self.stops[n - 1].at) - now(leaves, &self.stops[0].at);
+        if !period.is_finite() {
+            return false;
+        }
+        // Copies made so far, released if one is not representable.
+        let mut made: Vec<LpState> = Vec::new();
+        let mut stops: Vec<StopState> = self.stops.clone();
+        let mut hints = Vec::with_capacity(count - 1);
+        let mut fits = true;
+        for k in n..count {
+            let source = &self.stops[k % n];
+            let Some(at) = self.copy(&source.at, (k / n) as f32, &period, &mut made, leaves) else {
+                fits = false;
+                break;
+            };
+            stops.push(StopState {
+                at,
+                color: source.color,
+                space: source.space,
+            });
+        }
+        for k in 0..count - 1 {
+            if !fits {
+                break;
+            }
+            let i = k % n;
+            let hint = if k < n - 1 {
+                Some(self.hints[k].clone())
+            } else if i + 1 < n {
+                // As a stop's copy: its source's motion plus the period's.
+                self.copy(&self.hints[i], (k / n) as f32, &period, &mut made, leaves)
+            } else {
+                // The boundary between two periods: the midpoint of its
+                // two stops, moving as their mean.
+                let mid = crate::transform::Interpolate::interpolate(
+                    &now(leaves, &stops[k].at),
+                    &now(leaves, &stops[k + 1].at),
+                    0.5,
+                );
+                mid.is_finite()
+                    .then(|| {
+                        let state = mid.rest(leaves);
+                        made.push(state.clone());
+                        stops[k]
+                            .at
+                            .mean_motion(&stops[k + 1].at, &state, leaves)
+                            .then_some(state)
+                    })
+                    .flatten()
+            };
+            match hint {
+                Some(hint) => hints.push(hint),
+                None => fits = false,
+            }
+        }
+        if !fits {
+            for state in made {
+                state.release(leaves);
+            }
+            return false;
+        }
+        // Each copy's colour: its own leaves, moving as its source's.
+        for stop in &mut stops[n..] {
+            stop.color = stop.color.map(|leaf| {
+                let (value, velocity, target) = (
+                    leaves.value(leaf),
+                    leaves.velocity(leaf),
+                    leaves.target(leaf),
+                );
+                let copy = leaves.rest(value);
+                leaves.reseat(copy, value, velocity, target);
+                copy
+            });
+        }
+        // The old boundary interval (n − 1 → n) had no hint state.
+        self.stops = stops;
+        self.hints = hints;
+        true
+    }
+
+    /// `source` copied `turns` periods on, at its displayed position,
+    /// moving as it does plus the period's own motion (R4.3); its state
+    /// into `made`. `None` when the position or a velocity is past `f32`.
+    fn copy(
+        &self,
+        source: &LpState,
+        turns: f32,
+        period: &LengthPercentage,
+        made: &mut Vec<LpState>,
+        leaves: &mut Leaves<'_>,
+    ) -> Option<LpState> {
+        let value = now(leaves, source).shifted(period, turns);
+        if !value.is_finite() {
+            return None;
+        }
+        let state = value.rest(leaves);
+        made.push(state.clone());
+        let n = self.stops.len();
+        source
+            .copy_motion(
+                &state,
+                leaves,
+                turns,
+                &self.stops[0].at,
+                &self.stops[n - 1].at,
+            )
+            .then_some(state)
+    }
+
+    /// Points the leaves at `form` (which corresponds). `false`, nothing
+    /// changed, when a repeating pair's common cycle is not representable
+    /// ([`cycle`], [`expand`](Self::expand)): the pair then cross-fades.
+    #[must_use]
+    fn retarget(&mut self, form: &Explicit, target: &Gradient, leaves: &mut Leaves<'_>) -> bool {
+        // Stops, through the common cycle when repeating: first, as they
+        // may not be representable, and nothing changes until all is.
+        let repeating = self.family.repeating && !form.stops.is_empty() && !self.stops.is_empty();
+        let n = self.stops.len();
+        let (count, (stops, hints)) = if repeating {
+            let count = n / gcd(n, form.stops.len()) * form.stops.len();
+            let Some(cycle) = cycle(form, count) else {
+                return false;
+            };
+            (count, cycle)
+        } else {
+            (n, (form.stops.clone(), form.hints.clone()))
+        };
+        // Each colour's retarget, against the stop it will be: a copy is
+        // its source's leaves, moving as they do.
+        let mut plans = Vec::with_capacity(stops.len());
+        for (k, (_, color)) in stops.iter().enumerate().take(count) {
+            match plan_color(&self.stops[k % n], color, self.options.stops, leaves) {
+                Some(plan) => plans.push(plan),
+                None => return false,
+            }
+        }
+        if repeating && !self.expand(count, leaves) {
+            return false;
+        }
+        // Geometry.
+        match (&mut self.geometry, &form.geometry) {
+            (
+                GeometryState::Linear { angle, keyword },
+                Geometry::Linear {
+                    angle: to,
+                    keyword: to_keyword,
+                },
+            ) => {
+                let mut to = *to;
+                if *keyword {
+                    // A keyword's explicit form is an angle in [0°, 360°)
+                    // (§7.4): turns the leaf made getting there go, its
+                    // motion unchanged, so they never accumulate.
+                    let from = leaves.target(*angle);
+                    let turns = from - from.rem_euclid(360.0);
+                    if turns != 0.0 {
+                        leaves.shift(*angle, -turns);
+                    }
+                }
+                if *keyword && *to_keyword {
+                    // §7.4: keyword pairs more than 180° apart turn the
+                    // short way: +360° on the smaller.
+                    let from = leaves.target(*angle);
+                    if (from - to).abs() > 180.0 {
+                        if to < from {
+                            to += 360.0;
+                        } else {
+                            leaves.shift(*angle, 360.0);
+                        }
+                    }
+                }
+                leaves.retarget(*angle, to);
+                *keyword = *to_keyword;
+            }
+            (GeometryState::Radial { x, y, size }, Geometry::Radial { center, size: to }) => {
+                center.x.retarget(x, leaves);
+                center.y.retarget(y, leaves);
+                if let (SizeState::Radii(a, b), RadialSize::Radii(ta, tb)) = (size, to) {
+                    ta.retarget(a, leaves);
+                    tb.retarget(b, leaves);
+                }
+            }
+            (GeometryState::Conic { from, x, y }, Geometry::Conic { from: to, center }) => {
+                leaves.retarget(*from, *to);
+                center.x.retarget(x, leaves);
+                center.y.retarget(y, leaves);
+            }
+            _ => {}
+        }
+        for ((stop, (at, _)), plan) in self.stops.iter_mut().zip(&stops).zip(plans) {
+            at.retarget(&mut stop.at, leaves);
+            apply_color(stop, plan, leaves);
+        }
+        for (hint, to) in self.hints.iter_mut().zip(&hints) {
+            to.retarget(hint, leaves);
+        }
+        self.target = target.clone();
+        self.units = form.units;
+        self.family = form.family.clone();
+        true
+    }
+
+    /// The geometry's leaves.
+    fn geometry_leaves(&self) -> Vec<Leaf> {
+        let mut out = Vec::new();
+        match &self.geometry {
+            GeometryState::Linear { angle, .. } => out.push(*angle),
+            GeometryState::Corner(_) => {}
+            GeometryState::Radial { x, y, size } => {
+                x.collect(&mut out);
+                y.collect(&mut out);
+                if let SizeState::Radii(a, b) = size {
+                    a.collect(&mut out);
+                    b.collect(&mut out);
+                }
+            }
+            GeometryState::Conic { from, x, y } => {
+                out.push(*from);
+                x.collect(&mut out);
+                y.collect(&mut out);
+            }
+        }
+        out
+    }
+
+    /// What it shows. Each part at rest — the geometry, the positions (with
+    /// the hints), each stop's colour — is the target's part as authored
+    /// (keywords, omitted positions, missing components kept), so the
+    /// conversion to leaves changes nothing that has not moved; a part in
+    /// motion is read from its leaves.
+    fn read(&self, reader: &dyn Reader) -> Gradient {
+        let rests = |leaves: &[Leaf]| leaves.iter().all(|leaf| reader.rests(*leaf));
+        if rests(&self.leaves()) {
+            return self.target.clone();
+        }
+        let lp = |state: &LpState| LengthPercentage::read(state, reader);
+        let shape = if rests(&self.geometry_leaves()) {
+            self.target.shape.clone()
+        } else {
+            match &self.geometry {
+                GeometryState::Linear { angle, .. } => {
+                    Shape::Linear(Direction::Angle(Degrees(reader.at(*angle))))
+                }
+                GeometryState::Corner(corner) => Shape::Linear(Direction::ToCorner(*corner)),
+                GeometryState::Radial { x, y, size } => {
+                    let ending = match size {
+                        // Used values: a radius below zero draws as zero.
+                        SizeState::Radii(a, b) => Ending::Ellipse(EllipseSize::Radii(
+                            LengthPercentage::max([lp(a), LengthPercentage::ZERO]),
+                            LengthPercentage::max([lp(b), LengthPercentage::ZERO]),
+                        )),
+                        SizeState::Fixed(ending) => ending.clone(),
+                    };
+                    Shape::Radial(RadialShape {
+                        ending,
+                        center: Position { x: lp(x), y: lp(y) },
+                    })
+                }
+                GeometryState::Conic { from, x, y } => Shape::Conic {
+                    from: Degrees(reader.at(*from)),
+                    center: Position { x: lp(x), y: lp(y) },
+                },
+            }
+        };
+        // The target's own stops, when the state's are them (not a
+        // materialised common cycle).
+        let authored: Vec<StopColor> = self
+            .target
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stop { color, .. } => Some(*color),
+                Item::Hint(_) => None,
+            })
+            .collect();
+        let aligned = authored.len() == self.stops.len();
+        let color = |i: usize, stop: &StopState| {
+            if aligned && rests(&stop.color) {
+                authored[i]
+            } else {
+                color_of(stop.space, stop.color.map(|leaf| reader.at(leaf)))
+            }
+        };
+        let mut placement = Vec::new();
+        for stop in &self.stops {
+            stop.at.collect(&mut placement);
+        }
+        for hint in &self.hints {
+            hint.collect(&mut placement);
+        }
+        let mut items = Vec::with_capacity(self.stops.len() * 2);
+        if aligned && rests(&placement) {
+            let mut index = 0;
+            for item in self.target.items() {
+                items.push(match item {
+                    Item::Stop { at, .. } => {
+                        index += 1;
+                        Item::Stop {
+                            color: color(index - 1, &self.stops[index - 1]),
+                            at: at.clone(),
+                        }
+                    }
+                    hint @ Item::Hint(_) => hint.clone(),
+                });
+            }
+        } else {
+            for (i, stop) in self.stops.iter().enumerate() {
+                if i > 0
+                    && let Some(hint) = self.hints.get(i - 1)
+                {
+                    items.push(Item::Hint(LineOffset(lp(hint))));
+                }
+                items.push(Item::Stop {
+                    color: color(i, stop),
+                    at: Some(LineOffset(lp(&stop.at))),
+                });
+            }
+        }
+        // The line's own method, kept whatever the stop colours read as.
+        let (space, hue) = self.family.method;
+        Gradient {
+            shape,
+            items: items.into(),
+            interpolation: interpolation_of(space, hue),
+            repeating: self.family.repeating,
+        }
+    }
+}
+
+/// The interpolation method that uses `space` and `hue`.
+fn interpolation_of(space: ColorSpace, hue: HueMethod) -> Interpolation {
+    use super::color::{PolarSpace, RectangularSpace};
+    match space {
+        ColorSpace::Lch => Interpolation::Polar(PolarSpace::Lch, hue),
+        ColorSpace::Oklch => Interpolation::Polar(PolarSpace::Oklch, hue),
+        ColorSpace::Hsl => Interpolation::Polar(PolarSpace::Hsl, hue),
+        ColorSpace::Hwb => Interpolation::Polar(PolarSpace::Hwb, hue),
+        ColorSpace::Srgb => Interpolation::Rectangular(RectangularSpace::Srgb),
+        ColorSpace::SrgbLinear => Interpolation::Rectangular(RectangularSpace::SrgbLinear),
+        ColorSpace::DisplayP3 => Interpolation::Rectangular(RectangularSpace::DisplayP3),
+        ColorSpace::DisplayP3Linear => {
+            Interpolation::Rectangular(RectangularSpace::DisplayP3Linear)
+        }
+        ColorSpace::A98Rgb => Interpolation::Rectangular(RectangularSpace::A98Rgb),
+        ColorSpace::ProphotoRgb => Interpolation::Rectangular(RectangularSpace::ProphotoRgb),
+        ColorSpace::Rec2020 => Interpolation::Rectangular(RectangularSpace::Rec2020),
+        ColorSpace::Lab => Interpolation::Rectangular(RectangularSpace::Lab),
+        ColorSpace::Oklab => Interpolation::Rectangular(RectangularSpace::Oklab),
+        ColorSpace::XyzD50 => Interpolation::Rectangular(RectangularSpace::XyzD50),
+        ColorSpace::XyzD65 => Interpolation::Rectangular(RectangularSpace::XyzD65),
+    }
+}
+
+/// A reader of where the leaves would be `dt` seconds on at their current
+/// velocities: differentiates what depends on them.
+struct Ahead<'a, 'b>(&'a Leaves<'b>, f32);
+
+impl Reader for Ahead<'_, '_> {
+    fn at(&self, leaf: Leaf) -> f32 {
+        self.0.value(leaf) + self.1 * self.0.velocity(leaf)
+    }
+
+    fn rests(&self, leaf: Leaf) -> bool {
+        self.0.rests_at(leaf, self.0.value(leaf))
+    }
+
+    fn clock(&self) -> u64 {
+        self.0.clock
+    }
+}
+
+/// A reader of the leaves' current values, for use while retargeting.
+#[allow(non_camel_case_types)]
+struct Live_Now<'a, 'b>(&'a Leaves<'b>);
+
+impl Reader for Live_Now<'_, '_> {
+    fn at(&self, leaf: Leaf) -> f32 {
+        self.0.value(leaf)
+    }
+
+    fn rests(&self, leaf: Leaf) -> bool {
+        self.0.rests_at(leaf, self.0.value(leaf))
+    }
+
+    fn clock(&self) -> u64 {
+        self.0.clock
+    }
+}
+
+/// A stop colour's retarget (R4.7), formed before any leaf changes.
+#[derive(Debug, Clone, Copy)]
+struct ColorPlan {
+    space: LeafSpace,
+    /// The leaves converted into the new space: (position, velocity).
+    converted: Option<[(f32, f32); 4]>,
+    /// A powerless hue's jump: the hue leaf and where it rests.
+    jump: Option<(usize, f32)>,
+    /// Turns taken off the hue leaf (renormalised), and which leaf.
+    shift: Option<(usize, f32)>,
+    goal: [f32; 4],
+}
+
+/// Points a stop's colour leaves at `color` (R4.7): in the pair's space,
+/// converting the state's leaves — position and velocity — when the space
+/// changes; a missing target component keeps the leaf's position; polar
+/// hues unwrap against the current position.
+///
+/// `None` when a converted position or velocity, or the goal, is past
+/// `f32`: the pair is then not representable leaf by leaf.
+fn plan_color(
+    stop: &StopState,
+    color: &StopColor,
+    stops: StopAnimation,
+    leaves: &Leaves<'_>,
+) -> Option<ColorPlan> {
+    let space = leaf_space(stops, stop.space.legacy, color.is_legacy());
+    let mut now = stop.color.map(|leaf| leaves.value(leaf));
+    let mut converted = None;
+    if space.space != stop.space.space {
+        let velocity = stop.color.map(|leaf| leaves.velocity(leaf));
+        let to = convert_leaves(stop.space.space, space.space, now);
+        let h = 1e-3_f32;
+        let ahead: [f32; 4] = std::array::from_fn(|i| now[i] + velocity[i] * h);
+        let ahead = convert_leaves(stop.space.space, space.space, ahead);
+        let pairs: [(f32, f32); 4] = std::array::from_fn(|i| (to[i], (ahead[i] - to[i]) / h));
+        if !pairs.iter().all(|(p, v)| p.is_finite() && v.is_finite()) {
+            return None;
+        }
+        now = to;
+        converted = Some(pairs);
+    }
+    let (current, current_alpha) = unpremultiply(space.space, now);
+    let (target, alpha) = components(color, space.space);
+    let alpha = alpha.unwrap_or(current_alpha);
+    let mut plain: [f64; 3] = std::array::from_fn(|i| target[i].unwrap_or(current[i]));
+    let (mut jump, mut shift) = (None, None);
+    if let (Some(method), Some(h)) = (space.hue, color::hue_index(space.space)) {
+        let target_powerless = target[h].is_none() || powerless(space.space, plain);
+        let current_powerless = powerless(space.space, current);
+        if target_powerless {
+            // The missing hue takes the current one's: carried forward.
+            plain[h] = current[h];
+        } else if current_powerless {
+            // A powerless hue jumps, invisibly: its chroma is within ε.
+            let to = target[h].unwrap_or(0.0).rem_euclid(360.0) as f32;
+            jump = Some((h, to));
+            now[h] = to;
+            plain[h] = f64::from(to);
+        } else {
+            let at = f64::from(now[h]);
+            let base = at.rem_euclid(360.0);
+            let (a, b) = color::fix_hues(base, target[h].unwrap_or(0.0).rem_euclid(360.0), method);
+            plain[h] = at + (b - a);
+        }
+        // Renormalised far from zero, the motion unchanged.
+        let position = f64::from(now[h]);
+        if position.abs() > 720.0 || plain[h].abs() > 720.0 {
+            let turns = (position / 360.0).trunc() * 360.0;
+            shift = Some((h, -(turns as f32)));
+            plain[h] -= turns;
+        }
+    }
+    let goal = premultiply(space.space, plain, alpha);
+    goal.iter().all(|v| v.is_finite()).then_some(ColorPlan {
+        space,
+        converted,
+        jump,
+        shift,
+        goal,
+    })
+}
+
+/// Carries out [`plan_color`]'s plan.
+fn apply_color(stop: &mut StopState, plan: ColorPlan, leaves: &mut Leaves<'_>) {
+    if let Some(pairs) = plan.converted {
+        for (leaf, (position, velocity)) in stop.color.iter().zip(pairs) {
+            leaves.reseat(*leaf, position, velocity, position);
+        }
+    }
+    stop.space = plan.space;
+    if let Some((h, to)) = plan.jump {
+        leaves.reseat(stop.color[h], to, 0.0, to);
+    }
+    if let Some((h, delta)) = plan.shift
+        && delta != 0.0
+    {
+        leaves.shift(stop.color[h], delta);
+    }
+    for (leaf, value) in stop.color.iter().zip(plan.goal) {
+        leaves.retarget(*leaf, value);
+    }
+}
+
+impl Structure for Animated {
+    type State = MixState;
+    type Output = GradientMix;
+
+    fn rest(&self, leaves: &mut Leaves<'_>) -> MixState {
+        let form = explicit(&self.gradient, self.options.reference);
+        MixState {
+            terms: vec![Term {
+                weight: leaves.rest(1.0),
+                body: body_of(&form, &self.gradient, self.options, leaves),
+            }],
+        }
+    }
+
+    fn retarget(&self, state: &mut MixState, leaves: &mut Leaves<'_>) {
+        let form = explicit(&self.gradient, self.options.reference);
+        rebase_if_clipped(state, leaves);
+        let mut found = None;
+        for (index, term) in state.terms.iter_mut().enumerate() {
+            if found.is_some() {
+                break;
+            }
+            let body = std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()));
+            let (body, matched) = retarget_body(body, &form, self, leaves);
+            term.body = body;
+            if matched {
+                found = Some(index);
+            }
+        }
+        if let Some(index) = found {
+            for (i, term) in state.terms.iter().enumerate() {
+                leaves.retarget(term.weight, if i == index { 1.0 } else { 0.0 });
+            }
+        } else {
+            for term in &state.terms {
+                leaves.retarget(term.weight, 0.0);
+            }
+            let body = body_of(&form, &self.gradient, self.options, leaves);
+            state.terms.push(Term {
+                weight: leaves.enter(0.0, 1.0),
+                body,
+            });
+        }
+        bound(state, leaves);
+    }
+
+    fn timelines(state: &MixState) -> Vec<Leaf> {
+        state
+            .terms
+            .iter()
+            .filter_map(|term| match &term.body {
+                Body::Switch(switch) => Some(switch.timeline),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A pending switch's timeline comes from the curve: a new curve starts
+    /// a new one, from what is shown (R4.8's retarget mid-timeline).
+    fn restart_timelines(state: &mut MixState, leaves: &mut Leaves<'_>) {
+        for term in &mut state.terms {
+            // One that has switched already shows its next state for good.
+            if let Body::Switch(switch) = &term.body
+                && switch.switched(leaves.value(switch.timeline), leaves.clock)
+            {
+                let Body::Switch(switch) =
+                    std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()))
+                else {
+                    unreachable!()
+                };
+                leaves.release(switch.timeline);
+                term.body = Body::Live(switch.next);
+                continue;
+            }
+            if let Body::Switch(switch) = &mut term.body {
+                let (curve, threshold, after) =
+                    timeline(leaves.curve(), switch.next.options.discrete);
+                leaves.release(switch.timeline);
+                switch.timeline = leaves.enter_with(curve, 0.0, 1.0);
+                switch.threshold = threshold;
+                switch.at = instant(leaves.clock, after);
+            }
+        }
+    }
+
+    fn prune(state: &mut MixState, leaves: &mut Leaves<'_>) {
+        // A switch that has happened, and rests, is its next state.
+        for term in &mut state.terms {
+            if let Body::Switch(switch) = &term.body
+                && leaves.rests_at(switch.timeline, 1.0)
+            {
+                let Body::Switch(switch) =
+                    std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()))
+                else {
+                    unreachable!()
+                };
+                leaves.release(switch.timeline);
+                term.body = Body::Live(switch.next);
+            }
+            // A materialised common cycle at rest is its target again.
+            if let Body::Live(live) = &term.body
+                && live.family.repeating
+                && live
+                    .leaves()
+                    .iter()
+                    .all(|leaf| leaves.rests_at(*leaf, leaves.value(*leaf)))
+            {
+                let form = explicit(&live.target, live.options.reference);
+                if form.stops.len() != live.stops.len() {
+                    let Body::Live(live) =
+                        std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()))
+                    else {
+                        unreachable!()
+                    };
+                    let rested = body_of(&form, &live.target, live.options, leaves);
+                    live.release(leaves);
+                    term.body = rested;
+                }
+            }
+        }
+        // Retired expression nodes inside every live state go, as they
+        // would from a length animated alone.
+        for term in &mut state.terms {
+            match &mut term.body {
+                Body::Live(live) => live.prune_expressions(leaves),
+                Body::Switch(switch) => switch.next.prune_expressions(leaves),
+                Body::Snapshot(_) | Body::Whole(_) => {}
+            }
+        }
+        // A term at rest at weight 0 contributes exactly nothing; one
+        // leaving below a quarter step of influence, next to nothing.
+        let total: f32 = state
+            .terms
+            .iter()
+            .map(|term| leaves.value(term.weight).clamp(0.0, 1.0))
+            .sum();
+        let mut kept = Vec::with_capacity(state.terms.len());
+        for term in std::mem::take(&mut state.terms) {
+            let shown = leaves.value(term.weight).clamp(0.0, 1.0);
+            let leaving = leaves.target(term.weight) == 0.0;
+            let negligible = total > 0.0 && shown / total <= PRUNE_WEIGHT;
+            if leaves.rests_at(term.weight, 0.0)
+                || (leaving && negligible && leaves.is_settled(term.weight))
+            {
+                release_term(term, leaves);
+            } else {
+                kept.push(term);
+            }
+        }
+        if kept.is_empty() {
+            return;
+        }
+        state.terms = kept;
+    }
+
+    fn read(state: &MixState, reader: &dyn Reader) -> GradientMix {
+        let mut terms: Vec<(f32, MixTerm)> = Vec::with_capacity(state.terms.len());
+        for term in &state.terms {
+            let weight = reader.at(term.weight).clamp(0.0, 1.0);
+            if weight > 0.0 {
+                terms.push((weight, read_body(&term.body, reader)));
+            }
+        }
+        if terms.is_empty() {
+            // Every weight pinned at 0 at once: the heaviest spring shows.
+            let heaviest = state
+                .terms
+                .iter()
+                .max_by(|a, b| reader.at(a.weight).total_cmp(&reader.at(b.weight)));
+            if let Some(term) = heaviest {
+                terms.push((1.0, read_body(&term.body, reader)));
+            }
+        }
+        normalise(&mut terms);
+        GradientMix {
+            terms: terms.into(),
+        }
+    }
+}
+
+fn read_body(body: &Body, reader: &dyn Reader) -> MixTerm {
+    match body {
+        Body::Live(live) => MixTerm::Gradient(live.read(reader)),
+        Body::Switch(switch) => {
+            if switch.switched(reader.at(switch.timeline), reader.clock()) {
+                MixTerm::Gradient(switch.next.read(reader))
+            } else {
+                MixTerm::Gradient(switch.shown.clone())
+            }
+        }
+        Body::Snapshot(snapshot) => MixTerm::Snapshot(snapshot.clone()),
+        Body::Whole(gradient) => MixTerm::Gradient(gradient.clone()),
+    }
+}
+
+fn release_term(term: Term, leaves: &mut Leaves<'_>) {
+    leaves.release(term.weight);
+    match term.body {
+        Body::Live(live) => live.release(leaves),
+        Body::Switch(switch) => {
+            leaves.release(switch.timeline);
+            switch.next.release(leaves);
+        }
+        Body::Snapshot(_) | Body::Whole(_) => {}
+    }
+}
+
+/// Retargets one term's body if it corresponds to `form`; returns the
+/// body (perhaps replaced) and whether it did.
+fn retarget_body(
+    body: Body,
+    form: &Explicit,
+    target: &Animated,
+    leaves: &mut Leaves<'_>,
+) -> (Body, bool) {
+    let reference = target.options.reference;
+    match body {
+        Body::Live(mut live) => {
+            live.options = target.options;
+            live.convert_fixed(reference, leaves);
+            if !live.corresponds(form) {
+                return (Body::Live(live), false);
+            }
+            if mixes_units(live.units, form.units) && live.target != target.gradient {
+                // §7.4: abrupt, once, on the timeline (R4.8).
+                let shown = live.read(&Live_Now(leaves));
+                let Some(next) = Live::rest(form, &target.gradient, target.options, leaves) else {
+                    // Not representable leaf by leaf: a cross-fade.
+                    return (Body::Live(live), false);
+                };
+                let (curve, threshold, after) = timeline(leaves.curve(), target.options.discrete);
+                let at = instant(leaves.clock, after);
+                let timeline = leaves.enter_with(curve, 0.0, 1.0);
+                live.release(leaves);
+                return (
+                    Body::Switch(Box::new(Switch {
+                        shown,
+                        timeline,
+                        threshold,
+                        at,
+                        next,
+                    })),
+                    true,
+                );
+            }
+            // Not representable leaf by leaf (a common cycle or a colour
+            // past `f32`): no correspondence, a cross-fade.
+            let matched = live.retarget(form, &target.gradient, leaves);
+            (Body::Live(live), matched)
+        }
+        Body::Switch(switch) => {
+            let switched = switch.switched(leaves.value(switch.timeline), leaves.clock);
+            if switched {
+                // The switch has happened: what shows is `next`, a live
+                // state like any other.
+                leaves.release(switch.timeline);
+                return retarget_body(Body::Live(switch.next), form, target, leaves);
+            }
+            // Still showing `shown`. Back to it: no switch at all.
+            if switch.shown == target.gradient {
+                leaves.release(switch.timeline);
+                switch.next.release(leaves);
+                return (
+                    body_of(form, &target.gradient, target.options, leaves),
+                    true,
+                );
+            }
+            let shown_form = explicit(&switch.shown, reference);
+            let same_family = shown_form.family == form.family || switch.next.family == form.family;
+            if !same_family {
+                return (Body::Switch(switch), false);
+            }
+            // A new timeline from what is shown now (R4.8).
+            let Some(next) = Live::rest(form, &target.gradient, target.options, leaves) else {
+                // Not representable leaf by leaf: a cross-fade.
+                return (Body::Switch(switch), false);
+            };
+            leaves.release(switch.timeline);
+            switch.next.release(leaves);
+            let (curve, threshold, after) = timeline(leaves.curve(), target.options.discrete);
+            let at = instant(leaves.clock, after);
+            let timeline = leaves.enter_with(curve, 0.0, 1.0);
+            (
+                Body::Switch(Box::new(Switch {
+                    shown: switch.shown,
+                    timeline,
+                    threshold,
+                    at,
+                    next,
+                })),
+                true,
+            )
+        }
+        Body::Snapshot(snapshot) => (Body::Snapshot(snapshot), false),
+        // Held whole: it stays only as the same gradient.
+        Body::Whole(gradient) => {
+            let same = gradient == target.gradient;
+            (Body::Whole(gradient), same)
+        }
+    }
+}
+
+impl Live {
+    /// With a box now known, keywords held as keywords become lengths,
+    /// at their displayed (resting) values.
+    fn convert_fixed(&mut self, reference: Option<Size>, leaves: &mut Leaves<'_>) {
+        let Some(size) = reference else {
+            return;
+        };
+        match &mut self.geometry {
+            GeometryState::Corner(corner) => {
+                let angle = super::resolve::linear_angle(Direction::ToCorner(*corner), size) as f32;
+                self.geometry = GeometryState::Linear {
+                    angle: leaves.rest(angle),
+                    keyword: true,
+                };
+            }
+            GeometryState::Radial { x, y, size: state } => {
+                if let SizeState::Fixed(ending) = state {
+                    // The keyword's radii follow a moving centre: the
+                    // lengths keep that motion (R4.3), by a central
+                    // difference over a millisecond.
+                    const DT: f32 = 1e-3;
+                    let centre = |reader: &dyn Reader| {
+                        [
+                            f64::from(LengthPercentage::read(x, reader).resolve(size.width)),
+                            f64::from(LengthPercentage::read(y, reader).resolve(size.height)),
+                        ]
+                    };
+                    let radii = |reader: &dyn Reader| {
+                        super::resolve::radii(ending, centre(reader), size)
+                            .ok()
+                            .map(|(rx, ry, _)| [rx, ry])
+                    };
+                    let converted = radii(&Live_Now(leaves)).map(|[rx, ry]| {
+                        let velocity = match (radii(&Ahead(leaves, DT)), radii(&Ahead(leaves, -DT)))
+                        {
+                            (Some(ahead), Some(behind)) => [0, 1]
+                                .map(|i| ((ahead[i] - behind[i]) / (2.0 * f64::from(DT))) as f32),
+                            _ => [0.0; 2],
+                        };
+                        ([rx as f32, ry as f32], velocity)
+                    });
+                    // Radii or their motion past `f32` stay a keyword, as
+                    // with no box: not representable as lengths.
+                    let converted = converted.filter(|(radii, velocity)| {
+                        radii.iter().chain(velocity).all(|v| v.is_finite())
+                    });
+                    if let Some(([rx, ry], velocity)) = converted {
+                        let (a, b) = (
+                            LengthPercentage::px(rx).rest(leaves),
+                            LengthPercentage::px(ry).rest(leaves),
+                        );
+                        a.move_px(velocity[0], leaves);
+                        b.move_px(velocity[1], leaves);
+                        *state = SizeState::Radii(a, b);
+                    }
+                }
+            }
+            _ => return,
+        }
+        let geometry = match &self.geometry {
+            GeometryState::Linear { angle, keyword } => Geometry::Linear {
+                angle: leaves.value(*angle),
+                keyword: *keyword,
+            },
+            GeometryState::Radial {
+                size: SizeState::Radii(..),
+                ..
+            } => Geometry::Radial {
+                center: Position::center(),
+                size: RadialSize::Radii(LengthPercentage::ZERO, LengthPercentage::ZERO),
+            },
+            _ => return,
+        };
+        self.family = family_of(&self.target, &geometry, self.stops.len());
+        self.family.count = (!self.family.repeating).then_some(self.stops.len());
+    }
+}
+
+/// R4.10: when a weight is outside [0, 1], what is displayed becomes the
+/// state: each weight at its displayed (normalised) value, moving at its
+/// displayed velocity (0 where it was pinned).
+fn rebase_if_clipped(state: &mut MixState, leaves: &mut Leaves<'_>) {
+    let values: Vec<f32> = state.terms.iter().map(|t| leaves.value(t.weight)).collect();
+    if values.iter().all(|w| (0.0..=1.0).contains(w)) {
+        return;
+    }
+    let shown: Vec<f32> = values.iter().map(|w| w.clamp(0.0, 1.0)).collect();
+    let total: f32 = shown.iter().sum();
+    if total <= 0.0 {
+        return;
+    }
+    let rates: Vec<f32> = state
+        .terms
+        .iter()
+        .zip(&values)
+        .map(|(t, w)| {
+            if (0.0..=1.0).contains(w) {
+                leaves.velocity(t.weight)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    // In `f64`: `total²` underflows `f32` for a tiny total. A velocity
+    // still past `f32` (a total near zero, shares changing faster than
+    // `f32` holds) is not representable: that weight is left still.
+    let total64 = f64::from(total);
+    let total_rate: f64 = rates.iter().copied().map(f64::from).sum();
+    for (i, term) in state.terms.iter().enumerate() {
+        let position = shown[i] / total;
+        let (rate, share) = (f64::from(rates[i]), f64::from(shown[i]));
+        let velocity = ((rate * total64 - share * total_rate) / (total64 * total64)) as f32;
+        let velocity = if velocity.is_finite() { velocity } else { 0.0 };
+        let target = leaves.target(term.weight);
+        leaves.reseat(term.weight, position, velocity, target);
+    }
+    // Pinned at zero, a term is gone from the display: exactly nothing.
+    let mut kept = Vec::with_capacity(state.terms.len());
+    for (term, shown) in std::mem::take(&mut state.terms).into_iter().zip(shown) {
+        if shown == 0.0 {
+            release_term(term, leaves);
+        } else {
+            kept.push(term);
+        }
+    }
+    state.terms = kept;
+}
+
+/// N3: at most [`MAX_TERMS`]; the oldest beyond freeze into one snapshot,
+/// its weight their weights' sum, moving at their summed velocity.
+fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
+    if state.terms.len() <= MAX_TERMS {
+        return;
+    }
+    let frozen = state.terms.len() - MAX_TERMS + 1;
+    let group: Vec<Term> = state.terms.drain(..frozen).collect();
+    let weights: Vec<f32> = group
+        .iter()
+        .map(|t| leaves.value(t.weight).clamp(0.0, 1.0))
+        .collect();
+    let total: f32 = weights.iter().sum();
+    let mut terms = Vec::new();
+    for (term, w) in group.iter().zip(&weights) {
+        let share = if total > 0.0 {
+            w / total
+        } else {
+            1.0 / group.len() as f32
+        };
+        if share == 0.0 {
+            continue;
+        }
+        match read_body(&term.body, &Live_Now(leaves)) {
+            MixTerm::Gradient(gradient) => terms.push((share, gradient)),
+            MixTerm::Snapshot(snapshot) => {
+                for (inner, gradient) in snapshot.terms() {
+                    terms.push((share * inner, gradient.clone()));
+                }
+            }
+        }
+    }
+    // Summed in `f64`: finite weights, however many, sum representably.
+    let (mut position, mut velocity, mut target) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for term in &group {
+        position += f64::from(leaves.value(term.weight));
+        velocity += f64::from(leaves.velocity(term.weight));
+        target += f64::from(leaves.target(term.weight));
+    }
+    // Saturated: overshooting eases' weights or springs' velocities can
+    // sum past `f32`.
+    let (position, velocity, target) = (
+        crate::spring::saturate(position),
+        crate::spring::saturate(velocity),
+        crate::spring::saturate(target),
+    );
+    for term in group {
+        release_term(term, leaves);
+    }
+    let weight = leaves.rest(position);
+    leaves.reseat(weight, position, velocity, target);
+    state.terms.insert(
+        0,
+        Term {
+            weight,
+            body: Body::Snapshot(Snapshot::new(terms)),
+        },
+    );
+}
+
+#[cfg(test)]
+impl MixState {
+    fn first_live(&self) -> &Live {
+        self.terms
+            .iter()
+            .find_map(|term| match &term.body {
+                Body::Live(live) => Some(live),
+                _ => None,
+            })
+            .expect("a live term")
+    }
+
+    /// The first live term's first hint's pixel leaf, and its first and
+    /// last stops' pixel leaves.
+    pub(crate) fn motion_probe(&self) -> (Leaf, Leaf, Leaf) {
+        let live = self.first_live();
+        let px = |state: &LpState| {
+            let mut out = Vec::new();
+            state.collect(&mut out);
+            out[0]
+        };
+        (
+            px(&live.hints[0]),
+            px(&live.stops[0].at),
+            px(&live.stops[live.stops.len() - 1].at),
+        )
+    }
+
+    /// The radial centre's x pixel leaf and, once lengths, the radii's.
+    pub(crate) fn radial_probe(&self) -> (Leaf, Option<(Leaf, Leaf)>) {
+        let px = |state: &LpState| {
+            let mut out = Vec::new();
+            state.collect(&mut out);
+            out[0]
+        };
+        match &self.first_live().geometry {
+            GeometryState::Radial { x, size, .. } => (
+                px(x),
+                match size {
+                    SizeState::Radii(a, b) => Some((px(a), px(b))),
+                    SizeState::Fixed(_) => None,
+                },
+            ),
+            _ => panic!("not radial"),
+        }
+    }
+
+    /// Every stop position's and every hint's state, in order.
+    pub(crate) fn position_states(&self) -> (Vec<LpState>, Vec<LpState>) {
+        let Some(live) = self.terms.iter().find_map(|term| match &term.body {
+            Body::Live(live) => Some(live),
+            _ => None,
+        }) else {
+            return (Vec::new(), Vec::new());
+        };
+        (
+            live.stops.iter().map(|stop| stop.at.clone()).collect(),
+            live.hints.clone(),
+        )
+    }
+
+    /// Every hint's pixel leaf, in order.
+    pub(crate) fn hint_probe(&self) -> Vec<Leaf> {
+        self.first_live()
+            .hints
+            .iter()
+            .map(|hint| {
+                let mut out = Vec::new();
+                hint.collect(&mut out);
+                out[0]
+            })
+            .collect()
+    }
+
+    /// Every stop's pixel leaf, in order.
+    pub(crate) fn stop_probe(&self) -> Vec<Leaf> {
+        self.first_live()
+            .stops
+            .iter()
+            .map(|stop| {
+                let mut out = Vec::new();
+                stop.at.collect(&mut out);
+                out[0]
+            })
+            .collect()
+    }
+
+    /// The first term's gradient, read through `reader`.
+    pub(crate) fn read_term(&self, reader: &dyn Reader) -> Gradient {
+        match read_body(&self.terms[0].body, reader) {
+            MixTerm::Gradient(gradient) => gradient,
+            MixTerm::Snapshot(_) => panic!("a live term"),
+        }
+    }
+
+    /// How many cross-fade terms it holds.
+    pub(crate) fn term_count(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// Each term's weight leaf.
+    pub(crate) fn weight_leaves(&self) -> Vec<Leaf> {
+        self.terms.iter().map(|term| term.weight).collect()
+    }
+
+    /// The hue leaf of stop `stop` of the first live term, if polar.
+    pub(crate) fn hue_leaf(&self, stop: usize) -> Option<Leaf> {
+        self.terms.iter().find_map(|term| match &term.body {
+            Body::Live(live) => {
+                let stop = live.stops.get(stop)?;
+                color::hue_index(stop.space.space).map(|h| stop.color[h])
+            }
+            _ => None,
+        })
+    }
+
+    /// How many stops its first live term holds.
+    pub(crate) fn stop_count(&self) -> usize {
+        self.terms
+            .iter()
+            .find_map(|term| match &term.body {
+                Body::Live(live) => Some(live.stops.len()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+#[path = "motion_tests.rs"]
+mod tests;

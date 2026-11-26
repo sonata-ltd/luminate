@@ -2,12 +2,13 @@
 //! transformed visible region, it fits the tile budget — minified parts at
 //! coarser levels — and stays one layer.
 //!
-//! Uses the process-wide test hooks (`force_tiles`, `force_resolution`,
-//! `surface_tile_records`); this binary's tests take a lock so that only one
-//! runs at a time. Every assertion runs on both backends.
+//! Uses the test hooks (`force_tiles`, `surface_tile_records`, …), which act
+//! on the test's thread only (see `testing`), so the tests run in parallel.
+//! Every assertion runs on both backends.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -26,7 +27,14 @@ use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{GenieShape, Renderer, layer};
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Video memory a GPU renderer of a test here is expected to use, in MiB,
+/// where it is more than the file's default (`headless_wgpu`); measured
+/// per test on an RTX 3050 laptop GPU, with a quarter's headroom.
+const GPU_MIB: &[(&str, u64)] = &[
+    ("gpu::a_far_group_under_perspective_is_one_group", 3200),
+    ("gpu::a_genie_shows_all_of_a_layer_past_the_budget", 1024),
+    ("gpu::levels_meet_without_a_seam", 832),
+];
 
 const WINDOW: Size = Size::new(120.0, 90.0);
 
@@ -36,12 +44,8 @@ type El<'a> = iced_texture_cache::Element<'a, ()>;
 /// texel by texel, so that a layer in tiles and one in a texture are
 /// compared reconstruction for reconstruction (`tests/sampling.rs` measures
 /// the hardware path against this).
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn set_up() {
     exact_sampling(true);
-    guard
 }
 
 /// A window that draws frames of one tree, keeping its state between them.
@@ -83,7 +87,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -212,7 +216,7 @@ fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
 /// resolution at the next level, nothing left out. Compared with the layer
 /// in one texture at half resolution, away from its colours' edges.
 fn assert_a_genie_shows_all_of_a_layer_past_the_budget(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let genie = |resolution: f32| -> El<'static> {
         unbounded(
             layer(canvas(Quadrants).width(9000.0).height(9000.0))
@@ -267,7 +271,7 @@ fn assert_a_genie_shows_all_of_a_layer_past_the_budget(renderer: fn() -> Rendere
 /// one texture recorded at an eighth of the resolution, exactly.
 fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer) {
     use iced_texture_cache::transform::scene::TransformStyle;
-    let _alone = alone();
+    set_up();
     let scene = |resolution: f32| -> El<'static> {
         // Its square lies on the coarse level's texel grid (offsets of 8 from
         // the layer's), so the two draw it alike.
@@ -322,7 +326,7 @@ fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer)
 /// and its far part coarser; where the levels meet nothing shows: away from
 /// its colours' edges the picture is the layer's in one texture.
 fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene = || -> El<'static> {
         let plane = layer(canvas(Grid(100.0)).width(4000.0).height(4000.0))
             .transform(TransformList::new().rotate_x(Degrees(-80.0)))
@@ -351,7 +355,7 @@ fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
 /// A tiled group's surface is in tiles too: scrolled, only the tiles that
 /// come into view are recorded, and a frame at rest records none.
 fn assert_a_scroll_records_only_new_surface_tiles(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // 100 x 40 000: too tall for one texture on either backend; one tile
     // wide.
     let scene =
@@ -395,7 +399,7 @@ fn assert_a_scroll_records_only_new_surface_tiles(renderer: fn() -> Renderer) {
 /// Scrolling far through a genie-free huge layer and a far plane keeps the
 /// textures held within the budget.
 fn assert_memory_stays_within_budget(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let mut window = Window::new(renderer());
     let mut most = 0;
     for step in 0..12 {
@@ -456,7 +460,7 @@ fn is_area_filtered(shot: &[u8]) -> Result<(), String> {
 /// iced's own image sampling gives at the coarser resolution.
 #[cfg(feature = "image")]
 fn assert_an_image_in_a_coarse_level_is_area_filtered(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene = || -> El<'static> {
         let picture = iced::widget::image(checker_image(2048))
             .width(2048.0)
@@ -482,7 +486,7 @@ fn assert_an_image_in_a_coarse_level_is_area_filtered(renderer: fn() -> Renderer
 /// area-filtered (linear half grey), not aliased.
 #[cfg(feature = "image")]
 fn assert_a_member_in_a_coarse_surface_is_prefiltered(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene = || -> El<'static> {
         let member = layer(
             iced::widget::image(checker_image(512))
@@ -509,7 +513,7 @@ fn assert_a_member_in_a_coarse_surface_is_prefiltered(renderer: fn() -> Renderer
 /// follow a change of its perspective (and its origin), which its members
 /// are seen through, like any change of what they show.
 fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene =
         |distance: f32, origin: TransformOrigin| -> El<'static> {
             let member =
@@ -555,7 +559,7 @@ fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
 /// one new surface tile is recorded, the two already there are not (with
 /// one stamp for the whole surface, all three were).
 fn assert_a_member_tile_rerecords_only_the_surface_tiles_it_lands_in(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene = |y: f32| -> El<'static> {
         let member = layer(canvas(Grid(10.0)).width(100.0).height(20_000.0))
             .translate(Vector::new(0.0, 512.0));
@@ -579,7 +583,7 @@ fn assert_a_member_tile_rerecords_only_the_surface_tiles_it_lands_in(renderer: f
 /// uploads a large raster on a later frame unless it is loaded first.
 #[cfg(feature = "image")]
 fn assert_an_image_shows_on_its_first_frame(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let mut window = Window::new(renderer());
     let first = window.frame(unbounded(layer(
         iced::widget::image(checker_image(1024))
@@ -599,7 +603,7 @@ fn assert_an_image_shows_on_its_first_frame(renderer: fn() -> Renderer) {
 /// Equal to the same over a layer one texture holds.
 fn assert_glass_reads_a_layer_too_large_for_one_texture(renderer: fn() -> Renderer) {
     use iced_texture_cache::{TextureCache, cached, frosted};
-    let _alone = alone();
+    set_up();
     let scene = |source: &TextureCache, height: f32| -> El<'static> {
         stack![
             container(unbounded(cached(
@@ -708,7 +712,7 @@ fn draws_since(renderer: &Renderer, before: (u64, u64, u64, u64)) -> (u64, u64, 
 /// overlaps (one here), reduces only those, and the picture is the one a
 /// from-scratch build gives.
 fn assert_invalidate_region_redraws_only_the_areas_it_overlaps(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let mut window = Window::new(renderer());
@@ -749,7 +753,7 @@ fn assert_invalidate_region_redraws_only_the_areas_it_overlaps(renderer: fn() ->
 /// wgpu on the GPU, without the frame waiting); the picture is the one a
 /// from-scratch build gives.
 fn assert_invalidate_reduces_only_the_areas_that_changed(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let mut window = Window::new(renderer());
@@ -793,7 +797,7 @@ fn node_areas_in_use() -> u64 {
 /// A far region shown again draws nothing: its coarse tiles come back from
 /// the reduction pyramid kept between frames.
 fn assert_a_far_region_shown_again_draws_nothing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let scene = |away: f32| -> El<'static> {
@@ -835,11 +839,13 @@ macro_rules! on_both {
         mod gpu {
             use super::*;
             fn headless_wgpu() -> Renderer {
-                iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-                    iced::Font::DEFAULT,
-                    iced::Pixels(16.0),
-                    Some("wgpu"),
-                ))
+                iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+                    iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                        iced::Font::DEFAULT,
+                        iced::Pixels(16.0),
+                        Some("wgpu"),
+                    ))
+                })
                 .expect("a GPU adapter is available")
             }
             $(

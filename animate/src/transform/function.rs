@@ -2,131 +2,73 @@
 
 use iced_core::{Point, Radians, Rectangle, Size};
 
+use super::Interpolate;
 use super::affine::Affine;
 use super::matrix3d::Matrix3d;
-use crate::value::Animatable;
-
-/// A length along one side of a reference box: `px` logical pixels plus
-/// `fraction` of the side, CSS's `calc(px + percentage)`.
-///
-/// Percentages are kept, not resolved, so they follow the box as its size
-/// changes: a `translate(-50%)` stays centred while the box it moves
-/// animates its width. [`resolve`](Self::resolve) turns one into pixels
-/// against a side's length. Animatable as two components, which
-/// interpolates `calc()` exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Offset {
-    /// The absolute part, in logical pixels.
-    pub px: f32,
-    /// The relative part, as a fraction of the side: `0.5` is `50%`.
-    pub fraction: f32,
-}
-
-impl Offset {
-    /// No length at all.
-    pub const ZERO: Self = Self::new(0.0, 0.0);
-
-    /// `px` logical pixels plus `fraction` of the side.
-    #[must_use]
-    pub const fn new(px: f32, fraction: f32) -> Self {
-        Self { px, fraction }
-    }
-
-    /// An absolute length.
-    #[must_use]
-    pub const fn with_px(px: f32) -> Self {
-        Self::new(px, 0.0)
-    }
-
-    /// A length relative to the side: `0.5` is `50%`.
-    #[must_use]
-    pub const fn with_fraction(fraction: f32) -> Self {
-        Self::new(0.0, fraction)
-    }
-
-    /// The length in logical pixels along a side `side` long.
-    #[must_use]
-    pub fn resolve(self, side: f32) -> f32 {
-        self.px + self.fraction * side
-    }
-
-    /// Whether both parts are finite numbers.
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.px.is_finite() && self.fraction.is_finite()
-    }
-
-    pub(super) fn lerp(self, to: Self, t: f32) -> Self {
-        Self::new(
-            self.px + (to.px - self.px) * t,
-            self.fraction + (to.fraction - self.fraction) * t,
-        )
-    }
-}
-
-impl From<f32> for Offset {
-    /// An absolute length in logical pixels.
-    fn from(px: f32) -> Self {
-        Self::with_px(px)
-    }
-}
-
-impl Animatable for Offset {
-    const COMPONENTS: usize = 2;
-
-    fn write(self, out: &mut [f32]) {
-        out[0] = self.px;
-        out[1] = self.fraction;
-    }
-
-    fn read(src: &[f32]) -> Self {
-        Self::new(src[0], src[1])
-    }
-}
+use crate::structured::{Leaf, Leaves, Reader, Structure};
+pub use crate::values::Offset;
+use crate::values::{Length, LengthPercentage};
 
 /// The point a transform turns, scales and skews about, in the box it
 /// transforms: CSS `transform-origin`.
 ///
-/// `x` and `y` are [`Offset`]s from the box's top-left corner, so `50% 50%`
-/// — [`CENTRE`](Self::CENTRE), the default as in CSS — stays at the centre
-/// as the box changes size. `z` is a depth in logical pixels, towards the
-/// viewer; CSS takes no percentage there. Animatable component by component
-/// (five numbers: each offset's pixels and fraction, then the depth), so a
-/// spring carries every component's velocity across a retarget.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// `x` and `y` are [`LengthPercentage`]s from the box's top-left corner, so
+/// `50% 50%` — [`CENTRE`](Self::CENTRE), the default as in CSS — stays at
+/// the centre as the box changes size, and `min()`, `max()` and `clamp()`
+/// are kept as expressions, resolved against the current box. `z` is a
+/// [`Length`] towards the viewer: CSS takes no percentage there, and the
+/// type says so.
+///
+/// [`Motion::to`](crate::Motion::to) animates it leaf by leaf (structured
+/// springs, R4 in the design note): every number — each offset's pixels
+/// and fraction, each expression's coefficients and operands, the depth —
+/// is its own spring and keeps its velocity across a retarget.
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransformOrigin {
     /// From the box's left edge.
-    pub x: Offset,
+    pub x: LengthPercentage,
     /// From the box's top edge.
-    pub y: Offset,
-    /// Depth, in logical pixels: CSS's third `transform-origin` value.
-    pub z: f32,
+    pub y: LengthPercentage,
+    /// Depth: CSS's third `transform-origin` value.
+    pub z: Length,
 }
 
 impl TransformOrigin {
     /// The centre of the box: `50% 50%`.
-    pub const CENTRE: Self = Self::new(Offset::with_fraction(0.5), Offset::with_fraction(0.5));
+    pub const CENTRE: Self = Self {
+        x: LengthPercentage::fraction(0.5),
+        y: LengthPercentage::fraction(0.5),
+        z: Length::ZERO,
+    };
 
     /// The top-left corner of the box: `0 0`.
-    pub const TOP_LEFT: Self = Self::new(Offset::ZERO, Offset::ZERO);
+    pub const TOP_LEFT: Self = Self {
+        x: LengthPercentage::ZERO,
+        y: LengthPercentage::ZERO,
+        z: Length::ZERO,
+    };
 
     /// `x` from the left edge and `y` from the top, at depth zero.
     #[must_use]
-    pub const fn new(x: Offset, y: Offset) -> Self {
-        Self { x, y, z: 0.0 }
+    pub fn new(x: impl Into<LengthPercentage>, y: impl Into<LengthPercentage>) -> Self {
+        Self {
+            x: x.into(),
+            y: y.into(),
+            z: Length::ZERO,
+        }
     }
 
-    /// Sets the depth, in logical pixels.
+    /// Sets the depth.
     #[must_use]
-    pub const fn z(mut self, z: f32) -> Self {
-        self.z = z;
+    pub fn z(mut self, z: impl Into<Length>) -> Self {
+        self.z = z.into();
         self
     }
 
     /// The origin as a point in the space `reference` is laid out in; the
     /// depth is [`z`](Self::z).
     #[must_use]
-    pub fn resolve(self, reference: Rectangle) -> Point {
+    pub fn resolve(&self, reference: Rectangle) -> Point {
         Point::new(
             reference.x + self.x.resolve(reference.width),
             reference.y + self.y.resolve(reference.height),
@@ -140,25 +82,73 @@ impl Default for TransformOrigin {
     }
 }
 
-impl Animatable for TransformOrigin {
-    const COMPONENTS: usize = 5;
-
-    fn write(self, out: &mut [f32]) {
-        out[0] = self.x.px;
-        out[1] = self.y.px;
-        out[2] = self.x.fraction;
-        out[3] = self.y.fraction;
-        out[4] = self.z;
-    }
-
-    fn read(src: &[f32]) -> Self {
-        Self::new(Offset::new(src[0], src[2]), Offset::new(src[1], src[3])).z(src[4])
+impl super::Interpolate for TransformOrigin {
+    fn interpolate(&self, to: &Self, t: f32) -> Self {
+        Self {
+            x: self.x.interpolate(&to.x, t),
+            y: self.y.interpolate(&to.y, t),
+            z: Length::px(crate::track::lerp(self.z.to_px(), to.z.to_px(), t)),
+        }
     }
 }
 
-impl super::Interpolate for TransformOrigin {
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
-        Self::new(self.x.lerp(to.x, t), self.y.lerp(to.y, t)).z(self.z + (to.z - self.z) * t)
+/// An origin's leaves: each offset's, then the depth.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OriginState {
+    x: <LengthPercentage as Structure>::State,
+    y: <LengthPercentage as Structure>::State,
+    z: Leaf,
+}
+
+impl Structure for TransformOrigin {
+    type State = OriginState;
+    type Output = Self;
+
+    fn rest(&self, leaves: &mut Leaves<'_>) -> OriginState {
+        OriginState {
+            x: self.x.rest(leaves),
+            y: self.y.rest(leaves),
+            z: leaves.rest(self.z.to_px()),
+        }
+    }
+
+    fn retarget(&self, state: &mut OriginState, leaves: &mut Leaves<'_>) {
+        self.x.retarget(&mut state.x, leaves);
+        self.y.retarget(&mut state.y, leaves);
+        leaves.retarget(state.z, self.z.to_px());
+    }
+
+    fn prune(state: &mut OriginState, leaves: &mut Leaves<'_>) {
+        LengthPercentage::prune(&mut state.x, leaves);
+        LengthPercentage::prune(&mut state.y, leaves);
+    }
+
+    fn read(state: &OriginState, reader: &dyn Reader) -> Self {
+        Self {
+            x: LengthPercentage::read(&state.x, reader),
+            y: LengthPercentage::read(&state.y, reader),
+            z: Length::px(reader.at(state.z)),
+        }
+    }
+}
+
+impl crate::Target for TransformOrigin {
+    type Output = Self;
+
+    fn animate(
+        self,
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: crate::Curve,
+    ) -> crate::Anim<Self> {
+        motion.structured(key, curve, self).0
+    }
+}
+
+impl From<TransformOrigin> for crate::Anim<TransformOrigin> {
+    /// An origin that never moves.
+    fn from(origin: TransformOrigin) -> Self {
+        Self::constant(origin)
     }
 }
 
@@ -166,8 +156,10 @@ impl super::Interpolate for TransformOrigin {
 ///
 /// A [`TransformList`](super::TransformList) applies them in order, the
 /// first outermost, as CSS does. Angles are clockwise on screen (about the
-/// axis, as one looks from its end towards the origin). Percentages are
-/// [`Offset`]s, resolved against the box when the list is.
+/// axis, as one looks from its end towards the origin). Translations are
+/// [`LengthPercentage`]s, resolved against the box when the list is;
+/// depths and perspective distances are [`Length`]s, which take no
+/// percentage.
 ///
 /// Interpolation follows CSS Transforms 2 §14: functions of one name blend
 /// numerically; functions sharing a primitive (`translate*`, `scale*`,
@@ -175,19 +167,19 @@ impl super::Interpolate for TransformOrigin {
 /// one otherwise; `matrix`, `matrix3d` and `perspective` blend as matrices,
 /// as does a `rotate3d` pair about two different axes with both angles
 /// non-zero.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TransformFunction {
     /// `translate(x, y)`, percentages of the box's width and height.
-    Translate(Offset, Offset),
+    Translate(LengthPercentage, LengthPercentage),
     /// `translateX(x)`, a percentage of the box's width.
-    TranslateX(Offset),
+    TranslateX(LengthPercentage),
     /// `translateY(y)`, a percentage of the box's height.
-    TranslateY(Offset),
-    /// `translateZ(z)`, in logical pixels: depth takes no percentage.
-    TranslateZ(f32),
+    TranslateY(LengthPercentage),
+    /// `translateZ(z)`: depth takes no percentage.
+    TranslateZ(Length),
     /// `translate3d(x, y, z)`.
-    Translate3d(Offset, Offset, f32),
+    Translate3d(LengthPercentage, LengthPercentage, Length),
     /// `scale(x, y)`.
     Scale(f32, f32),
     /// `scaleX(x)`.
@@ -217,7 +209,7 @@ pub enum TransformFunction {
     SkewY(Radians),
     /// `perspective(d)`; `None` is `perspective(none)`. A distance below
     /// one pixel draws as one pixel.
-    Perspective(Option<f32>),
+    Perspective(Option<Length>),
     /// `matrix(a, b, c, d, e, f)`.
     Matrix(Affine),
     /// `matrix3d(…)`.
@@ -225,7 +217,7 @@ pub enum TransformFunction {
 }
 
 /// How two functions at one position of two lists interpolate.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Pairing {
     /// As one function, numerically.
     Function(TransformFunction),
@@ -239,7 +231,7 @@ impl TransformFunction {
     /// The function as a matrix, its percentages resolved against a box of
     /// `reference` size.
     #[must_use]
-    pub fn to_matrix(self, reference: Size) -> Matrix3d {
+    pub fn to_matrix(&self, reference: Size) -> Matrix3d {
         match self {
             Self::Translate(..)
             | Self::TranslateX(_)
@@ -250,7 +242,7 @@ impl TransformFunction {
                 Matrix3d::with_translation(
                     x.resolve(reference.width),
                     y.resolve(reference.height),
-                    z,
+                    z.to_px(),
                 )
             }
             Self::Scale(..)
@@ -262,17 +254,17 @@ impl TransformFunction {
                 Matrix3d::with_scale(x, y, z)
             }
             Self::Rotate(angle) | Self::RotateZ(angle) => {
-                Matrix3d::from(Affine::with_rotation(angle))
+                Matrix3d::from(Affine::with_rotation(*angle))
             }
-            Self::RotateX(angle) => Matrix3d::with_rotation_x(angle),
-            Self::RotateY(angle) => Matrix3d::with_rotation_y(angle),
-            Self::Rotate3d(axis, angle) => Matrix3d::with_rotation(axis, angle),
-            Self::Skew(x, y) => Matrix3d::from(Affine::with_skew(x, y)),
-            Self::SkewX(x) => Matrix3d::from(Affine::with_skew(x, Radians(0.0))),
-            Self::SkewY(y) => Matrix3d::from(Affine::with_skew(Radians(0.0), y)),
-            Self::Perspective(distance) => Matrix3d::with_perspective(distance),
-            Self::Matrix(matrix) => Matrix3d::from(matrix),
-            Self::Matrix3d(matrix) => matrix,
+            Self::RotateX(angle) => Matrix3d::with_rotation_x(*angle),
+            Self::RotateY(angle) => Matrix3d::with_rotation_y(*angle),
+            Self::Rotate3d(axis, angle) => Matrix3d::with_rotation(*axis, *angle),
+            Self::Skew(x, y) => Matrix3d::from(Affine::with_skew(*x, *y)),
+            Self::SkewX(x) => Matrix3d::from(Affine::with_skew(*x, Radians(0.0))),
+            Self::SkewY(y) => Matrix3d::from(Affine::with_skew(Radians(0.0), *y)),
+            Self::Perspective(distance) => Matrix3d::with_perspective(distance.map(Length::to_px)),
+            Self::Matrix(matrix) => Matrix3d::from(*matrix),
+            Self::Matrix3d(matrix) => *matrix,
         }
     }
 
@@ -281,14 +273,14 @@ impl TransformFunction {
     /// (depth or perspective would be lost). `rotateZ` and a `matrix3d`
     /// that is a 2D matrix are.
     #[must_use]
-    pub fn to_affine(self, reference: Size) -> Option<Affine> {
+    pub fn to_affine(&self, reference: Size) -> Option<Affine> {
         self.to_matrix(reference).to_affine()
     }
 
     /// Whether the function is one of CSS's 2D transform functions, whose
     /// interpolation primitives are the 2D ones.
     #[must_use]
-    pub fn is_2d(self) -> bool {
+    pub fn is_2d(&self) -> bool {
         matches!(
             self,
             Self::Translate(..)
@@ -307,22 +299,23 @@ impl TransformFunction {
 
     /// Whether any length in it is a percentage of the box, so that its
     /// matrix depends on the box's size.
-    pub(super) fn depends_on_size(self) -> bool {
+    pub(super) fn depends_on_size(&self) -> bool {
         let (x, y, _) = self.translation();
-        x.fraction != 0.0 || y.fraction != 0.0
+        x.has_percentage() || y.has_percentage()
     }
 
     /// The identity function of the same name: CSS's padding for a list
     /// shorter than the one it interpolates against (§9).
     #[must_use]
-    pub fn identity(self) -> Self {
+    pub fn identity(&self) -> Self {
         let zero = Radians(0.0);
+        let none = LengthPercentage::ZERO;
         match self {
-            Self::Translate(..) => Self::Translate(Offset::ZERO, Offset::ZERO),
-            Self::TranslateX(_) => Self::TranslateX(Offset::ZERO),
-            Self::TranslateY(_) => Self::TranslateY(Offset::ZERO),
-            Self::TranslateZ(_) => Self::TranslateZ(0.0),
-            Self::Translate3d(..) => Self::Translate3d(Offset::ZERO, Offset::ZERO, 0.0),
+            Self::Translate(..) => Self::Translate(none.clone(), none),
+            Self::TranslateX(_) => Self::TranslateX(none),
+            Self::TranslateY(_) => Self::TranslateY(none),
+            Self::TranslateZ(_) => Self::TranslateZ(Length::ZERO),
+            Self::Translate3d(..) => Self::Translate3d(none.clone(), none, Length::ZERO),
             Self::Scale(..) => Self::Scale(1.0, 1.0),
             Self::ScaleX(_) => Self::ScaleX(1.0),
             Self::ScaleY(_) => Self::ScaleY(1.0),
@@ -332,7 +325,7 @@ impl TransformFunction {
             Self::RotateX(_) => Self::RotateX(zero),
             Self::RotateY(_) => Self::RotateY(zero),
             Self::RotateZ(_) => Self::RotateZ(zero),
-            Self::Rotate3d(axis, _) => Self::Rotate3d(axis, zero),
+            Self::Rotate3d(axis, _) => Self::Rotate3d(*axis, zero),
             Self::Skew(..) => Self::Skew(zero, zero),
             Self::SkewX(_) => Self::SkewX(zero),
             Self::SkewY(_) => Self::SkewY(zero),
@@ -344,46 +337,46 @@ impl TransformFunction {
 
     /// Whether every parameter is a finite number. `perspective(none)` is.
     #[must_use]
-    pub fn is_finite(self) -> bool {
+    pub fn is_finite(&self) -> bool {
         let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
         match self {
             Self::Translate(x, y) => x.is_finite() && y.is_finite(),
             Self::TranslateX(x) | Self::TranslateY(x) => x.is_finite(),
             Self::Translate3d(x, y, z) => x.is_finite() && y.is_finite() && z.is_finite(),
-            Self::TranslateZ(v) | Self::ScaleX(v) | Self::ScaleY(v) | Self::ScaleZ(v) => {
-                v.is_finite()
-            }
-            Self::Scale(x, y) => finite(&[x, y]),
-            Self::Scale3d(x, y, z) => finite(&[x, y, z]),
+            Self::TranslateZ(v) => v.is_finite(),
+            Self::ScaleX(v) | Self::ScaleY(v) | Self::ScaleZ(v) => v.is_finite(),
+            Self::Scale(x, y) => finite(&[*x, *y]),
+            Self::Scale3d(x, y, z) => finite(&[*x, *y, *z]),
             Self::Rotate(a)
             | Self::RotateX(a)
             | Self::RotateY(a)
             | Self::RotateZ(a)
             | Self::SkewX(a)
             | Self::SkewY(a) => a.0.is_finite(),
-            Self::Rotate3d(axis, a) => finite(&axis) && a.0.is_finite(),
+            Self::Rotate3d(axis, a) => finite(axis) && a.0.is_finite(),
             Self::Skew(x, y) => finite(&[x.0, y.0]),
-            Self::Perspective(d) => d.is_none_or(f32::is_finite),
+            Self::Perspective(d) => d.is_none_or(Length::is_finite),
             Self::Matrix(matrix) => matrix.is_finite(),
             Self::Matrix3d(matrix) => matrix.is_finite(),
         }
     }
 
     /// The `translate3d` primitive's arguments, for a translation.
-    pub(super) fn translation(self) -> (Offset, Offset, f32) {
+    pub(super) fn translation(&self) -> (LengthPercentage, LengthPercentage, Length) {
+        let none = LengthPercentage::ZERO;
         match self {
-            Self::Translate(x, y) => (x, y, 0.0),
-            Self::TranslateX(x) => (x, Offset::ZERO, 0.0),
-            Self::TranslateY(y) => (Offset::ZERO, y, 0.0),
-            Self::TranslateZ(z) => (Offset::ZERO, Offset::ZERO, z),
-            Self::Translate3d(x, y, z) => (x, y, z),
-            _ => (Offset::ZERO, Offset::ZERO, 0.0),
+            Self::Translate(x, y) => (x.clone(), y.clone(), Length::ZERO),
+            Self::TranslateX(x) => (x.clone(), none, Length::ZERO),
+            Self::TranslateY(y) => (none, y.clone(), Length::ZERO),
+            Self::TranslateZ(z) => (none.clone(), none, *z),
+            Self::Translate3d(x, y, z) => (x.clone(), y.clone(), *z),
+            _ => (none.clone(), none, Length::ZERO),
         }
     }
 
     /// The `scale3d` primitive's arguments, for a scale.
-    pub(super) fn scale(self) -> (f32, f32, f32) {
-        match self {
+    pub(super) fn scale(&self) -> (f32, f32, f32) {
+        match *self {
             Self::Scale(x, y) => (x, y, 1.0),
             Self::ScaleX(x) => (x, 1.0, 1.0),
             Self::ScaleY(y) => (1.0, y, 1.0),
@@ -394,8 +387,8 @@ impl TransformFunction {
     }
 
     /// The `rotate3d` primitive's arguments, for a rotation.
-    fn rotation(self) -> Option<([f32; 3], Radians)> {
-        Some(match self {
+    fn rotation(&self) -> Option<([f32; 3], Radians)> {
+        Some(match *self {
             Self::Rotate(a) | Self::RotateZ(a) => ([0.0, 0.0, 1.0], a),
             Self::RotateX(a) => ([1.0, 0.0, 0.0], a),
             Self::RotateY(a) => ([0.0, 1.0, 0.0], a),
@@ -404,7 +397,7 @@ impl TransformFunction {
         })
     }
 
-    fn is_matrix(self) -> bool {
+    fn is_matrix(&self) -> bool {
         matches!(
             self,
             Self::Matrix(_) | Self::Matrix3d(_) | Self::Perspective(_)
@@ -414,11 +407,14 @@ impl TransformFunction {
     /// How the pair interpolates the CSS way (Transforms 1 §9, §10;
     /// Transforms 2 §14), and the function `t` of the way when it does so
     /// as one.
-    pub(super) fn pair(self, to: Self, t: f32) -> Pairing {
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
+    pub(super) fn pair(&self, to: &Self, t: f32) -> Pairing {
+        // In `f64`, saturated: see `track::lerp`.
+        let lerp = |a: f32, b: f32| crate::track::lerp(a, b, t);
+        let mix = |a: &LengthPercentage, b: &LengthPercentage| a.interpolate(b, t);
+        let depth = |a: Length, b: Length| Length::px(lerp(a.to_px(), b.to_px()));
         let angle = |a: Radians, b: Radians| Radians(lerp(a.0, b.0));
         let both_2d = self.is_2d() && to.is_2d();
-        let translations = |f: Self| {
+        let translations = |f: &Self| {
             matches!(
                 f,
                 Self::Translate(..)
@@ -428,7 +424,7 @@ impl TransformFunction {
                     | Self::Translate3d(..)
             )
         };
-        let scales = |f: Self| {
+        let scales = |f: &Self| {
             matches!(
                 f,
                 Self::Scale(..)
@@ -441,20 +437,20 @@ impl TransformFunction {
 
         Pairing::Function(match (self, to) {
             _ if self.is_matrix() && to.is_matrix() => return Pairing::Matrices,
-            (Self::TranslateX(a), Self::TranslateX(b)) => Self::TranslateX(a.lerp(b, t)),
-            (Self::TranslateY(a), Self::TranslateY(b)) => Self::TranslateY(a.lerp(b, t)),
-            (Self::TranslateZ(a), Self::TranslateZ(b)) => Self::TranslateZ(lerp(a, b)),
+            (Self::TranslateX(a), Self::TranslateX(b)) => Self::TranslateX(mix(a, b)),
+            (Self::TranslateY(a), Self::TranslateY(b)) => Self::TranslateY(mix(a, b)),
+            (Self::TranslateZ(a), Self::TranslateZ(b)) => Self::TranslateZ(depth(*a, *b)),
             _ if translations(self) && translations(to) => {
                 let ((ax, ay, az), (bx, by, bz)) = (self.translation(), to.translation());
                 if both_2d {
-                    Self::Translate(ax.lerp(bx, t), ay.lerp(by, t))
+                    Self::Translate(mix(&ax, &bx), mix(&ay, &by))
                 } else {
-                    Self::Translate3d(ax.lerp(bx, t), ay.lerp(by, t), lerp(az, bz))
+                    Self::Translate3d(mix(&ax, &bx), mix(&ay, &by), depth(az, bz))
                 }
             }
-            (Self::ScaleX(a), Self::ScaleX(b)) => Self::ScaleX(lerp(a, b)),
-            (Self::ScaleY(a), Self::ScaleY(b)) => Self::ScaleY(lerp(a, b)),
-            (Self::ScaleZ(a), Self::ScaleZ(b)) => Self::ScaleZ(lerp(a, b)),
+            (Self::ScaleX(a), Self::ScaleX(b)) => Self::ScaleX(lerp(*a, *b)),
+            (Self::ScaleY(a), Self::ScaleY(b)) => Self::ScaleY(lerp(*a, *b)),
+            (Self::ScaleZ(a), Self::ScaleZ(b)) => Self::ScaleZ(lerp(*a, *b)),
             _ if scales(self) && scales(to) => {
                 let ((ax, ay, az), (bx, by, bz)) = (self.scale(), to.scale());
                 if both_2d {
@@ -463,10 +459,10 @@ impl TransformFunction {
                     Self::Scale3d(lerp(ax, bx), lerp(ay, by), lerp(az, bz))
                 }
             }
-            (Self::Rotate(a), Self::Rotate(b)) => Self::Rotate(angle(a, b)),
-            (Self::RotateX(a), Self::RotateX(b)) => Self::RotateX(angle(a, b)),
-            (Self::RotateY(a), Self::RotateY(b)) => Self::RotateY(angle(a, b)),
-            (Self::RotateZ(a), Self::RotateZ(b)) => Self::RotateZ(angle(a, b)),
+            (Self::Rotate(a), Self::Rotate(b)) => Self::Rotate(angle(*a, *b)),
+            (Self::RotateX(a), Self::RotateX(b)) => Self::RotateX(angle(*a, *b)),
+            (Self::RotateY(a), Self::RotateY(b)) => Self::RotateY(angle(*a, *b)),
+            (Self::RotateZ(a), Self::RotateZ(b)) => Self::RotateZ(angle(*a, *b)),
             _ => match (self.rotation(), to.rotation()) {
                 (Some((a_axis, a)), Some((b_axis, b))) => {
                     // §14: normalised axes; different ones with both angles
@@ -491,10 +487,10 @@ impl TransformFunction {
                 }
                 _ => match (self, to) {
                     (Self::Skew(ax, ay), Self::Skew(bx, by)) => {
-                        Self::Skew(angle(ax, bx), angle(ay, by))
+                        Self::Skew(angle(*ax, *bx), angle(*ay, *by))
                     }
-                    (Self::SkewX(a), Self::SkewX(b)) => Self::SkewX(angle(a, b)),
-                    (Self::SkewY(a), Self::SkewY(b)) => Self::SkewY(angle(a, b)),
+                    (Self::SkewX(a), Self::SkewX(b)) => Self::SkewX(angle(*a, *b)),
+                    (Self::SkewY(a), Self::SkewY(b)) => Self::SkewY(angle(*a, *b)),
                     _ => return Pairing::Mismatch,
                 },
             },
@@ -516,8 +512,9 @@ mod tests {
     use iced_core::Degrees;
 
     /// The pair as one function, when it blends as one.
+    #[allow(clippy::needless_pass_by_value)] // the tests read better with values
     fn blend(a: TransformFunction, b: TransformFunction, t: f32) -> Option<TransformFunction> {
-        match a.pair(b, t) {
+        match a.pair(&b, t) {
             Pairing::Function(function) => Some(function),
             _ => None,
         }
@@ -543,16 +540,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_origin_round_trips_through_its_components() {
-        let origin = TransformOrigin::new(Offset::new(1.0, 0.25), Offset::new(-2.0, 0.75)).z(-9.0);
-        let mut slots = [0.0; TransformOrigin::COMPONENTS];
-        origin.write(&mut slots);
-        assert_eq!(TransformOrigin::read(&slots), origin);
-    }
-
-    /// Five components: wider than one engine track, animated in two lanes
-    /// under one curve.
+    /// Five numbers, each its own leaf, under one curve.
     #[test]
     fn a_3d_origin_animates_component_by_component() {
         use crate::testing::FrameClock;
@@ -563,7 +551,7 @@ mod tests {
         let curve = Curve::ease(Easing::Linear, std::time::Duration::from_millis(100));
         let _ = m.to(k, curve, TransformOrigin::TOP_LEFT);
         let end = TransformOrigin::new(Offset::with_px(10.0), Offset::with_fraction(1.0)).z(40.0);
-        let origin = m.to(k, curve, end);
+        let origin = m.to(k, curve, end.clone());
         let _ = clock.run_until_settled();
         assert_eq!(origin.get(), end);
         assert_eq!(
@@ -572,10 +560,82 @@ mod tests {
         );
     }
 
+    /// N5 / R4: an origin is `<length-percentage>`s and a `<length>`
+    /// depth; an expression springs leaf by leaf, keeping each leaf's
+    /// velocity across a retarget, and resolves against the current box.
+    #[test]
+    fn an_origin_takes_expressions_and_springs_them_leaf_by_leaf() {
+        use crate::testing::FrameClock;
+        use crate::values::{Length, LengthPercentage};
+        use crate::{Curve, Motion, SpringParams, key};
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = Curve::spring(SpringParams::new(
+            0.2,
+            std::time::Duration::from_millis(300),
+        ));
+        let _ = m.to(k, curve, TransformOrigin::TOP_LEFT);
+        let end = TransformOrigin::new(
+            LengthPercentage::min([LengthPercentage::px(20.0), LengthPercentage::fraction(0.5)]),
+            LengthPercentage::fraction(1.0),
+        )
+        .z(Length::px(10.0));
+        let origin = m.to(k, curve, end.clone());
+        let _ = clock.run(6);
+        let mid = origin.get();
+        assert!(mid != end && mid != TransformOrigin::TOP_LEFT, "{mid:?}");
+        let _ = clock.run_until_settled();
+        let reference = Rectangle::new(Point::ORIGIN, Size::new(30.0, 8.0));
+        assert_eq!(origin.get().resolve(reference), end.resolve(reference));
+        assert_eq!(origin.get().resolve(reference), Point::new(15.0, 8.0));
+        assert_eq!(origin.get().z, Length::px(10.0));
+    }
+
+    /// Audit (3) for origins: expressions of ever-new shapes, settled,
+    /// then a simple origin again: exactly that origin's leaves remain.
+    #[test]
+    fn an_origin_back_at_a_simple_target_holds_only_its_leaves() {
+        use crate::testing::FrameClock;
+        use crate::values::LengthPercentage;
+        use crate::{Curve, Motion, SpringParams, key};
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = Curve::spring(SpringParams::new(
+            0.2,
+            std::time::Duration::from_millis(150),
+        ));
+        let (_, fresh) = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        let fresh = fresh.leaf_count();
+        for arity in 1..12_usize {
+            let x =
+                LengthPercentage::min((0..arity).map(|i| {
+                    LengthPercentage::px(i as f32 * 3.0) + LengthPercentage::fraction(0.1)
+                }));
+            let y = LengthPercentage::clamp(
+                LengthPercentage::px(arity as f32),
+                LengthPercentage::fraction(0.5),
+                LengthPercentage::max([LengthPercentage::px(40.0), x.clone()]),
+            );
+            let _ = m.structured(k, curve, TransformOrigin::new(x, y));
+            let _ = clock.run(arity % 5);
+            if arity % 3 == 0 {
+                let _ = clock.run_until_settled();
+            }
+        }
+        let _ = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        let _ = clock.run_until_settled();
+        let (_, shared) = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        assert_eq!(shared.leaf_count(), fresh);
+    }
+
     #[test]
     fn percentages_resolve_against_the_reference_size() {
-        let shift =
-            TransformFunction::Translate(Offset::with_fraction(0.5), Offset::new(3.0, -1.0));
+        let shift = TransformFunction::Translate(
+            Offset::with_fraction(0.5).into(),
+            Offset::new(3.0, -1.0).into(),
+        );
         let map = shift.to_affine(Size::new(200.0, 10.0)).expect("2D");
         assert_eq!(map.translation(), iced_core::Vector::new(100.0, -7.0));
     }
@@ -619,16 +679,16 @@ mod tests {
     fn unrelated_functions_and_matrices_do_not_pair() {
         let rotate = TransformFunction::Rotate(Radians(1.0));
         let skew = TransformFunction::SkewX(Radians(1.0));
-        assert_eq!(rotate.pair(skew, 0.5), Pairing::Mismatch);
+        assert_eq!(rotate.pair(&skew, 0.5), Pairing::Mismatch);
         // skewX and skew share no primitive in CSS Transforms 1.
         let skew_both = TransformFunction::Skew(Radians(1.0), Radians(0.0));
-        assert_eq!(skew.pair(skew_both, 0.5), Pairing::Mismatch);
+        assert_eq!(skew.pair(&skew_both, 0.5), Pairing::Mismatch);
         // Matrices, matrix3d and perspective pair as matrices.
         let matrix = TransformFunction::Matrix(Affine::IDENTITY);
-        assert_eq!(matrix.pair(matrix, 0.5), Pairing::Matrices);
-        let perspective = TransformFunction::Perspective(Some(400.0));
+        assert_eq!(matrix.pair(&matrix, 0.5), Pairing::Matrices);
+        let perspective = TransformFunction::Perspective(Some(Length::px(400.0)));
         let matrix3d = TransformFunction::Matrix3d(Matrix3d::IDENTITY);
-        assert_eq!(perspective.pair(matrix3d, 0.5), Pairing::Matrices);
+        assert_eq!(perspective.pair(&matrix3d, 0.5), Pairing::Matrices);
     }
 
     /// CSS Transforms 2 §14's own example: translateX(100px) to
@@ -637,15 +697,15 @@ mod tests {
     fn a_2d_and_a_3d_function_pair_through_the_3d_primitive() {
         let half = blend(
             TransformFunction::TranslateX(100.0.into()),
-            TransformFunction::TranslateZ(100.0),
+            TransformFunction::TranslateZ(Length::px(100.0)),
             0.5,
         );
         assert_eq!(
             half,
             Some(TransformFunction::Translate3d(
                 50.0.into(),
-                Offset::ZERO,
-                50.0
+                LengthPercentage::ZERO,
+                Length::px(50.0)
             ))
         );
         let scaled = blend(
@@ -675,7 +735,7 @@ mod tests {
         // Different axes, both turning: matrices.
         let x = TransformFunction::RotateX(quarter);
         let y = TransformFunction::RotateY(quarter);
-        assert_eq!(x.pair(y, 0.5), Pairing::Matrices);
+        assert_eq!(x.pair(&y, 0.5), Pairing::Matrices);
         // Different axes, one angle zero: the turning one's axis.
         assert_eq!(
             blend(TransformFunction::RotateX(Radians(0.0)), y, 0.5),
@@ -722,15 +782,15 @@ mod tests {
         );
         for three_d in [
             TransformFunction::RotateX(Radians(0.1)),
-            TransformFunction::TranslateZ(1.0),
+            TransformFunction::TranslateZ(Length::px(1.0)),
             TransformFunction::ScaleZ(2.0),
-            TransformFunction::Perspective(Some(100.0)),
+            TransformFunction::Perspective(Some(Length::px(100.0))),
         ] {
             assert_eq!(three_d.to_affine(reference), None, "{three_d:?}");
         }
         // Identities of 3D functions are the identity matrix.
         assert_eq!(
-            TransformFunction::Perspective(Some(5.0))
+            TransformFunction::Perspective(Some(Length::px(5.0)))
                 .identity()
                 .to_matrix(reference),
             Matrix3d::IDENTITY
@@ -741,7 +801,7 @@ mod tests {
     fn identity_functions_change_nothing() {
         let reference = Size::new(30.0, 40.0);
         for function in [
-            TransformFunction::Translate(Offset::new(1.0, 0.5), 2.0.into()),
+            TransformFunction::Translate(Offset::new(1.0, 0.5).into(), 2.0.into()),
             TransformFunction::ScaleY(3.0),
             TransformFunction::Rotate(Radians(2.0)),
             TransformFunction::Skew(Radians(0.3), Radians(0.2)),

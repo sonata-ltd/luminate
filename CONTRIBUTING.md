@@ -47,6 +47,22 @@ See `RELEASING.md` for the publish order.
   re-exported by name, never by a wildcard.
 - Prose is British ("colour"), identifiers follow iced ("Color").
 
+## GPU tests
+
+GPU tests are `#[ignore]`d ("needs a GPU adapter"); run them with
+`cargo test --workspace --all-features -- --ignored`. Every headless `wgpu`
+renderer takes its share of a budget shared by all processes: a device slot
+and units of video memory (`LUMINATE_GPU_PERMITS`, default 48 devices, or
+`off`; `LUMINATE_GPU_VRAM_MIB`, default 3 072; see "Headless GPU renderers
+in tests" in `texture_cache/README.md`). A test whose renderer draws large
+textures builds it inside
+`iced_texture_cache::testing::gpu_permit::with_device_mib`; a test that
+requests its own `wgpu` device holds
+`iced_texture_cache::testing::gpu_permit::acquire()` until the device has
+dropped. GPU test binaries are run one after another by default (the
+sequential mode), which also isolates a GPU failure; close programs that
+hold much video memory (games) first.
+
 ## Errors and logging
 
 - Programming errors (adding a page twice, a message of the wrong type, a

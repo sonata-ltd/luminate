@@ -431,6 +431,44 @@ sRGB twice ("washed-out" greys). `RUST_LOG=info` prints the adapter's format
 list and the choice once the application installs a `log` backend (the
 examples use `env_logger`).
 
+### Headless GPU renderers in tests
+
+Some drivers refuse a device once too many exist at once, or once video
+memory runs short, counted over every process: the NVIDIA driver of an RTX
+3050 laptop GPU (4 GiB, 615.78.08) reports "Parent device is lost" past 64
+headless renderers in one process, past about 103 across processes, and
+with as few as nine while another program held 3.2 GiB of its memory. A
+headless `wgpu` renderer (what `iced_test` builds, and what
+`Headless::new` returns, downstream crates' tests included) therefore
+first takes its share of a budget shared by all processes on the machine,
+and keeps it until its device is gone: a device slot, and units of video
+memory for what the device is expected to use. Each is an exclusive
+`flock` on a lock file in `$XDG_RUNTIME_DIR/luminate-gpu-permits`
+(`LUMINATE_GPU_PERMIT_DIR` overrides it); the kernel releases them when
+their process exits, killed or crashed included. Two test binaries run
+side by side (the ignored GPU suite and a differential sweep, say) thus
+wait for each other instead of failing. Windowed renderers (the
+compositor's) take no share.
+
+The budget is on by default; `LUMINATE_GPU_PERMITS=off` opts out.
+`LUMINATE_GPU_PERMITS` sets the device slots (default 48), and
+`LUMINATE_GPU_VRAM_MIB` the memory (default 3 072 MiB, in units of 32; `off`
+counts devices only). A device is expected to use 32 MiB
+(`LUMINATE_GPU_DEVICE_MIB`); a test whose renderer draws large textures
+builds it inside `testing::gpu_permit::with_device_mib(mib, ..)`, or a test
+file's renderer helper inside `testing::gpu_permit::weighted(table,
+default, ..)`, `table` giving MiB by test name (this crate's heavy tests
+were measured: up to 2.6 GiB for one renderer). The budget
+cannot see what other programs use: lower `LUMINATE_GPU_VRAM_MIB` on a GPU
+that is busy otherwise. Processes sharing the directory should agree on the
+numbers. `LUMINATE_GPU_PERMIT_TIMEOUT` (seconds, default 1 800) bounds a
+wait: a test that holds a renderer while it builds another can wait for
+itself once the budget is spent, and panics saying so instead of hanging.
+`LUMINATE_GPU_PERMIT_LOG` names a file each acquisition and release is
+appended to. A test that requests its own `wgpu` device holds
+`testing::gpu_permit::acquire()` (or `acquire_mib`) until the device has
+dropped.
+
 ## Feature flags
 
 | Feature | Default | Effect |
@@ -471,14 +509,44 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   layer is not drawn live as a member; it records a texture, or tiles.
 * Content too large for one texture is recorded in tiles of 1024 texels
   around its visible part, at most 64 per layer (and as many for its group
-  surface), at coarser levels of detail (each half the last) where the
-  budget or the minification calls for it. A coarser level is built from
-  the content drawn at full resolution, halved by area averages in linear
-  light, and the reductions are kept (64 MiB per layer): a level-L region
-  costs about `4^L` full-resolution draws the first time, nothing when it
-  is shown again, and only the areas a `TextureCache::invalidate_region`
-  overlaps when the content changes. iced's `text_editor` and `canvas`
-  ignore the viewport, so each draw costs their whole draw.
+  surface), at coarser levels of detail (each half the last, up to 14: one
+  tile over the largest grid) where the budget or the minification calls
+  for it. Levels 1 to 4 are built from the content drawn at full
+  resolution, halved by area averages in linear light; a coarser level `L`
+  from the content drawn at level `L − 2`, so each of its texels averages
+  16. The reductions are kept (64 MiB per layer): a coarse tile costs at
+  most 324 area draws the first time (`4^L` up to level 4, its gutter
+  reaching into its neighbours', 36 past it), nothing when it is shown
+  again, and only the areas a `TextureCache::invalidate_region` overlaps
+  when the content changes. Finding a frame's tiles looks at a bounded
+  number of cells whatever the layer's extent (`testing::tile_work`).
+  iced's `text_editor` and `canvas` ignore the viewport, so each draw
+  costs their whole draw.
+* The grid a layer's tiles are addressed on has at most 2²⁴ (16 777 216)
+  texels a side, the last integer `f32` counts exactly. The cap applies to
+  what is addressed, not to what is shown: a layer longer than that at its
+  scale (16.7 million pixels at scale 1, 5.6 million at 3), and a group
+  whose members lie farther out, is tiled over the window of its grid
+  around what is in view, in blocks of 2²⁰ texels, at its own resolution,
+  so content far from the view never lowers the resolution of what is in
+  it (`tests/far_content.rs`). The window is coarser only where what is
+  shown has no finer detail to give: where `f32` cannot place a texel of
+  it (its spacing at the window wider than a texel, layout itself being no
+  finer), or when what is in view is itself longer than the grid (seen
+  from so far that its texels are far finer than the device's pixels).
+  When the view leaves its window, the window moves and the layer's tiles
+  are recorded again. Nothing panics or overflows at any finite extent.
+  Positions are `f32`, iced's own: past 2¹⁶ texels from its origin a tile
+  is composited from its own corner (its map composed in `f64`), so a
+  far tile is placed as exactly as a near one, on both backends; the
+  content's own layout still rounds to `f32` there (a coordinate of 10¹²
+  is a multiple of 131 072). A layer recorded coarser than its view
+  magnifies its texels, and where iced's two backends rasterise an edge
+  differently (two quads meeting at a fraction of a pixel: tiny-skia
+  lets the background through, wgpu does not) the magnified texel shows
+  it; away from such edges the backends agree within 2/255
+  (`tests/extremes.rs`). A layer under a uniform scale below `1e-4`
+  (a determinant below `1e-8`) is collapsed and hidden, as before.
 * After `invalidate()` of a tiled layer, whether a redrawn area changed is
   decided on the GPU on wgpu (a 128-bit hash, not cryptographic: a change
   goes unseen with probability about 2⁻¹²⁸), so the coarse tiles over
@@ -544,7 +612,8 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   consistently across the supported backends within available resources
   and numerical precision (on wgpu, a frame's clip edges are held in a
   storage buffer, or a float texture where there are no storage buffers,
-  that grows as needed).
+  that grows as needed and splits into further stores past the device's
+  limits).
 * The renderer hands the backend no empty layer: a layer reaches it when
   something is drawn inside (an empty one would draw nothing). On
   `iced_wgpu` 0.14 an empty layer can give the layers merged after it its
@@ -570,11 +639,40 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   positions carried by events reach the content untransformed, and overlays
   of scaled, rotated or skewed content open at the layout origin.
 * The software backend resamples a composite on the CPU over the pixels it
-  covers: once while it rests, once per frame while it moves.
+  covers that the frame's target shows: once while it rests, once per
+  frame while it moves.
+* Rasters need a drawing target: the viewport the renderer was `reset` to,
+  or the texture it records into (iced's `UserInterface::draw` resets).
+  A renderer driven by hand begins each frame it captures with
+  `TextureRenderer::begin_frame(FrameTarget)` — the physical size and
+  scale factor — and captures it with `screenshot_frame`; a raster drawn
+  by a renderer neither reset nor begun (a gradient, composite, glass, a
+  3D context, on either backend) is an explicit error
+  (`testing::unbounded_rasters`) that draws nothing. Nothing waits for the
+  present: every draw reads its textures, clips, transformations and
+  opacity when it is drawn. On `wgpu` a cache recorded again after a draw
+  of it in the same frame is recorded into a new texture, the earlier
+  draw keeping its version until the frame's draws are gone
+  (`testing::retained_versions`).
+* A frame is shown only at the scale it was drawn at. iced tells the
+  renderer a window's scale only at the present, so a frame drawn before
+  a scale change (a window moved to another monitor, a changed
+  `scale_factor`) is not presented: the renderer adopts the new scale and
+  the present reports the surface outdated, on which `iced_winit` (0.14)
+  redraws at once, at that scale. The window keeps its previous frame
+  until then; the first frame presented after the change is drawn at it.
+  A capture that cannot be served — `screenshot_frame` for another
+  target than the frame was begun for, `Headless::screenshot` of a frame
+  drawn at another scale, a window screenshot taken before the redraw —
+  is never an image of the wrong frame: an error, or an empty image
+  (counted by `testing::frame_mismatches`).
+* A software composite, pane of glass or 3D context whose visible part
+  exceeds the software texture limit (below) is not drawn, reported by
+  `log::error!` and counted (`testing::oversized_rasters`).
 * Order follows draw order and layers; there is no explicit z-index.
-* The scale factor used for recording lags one frame behind a DPI change.
 * Textures are bounded by the device limit (GPU) or 16 384 px and 256 MiB
-  (software); larger content is tiled (above).
+  (software); larger content is tiled (above), over a window of at most
+  2²⁴ texels a side around what is in view (above).
 * A record borrows a nested renderer from a pool that holds one per nesting
   depth (a `Cached` inside a `Cached` takes a second one), so nothing is kept
   per cache except its texture. Composites are sampled bilinearly without
@@ -615,57 +713,58 @@ Measurements are in
 changes in the workspace
 [CHANGELOG](https://github.com/sonata-ltd/luminate/blob/master/CHANGELOG.md).
 
-## Radial paint layers
+## Gradient paint layers
 
-`radial_gradient(Radial)` is a decorative leaf, composed with iced's `stack`.
-It does not own content, intercept input, or require a `TextureCache`. The
-GPU draws an analytic fill through iced's public custom primitive API; no SVG,
-CPU rasterisation, intermediate texture or extra render pass is involved.
-`RadialRenderer` is separate from `TextureRenderer`, so downstream renderer
-wrappers delegate only the operations they support.
+`gradient(Gradient)` is a decorative leaf that paints a CSS gradient over a
+rounded rectangle; compose it with `stack`. It does not own content,
+intercept input, or need a `TextureCache`. The gradient itself
+(`iced_animate::gradient::Gradient`) covers CSS Images 3/4:
+
+- `linear-`, `radial-` (circle or ellipse, with extent keywords or explicit
+  sizes) and `conic-gradient()`, and their `repeating-` forms;
+- any number of stops, transition hints, and two-position stops;
+- every CSS Color 4 interpolation space, with the four hue methods,
+  missing components and premultiplied alpha.
 
 ```no_run
-use iced::{Color, widget::{container, stack, text}};
-use iced_texture_cache::{Radial, radial_gradient};
+use iced::{Color, widget::{container, text}};
+use iced_texture_cache::iced_animate::gradient::{Gradient, Interpolation, LineOffset, RectangularSpace, Side};
+use iced_texture_cache::{gradient, stack};
 
-let glow = Radial::new()
-    .center([0.5, 0.9])
-    .radii([0.8, 0.9])
-    .add_stop(0.0, Color::from_rgba(0.03, 1.0, 0.03, 0.2))
-    .add_stop(1.0, Color::TRANSPARENT);
+let glow = Gradient::linear(Side::Right)
+    .stop(Color::from_rgb(1.0, 0.0, 0.1))
+    .hint(LineOffset::fraction(0.3))
+    .stop(Color::from_rgb(0.1, 0.2, 0.9))
+    .with_interpolation(Interpolation::Rectangular(RectangularSpace::Oklab));
 let _: iced_texture_cache::Element<'_, ()> = stack![
-    radial_gradient(glow).width(320).height(180).border_radius(20.0),
+    gradient(glow).width(320).height(180).border_radius(20.0),
     container(text("Ready to play")).padding(24),
 ].into();
 ```
 
-The centre and two radii use fractions of the widget's width and height, so
-an ellipse resizes with its bounds. The centre may lie outside the bounds.
-Up to eight stops are sorted; equal offsets replace the preceding colour.
-Finite channels are clamped; invalid stops are ignored. Endpoints extend
-outwards (pad). Zero stops, invalid geometry or non-positive opacity paints
-nothing; one stop is a solid fill. Colours interpolate premultiplied in iced's
-active colour space, avoiding dark fringes when fading to transparent black.
-Only the fill is rounded: sibling content and overlays keep their own clipping.
-Use a `container` around the stack for padding, borders and layout.
+Each pixel is the gradient box-filtered over its footprint, so hard stops,
+repeat wraps and the conic seam are anti-aliased, and a repeating gradient
+too fine for the pixels converges to its average colour. Colours outside
+sRGB are gamut mapped (CSS Color 4 Ray Trace). Output is dithered once
+(deterministic blue noise; `.dither(false)` turns it off). Both backends run
+the same arithmetic: the software backend per pixel into a retained image
+drawn 1:1, the GPU in a shader that mirrors it.
 
-The widget's `center`, `radii` and `opacity` setters also accept live `Anim`
-values. They are read at paint time and marked `Tier::Paint`. The normal
-Luminate motion host drives them; there is no independent timer. Changes
-invalidate enclosing cached recordings, including the final resting frame.
-For a static fill, `cached(cache, stack![...])` works normally. For an animated
-fill over static cached content, put `radial_gradient` beside `cached` in the
-stack to avoid recording the content on each frame. To fade the whole group
-without recording, use `cached(...).opacity(...)` on the outside.
+The widget's `opacity` and gradient accept live `Anim` values, read at paint
+time and marked `Tier::Paint`. `Motion::to(key, curve, gradient)` animates a
+gradient (CSS Images 4 §7.4) and gives a `GradientMix`: one gradient moving
+stop by stop, or a cross-fade of gradients that do not interpolate, drawn as
+the per-pixel weighted sum on both backends. A change invalidates only the
+fill's own area of an enclosing layer, and removing the fill from a layer's
+content clears its area without any invalidation from the application. A
+gradient whose segments do not fit what the GPU can store in a frame is
+drawn from the CPU's raster instead, never as nothing. `.corners(Corners)` sets elliptical corner
+radii, and `.gradient_box(..)` paints the gradient over a box other than the
+layer's bounds (CSS `no-repeat`). `GradientRenderer` is separate from
+`TextureRenderer`, so downstream renderer wrappers delegate only what they
+support. See `docs/design/gradient.md` for the pipeline, the CSS drafts it
+follows, and every extension and departure.
 
-On `tiny-skia`, the same fill is sampled on the CPU into one retained RGBA image
-per widget. Geometry, colours, corners, raster scale or size changes regenerate
-it; movement and opacity do not. A raster is limited to 16,384 pixels per side
-and 16 Mi pixels total (64 MiB); larger fills log a warning and paint nothing.
-Software image composition follows iced's raster backend and can differ from
-GPU composition at fractional positions and in gamma-corrected alpha blending.
-
-The Luminate `overview` example has a **Radial gradient** page with independent
-centre/radius controls, transparency, corner masking, a cached comparison and a
-button under a decorative overlay. Run `cargo run -p iced_luminate --example
-overview --features canvas` from the workspace root.
+The Luminate `overview` example has a **Gradients** page. Run
+`cargo run -p iced_luminate --example overview --features canvas` from the
+workspace root.

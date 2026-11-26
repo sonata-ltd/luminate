@@ -12,10 +12,12 @@
 //! edge), the rule `clip.rs` states. The member is white, larger than
 //! every square, over black.
 //!
-//! The counters are process-wide: one test at a time.
+//! The counters and settings are the drawing thread's (see `testing`), so
+//! the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -31,16 +33,14 @@ use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{Renderer, layer};
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Tests here whose GPU renderer is expected to use more than the file's
+/// default video memory (`headless_wgpu`): none.
+const GPU_MIB: &[(&str, u64)] = &[];
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn set_up() {
     exact_sampling(true);
-    guard
 }
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
@@ -91,7 +91,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(self.size.width as u32, self.size.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -266,6 +266,14 @@ fn worst(shot: &[u8], expected: &[f64], width: usize) -> (f64, (usize, usize)) {
     worst
 }
 
+/// The largest difference of two frames' bytes, and how many differ.
+fn differ(a: &[u8], b: &[u8]) -> (u8, usize) {
+    a.iter().zip(b).fold((0, 0), |(most, count), (x, y)| {
+        let d = x.abs_diff(*y);
+        (most.max(d), count + usize::from(d > 0))
+    })
+}
+
 /// What a frame may differ from the geometry by, in levels of 255: the
 /// rounding of the result to eight bits (½), and of the rotations composed
 /// in `f32` on the way to device pixels, which move an edge by well under a
@@ -273,6 +281,23 @@ fn worst(shot: &[u8], expected: &[f64], width: usize) -> (f64, (usize, usize)) {
 /// backends. The 16-vertex superset this replaced let up to 255 through at
 /// a 20-gon's corners.
 const TOLERANCE: f64 = 1.0;
+
+/// [`TOLERANCE`] for a nest in a group at `opacity`: two eight-bit writes
+/// instead of one — the group's surface, then its blend over the window —
+/// and Vulkan only recommends that a write round to nearest: it may give
+/// either integer next to the value (`convertFloatToUint`, "Fixed-Point
+/// Data Conversions"). Intel's and llvmpipe's blends do not round to
+/// nearest: a value that is an integer up to `f32` rounding comes out one
+/// below it about half the time — iced's own quads at alpha ½ over white
+/// do it, with nothing of this crate's in the way (measured: 127 of 256
+/// grey levels one below on Intel, 64 on llvmpipe, none on NVIDIA). So the
+/// blend may be off by under one level, the surface by under one scaled by
+/// `opacity`, and the rotations by under a hundredth of a level. Measured
+/// at ½: at most 1.21 on Intel and llvmpipe, under 0.9 on NVIDIA and
+/// tiny-skia.
+fn group_tolerance(opacity: f32) -> f64 {
+    1.0 + f64::from(opacity) + 0.01
+}
 
 struct Case {
     name: &'static str,
@@ -350,8 +375,13 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
         let mut window = Window::new(renderer(), size);
         let first = window.frame(scene(columns, rows, depth, step, side, opacity));
         let (off, at) = worst(&first, &want, size.width as usize);
+        let tolerance = if opacity < 1.0 {
+            group_tolerance(opacity)
+        } else {
+            TOLERANCE
+        };
         assert!(
-            off <= TOLERANCE,
+            off <= tolerance,
             "{name}: off the geometry by {off} at {at:?}"
         );
         let _ = window.frame(scene(columns, rows, depth, step, side, opacity));
@@ -375,7 +405,7 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
 
 #[test]
 fn deep_clips_are_exact() {
-    let _alone = alone();
+    set_up();
     let _ = assert_deep_clips_are_exact(headless_tiny_skia);
 }
 
@@ -383,19 +413,148 @@ mod gpu {
     use super::*;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 288, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn deep_clips_are_exact() {
-        let _alone = alone();
+        set_up();
         let _ = assert_deep_clips_are_exact(headless_wgpu);
+    }
+
+    /// Clip storage past the device's limit: a frame with more planes than
+    /// one storage holds (simulated: 64 planes in a buffer, one row of
+    /// 1 024 in a texture; the `many` case has thousands) is split across
+    /// storages, every composite bound to the one holding its planes, and
+    /// clips as the geometry says — never a validation error.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn clips_past_the_storage_limit_split() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                iced_texture_cache::testing::simulate_clip_plane_limit(None);
+                iced_texture_cache::testing::force_clip_texture(false);
+                iced_texture_cache::testing::simulate_clip_mask_tile(None);
+            }
+        }
+        set_up();
+        let _reset = Reset;
+        let unlimited = assert_deep_clips_are_exact(headless_wgpu);
+        for (texture, limit) in [(false, 64), (true, 1024)] {
+            iced_texture_cache::testing::force_clip_texture(texture);
+            iced_texture_cache::testing::simulate_clip_plane_limit(Some(limit));
+            let pages = iced_texture_cache::testing::clip_pages();
+            let limited = assert_deep_clips_are_exact(headless_wgpu);
+            assert!(
+                iced_texture_cache::testing::clip_pages() > pages,
+                "texture {texture}: the frame took more than one page"
+            );
+            for (case, (a, b)) in CASES.iter().zip(unlimited.iter().zip(&limited)) {
+                assert!(
+                    a == b,
+                    "{} (texture {texture}): split clips draw differently",
+                    case.name
+                );
+            }
+        }
+        // Every case again with one clip's planes past a whole page (8: a
+        // five-deep nest has 20): drawn from a coverage mask, the same as
+        // with the planes, in one tile and in tiles of 16 texels. (A store
+        // in a texture holds a row of 1 024 planes at least, so the buffer
+        // is the store simulated this small.)
+        for (texture, tile) in [(false, None), (false, Some(16))] {
+            iced_texture_cache::testing::force_clip_texture(texture);
+            iced_texture_cache::testing::simulate_clip_plane_limit(Some(8));
+            iced_texture_cache::testing::simulate_clip_mask_tile(tile);
+            let made = iced_texture_cache::testing::clip_masks_made();
+            let masked = assert_deep_clips_are_exact(headless_wgpu);
+            assert!(
+                iced_texture_cache::testing::clip_masks_made() > made,
+                "the masks were made"
+            );
+            for (case, (a, b)) in CASES.iter().zip(unlimited.iter().zip(&masked)) {
+                let (most, count) = differ(a, b);
+                eprintln!(
+                    "{} (tile {tile:?}): mask against planes: max {most}, {count} bytes",
+                    case.name
+                );
+                assert!(
+                    most <= 1,
+                    "{} (texture {texture}, tile {tile:?}): mask against planes {most}, {count} bytes",
+                    case.name
+                );
+            }
+        }
+        iced_texture_cache::testing::simulate_clip_mask_tile(None);
+    }
+
+    /// Overlapping clipped composites (two nests, one over the other, the
+    /// upper at 0.7) and moving clips (the nest turned further each
+    /// frame): drawn from coverage masks under an 8-plane store, as with
+    /// the planes, frame after frame, and as on the CPU.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn masked_clips_overlap_and_move_as_planes_do() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                iced_texture_cache::testing::simulate_clip_plane_limit(None);
+                iced_texture_cache::testing::simulate_clip_mask_tile(None);
+            }
+        }
+        set_up();
+        let _reset = Reset;
+        let size = Size::new(160.0, 160.0);
+        let overlapping = |step: f32| -> El<'static> {
+            stack![
+                solid(Color::BLACK, 160.0, 160.0),
+                container(nest(5, step, 120.0)).padding(Padding::default().left(4).top(4)),
+                layer(
+                    container(nest(6, step * 0.8, 120.0))
+                        .padding(Padding::default().left(36).top(30))
+                )
+                .opacity(0.7),
+            ]
+            .into()
+        };
+        let run = |renderer: Renderer, limited: bool| -> Vec<Vec<u8>> {
+            iced_texture_cache::testing::simulate_clip_plane_limit(limited.then_some(8));
+            iced_texture_cache::testing::simulate_clip_mask_tile(limited.then_some(48));
+            let mut window = Window::new(renderer, size);
+            (0..4)
+                .map(|frame| window.frame(overlapping(12.0 + 4.5 * frame as f32)))
+                .collect()
+        };
+        let planes = run(headless_wgpu(), false);
+        let made = iced_texture_cache::testing::clip_masks_made();
+        let masked = run(headless_wgpu(), true);
+        assert!(
+            iced_texture_cache::testing::clip_masks_made() > made,
+            "the masks were made"
+        );
+        let cpu = run(headless_tiny_skia(), false);
+        for frame in 0..4 {
+            let (most, count) = differ(&planes[frame], &masked[frame]);
+            assert!(
+                most <= 1,
+                "frame {frame}: mask against planes {most}, {count} bytes"
+            );
+            let (most, count) = differ(&cpu[frame], &masked[frame]);
+            assert!(
+                most <= 1,
+                "frame {frame}: mask against the CPU {most}, {count} bytes"
+            );
+        }
+        assert!(planes[0] != planes[3], "the clips moved");
     }
 
     /// Clips kept in a texture — the path of a device without storage
@@ -405,7 +564,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn clips_in_a_texture_draw_as_clips_in_a_buffer() {
-        let _alone = alone();
+        set_up();
         let in_buffer = assert_deep_clips_are_exact(headless_wgpu);
         let allocations = iced_texture_cache::testing::clip_storage_allocations();
         let in_texture = {

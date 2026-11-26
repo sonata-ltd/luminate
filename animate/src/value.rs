@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use iced_core::{Color, Padding, Pixels, Point, Radians, Rectangle, Size, Vector, border::Radius};
 
+use crate::structured::Source;
 use crate::track::{Tier, Track};
 
 /// How many scalar components an engine track stores inline.
@@ -288,7 +289,13 @@ enum Inner<T> {
     /// A value computed from another track's, every time it is read: a point
     /// on a path from a progress, say. See [`Anim::map`].
     Derived(Arc<Track>, Project<T>),
+    /// A structured value read from a group of tracks, one per leaf (see
+    /// `crate::structured`).
+    Group(Arc<dyn Source>, GroupProject<T>),
 }
+
+/// A projection from a group of tracks.
+type GroupProject<T> = Arc<dyn Fn(Reading) -> T + Send + Sync>;
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -298,6 +305,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
             Self::Derived(track, _) => f
                 .debug_tuple("Derived")
                 .field(track)
+                .finish_non_exhaustive(),
+            Self::Group(source, _) => f
+                .debug_struct("Group")
+                .field("leaves", &source.leaf_count())
                 .finish_non_exhaustive(),
         }
     }
@@ -330,6 +341,9 @@ impl<T: Animatable> Anim<T> {
                     Arc::new(move |track, reading| convert(project(track, reading))),
                 ),
             },
+            Inner::Group(source, project) => Anim {
+                inner: Inner::Group(source, Arc::new(move |reading| convert(project(reading)))),
+            },
         }
     }
 }
@@ -351,6 +365,16 @@ impl<T: Clone + 'static> Anim<T> {
     ) -> Self {
         Self {
             inner: Inner::Derived(track, Arc::new(project)),
+        }
+    }
+
+    /// A handle on a group of tracks, its value `project` of them.
+    pub(crate) fn group(
+        source: Arc<dyn Source>,
+        project: impl Fn(Reading) -> T + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Inner::Group(source, Arc::new(project)),
         }
     }
 
@@ -402,6 +426,15 @@ impl<T: Clone + 'static> Anim<T> {
                     ),
                 }
             }
+            Inner::Group(source, project) => {
+                let project = Arc::clone(project);
+                Anim {
+                    inner: Inner::Group(
+                        Arc::clone(source),
+                        Arc::new(move |reading| f(project(reading))),
+                    ),
+                }
+            }
         }
     }
 
@@ -429,6 +462,10 @@ impl<T: Clone + 'static> Anim<T> {
                 track.touch();
                 project(track, Reading::Value)
             }
+            Inner::Group(source, project) => {
+                crate::structured::touch(&**source);
+                project(Reading::Value)
+            }
         }
     }
 
@@ -454,6 +491,10 @@ impl<T: Clone + 'static> Anim<T> {
                 track.touch();
                 project(track, Reading::Target)
             }
+            Inner::Group(source, project) => {
+                crate::structured::touch(&**source);
+                project(Reading::Target)
+            }
         }
     }
 
@@ -463,6 +504,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Const(_) => false,
             Inner::Live(track, _) | Inner::Derived(track, _) => !track.is_settled(),
+            Inner::Group(source, _) => !crate::structured::settled(&**source),
         }
     }
 
@@ -470,7 +512,10 @@ impl<T: Clone + 'static> Anim<T> {
     /// not it is moving right now).
     #[must_use]
     pub fn is_live(&self) -> bool {
-        matches!(self.inner, Inner::Live(..) | Inner::Derived(..))
+        matches!(
+            self.inner,
+            Inner::Live(..) | Inner::Derived(..) | Inner::Group(..)
+        )
     }
 
     /// Raises the presentation cost of the underlying track to at least
@@ -483,6 +528,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Const(_) => {}
             Inner::Live(track, _) | Inner::Derived(track, _) => track.mark_tier(tier),
+            Inner::Group(source, _) => crate::structured::mark_tier(&**source, tier),
         }
     }
 
@@ -494,6 +540,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Const(_) => None,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.tier(),
+            Inner::Group(source, _) => crate::structured::tier(&**source),
         }
     }
 }

@@ -605,7 +605,8 @@ pub(crate) fn corner_alpha(dl: f32, dr: f32, dt: f32, db: f32, r: f32) -> f32 {
         return 1.0;
     }
 
-    let reach = ((r - dx).powi(2) + (r - dy).powi(2)).sqrt();
+    // Not squared: past 1.8e19 that overflows (review round 6).
+    let reach = (r - dx).hypot(r - dy);
 
     ((r - reach) / CORNER_FEATHER + 0.5).clamp(0.0, 1.0)
 }

@@ -2,7 +2,6 @@
 //! renderer, so widget tests are deterministic about which backend they run
 //! on (`iced_test::Simulator` picks its backend from `ICED_TEST_BACKEND`).
 
-use iced_core::renderer::Headless;
 use iced_core::time::Instant;
 use iced_core::widget::{Operation, operation};
 use iced_core::{
@@ -123,13 +122,23 @@ impl<'a, Message> Harness<'a, Message> {
     /// Draws, then reads the frame back at `scale_factor`. Like a window
     /// `present`, this also sets the renderer's scale factor for the frames
     /// that follow.
+    /// Draws a frame for `scale_factor` and captures it: the frame is
+    /// begun for its target first (`TextureRenderer::begin_frame`), so
+    /// even a fresh renderer's first capture is drawn at that scale.
     pub(crate) fn screenshot(&mut self, scale_factor: f32) -> Screenshot {
-        self.draw();
+        use crate::TextureRenderer as _;
         let width = (self.size.width * scale_factor).round() as u32;
         let height = (self.size.height * scale_factor).round() as u32;
+        let target = crate::FrameTarget::new(Size::new(width, height), scale_factor)
+            .expect("a target to draw for");
+        self.renderer
+            .begin_frame(target)
+            .expect("the harness draws no record");
+        self.draw();
         let rgba = self
             .renderer
-            .screenshot(Size::new(width, height), scale_factor, Color::WHITE);
+            .screenshot_frame(target, Color::WHITE)
+            .expect("the frame was begun for this target");
         Screenshot { rgba, width }
     }
 

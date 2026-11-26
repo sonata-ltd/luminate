@@ -6,8 +6,9 @@ use std::sync::Arc;
 use iced_core::{Radians, Size};
 
 use super::affine::Affine;
-use super::function::{Offset, Pairing, TransformFunction};
+use super::function::{Pairing, TransformFunction};
 use super::matrix3d::Matrix3d;
+use crate::values::{Length, LengthPercentage};
 
 /// A CSS `<transform-list>`: transform functions applied in order, the
 /// first outermost. Empty is `none`.
@@ -72,7 +73,7 @@ impl TransformList {
     #[must_use]
     pub fn with_functions(functions: impl IntoIterator<Item = TransformFunction>) -> Self {
         Self {
-            functions: functions.into_iter().filter(|f| accept(*f)).collect(),
+            functions: functions.into_iter().filter(accept).collect(),
         }
     }
 
@@ -80,14 +81,14 @@ impl TransformList {
     /// what happens to a non-finite one.
     #[must_use]
     pub fn function(self, function: TransformFunction) -> Self {
-        if !accept(function) {
+        if !accept(&function) {
             return self;
         }
         Self {
             functions: self
                 .functions
                 .iter()
-                .copied()
+                .cloned()
                 .chain(std::iter::once(function))
                 .collect(),
         }
@@ -95,32 +96,37 @@ impl TransformList {
 
     /// Appends `translate(x, y)`.
     #[must_use]
-    pub fn translate(self, x: impl Into<Offset>, y: impl Into<Offset>) -> Self {
+    pub fn translate(self, x: impl Into<LengthPercentage>, y: impl Into<LengthPercentage>) -> Self {
         self.function(TransformFunction::Translate(x.into(), y.into()))
     }
 
     /// Appends `translateX(x)`.
     #[must_use]
-    pub fn translate_x(self, x: impl Into<Offset>) -> Self {
+    pub fn translate_x(self, x: impl Into<LengthPercentage>) -> Self {
         self.function(TransformFunction::TranslateX(x.into()))
     }
 
     /// Appends `translateY(y)`.
     #[must_use]
-    pub fn translate_y(self, y: impl Into<Offset>) -> Self {
+    pub fn translate_y(self, y: impl Into<LengthPercentage>) -> Self {
         self.function(TransformFunction::TranslateY(y.into()))
     }
 
     /// Appends `translateZ(z)`, towards the viewer for a positive `z`.
     #[must_use]
-    pub fn translate_z(self, z: f32) -> Self {
-        self.function(TransformFunction::TranslateZ(z))
+    pub fn translate_z(self, z: impl Into<Length>) -> Self {
+        self.function(TransformFunction::TranslateZ(z.into()))
     }
 
     /// Appends `translate3d(x, y, z)`.
     #[must_use]
-    pub fn translate_3d(self, x: impl Into<Offset>, y: impl Into<Offset>, z: f32) -> Self {
-        self.function(TransformFunction::Translate3d(x.into(), y.into(), z))
+    pub fn translate_3d(
+        self,
+        x: impl Into<LengthPercentage>,
+        y: impl Into<LengthPercentage>,
+        z: impl Into<Length>,
+    ) -> Self {
+        self.function(TransformFunction::Translate3d(x.into(), y.into(), z.into()))
     }
 
     /// Appends `scale(x, y)`. Negative factors mirror.
@@ -203,8 +209,8 @@ impl TransformList {
 
     /// Appends `perspective(distance)`, in logical pixels.
     #[must_use]
-    pub fn perspective(self, distance: f32) -> Self {
-        self.function(TransformFunction::Perspective(Some(distance)))
+    pub fn perspective(self, distance: impl Into<Length>) -> Self {
+        self.function(TransformFunction::Perspective(Some(distance.into())))
     }
 
     /// Appends `matrix(a, b, c, d, e, f)`.
@@ -241,12 +247,12 @@ impl TransformList {
     /// Whether every function is a 2D one.
     #[must_use]
     pub fn is_2d(&self) -> bool {
-        self.functions.iter().all(|f| f.is_2d())
+        self.functions.iter().all(TransformFunction::is_2d)
     }
 
     /// Whether any function's matrix depends on the box's size.
     fn depends_on_size(functions: &[TransformFunction]) -> bool {
-        functions.iter().any(|f| f.depends_on_size())
+        functions.iter().any(TransformFunction::depends_on_size)
     }
 
     /// The whole list as one matrix, its percentages resolved against a box
@@ -301,7 +307,7 @@ impl TransformList {
 
         let length = self.len().max(to.len());
         let pad = |items: &[TransformFunction], other: &[TransformFunction], i: usize| {
-            items.get(i).copied().unwrap_or_else(|| other[i].identity())
+            items.get(i).cloned().unwrap_or_else(|| other[i].identity())
         };
         let from: Vec<_> = (0..length)
             .map(|i| pad(&self.functions, &to.functions, i))
@@ -316,7 +322,7 @@ impl TransformList {
 
         let mut result = Vec::with_capacity(length);
         for index in 0..length {
-            let (a, b) = (from[index], goal[index]);
+            let (a, b) = (&from[index], &goal[index]);
             match a.pair(b, t) {
                 Pairing::Function(function) => result.push(function),
                 Pairing::Matrices => {
@@ -364,14 +370,18 @@ fn product(functions: &[TransformFunction], reference: Size) -> Matrix3d {
 
 /// Two matrices blended by decomposition: in 2D (Transforms 1 §11.2) when
 /// both are 2D matrices, in 3D (Transforms 2 §13) otherwise. `None` when
-/// either has no inverse, which makes the animation discrete.
+/// either has no inverse, or the blend is past `f32`, which makes the
+/// animation discrete.
 fn blend_matrices(a: Matrix3d, b: Matrix3d, t: f32) -> Option<TransformFunction> {
     if let (Some(a), Some(b)) = (a.to_affine(), b.to_affine()) {
         if a.is_singular() || b.is_singular() {
             return None;
         }
         let blend = a.decompose().interpolate(b.decompose(), t).recompose();
-        return Some(TransformFunction::Matrix(blend));
+        // Recomposed past `f32`, it is as discrete as one with no inverse.
+        return blend
+            .is_finite()
+            .then_some(TransformFunction::Matrix(blend));
     }
     if a.inverse().is_none() || b.inverse().is_none() {
         return None;
@@ -384,7 +394,7 @@ fn blend_matrices(a: Matrix3d, b: Matrix3d, t: f32) -> Option<TransformFunction>
 
 /// Whether `function` may enter a list: a non-finite parameter is a
 /// programming error, reported and dropped.
-fn accept(function: TransformFunction) -> bool {
+fn accept(function: &TransformFunction) -> bool {
     let finite = function.is_finite();
     debug_assert!(
         finite,
@@ -400,12 +410,85 @@ fn accept(function: TransformFunction) -> bool {
 #[allow(clippy::many_single_char_names)] // points, matrices and their coordinates
 mod tests {
     use super::*;
+    use crate::values::Offset;
     use iced_core::{Degrees, Point, Vector};
 
     const BOX: Size = Size {
         width: 200.0,
         height: 100.0,
     };
+
+    /// Round-6 class audit: functions blended number by number, with ends
+    /// so far apart that their difference is past `f32`, blend in `f64`
+    /// and saturate at `±f32::MAX` (an overshoot too); a blend through
+    /// matrices whose result is past `f32` is discrete, as one with no
+    /// inverse is. Every function of every blend is finite.
+    #[test]
+    fn blends_of_far_apart_ends_are_finite() {
+        use iced_core::Radians;
+        let m = f32::MAX;
+        let pairs = [
+            (
+                TransformList::new().scale(-m, -m),
+                TransformList::new().scale(m, m),
+            ),
+            (
+                TransformList::new().scale_3d(-m, 1.0, m),
+                TransformList::new().scale_3d(m, 1.0, -m),
+            ),
+            (
+                TransformList::new().scale_x(-m),
+                TransformList::new().scale_x(m),
+            ),
+            (
+                TransformList::new().rotate(Radians(-m)),
+                TransformList::new().rotate(Radians(m)),
+            ),
+            (
+                TransformList::new().rotate_3d([1.0, 0.0, 0.0], Radians(-m)),
+                TransformList::new().rotate_x(Radians(m)),
+            ),
+            (
+                TransformList::new().skew(Radians(-m), Radians(m)),
+                TransformList::new().skew(Radians(m), Radians(-m)),
+            ),
+            (
+                TransformList::new().translate_z(-m),
+                TransformList::new().translate_z(m),
+            ),
+            (
+                TransformList::new().translate_3d(1.0, 2.0, -m),
+                TransformList::new().translate_3d(3.0, 4.0, m),
+            ),
+            // Mismatched: blended as matrices.
+            (
+                TransformList::new().scale(m, m).rotate(Degrees(30.0)),
+                TransformList::new().rotate(Degrees(30.0)).scale(-m, -m),
+            ),
+            (
+                TransformList::new().translate_z(m).rotate_x(Degrees(30.0)),
+                TransformList::new().rotate_y(Degrees(30.0)).translate_z(-m),
+            ),
+        ];
+        for (a, b) in pairs {
+            for t in [0.25, 0.5, 0.75, 1.5, -0.5, 3.0] {
+                for (from, to) in [(&a, &b), (&b, &a)] {
+                    let blend = from.interpolate_at(to, t, BOX);
+                    assert!(
+                        blend.functions().iter().all(TransformFunction::is_finite),
+                        "{from:?} → {to:?} at {t}: {blend:?}"
+                    );
+                }
+            }
+        }
+        let origin = |z: f32| {
+            crate::transform::TransformOrigin::new(Offset::with_px(0.0), Offset::with_px(0.0)).z(z)
+        };
+        for t in [0.25, 0.5, 1.5] {
+            let blend = crate::transform::Interpolate::interpolate(&origin(-m), &origin(m), t);
+            assert!(blend.z.is_finite(), "origin at {t}: {blend:?}");
+        }
+    }
 
     fn affine(list: &TransformList, reference: Size) -> Affine {
         list.to_affine(reference).expect("a 2D list")
@@ -589,7 +672,10 @@ mod tests {
         let half = from.try_interpolate(&shifted.clone().rotate(Degrees(0.0)), 0.5, None);
         assert_eq!(
             half.expect("no matrix remainder").functions()[0],
-            TransformFunction::Translate(Offset::with_fraction(0.75), Offset::ZERO)
+            TransformFunction::Translate(
+                Offset::with_fraction(0.75).into(),
+                LengthPercentage::ZERO
+            )
         );
     }
 
@@ -601,8 +687,8 @@ mod tests {
         assert_eq!(
             half.functions(),
             &[TransformFunction::Translate(
-                Offset::new(5.0, 0.5),
-                Offset::ZERO
+                Offset::new(5.0, 0.5).into(),
+                LengthPercentage::ZERO
             )]
         );
     }

@@ -12,14 +12,20 @@
 //! between luminate's (which report how they draw, so layers draw culled)
 //! and iced's (which make them traverse in full), and a clipping button
 //! wraps an overflowing member or lies out of view with its member moved
-//! into view. No extra frames: an idle interface shows what it should.
+//! into view. Gradient fills in `A`'s own plane are added, swapped and
+//! repainted, telling their layer only their own region. No extra frames:
+//! an idle interface shows what it should.
 //!
 //! Seeds: 1 to 32, `DIFFERENTIAL_SEED` for one, or `DIFFERENTIAL_SEEDS=a..b`
 //! for a sweep; `DIFFERENTIAL_FRAMES` sets the frames per seed (default 24;
 //! `DIFFERENTIAL_LONG=1` runs 200). Tiles are forced, so content past 1 024 texels tiles.
+//! The seeds run in parallel, each on a thread of its own (the test hooks'
+//! settings and counters are a thread's): `DIFFERENTIAL_WORKERS` at a time,
+//! by default the machine's parallelism.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -35,6 +41,10 @@ use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::{Morph, Renderer, TextureCache, content_stack, frosted};
 
+/// Tests here whose GPU renderer is expected to use more than the file's
+/// default video memory (`headless_wgpu`): none.
+const GPU_MIB: &[(&str, u64)] = &[];
+
 /// Every layer in the scene is trusted to report how its content draws
 /// (`Layer::culled_discovery`): culled discovery is what is under test.
 fn layer<'a>(content: impl Into<El<'a>>) -> iced_texture_cache::Layer<'a, ()> {
@@ -47,8 +57,6 @@ fn cached<'a>(
 ) -> iced_texture_cache::Layer<'a, ()> {
     iced_texture_cache::cached(cache, content).culled_discovery(true)
 }
-
-static ALONE: Mutex<()> = Mutex::new(());
 
 thread_local! {
     /// The retained windows' culled passes, full passes, fallbacks,
@@ -142,6 +150,20 @@ struct State {
     d_lift: bool,
     /// `D`'s member turned.
     d_turn: bool,
+    /// A gradient fill in `A`'s own plane (baked into its texture, tiles or
+    /// live list): 0 none, 1 linear with a hint, 2 repeating radial, 3
+    /// conic in Oklch; its paint changes (`fill_paint`) by its own region
+    /// invalidation, nothing else telling the layer.
+    fill: usize,
+    fill_paint: usize,
+    /// Where the fill is, between it and `A`'s plane: 0 directly; 1 at the
+    /// end of a bottom-anchored scrollable (iced's, or luminate's with
+    /// `own`), scrolled 160 px; 2 inside a turned member layer.
+    fill_place: usize,
+    /// `A` watches its content for changes (`Layer::auto_invalidate`); off,
+    /// only what tells `A` reaches it: a fill's own region, scrolls and
+    /// maps included, is all a fill's change or removal gets.
+    a_auto: bool,
 }
 
 const START: State = State {
@@ -173,6 +195,10 @@ const START: State = State {
     d_row: 2,
     d_lift: false,
     d_turn: false,
+    fill: 0,
+    fill_paint: 0,
+    fill_place: 0,
+    a_auto: true,
 };
 
 thread_local! {
@@ -378,6 +404,38 @@ fn list_d(state: State) -> El<'static> {
     }
 }
 
+/// A gradient leaf: one of three kinds, in one of three paints.
+fn fill(kind: usize, paint: usize) -> El<'static> {
+    use iced_texture_cache::iced_animate::gradient::{
+        CircleSize, Extent, Gradient, HueMethod, Interpolation, LineOffset, PolarSpace, Position,
+        RadialShape,
+    };
+    let (a, b) = (
+        PALETTE[paint % PALETTE.len()],
+        PALETTE[(paint + 2) % PALETTE.len()],
+    );
+    let g = match kind {
+        1 => Gradient::linear(Degrees(25.0 + 40.0 * paint as f32))
+            .stop(a)
+            .hint(LineOffset::fraction(0.3))
+            .stop(b),
+        2 => Gradient::radial(RadialShape::circle(CircleSize::Extent(Extent::ClosestSide)))
+            .stop_at(a, LineOffset::amount(0.0))
+            .stop_at(b, LineOffset::amount(3.0 + paint as f32))
+            .with_repeating(true),
+        _ => Gradient::conic(Degrees(10.0 * paint as f32), Position::center())
+            .stop(a)
+            .stop(b)
+            .stop(a)
+            .with_interpolation(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Longer)),
+    };
+    iced_texture_cache::gradient(g)
+        .border_radius(6.5)
+        .width(37.5)
+        .height(29.0)
+        .into()
+}
+
 #[allow(clippy::too_many_lines)] // one scene, every mutation's part of it
 fn scene(state: State, caches: &Caches) -> El<'static> {
     OWN.with(|own| own.set(state.own));
@@ -411,6 +469,38 @@ fn scene(state: State, caches: &Caches) -> El<'static> {
             .into(),
         b,
     ];
+    if state.fill > 0 {
+        let leaf = fill(state.fill, state.fill_paint);
+        a_members.push(match state.fill_place {
+            1 => {
+                let content = iced::widget::column![space().width(40.0).height(160.0), leaf];
+                if own() {
+                    iced_texture_cache::scrollable(content)
+                        .direction(iced_texture_cache::scrollable::Direction::Vertical(
+                            iced_texture_cache::scrollable::Scrollbar::hidden(),
+                        ))
+                        .anchor_bottom()
+                        .width(45.0)
+                        .height(35.0)
+                        .into()
+                } else {
+                    scrollable(content)
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new().width(0).scroller_width(0),
+                        ))
+                        .anchor_bottom()
+                        .width(45.0)
+                        .height(35.0)
+                        .into()
+                }
+            }
+            2 => layer(container(leaf).padding(3.0))
+                .transform(TransformList::new().rotate(Degrees(15.0)))
+                .translate(Vector::new(30.0, 5.0))
+                .into(),
+            _ => leaf,
+        });
+    }
     if state.far {
         a_members.push(
             layer(solid(PALETTE[2], 10.0, 10.0))
@@ -439,6 +529,7 @@ fn scene(state: State, caches: &Caches) -> El<'static> {
         a_content
     };
     let mut a = cached(caches.a.clone(), a_content)
+        .auto_invalidate(state.a_auto)
         .live_at_rest(state.a_live)
         .transform_style(if state.a_preserve {
             TransformStyle::Preserve3d
@@ -608,11 +699,11 @@ impl Window {
             mouse::Cursor::Unavailable,
         );
         self.cache = Some(ui.into_cache());
-        self.renderer.screenshot(
+        crate::digest::note(self.renderer.screenshot(
             Size::new(SIZE.width as u32, SIZE.height as u32),
             1.0,
             Color::WHITE,
-        )
+        ))
     }
 }
 
@@ -644,7 +735,23 @@ fn mutate(state: &mut State, caches: &Caches, random: &mut Random) -> &'static s
             f();
         }
     };
-    match random.below(28) {
+    match random.below(30) {
+        28 => {
+            // Added, replaced or removed, a fill tells its layer itself (its
+            // own region): no application invalidation.
+            state.fill = (state.fill + 1 + random.below(3) as usize) % 4;
+            if random.below(2) == 0 {
+                state.fill_place = random.below(3) as usize;
+            }
+            "a gradient fill in A's plane (directly, scrolled, or in a turned member): none, linear, repeating radial or conic"
+        }
+        29 => {
+            state.fill_paint = (state.fill_paint + 1) % 3;
+            if random.below(3) == 0 {
+                state.a_auto = !state.a_auto;
+            }
+            "the gradient fill's paint changes (A's own watching on or off)"
+        }
         24 => {
             state.d = (state.d + 1 + random.below(3) as usize) % 4;
             "D: none, live member, tiled member or a live layer of its own"
@@ -966,22 +1073,90 @@ fn frames() -> usize {
         })
 }
 
-fn assert_retained_equals_fresh(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+/// A seed's failure, if any, and its retained windows' discovery totals.
+type SeedResult = (Result<(), String>, [[u64; 6]; 2]);
+
+/// One seed, on a thread of its own named after the test and the seed (the
+/// settings and counters are a thread's: see `testing`): its failure, if
+/// any, and its retained windows' discovery totals.
+fn one_seed(renderer: fn() -> Renderer, seed: u64) -> SeedResult {
     exact_sampling(true);
     force_tiles(true);
     iced_texture_cache::testing::reset_discovery_counts();
-    let failures: Vec<String> = seeds()
-        .into_iter()
-        .filter_map(|seed| run(renderer, seed, frames()).err())
-        .collect();
+    let result = run(renderer, seed, frames());
     force_tiles(false);
+    (
+        result,
+        RETAINED.with(|totals| std::mem::take(&mut *totals.borrow_mut())),
+    )
+}
+
+/// The seeds, run in parallel — `DIFFERENTIAL_WORKERS` at a time (default:
+/// the machine's parallelism, at most `most`; `1` runs them one after
+/// another) — each on a thread of its own; the failures and totals in seed
+/// order, whatever the order they ran in.
+fn assert_retained_equals_fresh(renderer: fn() -> Renderer, most: usize) {
+    let seeds = seeds();
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("differential")
+        .to_owned();
+    let workers = std::env::var("DIFFERENTIAL_WORKERS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(most)
+        })
+        .clamp(1, seeds.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<(u64, SeedResult)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(&seed) =
+                        seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let (result, totals) = std::thread::Builder::new()
+                            .name(format!("{test} seed {seed}"))
+                            .spawn(move || one_seed(renderer, seed))
+                            .expect("a thread for the seed")
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                        done.push((seed, (result, totals)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    results.sort_by_key(|(seed, _)| *seed);
+    let mut totals = [[0_u64; 6]; 2];
+    for (_, (_, seed_totals)) in &results {
+        for (total, seed_total) in totals.iter_mut().zip(seed_totals) {
+            for (total, seed_total) in total.iter_mut().zip(seed_total) {
+                *total += seed_total;
+            }
+        }
+    }
+    let failures: Vec<String> = results
+        .into_iter()
+        .filter_map(|(_, (result, _))| result.err())
+        .collect();
     // How much of the retained windows' drawing was culled (the references
     // never are), and how often a culled pass was found unsound: in frames
     // without `D`, and in frames with it.
-    let [without, with] = RETAINED.with(|totals| std::mem::take(&mut *totals.borrow_mut()));
+    let [without, with] = totals;
     for (name, [culled, full, fallbacks, unknown, records, whole]) in
         [("without D", without), ("with D", with)]
     {
@@ -992,7 +1167,7 @@ fn assert_retained_equals_fresh(renderer: fn() -> Renderer) {
         );
     }
     assert!(
-        seeds().len() < 8 || with[0] > 0,
+        seeds.len() < 8 || with[0] > 0,
         "no layer ever drew culled: {with:?}"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1000,24 +1175,29 @@ fn assert_retained_equals_fresh(renderer: fn() -> Renderer) {
 
 #[test]
 fn retained_equals_fresh() {
-    assert_retained_equals_fresh(headless_tiny_skia);
+    assert_retained_equals_fresh(headless_tiny_skia, usize::MAX);
 }
 
 mod gpu {
     use super::*;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn retained_equals_fresh() {
-        assert_retained_equals_fresh(headless_wgpu);
+        // Eight seeds at a time: each holds up to two devices (the retained
+        // window's and a fresh one's), and a 4 GB GPU (RTX 3050 laptop)
+        // holds about sixty headless renderers at once.
+        assert_retained_equals_fresh(headless_wgpu, 8);
     }
 }

@@ -10,10 +10,12 @@
 //!
 //! Each scene: an outer layer `P` drawn in place (what it is told is in
 //! screen pixels), a tiled group `A` inside it, a member `M` inside `A`
-//! whose patch changes. Tiles are forced; one test at a time.
+//! whose patch changes. Tiles are forced, on the test's thread only (see
+//! `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -32,7 +34,9 @@ use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{Renderer, TextureCache, cached};
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Tests here whose GPU renderer is expected to use more than the file's
+/// default video memory (`headless_wgpu`): none.
+const GPU_MIB: &[(&str, u64)] = &[];
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -209,7 +213,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(self.size.width as u32, self.size.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -230,9 +234,6 @@ fn changed(a: &[u8], b: &[u8], width: usize) -> Vec<(usize, usize)> {
 /// `P` was told, and that the frame of the change and the next equal a
 /// full redraw. Returns the levels `A`'s tiles were recorded at.
 fn assert_changed_pixels_lie_in_the_region(renderer: fn() -> Renderer, case: Case) -> u32 {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     force_tiles(true);
     let caches = Caches::new();
@@ -380,11 +381,13 @@ mod gpu {
     use super::*;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 224, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 

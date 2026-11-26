@@ -5,10 +5,12 @@
 //! and equals the same pane over the layer in one texture, byte for byte.
 //!
 //! Tiles are forced (every texture past one tile counts as too large, so a
-//! 1 300 px pane is cut in parts); process-wide, so one test at a time.
+//! 1 300 px pane is cut in parts) on the test's thread only (see
+//! `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -22,8 +24,6 @@ use iced_texture_cache::stack;
 use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
 use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
 use iced_texture_cache::{container, scrollable};
-
-static ALONE: Mutex<()> = Mutex::new(());
 
 const WINDOW: Size = Size::new(1300.0, 80.0);
 
@@ -136,7 +136,11 @@ fn frames(renderer: Renderer, count: usize) -> Vec<Vec<u8>> {
         );
         cache = ui.into_cache();
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        out.push(renderer.screenshot(physical, 1.0, Color::WHITE));
+        out.push(crate::digest::note(renderer.screenshot(
+            physical,
+            1.0,
+            Color::WHITE,
+        )));
     }
     out
 }
@@ -156,9 +160,6 @@ fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
 /// over the layer in one texture exactly; nothing is left
 /// white (unread); and the differences are not on the parts' seams.
 fn assert_a_pane_larger_than_one_texture_reads_a_tiled_layer(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     force_tiles(false);
     let reference = frames(renderer(), 3).pop().expect("frames");

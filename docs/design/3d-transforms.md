@@ -286,8 +286,37 @@ coverage on both backends (M4) are implemented.
     Both hold the same `f32`s and the shader multiplies them in the same
     order, so the two draw the same bytes (`tests/clips.rs` forces the
     texture on a native adapter through `testing::force_clip_texture` and
-    compares, anti-aliased edges and group opacity included). Several
-    passes were not used. A custom primitive gets passes of its own only
+    compares, anti-aliased edges and group opacity included). A store
+    holds at most what the device allows (`max_storage_buffer_binding_size`
+    and `max_buffer_size`, or `max_texture_dimension_2d` rows); a frame
+    with more planes fills further stores, *pages*, kept across frames,
+    and each composite binds the page holding its run, so the split costs
+    a bind group switch, not a pass. A single clip with more planes than a
+    whole page is drawn from a **coverage mask**: the clip's coverage of
+    each pixel centre, by the same rule (`clamp(0.5 + d)` per plane, the
+    product in order, in `f32`), computed on the CPU over the part of the
+    target the composite can draw (its bounds, in device pixels, within the
+    target) and kept as `R32Float` (no rounding added), in tiles no larger
+    than the device's texture limit that partition that region; each tile is
+    an instance of the composite drawn in its own slot (the order of
+    composites is kept), outside its tile it covers nothing. Tiles are
+    kept across frames by the planes' bits and their rectangle (transforms
+    and scale are in the device planes), so a still clip is rasterised
+    once. Measured: byte-identical to the planes on every deep-clip case,
+    in one tile and in tiles of 16 texels, with overlapping and moving
+    clips and group opacity (`testing::simulate_clip_mask_tile`). The CPU
+    backend evaluates coverage directly and has no store to exceed. Tested under
+    a simulated limit (`testing::simulate_clip_plane_limit`: 64 planes in a
+    buffer, one row in a texture, against the unlimited frames byte for
+    byte). The deep-clip test compares each frame with the geometry
+    within one level; a nest in a group at opacity α within 1 + α + 0.01:
+    two eight-bit writes (the group's surface, then its blend), and Vulkan
+    lets a float-to-unorm write return either neighbouring integer, only
+    recommending round-to-nearest. Intel's and llvmpipe's blends do not
+    round to nearest — iced's own quads at alpha ½ over white come out a
+    level low for 127 of 256 grey levels on Intel and 64 on llvmpipe, none
+    on NVIDIA — so the group case measures 1.21 there (NVIDIA under 0.9).
+    Several passes were not used. A custom primitive gets passes of its own only
     through `Primitive::render`, which `iced_wgpu` calls when `draw`
     returns `false` (`iced_wgpu` 0.14 `src/primitive.rs` 47 and 60, `draw` and
     `render`); and it calls them late: in a layer it first draws every
@@ -327,13 +356,18 @@ coverage on both backends (M4) are implemented.
   alike; nothing is drawn upright or left out.
   - *Levels of detail.* Tiles form a quadtree over the layer's texel
     grid: a level-L tile is 1024 texels of `2^L` texels of the layer each
-    (`TILE_TEXELS`, `node::visible_tiles`; at most 10 levels). The
+    (`TILE_TEXELS`, `node::visible_tiles`; levels 0 to 14,
+    `MAX_TILE_LEVEL`: a grid has at most `2^24` texels a side, so one tile
+    of the coarsest level covers it and the quadtree has one root). The
     quadtree is split from the
     coarsest tile while a leaf's texels are coarser than the device pixels
     it covers (the largest singular value of the map's Jacobian, measured
     at the corners and centre of its visible part, times the device scale)
     and the layer stays within 64 tiles (`MAX_TILES`, 256 MiB), the leaf
-    furthest from its detail first. So a far or heavily minified region —
+    furthest from its detail first. Only the cells the visible part meets
+    are looked at, and each leaf's need and visible children are worked
+    out once, so finding a frame's tiles looks at a bounded number of
+    cells whatever the extent (a few hundred; `testing::tile_work`). So a far or heavily minified region —
     perspective, a morph — takes a coarser level, a genie (which may move
     any part anywhere: all of the layer is visible) shows all of the layer
     at whatever levels the budget holds, and nothing is ever left out.
@@ -352,7 +386,14 @@ coverage on both backends (M4) are implemented.
     (`reduce.rs`, `TextureRenderer::reduce`) and its reductions kept
     between frames, and a level-L tile is copied together from the level-L
     reductions of the areas under it, its gutter included (every coarse
-    texel's footprint lies in one area). So a far region shown again, or a
+    texel's footprint lies in one area). That holds up to level 4
+    (`EXACT_LEVELS`); a coarser tile is assembled the same way from areas
+    drawn at level `L − 2` (`SUPERSAMPLED_LEVELS`, `node::area_level`;
+    areas are keyed by the level they are drawn at), each of its texels the
+    linear-light average of 16 texels of the content drawn there. So a
+    coarse tile costs at most 324 area draws (18 a side at level 4, the
+    gutter reaching into the neighbours; 36 past it) whatever its level,
+    where `4^L` at level 14 would be 268 million. So a far region shown again, or a
     coarse tile beside one built already, draws nothing
     (`a_far_region_shown_again_draws_nothing`); a level missing is reduced
     from the finest kept one.
@@ -575,6 +616,211 @@ coverage on both backends (M4) are implemented.
     halved (the same `reduce`) as many times as its texels are finer than
     the tile's, measured by the largest stretch of its map there
     (`node::mip`, kept per member until it records again).
+  - *Extreme extents (the tile-overflow class).* Everything about a
+    layer's grid is bounded by construction, from twenty thousand pixels
+    to `f32::MAX`. (1) The grid a layer's tiles are addressed on has at
+    most `2^24` texels a side (`geometry::MAX_GRID_TEXELS`, the last
+    integer `f32` counts exactly). The cap applies to what is addressed,
+    never to what is shown: `composite_geometry` keeps the layer's own
+    resolution whatever its extent, and a tiled layer longer than one grid
+    addresses the window of its grid around what was last in view
+    (`node::addressed`, aimed by `node::aim` when the view leaves it), in
+    whole blocks of `2^20` texels from its corner (`window_around`), so a
+    window moves only when the view crosses a block and a move starts its
+    tiling over (its keys name other cells). Content far from the view,
+    however far, never lowers the resolution of what is in it. The window
+    is coarser only where what is shown has no finer detail to give:
+    halved level by level while `f32`'s spacing at the window's farthest
+    coordinate is wider than a texel (layout itself is no finer there), and
+    fitted to one grid (`addressable_scale`, rounded up so it reaches the
+    far edge) when the view itself is longer than a grid. Before, the whole
+    layer was recorded at `2^24` texels over its extent: a small on-screen
+    checkerboard followed by a 10¹⁰-unit spacer in the same layer lost its
+    black pixels (`tests/far_content.rs`); before that, the texel count
+    saturated at `u32::MAX` and content past 4.29·10⁹ texels was never
+    tiled. (2) A group surface grown to a far member, or over a layer
+    longer than a grid (`surface_picture`), keeps the layer's resolution
+    and is tiled over the same kind of window of the grown extent around
+    what is in view, in blocks of `2^20` texels (`SURFACE_WINDOW_TEXELS`),
+    the tile's place hashed into its stamp since keys then name other
+    rectangles. Its near edges are moved out to the texel grid of level 4
+    (`aligned`, 16 texels): an overflow to the left or the top, off
+    screen, shifted the surface's coarse texels by an odd number of units,
+    and a minified view of the layer showed other pixels. Not to the
+    coarsest level's (`2^14` texels): that moved the surface's tile
+    boundaries by up to a tile, and an ordinary overflowing group recorded
+    15 surface tiles for 9 (`tests/propagation.rs`). Instead, every level's
+    texels are anchored to the layer's corner, independently of where the
+    surface starts (round 7): a surface's grid keeps the layer's extent it
+    grew from (`Picture::grown_from`), each tile's texture has its near
+    edges moved out to its level's texel grid from the layer's corner
+    (`anchored`, less than one texel of the level, its far edges kept
+    whole texels), and the rectangle the compositor reads that grid from
+    has its near edges moved out the same way (`grid_rect`:
+    `geometry::tile_window` finds a tile's texels by whole-texel offsets
+    from it). Tile keys, owned parts and so tile boundaries and counts are
+    unchanged (propagation still uses 9 surface tiles). Two more inputs
+    the surface's extent fed: the coarsest level of the surface's quadtree
+    was its grid's own (the first level one tile covers), so how far the
+    members reached capped the level a minified view got (a surface 43
+    tiles wide drew a view needing level 7 at level 6, one reaching
+    farther at level 7) — a surface's quadtree now starts at
+    `MAX_TILE_LEVEL` whatever its grid (a level past the grid's own is its
+    one tile there; a layer's own quadtree keeps its extent's levels, past
+    which its tiles would only blur); and the grown extent was a
+    `Rectangle`, whose far edge `f32` rounds to its spacing at the near one
+    — a member 6·10²³ units to the left cut the window at `x = 0` and the
+    view lost its content — now kept by its edges in `f64`
+    (`overflow_edges`, `Edges`). Minified 32 to 8 192 times
+    (levels 5 to 13; level 14 needs a scale below `1e-4` at a scale factor
+    of 1, which hides a layer by design), a member moved off screen to the
+    left, up or both by any amount up to 3·10³⁸ shows the view as moved
+    just off screen (`far_content.rs`, both backends). Before, a member
+    3·10¹² units out overflowed `i32` in `visible_tiles` (a panic in debug,
+    nothing drawn in release). (3) Cell, edge and texel arithmetic is
+    `i64`/`f64` (`tile_of`, `record_tiles`), each edge the exact grid line
+    rounded once — before, a coarse tile past `2^31` texels overflowed
+    `i32` in its assembly. (4) The open ends of the part a tile owns are
+    relative to the layer (`open_edge`: 64 extents past it, finite): the
+    fixed ±10⁶ before dropped content past a million units, and a last
+    tile starting past it had `left > right`, which the shader took as "no
+    test" (double-drawn gutters) and the resampler as "nothing" — the
+    backends diverged. The uv the shader is given is clamped to `±10⁶`
+    layer lengths, so it is finite for any layer. (5) A view of a far part
+    of a layer narrower than `f32`'s spacing there collapses to a point;
+    its preimage is then the bounds of its corners' images grown to the
+    next `f32` (`corners_mapped`), not nothing. (6) Scales are clamped at
+    `f32::MIN_POSITIVE`, not `f32::EPSILON`, which had shrunk the tiles of
+    a coarse grid a million times and left most of it unreachable. (7)
+    Glass reads only the cells of the layer's extent (`cells_over`: a pane's
+    preimage far or huge overflowed `i64` or iterated without end), and
+    judges a level by at most 4 096 cells (`GLASS_JUDGED_CELLS`); over a
+    layer longer than a grid it reads the window of it around what the pane
+    sees, at the layer's resolution. (8) The software resampler clamps a
+    sample to a grid narrower than one texel at that texel (a layer far
+    thinner than its coarse texels): it panicked on `clamp(0.5, 0.49…)`.
+    (9) Round 8, one texture or tiles: whether a group is drawn from one
+    surface texture or in surface tiles depended on whether one texture
+    holds it with its overflow, and one texture is read at full
+    resolution, so a minified group aliased while the same group with a
+    member far off screen was drawn prefiltered (a sixteenth: 561 pixels
+    of 10 800 differed). A group is now drawn in surface tiles wherever
+    the tiles it would show are coarser than full resolution anywhere
+    (`surface_minified`: the tiles `surface_tiles` would choose), whatever
+    its overflow; one texture only ever holds a group drawn at full
+    resolution, where it and its tiles read the same texels with the same
+    weights. `tests/overflow_cut.rs` (both backends): small and far
+    overflow, up and up-and-left, from ×1.5 to a sixteenth, a scale
+    animation from ×1 to an eighth and back frame by frame (the frames
+    that change path included), and two perspectives — every pixel alike;
+    `far_content.rs` extends its property to a small group (24 seeded
+    cases: a member painting nothing moved 10⁴ to 3·10³⁸ left, up or both,
+    ×2 to ×0.45 of `unit`, against the member moved 40 units), and checks
+    the paths taken. The same rule, everywhere a texture is minified: a
+    group flattened as a plane of a 3D context goes to surface tiles when
+    minified (`collect`, `surface_minified` with `keeps`); a layer with no
+    members drawn from one texture is prefiltered whenever it is minified
+    (`mip`, on screen as well as into a coarse surface tile — the
+    `PREFILTER` flag is gone), at the finest level any visible point needs
+    (the stretch at the visible part's corners and centre, the largest of a
+    homography's over a rectangle being at a corner), and at full
+    resolution when what is in view reaches the eye's plane (a corner there
+    has no stretch to measure and is magnified without bound: dropping it
+    picked a coarse level for a layer magnified where it was hit,
+    `transform3d.rs`'s reviewed diagonal cut); and a tiled layer's
+    quadtree starts at its grid's coarsest level or, where the view needs
+    it, at the coarsest level any visible point needs (`coarsest_needed`),
+    so a layer too large for one texture is no longer left at its grid's
+    coarsest level (a 1 749-unit layer stopped at level 1 and aliased at a
+    fifth; `tests/extremes.rs`' 20 000-unit layer seen whole stopped at
+    level 5 for the level 8 its view needs). Starting every layer at
+    `MAX_TILE_LEVEL`, as a surface does, cost 216 cells looked at per frame
+    for 108 in the same view (its per-frame budget is 40 000); it now
+    starts where the view needs. One texture and tiles
+    agree up to level 4; past it a tile is assembled from areas drawn two
+    levels finer and differs from the exact reduction (`docs/known-issues.md`).
+    And the backends sample alike: the software resampler read a tile's
+    gutter past the layer's grid where the shader clamps Catmull-Rom's
+    taps to the grid (`reconstruct_at`); it now clamps as the shader does
+    (`resample::catmull_rom_taps_stay_in_the_grid`). That was not all: a
+    Catmull-Rom lobe rings past its own alpha at an edge into
+    transparency, and the software backend held each channel to the alpha
+    (`write_straight`) where `wgpu`'s target clamped it to one only, so a
+    channel past its alpha brightened the background — up to 20 levels at
+    a layer's edges. Both now hold the sample to a premultiplied colour
+    before its coverage scales it (`fs_main`, `write_straight`).
+    `overflow_cut.rs`' `backends_clamp_catmull_rom_alike` compares the
+    backends with a cut and without, bilinear and Catmull-Rom, on content
+    whose edges are whole units (iced's backends rasterise quads meeting at
+    a fraction differently, which no composite can make alike). *The cut*
+    (round 8): a group surface's composite carries the shape the group
+    paints, `Composite::cut` (`geometry::Cut`): its own extent and each
+    member's footprint cut by its explicit clip (`node::painted_shape`),
+    as up to 8 rectangles by their edges in `f64`, in the layer's space —
+    past 8, the two whose union adds the least area are merged, a rule of
+    what is painted alone. Both backends ramp each rectangle's edges as a
+    quad's (a device pixel wide) and take the largest coverage
+    (`cut_coverage` in the shader, `Cut::coverage` on the CPU), in place
+    of the quad's own edges, and read the texture past the layer's grid
+    as recorded there (its gutter) instead of clamped to the grid's last
+    texel. Before, both the ramp and the clamp were where the surface's
+    texture ended: a member far up whose footprint was wider than the
+    layer moved the right edge out, and the coarse texel straddling the
+    layer's edge showed past it (24 to 66 pixels a frame). Clipping is now
+    independent of where the surface's texture or its tiles end and of how
+    far it overflows (`overflow_cut.rs`'s `far_edges`, both backends). A
+    rebased far tile (`draw_tile`, past `2^16` texels) has the cut moved
+    to its corner in `f64` and held within two tiles of it
+    (`Cut::moved`), as the layer's rectangle is. The cut rides in the
+    composite's uniform: `Params` is 448 bytes (8 rectangles and their
+    count in `sampling.y`). Not cut: a group flattened as a plane of a 3D
+    context (its pieces go through `ContextPlane`, not `Composite`) and
+    glass reading a group's surface, which still end where the surface's
+    texture does.
+    *Precision.* The composite resolves a layer's texel to
+    `|x|·scale·2^-24` at `x` units from its origin — on both backends, by
+    different arithmetic (a homography from the fragment's position, an
+    affine map), so past `2^16` texels they rounded apart, and past `2^23`
+    a pixel's centre `x.5` itself rounds: a one-pixel checkerboard twelve
+    million pixels along was drawn a pixel off, differently on each
+    backend. There, under a 2D map without a warp, a tile is composited
+    from its own corner (`node::draw_tile`): the map composed with the move
+    to it in `f64` (and in `Placed::new`, a product of translations past
+    `2^16` in `f64`), the rectangles measured from it, the layer's cut to
+    two tiles around it with its real edges kept. Near the origin, under
+    perspective or a warp, the layer's own arithmetic is kept bit for bit.
+    What stays: iced's own layout is `f32` (a coordinate of 10¹² is a
+    multiple of 131 072), and a layer recorded coarser than its view
+    magnifies its texels, so where iced's backends rasterise an edge
+    differently — two quads meeting at a fraction of a pixel, tiny-skia
+    letting the background through (`iced_draws_quads_meeting_at_a_fraction_differently`)
+    — the magnified texel shows it. *Tests* (`tests/extremes.rs`, both
+    backends): a square of four stripes 2·10⁴, 3·10⁹, 10¹⁰, 10¹², 10²⁰, 10³⁰
+    and 3·10³⁸ long, at its far end at full and half size, across a stripe
+    boundary, at its far corner and as small as a layer is drawn (a uniform
+    scale below `1e-4` is singular, hidden by design): every pixel the
+    stripe, background or — where `f32` cannot place an edge — a blend of
+    its neighbours and the background (as coverage blends them, or, since
+    round 8 draws the view seen whole at the level it needs, as a
+    prefiltered level does: linear-light averages interpolated in the
+    texture's encoding and laid over the background); at most 40 000 cells looked at, 64
+    tiles recorded and 20 736 areas drawn per frame; the backends within
+    2/255 wherever the content is placed exactly. A group with a member
+    3·10¹² out shows its own content at full resolution.
+    `tests/far_content.rs` (both backends): the reviewer's case — a
+    one-pixel checkerboard and a 10¹⁰-unit spacer after it in one layer —
+    shows every pixel as the checkerboard alone does, alike on both
+    backends; a property test adds far content of 32 seeded shapes (reach
+    10⁴–10¹⁰ or up to 3·10³⁸, across, down or both; empty, a square at its
+    end, a member laid out there, a member moved there by its transform)
+    to a layer viewed at ×1, ×2, ×0.5 and ×1.5, and every pixel equals the
+    same content a short way off; a member overflowing off screen to the
+    left keeps a minified view's pixels. Unit tests
+    (`node/extent_tests.rs`) cover the grid, the edges, the cells, the
+    open ends, the glass cells and the window: its resolution is the
+    layer's for an ordinary view whatever the extent, it holds the view on
+    the layer's texel grid, and is coarser only for a view longer than a
+    grid.
   - *Seams.* Each tile is recorded with a 4-texel gutter (`GUTTER_TEXELS`,
     past Catmull-Rom's two-texel reach) and draws only the part it owns,
     half-open, open-ended along the layer's own edges. Edges are computed
@@ -802,7 +1048,7 @@ coverage on both backends (M4) are implemented.
   subtree's versions changes (props, attachments, own textures, lists),
   so a perspective change inside a group re-composites it.
   `ancestors.rs` remains for widgets that bake content into a texture
-  (radial gradients in motion).
+  (a gradient fill, by its own region).
 - **Glass.** The store maps a layer's cache to its flattened picture
   (`TextureRenderer::note_flattened`); entries die with their textures
   (`Entries::trim`). A context read by glass is drawn into the surface over
@@ -1418,7 +1664,9 @@ tree tag, state, children and `operate` to their content,
   `TextureCache`: a layer removed from the tree drops its handles (its
   state's, and the scene node's once the layer around finds its members
   again, that frame); its texture goes at the first frame boundary (a
-  present, a headless screenshot) after the last handle, an application's
+  present, a headless screenshot, or one refused because the frame was
+  drawn for another scale — every frame ends exactly once) after the last
+  handle, an application's
   included, is dropped. A texture whose handles live but that no way of
   drawing uses any more is freed at the boundary after a whole frame in
   which nothing used it. The test records a member under an explicit
@@ -1582,7 +1830,10 @@ back to the one that added the test (`b08fe6b`, checked there and at
 and nothing adapter-specific; the 1.3 it first asked for was never met
 here. A free second axis would give 1; the bound is halfway.
 
-`texture_cache/tests/tiles.rs`: a text editor and a canvas 17 000 px long
+`texture_cache/tests/extremes.rs`: layers from 2·10⁴ to 3·10³⁸ long on
+both backends, every view the picture it should be within a bounded
+work per frame, and a checkerboard twelve million pixels along exact (see
+*Extreme extents*). `texture_cache/tests/tiles.rs`: a text editor and a canvas 17 000 px long
 (past both backends' limits), as a root, a member of a turned layer, a
 plane of a preserve-3d context and a member under group opacity, each equal
 to the same widget at a size one texture holds; far into each, across a

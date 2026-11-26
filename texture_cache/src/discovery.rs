@@ -23,7 +23,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use iced_animate::transform::Matrix3d;
 use iced_core::widget::Operation;
@@ -186,7 +185,7 @@ pub(crate) fn discover(bounds: Rectangle, walk: impl FnOnce(&mut dyn Operation))
     let mut operation = Walk::default();
     walk(&mut operation);
     let candidates = FOUND.with(|found| std::mem::replace(&mut *found.borrow_mut(), outer));
-    let _ = WALKS.fetch_add(1, Ordering::Relaxed);
+    count(WALKS);
     let shown = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -506,7 +505,7 @@ impl Culling {
     pub(crate) fn new(node: &Node, bounds: Rectangle, visible: Rectangle) -> Option<Self> {
         let discovery = node.discovery.borrow().clone()?;
         if !discovery.eligible {
-            let _ = UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            count(UNKNOWN);
             return None;
         }
         if discovery.bounds != bounds || node.untrusted.get() {
@@ -539,7 +538,7 @@ impl Culling {
             .unwrap_or(Rectangle::new(bounds.position(), iced_core::Size::ZERO));
         // Nothing to save: all of it is in view (or on the way).
         if viewport == bounds {
-            let _ = WHOLE_IN_VIEW.fetch_add(1, Ordering::Relaxed);
+            count(WHOLE_IN_VIEW);
             return None;
         }
         let mut predicted = Vec::new();
@@ -737,14 +736,14 @@ pub(crate) fn outside<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn with_pass(parent: &Node, culling: Option<&Culling>, f: impl FnOnce()) -> bool {
     let Some(culling) = culling else {
         if RECORDING.with(Cell::get) {
-            let _ = TEXTURE_RECORDS.fetch_add(1, Ordering::Relaxed);
+            count(TEXTURE_RECORDS);
         } else {
-            let _ = FULL_PASSES.fetch_add(1, Ordering::Relaxed);
+            count(FULL_PASSES);
         }
         outside(f);
         return true;
     };
-    let _ = CULLED_PASSES.fetch_add(1, Ordering::Relaxed);
+    count(CULLED_PASSES);
     let entry = Entry::Pass {
         parent: std::ptr::from_ref(parent) as usize,
         culled: culling.viewport,
@@ -767,7 +766,7 @@ pub(crate) fn with_pass(parent: &Node, culling: Option<&Culling>, f: impl FnOnce
         && joined.len() == predicted.len()
         && joined.iter().zip(&predicted).all(|(a, (b, _))| a == b);
     if !sound {
-        let _ = FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        count(FALLBACKS);
     }
     sound
 }
@@ -854,15 +853,38 @@ pub(crate) fn with_viewports<R>(culled: Rectangle, full: Rectangle, f: impl FnOn
 
 // --- Switches and counters ------------------------------------------------
 
-static ENABLED: AtomicBool = AtomicBool::new(true);
-static WALKS: AtomicU64 = AtomicU64::new(0);
-static CULLED_PASSES: AtomicU64 = AtomicU64::new(0);
-static FULL_PASSES: AtomicU64 = AtomicU64::new(0);
-static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static UNKNOWN: AtomicU64 = AtomicU64::new(0);
-static TEXT_DRAWS: AtomicU64 = AtomicU64::new(0);
-static TEXTURE_RECORDS: AtomicU64 = AtomicU64::new(0);
-static WHOLE_IN_VIEW: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// What discovery did on this thread (see `testing::DiscoveryCounts`):
+    /// walks, culled passes, full passes, fallbacks, unknown contents, text
+    /// draws, texture records, full passes wholly in view. Per thread, as
+    /// drawing is: tests running in parallel count their own.
+    static COUNTS: [Cell<u64>; 8] = const {
+        [
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+            Cell::new(0),
+        ]
+    };
+}
+
+const WALKS: usize = 0;
+const CULLED_PASSES: usize = 1;
+const FULL_PASSES: usize = 2;
+const FALLBACKS: usize = 3;
+const UNKNOWN: usize = 4;
+const TEXT_DRAWS: usize = 5;
+const TEXTURE_RECORDS: usize = 6;
+const WHOLE_IN_VIEW: usize = 7;
+
+/// Counts one of [`COUNTS`].
+fn count(which: usize) {
+    let _ = COUNTS.try_with(|counts| counts[which].set(counts[which].get() + 1));
+}
 
 thread_local! {
     /// Whether a texture is being recorded: its whole content, which no
@@ -888,46 +910,28 @@ pub(crate) fn replaying<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Whether culled passes are used at all.
+/// Whether culled passes are used at all: `testing::cull_members`, a
+/// setting of the drawing thread.
 pub(crate) fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
-}
-
-pub(crate) fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+    crate::diagnostics::settings().cull_members
 }
 
 pub(crate) fn count_text_draw() {
     if REPLAYING.with(Cell::get) == 0 {
-        let _ = TEXT_DRAWS.fetch_add(1, Ordering::Relaxed);
+        count(TEXT_DRAWS);
     }
 }
 
-/// The counters: see `testing::DiscoveryCounts`.
+/// This thread's counters: see `testing::DiscoveryCounts`.
 pub(crate) fn counts() -> [u64; 8] {
-    [
-        WALKS.load(Ordering::Relaxed),
-        CULLED_PASSES.load(Ordering::Relaxed),
-        FULL_PASSES.load(Ordering::Relaxed),
-        FALLBACKS.load(Ordering::Relaxed),
-        UNKNOWN.load(Ordering::Relaxed),
-        TEXT_DRAWS.load(Ordering::Relaxed),
-        TEXTURE_RECORDS.load(Ordering::Relaxed),
-        WHOLE_IN_VIEW.load(Ordering::Relaxed),
-    ]
+    COUNTS.with(|counts| counts.each_ref().map(Cell::get))
 }
 
+/// Zeroes this thread's counters.
 pub(crate) fn reset_counts() {
-    for counter in [
-        &WALKS,
-        &CULLED_PASSES,
-        &FULL_PASSES,
-        &FALLBACKS,
-        &UNKNOWN,
-        &TEXT_DRAWS,
-        &TEXTURE_RECORDS,
-        &WHOLE_IN_VIEW,
-    ] {
-        counter.store(0, Ordering::Relaxed);
-    }
+    COUNTS.with(|counts| {
+        for counter in counts {
+            counter.set(0);
+        }
+    });
 }

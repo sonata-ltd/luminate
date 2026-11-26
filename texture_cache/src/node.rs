@@ -22,7 +22,7 @@ use iced_core::{Point, Rectangle, Size, Transformation, Vector};
 use crate::clip::ClipPolygon;
 use crate::context::ContextPlane;
 use crate::filter::FilterQuality;
-use crate::geometry::CompositeGeometry;
+use crate::geometry::{CompositeGeometry, Cut};
 use crate::record::{Composite, Record, TextureRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
@@ -69,6 +69,15 @@ pub(crate) struct Picture {
     pub(crate) backface: BackfaceVisibility,
     /// Nothing to draw: fully transparent, or a morph with nothing showing.
     pub(crate) hidden: bool,
+    /// For a group surface's grid (see `surface_picture`): the layer's own
+    /// extent it was grown from to hold its members' overflow. Its corner
+    /// is where the texels of every level of the surface's tiles are
+    /// anchored (`anchored`), and the surface's quadtree has every level
+    /// (`visible_tiles`), so that how far the members reach — to the left
+    /// or the top, or anywhere — never moves a level's texels or caps the
+    /// level a view gets. `None`: a layer's own grid, anchored at its
+    /// corner, its levels its extent's.
+    pub(crate) grown_from: Option<Rectangle>,
 }
 
 /// Where a member lies in its parent's content: the translations and the
@@ -110,9 +119,40 @@ pub(crate) enum Strategy {
 /// so their samples agree where they meet.
 pub(crate) const TILE_TEXELS: f32 = 1024.0;
 
-/// The coarsest level of detail: a full-resolution area of
+/// The coarsest level a texture is halved to: a full-resolution area of
 /// [`TILE_TEXELS`] (`2^10`) reduces to one texel there.
 pub(crate) const MAX_LEVEL: u32 = 10;
+
+/// The coarsest level of a tile: one tile of it covers a grid of
+/// [`MAX_GRID_TEXELS`](crate::geometry::MAX_GRID_TEXELS) (`2^24`) texels a
+/// side, the largest grid a layer's tiles are addressed on (`2^14` tiles a
+/// side at full resolution; a longer layer addresses a window of its grid:
+/// [`addressed`]), so the quadtree has one root whatever the layer's
+/// extent.
+pub(crate) const MAX_TILE_LEVEL: u32 = 14;
+
+/// The levels of detail assembled from areas drawn at full resolution:
+/// every texel the exact area average, in linear light, of the content's
+/// full-resolution texels under it.
+pub(crate) const EXACT_LEVELS: u32 = 4;
+
+/// How many levels finer than a coarser tile (past [`EXACT_LEVELS`]) the
+/// areas it is assembled from are drawn at: each of its texels the area
+/// average of `4^2` texels of the content drawn there.
+pub(crate) const SUPERSAMPLED_LEVELS: u32 = 2;
+
+/// The level the areas a tile of `level` is assembled from are drawn at:
+/// full resolution up to [`EXACT_LEVELS`], else [`SUPERSAMPLED_LEVELS`]
+/// finer than the tile. So a coarse tile is assembled from at most
+/// `(2^EXACT_LEVELS + 2)^2` areas (its gutter reaching into its
+/// neighbours'), whatever its level: the work of a tile is bounded.
+pub(crate) fn area_level(level: u32) -> u32 {
+    if level <= EXACT_LEVELS {
+        0
+    } else {
+        level - SUPERSAMPLED_LEVELS
+    }
+}
 
 /// The texels of content recorded around each tile beyond the part it
 /// draws: what a kernel reaching past a tile's edge (Catmull-Rom's two
@@ -128,6 +168,10 @@ const MAX_TILES: usize = 64;
 /// A tile's place: its level of detail (0 full resolution, each level half
 /// the one before) and its cell in that level's grid.
 pub(crate) type TileKey = (u32, i32, i32);
+
+/// An area's place: the level it is drawn at (see [`area_level`]) and its
+/// cell of [`TILE_TEXELS`] texels of that level, from the layer's corner.
+pub(crate) type AreaKey = (u32, i32, i32);
 
 /// A tile's texture and what it was recorded from.
 #[derive(Debug, Clone)]
@@ -156,8 +200,10 @@ impl TileEntry {
     }
 }
 
-/// One full-resolution area of a tiled layer's content: `TILE_TEXELS`
-/// square, on a grid from its texture's corner. Coarser tiles are assembled
+/// One area of a tiled layer's content: `TILE_TEXELS` square at the level
+/// it is drawn at (full resolution, or for the coarsest tiles a level
+/// finer than theirs: [`area_level`]), on a grid from its texture's
+/// corner. Coarser tiles are assembled
 /// from areas' reductions, which are kept between frames, so a far region
 /// shown again, or a coarse tile next to one already built, draws nothing;
 /// and a change re-draws only the areas it touches (`invalidate_region`) or
@@ -199,30 +245,9 @@ pub(crate) fn level_bytes(level: u32) -> u64 {
 /// least recently used lose their finest reductions first.
 pub(crate) const PYRAMID_BUDGET: u64 = 64 << 20;
 
-/// Full-resolution areas drawn, and areas reduced, since the process
-/// started; the bytes every pyramid holds now. Diagnostics only.
-pub(crate) static AREA_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static AREA_REDUCTIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-/// Blocking read-backs from the GPU (`renderer::read_back_for_tests`, the
-/// crate's only one). Diagnostics only: drawing must make none — in
-/// particular `TextureRenderer::hash_area`, whose readings arrive
-/// asynchronously.
-pub(crate) static SYNC_READBACKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Areas found changed when drawn again: at once on the CPU, when the GPU's
-/// reading arrives on wgpu.
-pub(crate) static AREA_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static PYRAMID_BYTES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-pub(crate) static PYRAMID_TEXTURES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Content drawn into tiles and areas since the process started.
-/// Diagnostics only.
-pub(crate) static CONTENT_DRAWS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+// The counters of tiling's work (areas drawn and reduced, cells looked at,
+// tiles recorded, the bytes every pyramid holds) are kept per drawing
+// thread: see `diagnostics::Local`.
 
 /// A stamp for "now", increasing: when an area was last used.
 pub(crate) fn next_frame(_node: &Node) -> u64 {
@@ -237,7 +262,7 @@ pub(crate) fn evict_areas(node: &Node) {
     let mut areas = node.areas.borrow_mut();
     let mut bytes: u64 = areas.values().map(Area::bytes).sum();
     if bytes > PYRAMID_BUDGET {
-        let mut order: Vec<((i32, i32), u32, u64)> = areas
+        let mut order: Vec<(AreaKey, u32, u64)> = areas
             .iter()
             .flat_map(|(at, area)| {
                 area.levels
@@ -259,12 +284,12 @@ pub(crate) fn evict_areas(node: &Node) {
         areas.retain(|_, area| !area.levels.is_empty() || area.checked != u64::MAX);
     }
     let before = node.pyramid_bytes.replace(bytes);
-    let _ = PYRAMID_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-    let _ = PYRAMID_BYTES.fetch_sub(before, std::sync::atomic::Ordering::Relaxed);
+    crate::diagnostics::add(|local| &local.pyramid_bytes, bytes);
+    crate::diagnostics::sub(|local| &local.pyramid_bytes, before);
     let textures: u64 = areas.values().map(|area| area.levels.len() as u64).sum();
     let before = node.pyramid_textures.replace(textures);
-    let _ = PYRAMID_TEXTURES.fetch_add(textures, std::sync::atomic::Ordering::Relaxed);
-    let _ = PYRAMID_TEXTURES.fetch_sub(before, std::sync::atomic::Ordering::Relaxed);
+    crate::diagnostics::add(|local| &local.pyramid_textures, textures);
+    crate::diagnostics::sub(|local| &local.pyramid_textures, before);
 }
 
 /// One tile of a tiled layer, in its layout space.
@@ -336,6 +361,9 @@ pub(crate) struct Node {
     /// Its tiles were let go of (see [`Node::release_unused`]): the next
     /// tiling starts over.
     pub(crate) tiles_released: Cell<bool>,
+    /// What of a tiled layer longer than one grid was last in view: the
+    /// window of its grid it addresses lies around it (see [`addressed`]).
+    pub(crate) grid_aim: Cell<Option<Rectangle>>,
     /// Whether it was last drawn as a group (or a flattened plane) from
     /// surface tiles rather than one surface: glass over it then reads a
     /// flattened picture built for it (`flatten_for_glass`).
@@ -420,7 +448,7 @@ pub(crate) struct Node {
     pub(crate) tiles: RefCell<std::collections::HashMap<TileKey, TileEntry>>,
     /// The reduction pyramid of a tiled layer's content, kept between frames:
     /// see [`Area`].
-    pub(crate) areas: RefCell<std::collections::HashMap<(i32, i32), Area>>,
+    pub(crate) areas: RefCell<std::collections::HashMap<AreaKey, Area>>,
     /// The bytes its pyramid held when last counted: see [`evict_areas`].
     pub(crate) pyramid_bytes: Cell<u64>,
     /// And the textures.
@@ -461,14 +489,8 @@ pub(crate) struct Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        let _ = PYRAMID_BYTES.fetch_sub(
-            self.pyramid_bytes.get(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let _ = PYRAMID_TEXTURES.fetch_sub(
-            self.pyramid_textures.get(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        crate::diagnostics::sub(|local| &local.pyramid_bytes, self.pyramid_bytes.get());
+        crate::diagnostics::sub(|local| &local.pyramid_textures, self.pyramid_textures.get());
     }
 }
 
@@ -482,6 +504,7 @@ impl Node {
             glass_used: Cell::new(false),
             dropped: Cell::new(false),
             tiles_released: Cell::new(false),
+            grid_aim: Cell::new(None),
             surface_in_tiles: Cell::new(false),
             picture: PictureCell::default(),
             walked: PictureCell::default(),
@@ -859,6 +882,18 @@ pub(crate) fn render<R: TextureRenderer>(
                 return;
             }
         } else {
+            // Minified anywhere it shows: in surface tiles, each prefiltered
+            // to the level its part needs, as a group too large for one
+            // texture is drawn — never one texture read at full resolution,
+            // which aliases. Whether one texture holds the group depends on
+            // how far its members overflow it, which must not change how it
+            // is minified (`tests/overflow_cut.rs`).
+            if let Some(drawn) = &drawn
+                && surface_minified(node, &picture, renderer, drawn, viewport, false)
+            {
+                draw_surface_tiles(node, &picture, renderer, drawn, viewport);
+                return;
+            }
             if let Some(region) = drawn
                 .as_ref()
                 .and_then(|drawn| build_surface(node, &picture, renderer, drawn, viewport))
@@ -873,6 +908,8 @@ pub(crate) fn render<R: TextureRenderer>(
                         picture.content
                     };
                 if let Some(composite) = drawn {
+                    let shape = painted_shape(node, &picture);
+                    let composite = composite.cut(cut_for(shape.as_ref(), region));
                     renderer.draw_cached(&node.surface(), region, shown, viewport, composite);
                 }
                 return;
@@ -893,19 +930,23 @@ pub(crate) fn render<R: TextureRenderer>(
     match node.strategy.get() {
         Strategy::Texture => {
             if let Some(composite) = composite(picture.composite.clone()) {
-                // Into a coarse tile of a group surface: prefiltered, from
-                // the level its own footprint there calls for.
-                let mip = PREFILTER
-                    .with(Cell::get)
-                    .then(|| mip(node, &picture, renderer, &composite))
-                    .flatten();
+                // Minified — on screen, or into a coarse tile of a group
+                // surface — prefiltered, from the level its own footprint
+                // there calls for, as its tiles would be were it too large
+                // for one texture: never one texture read at full
+                // resolution, which aliases.
+                let mip = mip(node, &picture, renderer, &composite, viewport);
                 match mip {
                     Some((texture, scale)) => renderer.draw_cached(
                         &texture,
                         picture.geometry.cache_bounds,
                         picture.content,
                         viewport,
-                        composite.owned(Some((everything(), picture.geometry.cache_bounds, scale))),
+                        composite.owned(Some((
+                            everything(picture.geometry.cache_bounds),
+                            picture.geometry.cache_bounds,
+                            scale,
+                        ))),
                     ),
                     None => renderer.draw_cached(
                         &own,
@@ -942,13 +983,17 @@ pub(crate) fn render<R: TextureRenderer>(
         }
         Strategy::Tiled => {
             if let Some(composite) = composite(picture.composite.clone()) {
-                for (texture, tile) in tiles(node, &picture, renderer, &composite, viewport) {
-                    renderer.draw_cached(
+                let shown = tiles(node, &picture, renderer, &composite, viewport);
+                let grid = addressed(node, &picture);
+                for (texture, tile) in shown {
+                    draw_tile(
+                        renderer,
                         &texture,
-                        tile.texture,
+                        &grid,
+                        &tile,
                         picture.content,
                         viewport,
-                        tile_composite(&composite, &picture, &tile),
+                        &composite,
                     );
                 }
             }
@@ -1153,10 +1198,12 @@ pub(crate) fn visible_part(
     else {
         return Rectangle::INFINITE;
     };
-    match crate::clip::ClipPolygon::mapped_rect(inverse, visible) {
+    match crate::clip::ClipPolygon::mapped_rect(inverse, visible)
+        .map(|polygon| polygon.bounds())
+        .or_else(|| corners_mapped(inverse, visible))
+    {
         None => nothing,
-        Some(polygon) => {
-            let back = polygon.bounds();
+        Some(back) => {
             if crate::geometry::is_finite(back) {
                 back
             } else {
@@ -1164,6 +1211,44 @@ pub(crate) fn visible_part(
             }
         }
     }
+}
+
+/// The bounds of `rect`'s corners through `map`, when each has an image:
+/// what a rectangle collapsed by `f32` maps to (a view of a layer far from
+/// its origin, narrower than `f32`'s spacing there, has corners that round
+/// together; it still shows the point they meet at).
+fn corners_mapped(map: Homography, rect: Rectangle) -> Option<Rectangle> {
+    let corners = [
+        Point::new(rect.x, rect.y),
+        Point::new(rect.x + rect.width, rect.y),
+        Point::new(rect.x, rect.y + rect.height),
+        Point::new(rect.x + rect.width, rect.y + rect.height),
+    ];
+    let mut points = corners.into_iter().map(|corner| map.map_point(corner));
+    let first = points.next()??;
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+    for point in points {
+        let point = point?;
+        (x0, y0) = (x0.min(point.x), y0.min(point.y));
+        (x1, y1) = (x1.max(point.x), y1.max(point.y));
+    }
+    // Out to the next `f32` either way, so that what it meets is met.
+    let down = |value: f32| value - spacing(value);
+    let up = |value: f32| value + spacing(value);
+    let (x0, y0, x1, y1) = (down(x0), down(y0), up(x1), up(y1));
+    Some(Rectangle::new(
+        Point::new(x0, y0),
+        Size::new(x1 - x0, y1 - y0),
+    ))
+}
+
+/// The spacing of `f32` at `value`: the gap to the next one away from zero.
+fn spacing(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let magnitude = value.abs();
+    f32::from_bits(magnitude.to_bits() + 1) - magnitude
 }
 
 /// What of a layer's layout space `composite` shows within `viewport` (and
@@ -1184,16 +1269,15 @@ fn visible_local(
         return Some(content);
     }
     let inverse = composite.transform.flatten().inverse()?;
-    let back = crate::clip::ClipPolygon::mapped_rect(inverse, visible)?.bounds();
+    let back = crate::clip::ClipPolygon::mapped_rect(inverse, visible)
+        .map(|polygon| polygon.bounds())
+        .or_else(|| corners_mapped(inverse, visible))?;
     crate::geometry::is_finite(back)
         .then(|| back.intersection(&content))
         .flatten()
 }
 
 thread_local! {
-    /// While members are composited into a coarse tile of a group surface:
-    /// a member drawn from one texture is prefiltered (see [`mip`]).
-    static PREFILTER: Cell<bool> = const { Cell::new(false) };
     /// While a surface tile's members are planned: the device pixels per
     /// unit they will be recorded at (the tile's texels per unit), which the
     /// renderer, not recording, does not say.
@@ -1224,6 +1308,44 @@ fn stretch_at(map: iced_animate::transform::Homography, point: Point) -> Option<
     largest.is_finite().then_some(largest)
 }
 
+/// The coarsest level of detail any point of `visible` (local units of a
+/// layer at `scale` texels per unit) needs under `map` at `device_scale`
+/// device pixels per unit: where it is most minified, its corners and
+/// centre measured (the least stretch of a homography over a rectangle is
+/// at a corner). At most [`MAX_TILE_LEVEL`]; `0` where nothing can be
+/// measured.
+fn coarsest_needed(map: Homography, visible: Rectangle, scale: f32, device_scale: f32) -> u32 {
+    let points = [
+        Point::new(visible.x, visible.y),
+        Point::new(visible.x + visible.width, visible.y),
+        Point::new(visible.x, visible.y + visible.height),
+        Point::new(visible.x + visible.width, visible.y + visible.height),
+        visible.center(),
+    ];
+    let least = points
+        .into_iter()
+        .filter_map(|point| stretch_at(map, point))
+        .fold(f32::INFINITY, f32::min)
+        * device_scale;
+    if !(least.is_finite() && least > 0.0) {
+        return 0;
+    }
+    let level = (scale / least).log2().floor();
+    if level.is_finite() {
+        level.clamp(0.0, MAX_TILE_LEVEL as f32) as u32
+    } else {
+        0
+    }
+}
+
+/// A leaf of [`visible_tiles`]'s quadtree, with what it needs and its
+/// visible children worked out once.
+struct Leaf {
+    tile: Tile,
+    needs: u32,
+    children: Option<Vec<Tile>>,
+}
+
 /// The tiles of a tiled node that `composite` shows within `viewport`: a
 /// quadtree over its texel grid. Each level halves the one before; a tile
 /// is split while its texels are coarser than the device pixels it is
@@ -1242,7 +1364,7 @@ pub(crate) fn visible_tiles(
 ) -> Vec<Tile> {
     let geometry = picture.geometry;
     let content = geometry.cache_bounds;
-    let scale = geometry.texture_scale.max(f32::EPSILON);
+    let scale = geometry.texture_scale.max(f32::MIN_POSITIVE);
     let side = TILE_TEXELS / scale;
     let Some(visible) = visible_local(picture, composite, viewport)
         .and_then(|local| local.expand(side).intersection(&content))
@@ -1250,14 +1372,27 @@ pub(crate) fn visible_tiles(
         return Vec::new();
     };
     let (columns, rows) = grid(picture);
-    // The coarsest level: one tile over all of it, or the coarsest a full-
-    // resolution area of `TILE_TEXELS` still reduces to (a texel), with as
-    // many tiles as cover it.
+    let map = composite.transform.flatten();
+    // The coarsest level: one tile over all of it (a grid has at most
+    // `2^MAX_TILE_LEVEL` cells a side). A group surface's is
+    // `MAX_TILE_LEVEL` whatever its grid (`Picture::grown_from`), so how
+    // far its members reach never caps the level a view of it gets: past
+    // its grid's own coarsest level, its one tile there (round 7). A
+    // layer's own starts at its grid's coarsest level, or coarser where
+    // what is in view needs it — the coarsest level any visible point
+    // needs — so a layer too large for one texture is minified as one in a
+    // texture is (`mip`), not left at its grid's coarsest level, which
+    // aliases (round 8), while a view at full resolution splits no more
+    // levels than its grid has (`tests/extremes.rs`' per-frame budget).
     let mut top = 0;
-    while (1_i32 << top) < columns.max(rows) && top < MAX_LEVEL {
+    while (1_i32 << top) < columns.max(rows) && top < MAX_TILE_LEVEL {
         top += 1;
     }
-    let map = composite.transform.flatten();
+    if picture.grown_from.is_some() {
+        top = MAX_TILE_LEVEL;
+    } else {
+        top = top.max(coarsest_needed(map, visible, scale, device_scale));
+    }
     let tile = |key: TileKey| -> Option<Tile> {
         let tile = tile_of(picture, key)?;
         tile.texture.intersection(&visible)?;
@@ -1291,36 +1426,62 @@ pub(crate) fn visible_tiles(
             0
         }
     };
-    let span = 1_i32 << top;
-    let mut leaves: Vec<Tile> = (0..(rows + span - 1) / span)
-        .flat_map(|y| (0..(columns + span - 1) / span).map(move |x| (top, x, y)))
+    // The top cells the visible part meets — only those, never every cell
+    // of the grid.
+    let span = f64::from(side) * f64::from(1_u32 << top);
+    let cells = |start: f32, length: f32, origin: f32, count: i32| {
+        let count = (i64::from(count) + (1_i64 << top) - 1) >> top;
+        let index = |value: f32| (f64::from(value) - f64::from(origin)) / span;
+        let first = index(start).floor().clamp(0.0, count as f64) as i64;
+        let last = index(start + length).ceil().clamp(0.0, count as f64) as i64;
+        (first..last.max(first + 1).min(count)).map(|i| i as i32)
+    };
+    let rows_seen = cells(visible.y, visible.height, content.y, rows);
+    let columns_seen: Vec<i32> = cells(visible.x, visible.width, content.x, columns).collect();
+    let leaf = |tile: Tile| Leaf {
+        needs: needs(&tile),
+        tile,
+        children: None,
+    };
+    let mut leaves: Vec<Leaf> = rows_seen
+        .flat_map(|y| columns_seen.iter().map(move |x| (top, *x, y)))
         .filter_map(tile)
+        .map(leaf)
         .collect();
     if leaves.is_empty() {
         return Vec::new();
     }
     loop {
         // The leaf furthest from the detail it needs, if any can be split
-        // within the budget.
-        let split = leaves
-            .iter()
-            .enumerate()
-            .filter(|(_, leaf)| leaf.key.0 > needs(leaf))
-            .map(|(index, leaf)| (index, leaf.key.0 - needs(leaf)))
-            .filter(|(index, _)| {
-                let children = children(leaves[*index].key)
+        // within the budget (the last of the furthest, coarsest first).
+        let mut split: Option<(usize, (u32, u32))> = None;
+        let count = leaves.len();
+        for (index, leaf) in leaves.iter_mut().enumerate() {
+            let level = leaf.tile.key.0;
+            if level <= leaf.needs {
+                continue;
+            }
+            let rank = (level - leaf.needs, level);
+            if split.is_some_and(|(_, best)| best > rank) {
+                continue;
+            }
+            let children = leaf.children.get_or_insert_with(|| {
+                children(leaf.tile.key)
                     .into_iter()
                     .filter_map(tile)
-                    .count();
-                leaves.len() - 1 + children <= MAX_TILES
-            })
-            .max_by_key(|(index, deficit)| (*deficit, leaves[*index].key.0));
+                    .collect()
+            });
+            if count - 1 + children.len() <= MAX_TILES {
+                split = Some((index, rank));
+            }
+        }
         let Some((index, _)) = split else {
             break;
         };
         let parent = leaves.swap_remove(index);
-        leaves.extend(children(parent.key).into_iter().filter_map(tile));
+        leaves.extend(parent.children.unwrap_or_default().into_iter().map(leaf));
     }
+    let mut leaves: Vec<Tile> = leaves.into_iter().map(|leaf| leaf.tile).collect();
     leaves.sort_by_key(|tile| tile.key);
     leaves
 }
@@ -1790,6 +1951,11 @@ const GLASS_SLACK: f32 = 0.125;
 /// Glass draws a glass input is kept for unused.
 const GLASS_KEEP: u64 = 16;
 
+/// The most cells under a pane a level of glass is judged by (see
+/// `draw_frosted_tiled`): the work of choosing a level stays bounded
+/// however minified the layer under the pane is.
+const GLASS_JUDGED_CELLS: usize = 4096;
+
 /// Which glass input: its level (the cell side in texels, bits), its cell
 /// on that level's grid from the layer's corner, and the blur's reach and
 /// block (bits), which decide its footprint. Kept on the source layer's
@@ -1806,25 +1972,9 @@ pub(crate) struct GlassInput {
     used: u64,
 }
 
-/// Glass inputs recorded (each blurred afresh). Diagnostics only.
-pub(crate) static GLASS_RECORDS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Texels of the glass inputs recorded. Diagnostics only.
-pub(crate) static GLASS_TEXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Records every glass input used, every time, choosing the same cells:
-/// the uncached picture to compare with. Tests only.
-pub(crate) static GLASS_UNCACHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// A level every glass draw takes instead of choosing one. Tests only.
-pub(crate) static GLASS_FORCE: std::sync::Mutex<Option<f32>> = std::sync::Mutex::new(None);
-
-/// The last glass draw's cell side, footprint and gutter (texels) and the
-/// number of cells it read. Diagnostics only.
-pub(crate) static GLASS_PLAN: std::sync::Mutex<(f32, f32, f32, usize)> =
-    std::sync::Mutex::new((0.0, 0.0, 0.0, 0));
+// Glass inputs recorded, their texels and the last glass draw's plan are
+// counted per drawing thread, and the settings that force a level or the
+// uncached picture are the drawing thread's: see `diagnostics`.
 
 /// A pane of glass over a tiled layer, drawn in the frame it is drawn in.
 /// The pane is cut into parts of device pixels (whole pixels, so every pixel
@@ -1848,22 +1998,6 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
         return;
     };
     node.forget_evicted(renderer, false);
-    // Read over its flattened picture's grid: the layer's, grown to hold
-    // what its members overflow it by (unless they are planes of a context
-    // it keeps them in).
-    let layer = source.picture.clone();
-    let picture = if source.keeps {
-        layer.clone()
-    } else {
-        surface_picture(&node, &layer)
-    };
-    let geometry = picture.geometry;
-    let extent = geometry.cache_bounds;
-    let scale = geometry.texture_scale;
-    let Some(blur) = crate::blur::Blur::resolve(frost.radius, scale, frost.downscale) else {
-        return;
-    };
-    let gutter = blur.gutter() as f32 / scale;
     let device_scale = renderer.scale_factor();
     let current = iced_animate::transform::Affine::with_scale(device_scale, device_scale)
         * iced_animate::transform::Affine::from(renderer.transformation());
@@ -1890,6 +2024,44 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
     };
     let placed = Homography::from(back) * to_device;
     let placed = Transform::from(matrix_of_homography(placed));
+    // The pane in whole device pixels, and what of the layer it shows.
+    let whole = Rectangle::new(
+        Point::new(pane.x.floor(), pane.y.floor()),
+        Size::new(
+            (pane.x + pane.width).ceil() - pane.x.floor(),
+            (pane.y + pane.height).ceil() - pane.y.floor(),
+        ),
+    );
+    let Some(seen) = ClipPolygon::mapped_rect(to_layer, whole).map(|seen| seen.bounds()) else {
+        return;
+    };
+    // Read over its flattened picture's grid: the layer's, grown to hold
+    // what its members overflow it by (unless they are planes of a context
+    // it keeps them in), around what the pane sees.
+    let layer = source.picture.clone();
+    let picture = if !source.keeps {
+        surface_picture(&node, &layer, seen)
+    } else if fits_grid(layer.geometry.cache_bounds, layer.geometry.texture_scale) {
+        layer.clone()
+    } else {
+        // Longer than one grid: the window of it around what the pane sees,
+        // at its own resolution.
+        let extent = layer.geometry.cache_bounds;
+        let (region, fitted) = window_around(
+            Edges::of(extent),
+            Some(seen),
+            extent,
+            layer.geometry.texture_scale,
+        );
+        regrid(&layer, region, fitted)
+    };
+    let geometry = picture.geometry;
+    let extent = geometry.cache_bounds;
+    let scale = geometry.texture_scale;
+    let Some(blur) = crate::blur::Blur::resolve(frost.radius, scale, frost.downscale) else {
+        return;
+    };
+    let gutter = blur.gutter() as f32 / scale;
     // The part of the layer `local` (layout space) reads, with the gutter,
     // on the layer's grid (from its corner, in whole downscale blocks).
     let block = blur.downscale as f32 / scale;
@@ -1907,17 +2079,6 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
             Point::new(x0, y0),
             Size::new(x1 - x0, y1 - y0),
         ))
-    };
-    // The pane in whole device pixels, and what of the layer it shows.
-    let whole = Rectangle::new(
-        Point::new(pane.x.floor(), pane.y.floor()),
-        Size::new(
-            (pane.x + pane.width).ceil() - pane.x.floor(),
-            (pane.y + pane.height).ceil() - pane.y.floor(),
-        ),
-    );
-    let Some(seen) = ClipPolygon::mapped_rect(to_layer, whole).map(|seen| seen.bounds()) else {
-        return;
     };
     // The level: cells of a power of two texels, anchored at the layer's
     // corner, chosen by the pane's footprint (gutter included) and by what
@@ -1960,6 +2121,15 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
         let judge = |side: f32| -> (f32, u64) {
             let mut cost = 0.0;
             let mut recent = 0;
+            // A level with more cells under the pane than any pane reads at
+            // a sensible size (heavily minified) is not judged cell by cell:
+            // it costs everything, and the ideal level is taken.
+            if cells_over(seen, extent, side / scale)
+                .nth(GLASS_JUDGED_CELLS)
+                .is_some()
+            {
+                return (f32::INFINITY, 0);
+            }
             for (key, _, physical, stamp) in
                 cells_over(seen, extent, side / scale).filter_map(|cell| fresh_input(side, cell))
             {
@@ -1979,10 +2149,7 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
         }
         best.0
     };
-    let side = GLASS_FORCE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .unwrap_or(side);
+    let side = crate::diagnostics::settings().glass_level.unwrap_or(side);
     let units = side / scale;
     let slack = units * GLASS_SLACK;
     // The pane cut, in whole device pixels, into parts whose pixel centres'
@@ -2050,7 +2217,7 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
         }
     }
     let mut cells_used = std::collections::HashSet::new();
-    let uncached = GLASS_UNCACHED.load(std::sync::atomic::Ordering::Relaxed);
+    let uncached = crate::diagnostics::settings().glass_uncached;
     for (part, cell) in ready {
         let Some((key, region, physical, stamp)) = fresh_input(side, cell) else {
             continue;
@@ -2071,10 +2238,10 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
         };
         if record {
             input.invalidate();
-            let _ = GLASS_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = GLASS_TEXELS.fetch_add(
+            crate::diagnostics::add(|local| &local.glass_records, 1);
+            crate::diagnostics::add(
+                |local| &local.glass_texels,
                 u64::from(physical.width) * u64::from(physical.height),
-                std::sync::atomic::Ordering::Relaxed,
             );
             let origin = Vector::new(-region.x, -region.y);
             let _ = renderer.record(&input, physical, scale, |r| {
@@ -2106,24 +2273,41 @@ pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
             r.draw_frosted(&input, bounds, part_clip, transform, opacity, frost);
         });
     }
-    *GLASS_PLAN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        (side, plan.footprint, gutter * scale, cells_used.len());
+    crate::diagnostics::local(|local| {
+        local
+            .glass_plan
+            .set((side, plan.footprint, gutter * scale, cells_used.len()));
+    });
     node.glass_inputs
         .borrow_mut()
         .retain(|_, input| input.used + GLASS_KEEP > call);
 }
 
-/// The cells, of `units` a side from `extent`'s corner, that `seen` meets.
+/// The cells, of `units` a side from `extent`'s corner, that `seen` meets
+/// within `extent` (past it there is nothing to read): never more than
+/// the extent's, however far or large `seen` is; none for a `seen` that is
+/// not finite.
 fn cells_over(seen: Rectangle, extent: Rectangle, units: f32) -> impl Iterator<Item = (i64, i64)> {
-    let range = |start: f32, length: f32, origin: f32| {
-        let first = ((start - origin) / units).floor() as i64;
-        let last = ((start + length - origin) / units).ceil() as i64;
-        first..last.max(first + 1)
+    let units = f64::from(units);
+    let range = |start: f32, length: f32, origin: f32, size: f32| {
+        let cells = (f64::from(size) / units).ceil();
+        let first = ((f64::from(start) - f64::from(origin)) / units).floor();
+        let last = ((f64::from(start) + f64::from(length) - f64::from(origin)) / units)
+            .ceil()
+            .max(first + 1.0);
+        // A NaN is no cell (before `max` and `min`, which drop it).
+        if first.is_nan() || last.is_nan() || units.is_nan() || units <= 0.0 {
+            return 0..0;
+        }
+        let (first, last) = (first.max(0.0), last.min(cells));
+        if first >= last {
+            return 0..0;
+        }
+        first as i64..last as i64
     };
-    let columns = range(seen.x, seen.width, extent.x);
-    range(seen.y, seen.height, extent.y).flat_map(move |y| columns.clone().map(move |x| (x, y)))
+    let columns = range(seen.x, seen.width, extent.x, extent.width);
+    range(seen.y, seen.height, extent.y, extent.height)
+        .flat_map(move |y| columns.clone().map(move |x| (x, y)))
 }
 
 /// The levels a pane's glass may be cut at, and the one its footprint asks
@@ -2274,22 +2458,25 @@ fn draw_flattened<R: TextureRenderer>(
     }
     let tiles = node.tiles.borrow().clone();
     let version = node.tile_version.get();
+    let grid = addressed(node, picture);
     for (key, entry) in tiles {
         if entry.version != version {
             continue;
         }
-        let Some(tile) = tile_of(picture, key) else {
+        let Some(tile) = tile_of(&grid, key) else {
             continue;
         };
         if tile.texture.intersection(&region).is_none() {
             continue;
         }
-        renderer.draw_cached(
+        draw_tile(
+            renderer,
             &entry.cache,
-            tile.texture,
+            &grid,
+            &tile,
             picture.geometry.content_bounds,
             region,
-            tile_composite(&Composite::new(FilterQuality::Bilinear), picture, &tile),
+            &Composite::new(FilterQuality::Bilinear),
         );
     }
     if !keeps {
@@ -2308,39 +2495,85 @@ fn matrix_of_homography(map: Homography) -> Matrix3d {
     ])
 }
 
-/// The edges of a part that owns everything: see `Composite::owned`.
-fn everything() -> [f32; 4] {
-    let far = 1e6;
-    [-far, -far, far, far]
+/// The edges of a part of `extent` that owns everything: see
+/// `Composite::owned`.
+fn everything(extent: Rectangle) -> [f32; 4] {
+    [
+        open_edge(extent, extent.x, -1.0),
+        open_edge(extent, extent.y, -1.0),
+        open_edge(extent, extent.x + extent.width, 1.0),
+        open_edge(extent, extent.y + extent.height, 1.0),
+    ]
+}
+
+/// An edge past `edge` of `extent` (outwards: `direction` `-1` or `1`)
+/// that nothing drawn of it reaches: an open end of the part a tile owns.
+/// Relative to the extent, so it holds wherever the layer lies and however
+/// large it is — sixty-four times its longer side past it — and finite (at
+/// most `f32::MAX`), so the composite's arithmetic stays finite.
+fn open_edge(extent: Rectangle, edge: f32, direction: f64) -> f32 {
+    let reach = 64.0 * f64::from(extent.width.max(extent.height)).max(1.0);
+    (f64::from(edge) + direction * reach).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+}
+
+/// The rectangle of [`everything`].
+fn everything_rect(extent: Rectangle) -> Rectangle {
+    owned_rect(everything(extent), extent.expand(1.0))
+}
+
+/// The part edges `[left, top, right, bottom]` own, as a rectangle: an open
+/// end cut at `bounds` (what is drawn and a margin, past which it owns
+/// nothing anyone draws), so it stays a rectangle `f32` can hold.
+fn owned_rect([left, top, right, bottom]: [f32; 4], bounds: Rectangle) -> Rectangle {
+    let (left, top) = (left.max(bounds.x), top.max(bounds.y));
+    let right = right.min(bounds.x + bounds.width);
+    let bottom = bottom.min(bounds.y + bounds.height);
+    let length = |from: f32, to: f32| {
+        (f64::from(to) - f64::from(from)).clamp(0.0, f64::from(f32::MAX)) as f32
+    };
+    Rectangle::new(
+        Point::new(left, top),
+        Size::new(length(left, right), length(top, bottom)),
+    )
 }
 
 /// A node's own texture prefiltered for `composite`: halved, by area
 /// averages in linear light (`reduce.rs`), as many times as its texels are
-/// finer than the device pixels its footprint covers (the map's largest
-/// stretch at the texture's corners and centre), with the texels per unit
-/// of that level. `None` when it is not minified by two or more. The levels
+/// finer than the device pixels its visible part covers (the map's largest
+/// stretch at that part's corners and centre), with the texels per unit
+/// of that level. `None` when it is not minified by two or more, nothing
+/// of it is in view, or what is in view reaches the eye's plane. The levels
 /// are kept per node and made again when its texture is recorded again.
 fn mip<R: TextureRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
     composite: &Composite,
+    viewport: Rectangle,
 ) -> Option<(TextureCache, f32)> {
     let geometry = picture.geometry;
-    let extent = geometry.cache_bounds;
+    // What of it is in view: its finest detail there decides. One level
+    // serves the whole texture, so the level is the finest any visible
+    // point needs — never coarser than a pixel shows anywhere it is drawn.
+    let visible = visible_local(picture, composite, viewport)?;
     let map = composite.transform.flatten();
     let points = [
-        Point::new(extent.x, extent.y),
-        Point::new(extent.x + extent.width, extent.y),
-        Point::new(extent.x, extent.y + extent.height),
-        Point::new(extent.x + extent.width, extent.y + extent.height),
-        extent.center(),
+        Point::new(visible.x, visible.y),
+        Point::new(visible.x + visible.width, visible.y),
+        Point::new(visible.x, visible.y + visible.height),
+        Point::new(visible.x + visible.width, visible.y + visible.height),
+        visible.center(),
     ];
-    let stretch = points
-        .into_iter()
-        .filter_map(|point| stretch_at(map, point))
-        .fold(0.0_f32, f32::max)
-        * device_scale(renderer);
+    // Under perspective the stretch is largest at a corner (where `w` is
+    // least). A visible corner at or behind the eye's plane has none to
+    // measure: the view runs up to the plane, magnified without bound
+    // there, so it needs full resolution (round 8: dropping such a corner
+    // picked a coarse level for a layer magnified where it was hit).
+    let mut stretch = 0.0_f32;
+    for point in points {
+        stretch = stretch.max(stretch_at(map, point)?);
+    }
+    let stretch = stretch * device_scale(renderer);
     if stretch.is_nan() || stretch <= 0.0 {
         return None;
     }
@@ -2379,30 +2612,42 @@ fn mip<R: TextureRenderer>(
     Some((texture, scale))
 }
 
-/// A tiled layer's level-0 grid: its columns and rows of tiles.
+/// A tiled layer's level-0 grid: its columns and rows of tiles. The grid
+/// tiles are addressed on has at most [`MAX_GRID_TEXELS`] texels a side
+/// ([`addressed`], `surface_picture`), `2^MAX_TILE_LEVEL` tiles; a longer
+/// one would be cut there rather than overflow.
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
 fn grid(picture: &Picture) -> (i32, i32) {
     let content = picture.geometry.cache_bounds;
-    let side = TILE_TEXELS / picture.geometry.texture_scale.max(f32::EPSILON);
-    (
-        ((content.width / side).ceil() as i32).max(1),
-        ((content.height / side).ceil() as i32).max(1),
-    )
+    let side = TILE_TEXELS / picture.geometry.texture_scale.max(f32::MIN_POSITIVE);
+    let cells = |length: f32| {
+        // A saturating cast: a NaN is no cell, infinity the most.
+        ((length / side).ceil() as i64).clamp(1, 1 << MAX_TILE_LEVEL) as i32
+    };
+    (cells(content.width), cells(content.height))
 }
 
 /// The tile of a layer at `key`, if its cell is in the layer.
 pub(crate) fn tile_of(picture: &Picture, (level, x, y): TileKey) -> Option<Tile> {
+    crate::diagnostics::add(|local| &local.tile_visits, 1);
     let geometry = picture.geometry;
     let content = geometry.cache_bounds;
-    let scale = geometry.texture_scale.max(f32::EPSILON);
-    let side = TILE_TEXELS / scale;
+    let scale = geometry.texture_scale.max(f32::MIN_POSITIVE);
+    if level > MAX_TILE_LEVEL || x < 0 || y < 0 {
+        return None;
+    }
+    let side = f64::from(TILE_TEXELS) / f64::from(scale);
     let (columns, rows) = grid(picture);
-    // Each edge computed once, from its level-0 index: tiles either side of
-    // it, at whatever levels, test against the same number.
-    let edge_x = |i: i32| content.x + i as f32 * side;
-    let edge_y = |i: i32| content.y + i as f32 * side;
-    let span = 1_i32 << level;
-    let (x0, y0) = (x * span, y * span);
-    if x0 >= columns || y0 >= rows || x < 0 || y < 0 {
+    let (columns, rows) = (i64::from(columns), i64::from(rows));
+    // Each edge computed once, from its level-0 index, exactly and rounded
+    // once: tiles either side of it, at whatever levels, test against the
+    // same number, the grid line nearest the true one.
+    let edge_x = |i: i64| (f64::from(content.x) + i as f64 * side) as f32;
+    let edge_y = |i: i64| (f64::from(content.y) + i as f64 * side) as f32;
+    let span = 1_i64 << level;
+    let (x0, y0) = (i64::from(x) * span, i64::from(y) * span);
+    if x0 >= columns || y0 >= rows {
         return None;
     }
     let (x1, y1) = ((x0 + span).min(columns), (y0 + span).min(rows));
@@ -2411,25 +2656,70 @@ pub(crate) fn tile_of(picture: &Picture, (level, x, y): TileKey) -> Option<Tile>
         Size::new(edge_x(x1) - edge_x(x0), edge_y(y1) - edge_y(y0)),
     )
     .intersection(&content)?;
-    // Open-ended along the content's own edges.
-    let far = 1e6;
+    // Open-ended along the content's own edges: past them by far more than
+    // anything drawn of the layer reaches, wherever it lies.
     let edges = [
-        if x0 == 0 { -far } else { edge_x(x0) },
-        if y0 == 0 { -far } else { edge_y(y0) },
-        if x1 >= columns { far } else { edge_x(x1) },
-        if y1 >= rows { far } else { edge_y(y1) },
+        if x0 == 0 {
+            open_edge(content, content.x, -1.0)
+        } else {
+            edge_x(x0)
+        },
+        if y0 == 0 {
+            open_edge(content, content.y, -1.0)
+        } else {
+            edge_y(y0)
+        },
+        if x1 >= columns {
+            open_edge(content, content.x + content.width, 1.0)
+        } else {
+            edge_x(x1)
+        },
+        if y1 >= rows {
+            open_edge(content, content.y + content.height, 1.0)
+        } else {
+            edge_y(y1)
+        },
     ];
     let tile_scale = scale / span as f32;
     Some(Tile {
         key: (level, x, y),
         scale: tile_scale,
-        texture: rect.expand(GUTTER_TEXELS / tile_scale),
-        owned: Rectangle::new(
-            Point::new(edges[0], edges[1]),
-            Size::new(edges[2] - edges[0], edges[3] - edges[1]),
+        texture: anchored(
+            rect.expand(GUTTER_TEXELS / tile_scale),
+            picture.grown_from.map(|extent| extent.position()),
+            tile_scale,
         ),
+        owned: owned_rect(edges, content.expand(side as f32)),
         edges,
     })
+}
+
+/// A tile's `texture` (what it records) with its near edges moved out to
+/// the texel grid of its level from `anchor` (`None`: left as it is), its
+/// far edges kept, in whole texels of `scale` per unit: so a tile's texels
+/// sit on its level's grid from the layer's corner wherever the grid it is
+/// addressed on starts. Less than one texel of the level is added: what the
+/// tile owns, its gutter and its partition are unchanged.
+fn anchored(texture: Rectangle, anchor: Option<Point>, scale: f32) -> Rectangle {
+    let Some(anchor) = anchor else {
+        return texture;
+    };
+    let unit = 1.0 / f64::from(scale);
+    // In `f64`: exact on the grid however far the anchor lies.
+    let span = |start: f32, length: f32, anchor: f32| {
+        let (start, anchor) = (f64::from(start), f64::from(anchor));
+        let from = anchor + ((start - anchor) / unit).floor() * unit;
+        let to = start + f64::from(length);
+        let texels = ((to - from) / unit).ceil().max(1.0);
+        (from, texels * unit)
+    };
+    let (x, width) = span(texture.x, texture.width, anchor.x);
+    let (y, height) = span(texture.y, texture.height, anchor.y);
+    let narrow = |value: f64| value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
+    Rectangle::new(
+        Point::new(narrow(x), narrow(y)),
+        Size::new(narrow(width), narrow(height)),
+    )
 }
 
 /// What a group surface tile over `region` (in the node's layout space)
@@ -2457,12 +2747,13 @@ fn surface_stamp(
     // Its own tiles over the part it owns, as last recorded: its gutter
     // holds the same texels from its own tile's gutter, whatever its
     // neighbours' state.
+    let grid = addressed(node, picture);
     let mut own: Vec<(TileKey, u64)> = node
         .tiles
         .borrow()
         .iter()
         .filter(|(key, _)| {
-            tile_of(picture, **key).is_some_and(|tile| tile.owned.intersection(&owned).is_some())
+            tile_of(&grid, **key).is_some_and(|tile| tile.owned.intersection(&owned).is_some())
         })
         .map(|(key, entry)| (*key, entry.generation))
         .collect();
@@ -2495,6 +2786,7 @@ fn surface_stamp(
         content(member).hash(&mut hasher);
         if member.strategy.get() == Strategy::Tiled {
             member.tile_version.get().hash(&mut hasher);
+            let shown = addressed(member, &shown);
             let mut landing: Vec<(TileKey, u64)> = member
                 .tiles
                 .borrow()
@@ -2744,6 +3036,8 @@ fn tiles<R: TextureRenderer>(
     composite: &Composite,
     viewport: Rectangle,
 ) -> Vec<(TextureCache, Tile)> {
+    aim(node, picture, visible_local(picture, composite, viewport));
+    let picture = &addressed(node, picture);
     let visible = visible_tiles(picture, composite, viewport, device_scale(renderer));
     want(node, &visible);
     if PLANNING.with(Cell::get) {
@@ -2794,23 +3088,150 @@ fn recorded(node: &Node, tiles: Vec<Tile>) -> Vec<(TextureCache, Tile)> {
         .collect()
 }
 
+/// How far from its layout origin, in texels of a tile's level, a layer's
+/// tiles are composited from an origin of their own (see [`draw_tile`]):
+/// `2^16`, where `f32` still resolves a texel to `1/256`.
+const REBASE_TEXELS: f32 = 65_536.0;
+
+/// Draws one tile of `picture` from `texture`, as [`tile_composite`]
+/// composites it, its content `content`.
+///
+/// Every number the composite works with — the map's translation, the
+/// tile's and the layer's rectangles, the part it owns — is measured from
+/// the layer's grid, so on both backends `f32` resolves a texel only to
+/// `|x|·scale·2^-24` of one at `x` units from the origin: past `2^16`
+/// texels the backends' arithmetic (a homography from the fragment's
+/// position on the GPU, an affine map on the CPU) rounds apart, by up to
+/// a whole texel at the far end of a `2^24`-texel grid. There, under a 2D
+/// map without a warp, the tile is composited from its own corner instead:
+/// the map composed with the move to it in `f64`, every rectangle measured
+/// from it in `f64`, and the layer's rectangle cut to two tiles around it
+/// (its real edges kept where they are that near, so they ramp as before;
+/// the cut ones lie past what the tile owns, farther than any edge ramp
+/// reaches). Every number is then small: the backends agree as they do
+/// near the origin. Near the origin, under perspective or a warp (whose
+/// cut at the eye's plane and whose quad are the whole layer's), the
+/// layer's own arithmetic is kept, bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn draw_tile<R: TextureRenderer>(
+    renderer: &mut R,
+    texture: &TextureCache,
+    picture: &Picture,
+    tile: &Tile,
+    content: Rectangle,
+    viewport: Rectangle,
+    composite: &Composite,
+) {
+    let whole = grid_rect(picture, tile.scale);
+    // A group's painted shape, unless it is just the grid rectangle the
+    // quad ramps on (see `cut_for`).
+    let cut = cut_for(composite.cut.as_ref(), whole);
+    let reach = [
+        whole.x,
+        whole.y,
+        whole.x + whole.width,
+        whole.y + whole.height,
+    ]
+    .into_iter()
+    .fold(0.0_f32, |far, value| far.max(value.abs()))
+        * tile.scale;
+    let affine = composite.transform.to_affine();
+    let Some(affine) = affine.filter(|_| reach > REBASE_TEXELS && !composite.warp.is_live()) else {
+        renderer.draw_cached(
+            texture,
+            tile.texture,
+            content,
+            viewport,
+            tile_composite(composite, picture, tile).cut(cut),
+        );
+        return;
+    };
+    let origin = (f64::from(tile.texture.x), f64::from(tile.texture.y));
+    let narrow = |value: f64| value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
+    let from = |x: f32, y: f32| {
+        Point::new(
+            narrow(f64::from(x) - origin.0),
+            narrow(f64::from(y) - origin.1),
+        )
+    };
+    // The map from the tile's corner: the layer's after the move to it.
+    let map = affine.to_array().map(f64::from);
+    let moved = iced_animate::transform::Affine::new(
+        map[0] as f32,
+        map[1] as f32,
+        map[2] as f32,
+        map[3] as f32,
+        narrow(map[0] * origin.0 + map[2] * origin.1 + map[4]),
+        narrow(map[1] * origin.0 + map[3] * origin.1 + map[5]),
+    );
+    // The layer's rectangle within two tiles of this one, on its grid.
+    let margin = 2.0 * f64::from(TILE_TEXELS) / f64::from(tile.scale);
+    let (width, height) = (
+        f64::from(tile.texture.width),
+        f64::from(tile.texture.height),
+    );
+    let x0 = (f64::from(whole.x) - origin.0).max(-margin);
+    let y0 = (f64::from(whole.y) - origin.1).max(-margin);
+    let x1 = (f64::from(whole.x) + f64::from(whole.width) - origin.0).min(width + margin);
+    let y1 = (f64::from(whole.y) + f64::from(whole.height) - origin.1).min(height + margin);
+    let near = Rectangle::new(
+        Point::new(narrow(x0), narrow(y0)),
+        Size::new(narrow(x1 - x0), narrow(y1 - y0)),
+    );
+    let [left, top, right, bottom] = tile.edges;
+    let (left_top, right_bottom) = (from(left, top), from(right, bottom));
+    let edges = [left_top.x, left_top.y, right_bottom.x, right_bottom.y];
+    let content = Rectangle::new(from(content.x, content.y), content.size());
+    // The cut moved to the tile's corner as `near` is: in `f64`, each edge
+    // held within `margin` of the tile so every number stays small.
+    let cut = cut.and_then(|cut| cut.moved(origin, [0.0, 0.0, width, height], margin));
+    let mut composite = composite
+        .clone()
+        .owned(Some((edges, near, tile.scale)))
+        .cut(cut);
+    composite.transform = Transform::from(moved);
+    renderer.draw_cached(
+        texture,
+        Rectangle::new(Point::ORIGIN, tile.texture.size()),
+        content,
+        viewport,
+        composite,
+    );
+}
+
 /// The composite of one tile: the layer's, reading the tile's texture as
 /// its part of the layer's grid.
 fn tile_composite(composite: &Composite, picture: &Picture, tile: &Tile) -> Composite {
     composite.clone().owned(Some((
         tile.edges,
-        picture.geometry.cache_bounds,
+        grid_rect(picture, tile.scale),
         tile.scale,
     )))
 }
 
-/// The levels of detail own tiles were recorded at since last read, one
-/// bit each. Diagnostics only.
-pub(crate) static TILE_LEVELS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Surface tiles recorded since the process started. Diagnostics only.
-pub(crate) static SURFACE_TILE_RECORDS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+/// The layer's rectangle a tile of `picture` at `scale` texels per unit is
+/// composited through: where the compositor finds the texel grid the tile
+/// lies on (`geometry::tile_window`), and the edges it ramps on. A grid
+/// anchored elsewhere ([`Picture::grown_from`]) has its near edges moved out to
+/// that grid at the tile's level — by less than one of its texels, over
+/// what is transparent (the grid holds all there is) — its far edges kept.
+fn grid_rect(picture: &Picture, scale: f32) -> Rectangle {
+    let whole = picture.geometry.cache_bounds;
+    let Some(extent) = picture.grown_from else {
+        return whole;
+    };
+    let moved = anchored(whole, Some(extent.position()), scale);
+    let narrow = |value: f64| value.clamp(0.0, f64::from(f32::MAX)) as f32;
+    let right = f64::from(whole.x) + f64::from(whole.width);
+    let bottom = f64::from(whole.y) + f64::from(whole.height);
+    Rectangle::new(
+        moved.position(),
+        Size::new(
+            narrow(right - f64::from(moved.x)),
+            narrow(bottom - f64::from(moved.y)),
+        ),
+    )
+}
 
 /// The group surface of a tiled node, in tiles of the same quadtree as its
 /// own: each its own tile copied texel for texel (or, warped, every own tile
@@ -2834,16 +3255,21 @@ fn surface_tiles<R: TextureRenderer>(
     // members overflow it by (overflow is visible), on the layer's texel
     // grid. Its own tiles keep the layer's grid; they are drawn into every
     // surface tile they meet.
+    let tiled = node.strategy.get() == Strategy::Tiled;
+    if tiled {
+        aim(node, picture, visible_local(picture, drawn, viewport));
+    }
+    // Its own tiles' grid: the window of the layer's around what is in view.
+    let grid = addressed(node, picture);
     let surface = if keeps {
-        picture.clone()
+        grid.clone()
     } else {
-        surface_picture(node, picture)
+        surface_picture(node, picture, visible_part(picture, drawn, viewport))
     };
     let scale = device_scale(renderer);
     let visible = visible_tiles(&surface, drawn, viewport, scale);
-    let tiled = node.strategy.get() == Strategy::Tiled;
     let own_visible = if tiled {
-        visible_tiles(picture, drawn, viewport, scale)
+        visible_tiles(&grid, drawn, viewport, scale)
     } else {
         Vec::new()
     };
@@ -2856,12 +3282,14 @@ fn surface_tiles<R: TextureRenderer>(
                 if !warp.is_live() && part.texture.intersection(&tile.texture).is_none() {
                     continue;
                 }
-                r.draw_cached(
+                draw_tile(
+                    r,
                     texture,
-                    part.texture,
+                    &grid,
+                    part,
                     picture.geometry.content_bounds,
                     tile.texture,
-                    tile_composite(&flat, picture, part),
+                    &flat,
                 );
             }
         } else {
@@ -2875,9 +3303,7 @@ fn surface_tiles<R: TextureRenderer>(
             );
         }
         if !keeps {
-            let before = PREFILTER.with(|prefilter| prefilter.replace(tile.key.0 > 0));
             render_members(node, r, None, picture.perspective, None, tile.texture);
-            PREFILTER.with(|prefilter| prefilter.set(before));
         }
     };
     if PLANNING.with(Cell::get) {
@@ -2903,7 +3329,7 @@ fn surface_tiles<R: TextureRenderer>(
     for tile in visible {
         // Under a warp every own tile can land anywhere in it.
         let owned = if warp.is_live() {
-            Rectangle::new(Point::new(-1e6, -1e6), Size::new(2e6, 2e6))
+            everything_rect(picture.geometry.cache_bounds)
         } else {
             tile.owned
         };
@@ -2911,6 +3337,18 @@ fn surface_tiles<R: TextureRenderer>(
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             surface_stamp(node, picture, tile.texture, owned, &|_| 0).hash(&mut hasher);
+            // Where it lies: a surface's grid moves with a window over a far
+            // overflow (`surface_picture`), and a key then names another
+            // rectangle.
+            for value in [
+                tile.texture.x,
+                tile.texture.y,
+                tile.texture.width,
+                tile.texture.height,
+                tile.scale,
+            ] {
+                value.to_bits().hash(&mut hasher);
+            }
             // In one texture: what it holds.
             if !tiled {
                 (
@@ -2939,7 +3377,7 @@ fn surface_tiles<R: TextureRenderer>(
         );
         let origin = Vector::new(-tile.texture.x, -tile.texture.y);
         let record = renderer.record(&cache, physical, tile.scale, |r| {
-            SURFACE_TILE_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::diagnostics::add(|local| &local.surface_tile_records, 1);
             r.with_translation(origin, |r| draw(r, &tile, &own));
         });
         if matches!(record, Record::Uncacheable) {
@@ -2974,38 +3412,360 @@ fn draw_surface_tiles<R: TextureRenderer>(
         crate::warp::Warp::None,
     );
     let content = if picture.crop.is_none()
-        && surface.geometry.cache_bounds != picture.geometry.cache_bounds
+        && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)
     {
         picture.content.union(&surface.geometry.cache_bounds)
     } else {
         picture.content
     };
+    // What the group paints, the same for every tile and whatever the
+    // tiles are: each tile's composite is cut to it (`draw_tile`).
+    let shape = painted_shape(node, picture);
     for (texture, tile) in shown {
-        renderer.draw_cached(
+        draw_tile(
+            renderer,
             &texture,
-            tile.texture,
+            &surface,
+            &tile,
             content,
             viewport,
-            tile_composite(drawn, &surface, &tile),
+            &drawn.clone().cut(shape.clone()),
         );
     }
 }
 
+/// Whether the group surface of `node`, drawn as `drawn` within `viewport`,
+/// would be drawn in tiles coarser than full resolution anywhere: the
+/// tiles [`surface_tiles`] would show, chosen as it chooses them. Then the
+/// group is drawn in those tiles whether or not one texture would hold it,
+/// so that a group in one texture is only ever one drawn at full
+/// resolution, where it and its tiles show the same pixels. `keeps`: its
+/// members are planes of a 3D context of their own, and its surface is its
+/// own extent (as [`surface_tiles`] takes it).
+fn surface_minified<R: TextureRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &R,
+    drawn: &Composite,
+    viewport: Rectangle,
+    keeps: bool,
+) -> bool {
+    let surface = if keeps {
+        addressed(node, picture)
+    } else {
+        surface_picture(node, picture, visible_part(picture, drawn, viewport))
+    };
+    visible_tiles(&surface, drawn, viewport, device_scale(renderer))
+        .iter()
+        .any(|tile| tile.key.0 > 0)
+}
+
 /// `picture` with its extent grown to hold its members' overflow (see
 /// [`overflowing`]): the grid its group surface is tiled on.
-fn surface_picture(node: &Node, picture: &Picture) -> Picture {
-    let grown = overflowing(node, picture);
-    if grown == picture.geometry.cache_bounds {
+///
+/// A grid has at most [`MAX_GRID_TEXELS`] texels a side. Past that — a
+/// member placed far away, or the layer itself that long — the grid is the
+/// part of the grown extent around `shown` (what is in view, in the node's
+/// layout space): see [`window_around`]. Nothing in view is left out, and
+/// the layer keeps its resolution wherever `f32` can address it.
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
+fn surface_picture(node: &Node, picture: &Picture, shown: Rectangle) -> Picture {
+    let extent = picture.geometry.cache_bounds;
+    let scale = picture.geometry.texture_scale;
+    let grown = aligned(overflow_edges(node, picture), extent, scale);
+    let mut surface = if grown.fits(scale) {
+        let grown = grown.rect();
+        if grown == extent {
+            picture.clone()
+        } else {
+            regrid(picture, grown, scale)
+        }
+    } else {
+        let (region, fitted) = window_around(grown, Some(shown), extent, scale);
+        regrid(picture, region, fitted)
+    };
+    // Every level's texels on its grid from the layer's corner, wherever
+    // the surface starts (`anchored`); every level a view may need, however
+    // far it reaches (`visible_tiles`).
+    surface.grown_from = Some(extent);
+    surface
+}
+
+/// `grown` (an extent grown to hold its members' overflow, on the layer's
+/// texel grid from `extent`'s corner) with its near edges moved out to the
+/// texel grid of level [`EXACT_LEVELS`] (16 texels): so the levels
+/// assembled at full resolution of the surface's tiles have their texels
+/// where the layer's own tiles of those levels have theirs. Where a member
+/// overflows on the left or the top — however far, and off screen — the
+/// surface's coarse texels then still pair the same units of what is in
+/// view, and a minified view shows the same pixels with or without it.
+/// Not the grid of the coarsest level (`2^14` texels): that moved the
+/// surface's tile boundaries by up to a whole tile, and an ordinary group
+/// overflowing a little recorded 15 surface tiles for the 9 it needs
+/// (`tests/propagation.rs`); 16 texels move them by less than a sixtieth
+/// of a tile. Every level, past [`EXACT_LEVELS`] too, has its texels
+/// anchored to the layer's corner by the tiles themselves
+/// ([`Picture::grown_from`], [`anchored`], [`grid_rect`]).
+fn aligned(grown: Edges, extent: Rectangle, scale: f32) -> Edges {
+    let block = f64::from(1_u32 << EXACT_LEVELS) / f64::from(scale);
+    let down = |value: f64, origin: f32| {
+        if value >= f64::from(origin) {
+            return value;
+        }
+        let blocks = ((value - f64::from(origin)) / block).floor();
+        (f64::from(origin) + blocks * block).max(-f64::from(f32::MAX))
+    };
+    Edges {
+        x0: down(grown.x0, extent.x),
+        y0: down(grown.y0, extent.y),
+        ..grown
+    }
+}
+
+/// A rectangle by its edges, in `f64`: each edge exact however far the
+/// opposite one lies (a `Rectangle` reaching `1e23` units to the left
+/// keeps its right edge only to `f32`'s spacing there, billions of units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Edges {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl Edges {
+    fn of(rect: Rectangle) -> Self {
+        Self {
+            x0: f64::from(rect.x),
+            y0: f64::from(rect.y),
+            x1: f64::from(rect.x) + f64::from(rect.width),
+            y1: f64::from(rect.y) + f64::from(rect.height),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn width(self) -> f64 {
+        self.x1 - self.x0
+    }
+
+    fn height(self) -> f64 {
+        self.y1 - self.y0
+    }
+
+    /// As a `Rectangle`: finite, its far edges to `f32`'s spacing.
+    fn rect(self) -> Rectangle {
+        let narrow = |value: f64| value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+        let (x0, y0) = (narrow(self.x0), narrow(self.y0));
+        let length = |from: f64, to: f64| narrow(to - from).max(0.0) as f32;
+        Rectangle::new(
+            Point::new(x0 as f32, y0 as f32),
+            Size::new(length(x0, self.x1), length(y0, self.y1)),
+        )
+    }
+
+    /// Whether a grid over it at `scale` texels per unit is at most
+    /// [`MAX_GRID_TEXELS`](crate::geometry::MAX_GRID_TEXELS) a side.
+    fn fits(self, scale: f32) -> bool {
+        self.width().max(self.height()) * f64::from(scale)
+            <= f64::from(crate::geometry::MAX_GRID_TEXELS)
+    }
+}
+
+/// Whether a grid over `extent` at `scale` texels per unit is at most
+/// [`MAX_GRID_TEXELS`] a side.
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
+fn fits_grid(extent: Rectangle, scale: f32) -> bool {
+    f64::from(extent.width.max(extent.height)) * f64::from(scale)
+        <= f64::from(crate::geometry::MAX_GRID_TEXELS)
+}
+
+/// `picture` with its grid over `region` (on the layer's texel grid) at
+/// `scale` texels per unit: the layer's, or one coarser
+/// ([`window_around`]).
+fn regrid(picture: &Picture, region: Rectangle, scale: f32) -> Picture {
+    let mut regridded = picture.clone();
+    let cover = scale != picture.geometry.texture_scale;
+    let physical = crate::geometry::grid_size(region.size(), scale, cover);
+    let length =
+        |texels: u32| (f64::from(texels) / f64::from(scale)).min(f64::from(f32::MAX)) as f32;
+    regridded.geometry.texture_scale = scale;
+    regridded.geometry.physical = physical;
+    regridded.geometry.cache_bounds = Rectangle::new(
+        region.position(),
+        Size::new(length(physical.width), length(physical.height)),
+    );
+    regridded
+}
+
+/// The part of `grown` a grid past [`MAX_GRID_TEXELS`] addresses around
+/// `shown` (what is in view; `None`: the corner of `extent`; not finite:
+/// all of `grown`), and its
+/// texels per unit: whole blocks of [`SURFACE_WINDOW_TEXELS`] on the
+/// layer's texel grid (so it moves only when the view crosses a block), at
+/// the layer's own resolution `scale`.
+///
+/// What lies far from `shown`, however far, has no say. Coarser only where
+/// what is shown has no finer detail to give: halved, level by level, while
+/// `f32` cannot place the window's texels there (its spacing at the
+/// window's farthest coordinate wider than a texel: layout itself is no
+/// finer) — or all of `grown` fitted to one grid, when that is at most one
+/// level coarser still; and fitted to one
+/// grid ([`addressable_scale`]) when what is shown is itself longer than a
+/// grid (seen from so far that its texels are far finer than the device's
+/// pixels).
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
+/// [`addressable_scale`]: crate::geometry::addressable_scale
+fn window_around(
+    grown: Edges,
+    shown: Option<Rectangle>,
+    extent: Rectangle,
+    scale: f32,
+) -> (Rectangle, f32) {
+    let corner = Rectangle::new(extent.position(), Size::ZERO);
+    let mut level = scale;
+    loop {
+        // What is shown cannot be said (not finite): all of it.
+        let region =
+            surface_window(grown, shown.unwrap_or(corner), extent, level).unwrap_or(grown.rect());
+        let fitted = crate::geometry::addressable_scale(region.size(), level);
+        let far = [
+            region.x,
+            region.y,
+            region.x + region.width,
+            region.y + region.height,
+        ]
+        .into_iter()
+        .fold(0.0_f32, |far, value| far.max(value.abs()));
+        let placed = f64::from(spacing(far)) * f64::from(fitted) <= 1.0;
+        // Placed, or all of it addressed already (or nothing left to
+        // halve): no coarser level addresses more.
+        let whole = |of: f32, by: f64| f64::from(of) >= by * (1.0 - 1e-6);
+        let all = whole(region.width, grown.width()) && whole(region.height, grown.height());
+        if placed || all || level <= f32::MIN_POSITIVE * 2.0 {
+            // Halved for `f32`'s sake: all of `grown` fitted to one grid
+            // instead when that is at most one level coarser — the same
+            // detail, on one grid for every view of that part.
+            if level < scale && !all {
+                let whole = crate::geometry::addressable_scale(grown.rect().size(), scale);
+                if f64::from(whole) * 2.0 >= f64::from(fitted) {
+                    return (grown.rect(), whole);
+                }
+            }
+            return (region, fitted);
+        }
+        level /= 2.0;
+    }
+}
+
+/// The grid a tiled layer's own tiles are addressed on: its picture's, or —
+/// longer than [`MAX_GRID_TEXELS`] a side at its resolution — the window of
+/// it around what was last in view ([`aim`], [`window_around`]), at its own
+/// resolution. So content far from what is in view, however far, never
+/// lowers the resolution of what is: the cap applies to what is addressed,
+/// not to what is shown. Before anything was in view, the window is at the
+/// layer's corner.
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
+pub(crate) fn addressed(node: &Node, picture: &Picture) -> Picture {
+    let extent = picture.geometry.cache_bounds;
+    let scale = picture.geometry.texture_scale;
+    if fits_grid(extent, scale) {
         return picture.clone();
     }
-    let mut surface = picture.clone();
+    let (region, fitted) = window_around(Edges::of(extent), node.grid_aim.get(), extent, scale);
+    regrid(picture, region, fitted)
+}
+
+/// Aims the window a tiled layer longer than one grid addresses
+/// ([`addressed`]) at `needed` — what of its layout space is in view —
+/// when the window it has does not hold it, or holds it coarser than one
+/// aimed at it would. A new window starts the tiling over: its keys name
+/// other cells. Nothing in view (`None`) leaves the window where it is.
+fn aim(node: &Node, picture: &Picture, needed: Option<Rectangle>) {
+    let extent = picture.geometry.cache_bounds;
     let scale = picture.geometry.texture_scale;
-    surface.geometry.cache_bounds = grown;
-    surface.geometry.physical = Size::new(
-        (grown.width * scale).round().max(1.0) as u32,
-        (grown.height * scale).round().max(1.0) as u32,
-    );
-    surface
+    let Some(needed) = needed.filter(|needed| crate::geometry::is_finite(*needed)) else {
+        return;
+    };
+    if fits_grid(extent, scale) {
+        return;
+    }
+    let current = window_around(Edges::of(extent), node.grid_aim.get(), extent, scale);
+    let aimed = window_around(Edges::of(extent), Some(needed), extent, scale);
+    let held = needed
+        .intersection(&extent)
+        .is_none_or(|needed| contains(current.0, needed));
+    if held && current.1 >= aimed.1 {
+        return;
+    }
+    node.grid_aim.set(Some(needed));
+    if aimed != current {
+        node.tiles.borrow_mut().clear();
+        node.areas.borrow_mut().clear();
+        node.surface_tiles.borrow_mut().clear();
+        node.tiles_released.set(true);
+    }
+}
+
+/// The blocks a group surface's grid past [`MAX_GRID_TEXELS`] is windowed
+/// in, in texels: `2^20`, so the window moves only when the view crosses
+/// one, and what is in view and a block around it fit.
+///
+/// [`MAX_GRID_TEXELS`]: crate::geometry::MAX_GRID_TEXELS
+const SURFACE_WINDOW_TEXELS: f64 = 1_048_576.0;
+
+/// The part of `grown` within a block of `shown`, in whole blocks of
+/// [`SURFACE_WINDOW_TEXELS`] from `extent`'s corner (so on the layer's
+/// texel grid), or `None` when what is shown cannot be said (not finite).
+fn surface_window(
+    grown: Edges,
+    shown: Rectangle,
+    extent: Rectangle,
+    scale: f32,
+) -> Option<Rectangle> {
+    if !crate::geometry::is_finite(shown) {
+        return None;
+    }
+    let block = SURFACE_WINDOW_TEXELS / f64::from(scale);
+    let snap = |value: f32, origin: f32, up: bool| {
+        let blocks = (f64::from(value) - f64::from(origin)) / block;
+        let blocks = if up {
+            blocks.ceil() + 1.0
+        } else {
+            blocks.floor() - 1.0
+        };
+        (f64::from(origin) + blocks * block).clamp(-f64::from(f32::MAX), f64::from(f32::MAX))
+    };
+    let x0 = snap(shown.x, extent.x, false).max(grown.x0);
+    let y0 = snap(shown.y, extent.y, false).max(grown.y0);
+    let x1 = snap(shown.x + shown.width, extent.x, true).min(grown.x1);
+    let y1 = snap(shown.y + shown.height, extent.y, true).min(grown.y1);
+    // Nothing of it shown: a block of it at the layer, which draws nothing
+    // there either.
+    if x0.is_nan() || y0.is_nan() || x0 >= x1 || y0 >= y1 {
+        return Some(Rectangle::new(
+            extent.position(),
+            Size::new(
+                extent.width.min(block as f32),
+                extent.height.min(block as f32),
+            ),
+        ));
+    }
+    Some(Rectangle::new(
+        Point::new(x0 as f32, y0 as f32),
+        Size::new((x1 - x0) as f32, (y1 - y0) as f32),
+    ))
 }
 
 /// Records the node's surface, if what it shows changed: its own plane
@@ -3037,14 +3797,10 @@ fn build_surface<R: TextureRenderer>(
     let draw_own = |r: &mut R| {
         if tiled {
             let flat = Composite::new(FilterQuality::Bilinear);
-            for (texture, tile) in tiles(node, picture, r, &flat, region) {
-                r.draw_cached(
-                    &texture,
-                    tile.texture,
-                    tile.texture,
-                    region,
-                    tile_composite(&flat, picture, &tile),
-                );
+            let shown = tiles(node, picture, r, &flat, region);
+            let grid = addressed(node, picture);
+            for (texture, tile) in shown {
+                draw_tile(r, &texture, &grid, &tile, tile.texture, region, &flat);
             }
         } else {
             let own = node.own.borrow().clone();
@@ -3111,8 +3867,44 @@ fn contains(outer: Rectangle, inner: Rectangle) -> bool {
 /// the extent's corner. The extent alone where a member's footprint is
 /// unbounded (a warp, a 3D context).
 fn overflowing(node: &Node, picture: &Picture) -> Rectangle {
+    overflow_edges(node, picture).rect()
+}
+
+/// The shape a group paints, in its layout space: its own extent and each
+/// member's footprint cut by the member's explicit clip, gathered as
+/// [`overflow_edges`] gathers them. It depends on what is painted alone —
+/// never on how far a texture reaches or where its tiles meet — so a
+/// surface composited through it shows the same pixels however it is
+/// allocated (`tests/overflow_cut.rs`, `far_edges`). See [`cut_for`] for
+/// when a composite takes it.
+fn painted_shape(node: &Node, picture: &Picture) -> Option<Cut> {
+    let mut rects = vec![Cut::edges_of(picture.geometry.cache_bounds)];
+    for member in node.members.borrow().iter() {
+        let attachment = member.attachment.get();
+        let to_member = then(picture.perspective, matrix_of(attachment.relative));
+        if let Damage::Regions(regions) = clipped(
+            covered(member, to_member, false, true),
+            attachment.clip,
+            Matrix3d::IDENTITY,
+        ) {
+            rects.extend(regions.into_iter().map(Cut::edges_of));
+        }
+    }
+    Cut::new(rects)
+}
+
+/// The cut a composite through `layer` (the rectangle its quad ramps on)
+/// takes: `shape`, unless it is just `layer`, whose quad already ramps
+/// there and whose texture then stays clamped to the grid, as before.
+fn cut_for(shape: Option<&Cut>, layer: Rectangle) -> Option<Cut> {
+    shape.filter(|cut| !cut.is_just(layer)).cloned()
+}
+
+/// [`overflowing`] by its edges, each exact however far the opposite one
+/// lies: a member far to the left does not round away the right edge.
+fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
     let geometry = picture.geometry;
-    let extent = geometry.cache_bounds;
+    let extent = Edges::of(geometry.cache_bounds);
     let mut grown = extent;
     for member in node.members.borrow().iter() {
         let attachment = member.attachment.get();
@@ -3126,7 +3918,7 @@ fn overflowing(node: &Node, picture: &Picture) -> Rectangle {
         ) {
             Damage::Regions(regions) => {
                 for region in regions {
-                    grown = grown.union(&region);
+                    grown = grown.union(Edges::of(region));
                 }
             }
             // Bounds are "everything" only under a map that is not finite,
@@ -3137,20 +3929,20 @@ fn overflowing(node: &Node, picture: &Picture) -> Rectangle {
     if grown == extent {
         return extent;
     }
-    let scale = geometry.texture_scale.max(f32::EPSILON);
-    let snap = |value: f32, origin: f32, up: bool| {
+    let scale = f64::from(geometry.texture_scale.max(f32::MIN_POSITIVE));
+    // Finite: an extent past `f32` (members at both ends of its range) is
+    // held to the largest it has.
+    let snap = |value: f64, origin: f64, up: bool| {
         let texels = (value - origin) * scale;
-        origin + if up { texels.ceil() } else { texels.floor() } / scale
+        let texels = if up { texels.ceil() } else { texels.floor() };
+        (origin + texels / scale).clamp(-f64::from(f32::MAX), f64::from(f32::MAX))
     };
-    let (x0, y0) = (
-        snap(grown.x, extent.x, false),
-        snap(grown.y, extent.y, false),
-    );
-    let (x1, y1) = (
-        snap(grown.x + grown.width, extent.x, true),
-        snap(grown.y + grown.height, extent.y, true),
-    );
-    Rectangle::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0))
+    Edges {
+        x0: snap(grown.x0, extent.x0, false),
+        y0: snap(grown.y0, extent.y0, false),
+        x1: snap(grown.x1, extent.x0, true),
+        y1: snap(grown.y1, extent.y0, true),
+    }
 }
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
@@ -3313,8 +4105,21 @@ fn collect<R: TextureRenderer>(
         .transform(Transform::from(to_plane))
         .clip(clip.cloned());
     // Flattened past one texture (its overflow with it): in surface tiles,
-    // as a tiled layer's is, rather than cut to its own extent.
-    let oversized = flattens && !tiled && !flat_surface_fits(node, &picture, renderer, keeps);
+    // as a tiled layer's is, rather than cut to its own extent. Minified
+    // anywhere it shows, too, as a group drawn flat is (see `render`): one
+    // texture is read at full resolution only, so whether its overflow
+    // fits one never changes how it is minified.
+    let oversized = flattens
+        && !tiled
+        && (!flat_surface_fits(node, &picture, renderer, keeps)
+            || surface_minified(
+                node,
+                &picture,
+                renderer,
+                &placed.clone().warp(picture.composite.warp),
+                viewport,
+                keeps,
+            ));
     let in_tiles = tiled || oversized;
     let flat = if flattens && !in_tiles {
         build_flat_surface(node, &picture, renderer, keeps, false)
@@ -3386,10 +4191,8 @@ fn collect<R: TextureRenderer>(
             let composite = Composite::new(plane.filter)
                 .transform(Transform::from(plane.transform))
                 .clip(plane.clip.clone());
-            Some((
-                tiles(node, &picture, renderer, &composite, viewport),
-                picture.clone(),
-            ))
+            let shown = tiles(node, &picture, renderer, &composite, viewport);
+            Some((shown, addressed(node, &picture)))
         }
         (false, _) => None,
     };
@@ -3399,7 +4202,7 @@ fn collect<R: TextureRenderer>(
                 let (pieces, grid) = pieces.unwrap_or_else(|| (Vec::new(), picture.clone()));
                 // A flattened group's overflow shows too.
                 let shown = if picture.crop.is_none()
-                    && grid.geometry.cache_bounds != picture.geometry.cache_bounds
+                    && !contains(picture.geometry.cache_bounds, grid.geometry.cache_bounds)
                 {
                     plane.content.union(&grid.geometry.cache_bounds)
                 } else {
@@ -3592,3 +4395,6 @@ pub(crate) fn context_hit(node: &Node, point: Point) -> Option<(TextureCacheId, 
     }
     None
 }
+
+#[cfg(test)]
+mod extent_tests;

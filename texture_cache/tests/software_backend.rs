@@ -457,7 +457,7 @@ fn extreme_but_finite_maps_never_panic() {
                         container(
                             cached(source.clone(), shape().width(40.0).height(40.0).fill(RED),)
                                 .transform(TransformList::new().matrix(*map))
-                                .transform_origin(origin)
+                                .transform_origin(origin.clone())
                                 .live_at_rest(live),
                         )
                         .padding(20),

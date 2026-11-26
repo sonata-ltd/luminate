@@ -413,6 +413,10 @@ fn light_and_dark_render_a_button_differently() {
         let root = luminate.button(Button::new("snapshot").on_press(Message::Pressed));
         let mut ui = simulator(luminate.host(root));
         settle(&mut ui);
+        // `iced_test` snapshots at 2x a frame its fresh renderer drew at
+        // 1x: that one is refused (an empty image, never one drawn at
+        // the wrong scale) and the renderer adopts 2x for the next.
+        let _refused = ui.snapshot(&theme).expect("headless snapshot");
         ui.snapshot(&theme).expect("headless snapshot")
     };
 

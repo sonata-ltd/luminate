@@ -51,6 +51,8 @@ naga = { version = "27", features = ["wgsl-in"] }
 # surface-format choice.
 env_logger = "0.11"
 luminate_examples_support = { workspace = true, features = ["texture"] }
+# The independent f64 reference the gradient evidence tests measure against.
+gradient_reference.workspace = true
 
 [features]
 default = ["wgpu", "tiny-skia", "crisp", "web-colors", "x11", "wayland"]

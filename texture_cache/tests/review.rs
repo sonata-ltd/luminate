@@ -1,12 +1,13 @@
 //! Reproductions of an outside review's findings on the retained scene,
 //! each on both backends: what must show, and what must not.
 //!
-//! Tiles are forced in some of them and the counters are process-wide: one
-//! test at a time.
+//! Tiles are forced in some of them; settings and counters are the test's
+//! thread's (see `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
+mod digest;
+
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -25,21 +26,15 @@ use iced_texture_cache::{
 };
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
-
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
 const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
 
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn set_up() {
     exact_sampling(true);
     force_tiles(false);
-    guard
 }
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
@@ -96,7 +91,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(self.size.width as u32, self.size.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -121,7 +116,7 @@ fn headless_wgpu() -> Renderer {
 // 1. A resting ContentStack page beyond the first.
 
 fn assert_a_resting_second_page_shows(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(80.0, 80.0);
     let scene = || -> El<'static> {
         content_stack([solid(RED, 80.0, 80.0), solid(BLUE, 80.0, 80.0)])
@@ -141,7 +136,7 @@ fn assert_a_resting_second_page_shows(renderer: fn() -> Renderer) {
 // same widget: its pages are layers either way (review finding 6).
 
 fn assert_a_content_stack_is_the_same_however_built(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(80.0, 80.0);
     let stack = || content_stack([solid(RED, 80.0, 80.0), solid(BLUE, 80.0, 80.0)]).current(1);
     let mut shots = Vec::new();
@@ -211,7 +206,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Flipping {
 }
 
 fn assert_a_member_invalidated_in_its_update_shows_that_frame(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     SHADE.with(|shade| shade.set(RED));
     let size = Size::new(100.0, 100.0);
     let member = TextureCache::new();
@@ -244,7 +239,7 @@ fn assert_a_member_invalidated_in_its_update_shows_that_frame(renderer: fn() -> 
 // 3. A flat live layer flattened into a preserve-3d context.
 
 fn assert_a_flattened_live_layer_keeps_its_own_content(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(120.0, 120.0);
     let scene = || -> El<'static> {
         layer(stack![
@@ -282,7 +277,7 @@ fn assert_a_flattened_live_layer_keeps_its_own_content(renderer: fn() -> Rendere
 // far below it (at 0.5, at y 70..110).
 
 fn assert_a_morph_outside_its_scrollport_shows_nothing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let port = 40.0;
     let size = Size::new(200.0, 200.0);
     let scene = move || -> El<'static> {
@@ -326,7 +321,7 @@ fn assert_a_morph_outside_its_scrollport_shows_nothing(renderer: fn() -> Rendere
 // 5. Glass over a source with a member, on its first frame.
 
 fn assert_glass_reads_a_sources_members_on_the_first_frame(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     let source = TextureCache::new();
     let scene = |source: &TextureCache| -> El<'static> {
@@ -370,7 +365,7 @@ fn overflowing(opacity: f32, live: bool) -> El<'static> {
 }
 
 fn assert_overflow_survives_opacity_and_live_drawing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 200.0);
     for (name, opacity, live) in [
         ("plain", 1.0, false),
@@ -393,7 +388,7 @@ fn assert_overflow_survives_opacity_and_live_drawing(renderer: fn() -> Renderer)
 // 7. Glass after its source leaves tiles for one texture.
 
 fn assert_glass_follows_a_source_that_leaves_tiles(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(100.0, 100.0);
     let source = TextureCache::new();
@@ -464,7 +459,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Counting {
 }
 
 fn assert_an_unchanged_tiled_member_draws_nothing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(200.0, 200.0);
     let scene = || -> El<'static> {
@@ -504,7 +499,7 @@ fn assert_an_unchanged_tiled_member_draws_nothing(renderer: fn() -> Renderer) {
 // 12. A display list captured with primitives off around a transformation.
 
 fn assert_a_capture_keeps_its_enclosing_transformation(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     let mut renderer = renderer();
     let quad = iced::advanced::renderer::Quad {
@@ -520,11 +515,11 @@ fn assert_a_capture_keeps_its_enclosing_transformation(renderer: fn() -> Rendere
     });
     renderer.reset(Rectangle::with_size(size));
     let _ = renderer.replay(&list);
-    let shot = renderer.screenshot(
+    let shot = crate::digest::note(renderer.screenshot(
         Size::new(size.width as u32, size.height as u32),
         1.0,
         Color::WHITE,
-    );
+    ));
     let moved = pixel(&shot, size, 55, 55);
     let corner = pixel(&shot, size, 5, 5);
     assert!(is(moved, [0, 0, 0]), "at its translation: {moved:?}");
@@ -535,7 +530,7 @@ fn assert_a_capture_keeps_its_enclosing_transformation(renderer: fn() -> Rendere
 // is on top (the paint order), on both backends.
 
 fn assert_a_live_layer_stays_beneath_a_later_sibling(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     let scene = || -> El<'static> {
         layer(stack![
@@ -576,7 +571,7 @@ fn live_with_members(parent: &TextureCache) -> El<'static> {
 }
 
 fn assert_a_live_layer_with_members_stays_live(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 200.0);
     let parent = TextureCache::new();
     let mut window = Window::new(renderer(), size);
@@ -661,7 +656,7 @@ fn overflowing_group(wide: bool) -> El<'static> {
 }
 
 fn assert_groups_in_tiles_keep_their_overflow(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(400.0, 100.0);
     for (name, wide, overflow) in [("tiled", true, (320, 82)), ("oversized", false, (170, 40))] {
@@ -745,7 +740,7 @@ fn in_a_box(content: El<'static>) -> El<'static> {
 type Case = (&'static str, fn() -> El<'static>, bool);
 
 fn assert_viewport_sized_clips_clip_and_pass_throughs_do_not(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 200.0);
     // Inside the member, over its own white (90, 90) and past the box
     // (130, 130), in window pixels.
@@ -925,7 +920,7 @@ fn clipping(child: El<'static>, size: f32, clip: f32) -> El<'static> {
 }
 
 fn assert_an_explicit_clip_larger_than_the_viewport_clips(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 100.0);
     // The child, 20 px of blue translated 100 px right: past the 80 px clip
     // (which reaches 50 px right of the widget's corner).
@@ -1001,7 +996,7 @@ fn contexts(count: usize) -> El<'static> {
 }
 
 fn assert_removed_contexts_let_their_textures_go(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(400.0, 200.0);
     let mut window = Window::new(renderer(), size);
     for _ in 0..3 {
@@ -1026,7 +1021,7 @@ fn assert_removed_contexts_let_their_textures_go(renderer: fn() -> Renderer) {
 // Glass follows a source from preserve-3d to flat (review finding 5).
 
 fn assert_glass_follows_a_source_from_3d_to_flat(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     let source = TextureCache::new();
     let scene = |source: &TextureCache, preserve: bool, x: f32| -> El<'static> {
@@ -1074,7 +1069,7 @@ fn assert_glass_follows_a_source_from_3d_to_flat(renderer: fn() -> Renderer) {
 // Glass over a context at rest blurs nothing again (review finding 10).
 
 fn assert_glass_over_a_static_context_blurs_once(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     for preserve in [false, true] {
         let source = TextureCache::new();
@@ -1130,7 +1125,7 @@ fn assert_glass_over_a_static_context_blurs_once(renderer: fn() -> Renderer) {
 // finding 4).
 
 fn assert_an_offscreen_live_parent_shows_its_members(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     for live in [false, true] {
         // The parent, 50 px, moved 60 px left: wholly out of view; its
@@ -1170,7 +1165,7 @@ fn assert_an_offscreen_live_parent_shows_its_members(renderer: fn() -> Renderer)
 // finding 1).
 
 fn assert_a_3d_member_overflowing_a_group_shows(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 200.0);
     for preserve in [false, true] {
         let scene = || -> El<'static> {
@@ -1210,7 +1205,7 @@ fn assert_a_3d_member_overflowing_a_group_shows(renderer: fn() -> Renderer) {
 // still shows its members, in tiles (review finding 2).
 
 fn assert_an_oversized_flattened_plane_keeps_its_members(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(200.0, 200.0);
     for distant in [false, true] {
@@ -1263,7 +1258,7 @@ fn assert_an_oversized_flattened_plane_keeps_its_members(renderer: fn() -> Rende
 // needed: a group's surface, once the layer is a group no more.
 
 fn assert_unused_textures_are_freed(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(100.0, 100.0);
     let scene = |group: bool| -> El<'static> {
         layer(stack![
@@ -1318,7 +1313,7 @@ fn assert_unused_textures_are_freed(renderer: fn() -> Renderer) {
 // reads it in parts, its members' overflow included (round L, item 3).
 
 fn assert_glass_reads_an_oversized_flattened_layers_overflow(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Past 1 024 texels counts as too large for one texture.
     force_tiles(true);
     let size = Size::new(200.0, 100.0);
@@ -1367,7 +1362,7 @@ fn assert_glass_reads_an_oversized_flattened_layers_overflow(renderer: fn() -> R
 // part of it (round M, item 3).
 
 fn assert_glass_reads_a_context_in_a_later_surface_tile(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Past 1 024 texels counts as too large for one texture, on both
     // backends: the group below is drawn in surface tiles.
     force_tiles(true);
@@ -1453,7 +1448,7 @@ fn assert_only_luminate_stacks_pass_through(renderer: fn() -> Renderer) {
     // Inside the box, and past it (the box is 10..110).
     const IN_AND_PAST: [((usize, usize), bool); 2] = [((100, 100), true), ((130, 130), true)];
     const IN_NOT_PAST: [((usize, usize), bool); 2] = [((100, 100), true), ((130, 130), false)];
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 200.0);
     let cases: [Provenance; 9] = [
         (
@@ -1538,7 +1533,10 @@ fn assert_only_luminate_stacks_pass_through(renderer: fn() -> Renderer) {
 // Culling (round N): what content out of view costs — canvas generations
 // counted — for a tiled layer, and for a layer partly in view.
 
-static GENERATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Geometry generations on this test's thread.
+    static GENERATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A canvas that counts its geometry's generation.
 struct Generated(Color);
@@ -1554,7 +1552,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Generated {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry<Renderer>> {
-        let _ = GENERATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GENERATED.with(|count| count.set(count.get() + 1));
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.0);
         vec![frame.into_geometry()]
@@ -1586,7 +1584,7 @@ fn tall(live: bool) -> El<'static> {
 }
 
 fn assert_content_out_of_view_costs_nothing_at_rest(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 100.0);
     for (name, live, tiles) in [
         ("tiled", false, true),
@@ -1594,14 +1592,14 @@ fn assert_content_out_of_view_costs_nothing_at_rest(renderer: fn() -> Renderer) 
     ] {
         force_tiles(tiles);
         let mut window = Window::new(renderer(), size);
-        GENERATED.store(0, std::sync::atomic::Ordering::Relaxed);
+        GENERATED.with(|count| count.set(0));
         let _ = window.frame(tall(live));
-        let first = GENERATED.load(std::sync::atomic::Ordering::Relaxed);
-        GENERATED.store(0, std::sync::atomic::Ordering::Relaxed);
+        let first = GENERATED.with(std::cell::Cell::get);
+        GENERATED.with(|count| count.set(0));
         for _ in 0..3 {
             let _ = window.frame(tall(live));
         }
-        let at_rest = GENERATED.load(std::sync::atomic::Ordering::Relaxed);
+        let at_rest = GENERATED.with(std::cell::Cell::get);
         force_tiles(false);
         eprintln!(
             "CULLING {name}: first frame {first} canvases generated, three frames at rest {at_rest}"
@@ -1731,7 +1729,7 @@ fn snapped_in_a_context(renderer: Renderer) -> Vec<u8> {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn snap_in_a_context_reads_alike_on_both_backends() {
-    let _alone = alone();
+    set_up();
     let cpu = snapped_in_a_context(headless_tiny_skia());
     let gpu = snapped_in_a_context(headless_wgpu());
     let worst = cpu
@@ -1747,7 +1745,7 @@ fn snap_in_a_context_reads_alike_on_both_backends() {
 // A minified tiled layer shows on its first frame what it shows after.
 
 fn assert_a_minified_tiled_layer_settles_on_its_first_frame(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(160.0, 120.0);
     let scene = || -> El<'static> {

@@ -8,7 +8,8 @@
 //   warp_squash 40, warp_target_width 44, mask_u 48, mask_v 64,
 //   warp_radius 80, then twelve scalars from 96 to 144, project_u 144,
 //   project_v 160, mask_j 176, project_w 192, mask_w 208, drawn 224,
-//   clip 240, owned 256, window 272, sampling 288; 304 in all.
+//   clip 240, owned 256, window 272, sampling 288, clip_mask 304, cut 320;
+//   448 in all.
 // Scalars packed around the vectors rather than vec4s (whose lanes would
 // have to be unpacked) keep every vector naturally aligned without `@align`.
 struct Params {
@@ -123,8 +124,19 @@ struct Params {
     window: vec4<f32>,
     // x: 1 when the texture may be read through the hardware's filtering
     // (`reconstruct_filtered`), 0 when only texel by texel
-    // (`reconstruct_at`); see `composite.rs::fast_sampling`.
+    // (`reconstruct_at`); see `composite.rs::fast_sampling`. y: how many of
+    // `cut`'s rectangles the composite is cut to (0: none).
     sampling: vec4<f32>,
+    // For a clip drawn from a coverage mask (clip.z is 1): the device pixels
+    // [x0, y0, x1, y1) the bound mask tile covers.
+    clip_mask: vec4<f32>,
+    // The shape the composite is cut to in place of the quad's edges
+    // (`geometry::Cut`): rectangles in the layer's uv, (u0, v0, u1, v1),
+    // the first `sampling.y` of them. With one, the texture is read past
+    // the layer's grid as it was recorded there (its gutter) rather than
+    // clamped to the grid's edge: how far the texture reaches decides
+    // nothing a pixel shows.
+    cut: array<vec4<f32>, 8>,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -140,10 +152,23 @@ fn clip_plane(index: u32) -> vec4<f32> {
 }
 // clip storage: end
 
+// A clip's coverage mask (composite.rs `ClipStorage::mask`): the coverage
+// of each pixel centre by the clip's planes, the rule below, computed on
+// the CPU in f32 where a clip has more planes than a store holds.
+@group(1) @binding(1) var clip_mask_texels: texture_2d<f32>;
+
 // How much of the pixel centred on `device` the clip covers: the product of
 // each edge's `clamp(0.5 + d)`, in the clip's order. `ClipPolygon::coverage`
 // is the same.
 fn clip_coverage(device: vec2<f32>) -> f32 {
+    if params.clip.z != 0.0 {
+        // This tile's pixels only: outside them it draws nothing (another
+        // tile of the same mask draws them).
+        let r = params.clip_mask;
+        let p = floor(device);
+        if p.x < r.x || p.y < r.y || p.x >= r.z || p.y >= r.w { return 0.0; }
+        return textureLoad(clip_mask_texels, vec2<i32>(p - r.xy), 0).r;
+    }
     var covered = 1.0;
     let start = u32(params.clip.x);
     let count = u32(params.clip.y);
@@ -256,8 +281,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Premultiplied throughout, so scaling every channel by the coverage
     // keeps it premultiplied — the same reason the opacity can be a plain
-    // multiply.
-    return reconstruct(uv) * params.opacity * alpha * edge * clip_coverage(in.position.xy);
+    // multiply. A Catmull-Rom lobe rings below zero or past full, and past
+    // its own alpha at an edge into transparency: held to a premultiplied
+    // colour (each channel within `0..=alpha`, alpha within `0..=1`), as
+    // `resample.rs`'s `write_straight` holds it. The target's own clamp
+    // keeps each channel within `0..=1` only, and a channel past its alpha
+    // then brightened what it was laid over (the backends differed by up
+    // to 20 levels at a layer's edges: `tests/overflow_cut.rs`).
+    let sample = reconstruct(uv);
+    let held = clamp(sample.a, 0.0, 1.0);
+    let premultiplied = vec4<f32>(clamp(sample.rgb, vec3<f32>(0.0), vec3<f32>(held)), held);
+    return premultiplied * params.opacity * alpha * edge * clip_coverage(in.position.xy);
 }
 
 // Whether a fragment whose map divides by `w` shows a point in front of the
@@ -319,8 +353,9 @@ fn mask_jacobian(uv: vec2<f32>) -> vec4<f32> {
 }
 
 // Coverage of the quad at `local`, the texture's uv: 1 inside, a ramp one
-// device pixel wide across each edge, 0 past it. `resample.rs`'s
-// `edge_coverage` is the same; keep the two in step.
+// device pixel wide across each edge, 0 past it — or, for a composite with
+// a cut, of its cut (`cut_coverage`). `resample.rs`'s `edge_coverage` is
+// the same; keep the two in step.
 fn edge_coverage(local: vec2<f32>, uv: vec2<f32>) -> f32 {
     // Device pixels one unit of `u` (and of `v`) spans across the edges:
     // uniform for an affine composite, measured here under perspective.
@@ -330,9 +365,34 @@ fn edge_coverage(local: vec2<f32>, uv: vec2<f32>) -> f32 {
         let v = gradient(params.project_v.xyz, params.project_w.xyz, uv);
         across = vec2<f32>(1.0 / length(u), 1.0 / length(v));
     }
+    if (!clamped_to_grid()) {
+        return cut_coverage(local, across);
+    }
     let inside = min(local, vec2<f32>(1.0) - local) * across;
     let ramp = clamp(vec2<f32>(0.5) + inside, vec2<f32>(0.0), vec2<f32>(1.0));
     return ramp.x * ramp.y;
+}
+
+// Coverage of the cut at `local`: each of its rectangles ramped as the
+// quad's edges are, the largest of them. `geometry::Cut::coverage` is the
+// same; keep the two in step.
+fn cut_coverage(local: vec2<f32>, across: vec2<f32>) -> f32 {
+    var most = 0.0;
+    let count = u32(params.sampling.y);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let r = params.cut[i];
+        let inside = min(local - r.xy, r.zw - local) * across;
+        let ramp = clamp(vec2<f32>(0.5) + inside, vec2<f32>(0.0), vec2<f32>(1.0));
+        most = max(most, ramp.x * ramp.y);
+    }
+    return most;
+}
+
+// Whether reads are clamped to the layer's grid: every composite without a
+// cut. One with a cut reads its texture past the grid as it was recorded,
+// clamped only to the texture itself (`texel`).
+fn clamped_to_grid() -> bool {
+    return params.sampling.y < 0.5;
 }
 
 // Whether a genie is running: fully open is exactly identity.
@@ -357,9 +417,10 @@ fn coverage(point: vec2<f32>, j: vec4<f32>) -> f32 {
     let r = params.radius;
     // x' = j.x·x + j.z·y, y' = j.y·x + j.w·y, device to shape.
     let determinant = j.x * j.w - j.y * j.z;
-    // Zero, infinite or NaN: no shape on screen to measure. WGSL has no
-    // `isinf`; a comparison with the largest finite value fails for both.
-    if (determinant == 0.0 || !(abs(determinant) <= 3.4028235e38)) {
+    // Zero, infinite or NaN: no shape on screen to measure. By bit pattern
+    // (the exponent field all ones), which WGSL guarantees where comparisons
+    // with infinities and NaNs it does not.
+    if (determinant == 0.0 || (bitcast<u32>(determinant) & 0x7f800000u) == 0x7f800000u) {
         return 0.0;
     }
 
@@ -405,6 +466,29 @@ fn coverage(point: vec2<f32>, j: vec4<f32>) -> f32 {
     return clamp(0.5 - distance, 0.0, 1.0);
 }
 
+// `√(x² + y²)` scaled by the larger magnitude, as `f32::hypot` on the CPU:
+// `length` may square its components, which overflows past 1.8e19 (review
+// round 6, findings 5 and 6's class: a mask that large measured every
+// pixel in a corner's square as infinitely far).
+fn scaled_length(v: vec2<f32>) -> f32 {
+    let m = max(abs(v.x), abs(v.y));
+    if (m == 0.0 || (bitcast<u32>(m) & 0x7f800000u) == 0x7f800000u) {
+        return m;
+    }
+    let u = vec2<f32>(ratio(v.x, m), ratio(v.y, m));
+    return m * sqrt(u.x * u.x + u.y * u.y);
+}
+
+// `x / y`, as the CPU's division, for a `y` past 2^126 too: a GPU may
+// divide as `x · (1 / y)`, and `1 / y` is then subnormal, which it may
+// flush to zero. Both scaled by 2^-64 first, which is exact.
+fn ratio(x: f32, y: f32) -> f32 {
+    if (abs(y) > 1.8446744e19) {
+        return (x * 5.421011e-20) / (y * 5.421011e-20);
+    }
+    return x / y;
+}
+
 // A vector in the shape's units, on screen: through the inverse of `j`.
 fn on_screen(v: vec2<f32>, j: vec4<f32>, determinant: f32) -> vec2<f32> {
     return vec2<f32>(j.w * v.x - j.z * v.y, -j.y * v.x + j.x * v.y) / determinant;
@@ -420,23 +504,26 @@ fn side_distance(
 ) -> f32 {
     let side = on_screen(end - start, j, determinant);
     let away = on_screen(point - start, j, determinant);
-    let squared = dot(side, side);
+    // Along the side's unit direction over its length, as
+    // `geometry::rounded_coverage`: its square overflows.
+    let extent = scaled_length(side);
     var along = 0.0;
-    if (squared > 0.0) {
-        along = clamp(dot(away, side) / squared, 0.0, 1.0);
+    if (extent > 0.0) {
+        let unit = vec2<f32>(ratio(side.x, extent), ratio(side.y, extent));
+        along = clamp(ratio(dot(away, unit), extent), 0.0, 1.0);
     }
-    return length(away - along * side);
+    return scaled_length(away - along * side);
 }
 
 // How far outside the arc of `radius` about `centre` the point is, in device
 // pixels along the arc's normal.
 fn arc_distance(point: vec2<f32>, centre: vec2<f32>, radius: f32, j: vec4<f32>) -> f32 {
     let away = point - centre;
-    let reach = length(away);
+    let reach = scaled_length(away);
     if (reach <= 0.0) {
         return -1.0e9;
     }
-    let n = away / reach;
+    let n = vec2<f32>(ratio(away.x, reach), ratio(away.y, reach));
     let per_pixel = length(vec2<f32>(j.x * n.x + j.y * n.y, j.z * n.x + j.w * n.y));
     return (reach - radius) / per_pixel;
 }
@@ -459,7 +546,7 @@ fn corner_alpha(dl: f32, dr: f32, dt: f32, db: f32, r: f32) -> f32 {
         return 1.0;
     }
 
-    let reach = length(vec2<f32>(r - dx, r - dy));
+    let reach = scaled_length(vec2<f32>(r - dx, r - dy));
 
     return clamp(r - reach + 0.5, 0.0, 1.0);
 }
@@ -698,8 +785,12 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
     let dims = layer_dims();
 
     // The cheap tiers: one bilinear tap, clamped to the texel centres so the
-    // tap never reaches past the layer's edge.
+    // tap never reaches past the layer's edge (a cut composite: read as
+    // recorded).
     if (params.mode > 0.5) {
+        if (!clamped_to_grid()) {
+            return tap(at);
+        }
         return tap(clamp(at, vec2<f32>(0.5), dims - vec2<f32>(0.5)));
     }
 
@@ -711,11 +802,18 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
     // Per-axis integer-phase test (texel grid aligned to device pixels).
     let near_x = f.x < 0.01 || f.x > 0.99;
     let near_y = f.y < 0.01 || f.y > 0.99;
-    let last = ceil(dims) - vec2<f32>(1.0);
+    // The layer's texels, or for a cut composite every texel as recorded
+    // (`texel` clamps to the texture itself).
+    var first = vec2<f32>(0.0);
+    var last = ceil(dims) - vec2<f32>(1.0);
+    if (!clamped_to_grid()) {
+        first = vec2<f32>(-3.0e38);
+        last = vec2<f32>(3.0e38);
+    }
 
     // Fully snapped / at rest: one texel maps to one device pixel.
     if (near_x && near_y) {
-        return texel(clamp(round(coord), vec2<f32>(0.0), last));
+        return texel(clamp(round(coord), first, last));
     }
 
     // Catmull-Rom weights per axis, for texels base-1 .. base+2. They sum to
@@ -728,16 +826,16 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
     // inset by `BLEED` transparent texels, so outer taps fade into
     // transparency instead of smearing the border.
     let xs = array<f32, 4>(
-        clamp(base.x - 1.0, 0.0, last.x),
-        clamp(base.x, 0.0, last.x),
-        clamp(base.x + 1.0, 0.0, last.x),
-        clamp(base.x + 2.0, 0.0, last.x),
+        clamp(base.x - 1.0, first.x, last.x),
+        clamp(base.x, first.x, last.x),
+        clamp(base.x + 1.0, first.x, last.x),
+        clamp(base.x + 2.0, first.x, last.x),
     );
     let ys = array<f32, 4>(
-        clamp(base.y - 1.0, 0.0, last.y),
-        clamp(base.y, 0.0, last.y),
-        clamp(base.y + 1.0, 0.0, last.y),
-        clamp(base.y + 2.0, 0.0, last.y),
+        clamp(base.y - 1.0, first.y, last.y),
+        clamp(base.y, first.y, last.y),
+        clamp(base.y + 1.0, first.y, last.y),
+        clamp(base.y + 2.0, first.y, last.y),
     );
     // Separable collapse: an axis at integer phase keeps only its central
     // pair, renormalised (its outer weights are within a hair of zero), as

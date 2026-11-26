@@ -186,6 +186,8 @@ fn fade_multiplies_alpha_only_where_content_overflows_and_leaves_scrollbars_sepa
         });
     let mut h = Harness::new(content.into(), None);
     h.frame();
+    let target = iced_texture_cache::FrameTarget::new(Size::new(200, 100), 1.0).unwrap();
+    h.renderer.begin_frame(target).unwrap();
     h.widget.draw(
         &h.tree,
         &mut h.renderer,

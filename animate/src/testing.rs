@@ -16,6 +16,28 @@ pub const FRAME: Duration = Duration::from_micros(16_667);
 /// How many frames [`FrameClock::run_until_settled`] tries before giving up.
 const MAX_FRAMES: usize = 10_000;
 
+/// Makes [`scale_factor`](crate::scale_factor) return `scale_factor` on
+/// this thread until the guard is dropped, whatever renderers set
+/// process-wide meanwhile — so that a test laying out at one factor is not
+/// disturbed by tests drawing at another in parallel (a screenshot sets the
+/// process-wide factor it was taken at). Other threads see the
+/// process-wide factor as before.
+#[must_use = "the factor is in force until the guard is dropped"]
+pub fn scale_factor_on_this_thread(scale_factor: f32) -> ScaleFactorGuard {
+    ScaleFactorGuard(crate::pixel::set_on_this_thread(Some(scale_factor)))
+}
+
+/// Restores, when dropped, the factor in force on this thread before
+/// [`scale_factor_on_this_thread`].
+#[derive(Debug)]
+pub struct ScaleFactorGuard(Option<f32>);
+
+impl Drop for ScaleFactorGuard {
+    fn drop(&mut self) {
+        let _ = crate::pixel::set_on_this_thread(self.0);
+    }
+}
+
 #[cfg(feature = "geometry")]
 thread_local! {
     static PATH_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

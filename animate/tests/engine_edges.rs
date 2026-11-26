@@ -236,3 +236,28 @@ fn a_generic_site_collides_across_monomorphisations_unless_it_names_the_type() {
         "adding the TypeId separates them"
     );
 }
+
+/// A scalar spring across most of `f32`'s range reads finite on every
+/// frame and settles on its target (it used to read `−f32::MAX`, then
+/// `−inf`, then `NaN`: `ω·x₀` past `f32`).
+#[test]
+fn a_spring_across_most_of_f32_reads_finite_and_settles() {
+    for (from, to) in [(-f32::MAX, 0.0_f32), (f32::MAX, -f32::MAX)] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let _ = m.to(k, FAST, from);
+        let _ = clock.run(1);
+        let value = m.to(k, FAST, to);
+        for frame in 0..600 {
+            let _ = clock.run(1);
+            let x = value.get();
+            assert!(x.is_finite(), "{from} → {to}, frame {frame}: {x}");
+            if !value.is_animating() {
+                break;
+            }
+        }
+        assert!(!value.is_animating(), "{from} → {to}: still moving");
+        assert_eq!(value.get(), to);
+    }
+}

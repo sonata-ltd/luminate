@@ -13,6 +13,7 @@ use iced_core::time::Instant;
 use crate::key::MotionKey;
 use crate::set::MotionSet;
 use crate::slots::Slots;
+use crate::structured::{Leaves, Published, Shared, Source, Structure, Working};
 use crate::track::{Curve, Phase, Step, Tier, Track};
 use crate::transform::pose::{Start, TransformEnds};
 use crate::transform::{Interpolate, TransformList, TransformPose};
@@ -178,6 +179,10 @@ struct Engine {
     /// [`GC_IDLE_BUILDS`].
     build: AtomicU64,
     last_tick: Mutex<Option<Instant>>,
+    /// The engine's own time, in nanoseconds: the sum of the frame times it
+    /// has advanced its tracks by (each capped as they are). What a
+    /// discrete change's switch instant is compared with (R4.8).
+    clock: Arc<AtomicU64>,
     ticked: AtomicBool,
     /// Whether the previous tick left anything moving. Frames are produced on
     /// demand, so this is what separates "the last frame was one frame ago"
@@ -243,6 +248,7 @@ impl Motion {
             segments: Mutex::new(HashMap::new()),
             build: AtomicU64::new(0),
             last_tick: Mutex::new(None),
+            clock: Arc::new(AtomicU64::new(0)),
             ticked: AtomicBool::new(false),
             was_moving: AtomicBool::new(false),
             first_start_build: AtomicU64::new(NEVER),
@@ -386,8 +392,25 @@ impl Motion {
     /// [`enter`]: Self::enter
     /// [`retire`]: Self::retire
     /// [`presence`]: Self::presence
+    ///
+    /// A structured value — a
+    /// [`LengthPercentage`](crate::values::LengthPercentage), a
+    /// [`TransformOrigin`](crate::transform::TransformOrigin), a
+    /// [`Gradient`](crate::gradient::Gradient) — animates number by number
+    /// the same way, under any curve: see [`Target`] and the design note's
+    /// R4 ("structured springs").
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn to<T: Animatable>(&self, key: MotionKey, curve: Curve, target: T) -> Anim<T> {
+    pub fn to<T: Target>(&self, key: MotionKey, curve: Curve, target: T) -> Anim<T::Output> {
+        target.animate(self, key, curve)
+    }
+
+    /// [`to`](Self::to) for a value whose components are plain numbers.
+    pub(crate) fn to_slots<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: Curve,
+        target: T,
+    ) -> Anim<T> {
         let goal = slots_of(target);
         let (track, _) = self.track_for(key, curve, &goal);
 
@@ -400,6 +423,110 @@ impl Motion {
         }
 
         Anim::live(track)
+    }
+
+    /// Animates a structured value toward `target` leaf by leaf (R4): see
+    /// [`crate::structured`]. Idempotent like [`to`](Self::to).
+    pub(crate) fn structured<T: Structure>(
+        &self,
+        key: MotionKey,
+        curve: Curve,
+        target: T,
+    ) -> (Anim<T::Output>, Arc<Shared<T>>) {
+        let mut tracks = self
+            .0
+            .tracks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut segments = self
+            .0
+            .segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (anchor, created) = self.track_in(
+            &mut tracks,
+            key,
+            curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<Shared<T>>()),
+        );
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .and_then(|erased| Arc::clone(erased).downcast::<Shared<T>>().ok());
+        let build = self.0.build.load(Ordering::Relaxed);
+        let shared = if let Some(shared) = existing {
+            let mut working = crate::structured::lock(&shared);
+            let working = &mut *working;
+            let mut leaves = Leaves {
+                key,
+                curve,
+                build,
+                clock: self.0.clock.load(Ordering::Relaxed),
+                map: &mut tracks,
+                tracks: &mut working.tracks,
+                salt: &mut working.salt,
+            };
+            T::prune(&mut working.state, &mut leaves);
+            // A changed curve alone is a retarget, as for a scalar track.
+            if working.curve != curve {
+                let skip = T::timelines(&working.state);
+                leaves.recurve(&skip);
+                T::restart_timelines(&mut working.state, &mut leaves);
+                working.curve = curve;
+            }
+            if working.target != target {
+                target.retarget(&mut working.state, &mut leaves);
+                working.target = target;
+            }
+            shared.publish(working);
+            Arc::clone(&shared)
+        } else {
+            let mut list = Vec::new();
+            let mut salt = 0;
+            let mut leaves = Leaves {
+                key,
+                curve,
+                build,
+                clock: self.0.clock.load(Ordering::Relaxed),
+                map: &mut tracks,
+                tracks: &mut list,
+                salt: &mut salt,
+            };
+            let state = target.rest(&mut leaves);
+            let working = Working {
+                state,
+                target,
+                curve,
+                tracks: list,
+                salt,
+            };
+            let shared = Arc::new(Shared {
+                published: ArcSwap::from_pointee(Published {
+                    state: working.state.clone(),
+                    tracks: working.tracks.clone().into(),
+                }),
+                working: Mutex::new(working),
+                anchor: Arc::clone(&anchor),
+                clock: Arc::clone(&self.0.clock),
+            });
+            let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&shared) as _;
+            let _ = segments.insert(key, erased);
+            shared
+        };
+        drop(segments);
+        drop(tracks);
+
+        anchor.touch();
+        crate::structured::touch(&*shared);
+        if !crate::structured::settled(&*shared) {
+            self.note_started();
+        }
+        let read = Arc::clone(&shared);
+        let anim = Anim::group(Arc::clone(&shared) as Arc<dyn Source>, move |reading| {
+            read.read(reading == Reading::Target)
+        });
+        (anim, shared)
     }
 
     /// Animates a whole named property set toward `target`.
@@ -685,6 +812,12 @@ impl Motion {
                     track.restart_with(curve, &[0.0], &rest, |progress, run, end| {
                         segment.store(Arc::new(restart(&ends, progress[0], run, end[0])));
                     });
+                } else {
+                    // The same ends under another curve: the progress takes
+                    // it, as a scalar track does (a no-op for the same one).
+                    let mut target = [0.0];
+                    track.target_into(&mut target);
+                    track.retarget(curve, &target);
                 }
                 segment
             }
@@ -890,14 +1023,16 @@ impl Motion {
                 Some(previous) if now <= previous => return self.pending_status(),
                 Some(previous) => {
                     *last = Some(now);
-                    now.saturating_duration_since(previous).as_secs_f32()
+                    now.saturating_duration_since(previous)
                 }
                 None => {
                     *last = Some(now);
-                    0.0
+                    std::time::Duration::ZERO
                 }
             }
         };
+        let step = dt.min(std::time::Duration::from_secs_f32(MAX_FRAME));
+        let dt = dt.as_secs_f32();
 
         self.0.ticked.store(true, Ordering::Relaxed);
 
@@ -910,6 +1045,11 @@ impl Motion {
         } else {
             0.0
         };
+
+        if dt > 0.0 {
+            let nanos = u64::try_from(step.as_nanos()).unwrap_or(u64::MAX);
+            let _ = self.0.clock.fetch_add(nanos, Ordering::Relaxed);
+        }
 
         if dt <= 0.0 {
             // The clock starts (or restarts); nothing advances. A track that
@@ -1048,6 +1188,28 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+}
+
+/// A value [`Motion::to`] animates: every [`Animatable`] (component by
+/// component, on one track) and the structured values (leaf by leaf, R4):
+/// [`LengthPercentage`](crate::values::LengthPercentage),
+/// [`TransformOrigin`](crate::transform::TransformOrigin) and
+/// [`Gradient`](crate::gradient::Gradient).
+pub trait Target: Clone + 'static {
+    /// What the handle reads.
+    type Output: Clone + 'static;
+
+    /// Declares the animation; see [`Motion::to`].
+    #[doc(hidden)]
+    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<Self::Output>;
+}
+
+impl<T: Animatable> Target for T {
+    type Output = T;
+
+    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<T> {
+        motion.to_slots(key, curve, self)
     }
 }
 

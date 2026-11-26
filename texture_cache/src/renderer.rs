@@ -95,6 +95,10 @@ pub struct WgpuRenderer {
     /// The texture this renderer records into, and its size: see
     /// [`TextureRenderer::recording`].
     target: Option<(crate::TextureCacheId, Size<u32>)>,
+    /// The viewport the renderer was last reset to (`reset`), in its root
+    /// logical space: what a frame can show. Raster work is bounded by it
+    /// (see `bounded`). `None` until the first reset.
+    viewport: Option<Rectangle>,
     /// Layers and transformations opened but not yet handed to the backend:
     /// see [`Opening`].
     opening: Vec<Opening>,
@@ -102,6 +106,9 @@ pub struct WgpuRenderer {
     /// [`TextureRenderer::with_stacking_layer`] and
     /// [`TextureRenderer::with_reported_layer`].
     next_kind: Option<ClipKind>,
+    /// The target the frame being drawn was begun for, if it was: see
+    /// [`TextureRenderer::begin_frame`].
+    frame: Option<crate::FrameTarget>,
 }
 
 /// The software half of [`Renderer`]: `iced_tiny_skia::Renderer` plus cache
@@ -128,6 +135,10 @@ pub struct TinySkiaRenderer {
     /// The texture this renderer records into, and its size: see
     /// [`TextureRenderer::recording`].
     target: Option<(crate::TextureCacheId, Size<u32>)>,
+    /// The viewport the renderer was last reset to (`reset`), in its root
+    /// logical space: what a frame can show. Raster work is bounded by it
+    /// (see `bounded`). `None` until the first reset.
+    viewport: Option<Rectangle>,
     /// Layers and transformations opened but not yet handed to the backend:
     /// see [`Opening`].
     opening: Vec<Opening>,
@@ -135,6 +146,9 @@ pub struct TinySkiaRenderer {
     /// [`TextureRenderer::with_stacking_layer`] and
     /// [`TextureRenderer::with_reported_layer`].
     next_kind: Option<ClipKind>,
+    /// The target the frame being drawn was begun for, if it was: see
+    /// [`TextureRenderer::begin_frame`].
+    frame: Option<crate::FrameTarget>,
 }
 
 /// A layer or transformation opened and not yet handed to the backend.
@@ -176,7 +190,7 @@ type TinySkiaCaptured = crate::display_list::Captured<
 /// samples its source by must be where the source actually landed on screen,
 /// scrolled and translated by every ancestor, not merely moved by the
 /// transform passed with the composite.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Transformations(Vec<Transformation>);
 
 impl Transformations {
@@ -218,6 +232,21 @@ struct Placed {
     w_limit: f32,
 }
 
+/// `outer * inner` computed in `f64`, each coefficient rounded once: two
+/// large translations that cancel leave the small one they meant.
+fn wide_product(outer: Affine, inner: Affine) -> Affine {
+    let m = outer.to_array().map(f64::from);
+    let n = inner.to_array().map(f64::from);
+    Affine::new(
+        (m[0] * n[0] + m[2] * n[1]) as f32,
+        (m[1] * n[0] + m[3] * n[1]) as f32,
+        (m[0] * n[2] + m[2] * n[3]) as f32,
+        (m[1] * n[2] + m[3] * n[3]) as f32,
+        (m[0] * n[4] + m[2] * n[5] + m[4]) as f32,
+        (m[1] * n[4] + m[3] * n[5] + m[5]) as f32,
+    )
+}
+
 /// The largest `w` that `to_device`'s inverse may have at a device pixel for
 /// that pixel to be drawn: the reciprocal of the cut in front of the eye
 /// that clipping, bounds and hit testing make on `rect`
@@ -252,8 +281,18 @@ impl Placed {
         let flat = transform.flatten();
 
         if let Some(affine) = flat.to_affine() {
-            // The 2D arithmetic, exactly as it has always been.
-            let to_root = inherited * affine;
+            // The 2D arithmetic, exactly as it has always been — but for
+            // translations past `2^16`, which meet in `f64` (a tile far from
+            // its layer's origin is composited from its own corner, inside
+            // a recording moved as far the other way: see `node::draw_tile`).
+            let to_root = if [inherited, affine]
+                .iter()
+                .any(|map| map.translation().x.abs().max(map.translation().y.abs()) > 65_536.0)
+            {
+                wide_product(inherited, affine)
+            } else {
+                inherited * affine
+            };
             let to_device = Affine::with_scale(scale_factor, scale_factor) * to_root;
             let to_local = to_device.inverse()?;
 
@@ -410,8 +449,9 @@ fn affine_or_jacobian(map: Homography, at: Point) -> Affine {
 }
 
 /// The part of the device rectangle `device` that `clip` (in the renderer's
-/// current space) lets through, in device pixels and back in that space:
-/// what a wgpu primitive is drawn over.
+/// current space) lets through and the target shows (`shown`, device
+/// pixels: see `shown_device`), in device pixels and back in that space:
+/// what a wgpu primitive is drawn over, as the software raster is.
 ///
 /// Not the whole quad: `iced_wgpu` sets the render pass's viewport to a
 /// primitive's bounds, and wgpu refuses a viewport larger than the device's
@@ -425,6 +465,7 @@ fn visible(
     scale_factor: f32,
     device: Rectangle,
     clip: Rectangle,
+    shown: Rectangle,
 ) -> Option<(Rectangle, Rectangle)> {
     let to_device =
         Affine::with_scale(scale_factor, scale_factor) * Affine::from(inherited.current());
@@ -439,9 +480,40 @@ fn visible(
     // layer, or a layer and the same layer in tiles) would read the texture
     // at points up to 1/256 px apart. A Catmull-Rom of a one-pixel pattern
     // turns that into 2 of 255. Whole pixels snap to themselves.
-    let device = whole_pixels(device.intersection(&clip)?);
+    let device = whole_pixels(device.intersection(&clip)?.intersection(&shown)?);
     let drawn = to_device.inverse()?.bounds_of(device);
     crate::geometry::is_finite(drawn).then_some((device, drawn))
+}
+
+/// Counts a software raster the software texture limit refuses
+/// (`testing::oversized_rasters`); the caller logs it as an error.
+#[cfg(feature = "tiny-skia")]
+fn oversized_raster() {
+    crate::diagnostics::local(|local| {
+        local
+            .oversized_rasters
+            .set(local.oversized_rasters.get().saturating_add(1));
+    });
+}
+
+/// Notes a frame ended for a target it was not drawn for, and so neither
+/// presented nor captured: logged, and counted for
+/// `testing::frame_mismatches`.
+pub(crate) fn frame_mismatch(error: &crate::FrameError) {
+    log::warn!("frame not shown: {error}");
+    crate::diagnostics::count(&crate::diagnostics::gpu().frame_mismatches);
+}
+
+/// Notes a `wgpu` primitive drawn over `device` (device pixels) for
+/// `testing::take_widest_primitive`.
+#[cfg(feature = "wgpu")]
+fn note_primitive(device: Rectangle) {
+    crate::diagnostics::local(|local| {
+        let widest = local.widest_primitive.get();
+        local
+            .widest_primitive
+            .set(widest.max(device.width).max(device.height));
+    });
 }
 
 /// What a clip layer the renderer opened is to a [`Layer`](crate::Layer)'s
@@ -551,15 +623,8 @@ macro_rules! replay_half {
                             renderer.draw_frosted(&source, bounds, clip, transform, opacity, frost);
                         }
                         Command::Context(planes, clip) => renderer.draw_context(&planes, clip),
-                        Command::Radial(bounds, fill, corners, opacity) => {
-                            crate::RadialRenderer::draw_radial(
-                                renderer,
-                                bounds,
-                                fill,
-                                corners,
-                                opacity,
-                                &mut crate::RadialCache::default(),
-                            );
+                        Command::Gradient(paint, cache) => {
+                            crate::GradientRenderer::draw_gradient(renderer, &paint, &cache);
                         }
                     }
                 }
@@ -583,8 +648,10 @@ macro_rules! half {
                     clips: Vec::new(),
                     capture: Vec::new(),
                     target: None,
+                    viewport: None,
                     opening: Vec::new(),
                     next_kind: None,
+                    frame: None,
                 }
             }
 
@@ -668,7 +735,10 @@ macro_rules! half {
                 }
             }
 
-            /// Marks the display list being captured as not replayable.
+            /// For a call that cannot be kept in a display list: marks the
+            /// list being captured as not replayable. Returns whether the
+            /// call is done with (dropped from the list); otherwise it is
+            /// drawn now.
             fn unkeepable(&mut self) -> bool {
                 match self.capture.last_mut() {
                     Some(list) => {
@@ -676,6 +746,139 @@ macro_rules! half {
                         true
                     }
                     None => false,
+                }
+            }
+
+            /// Whether a raster may run now: whether the renderer knows the
+            /// target it draws for.
+            ///
+            /// A raster — the software gradient, composite,
+            /// pane of glass and 3D context, and the `wgpu` gradient, composite, pane
+            /// of glass and 3D context primitives — is placed in device pixels, at the
+            /// renderer's scale, and computes only what the frame's target can show:
+            /// the texture it records into, or the viewport the renderer was reset to
+            /// (by [`TextureRenderer::begin_frame`], which also adopts the target's
+            /// scale, or by a `reset`). A renderer that knows neither draws no raster:
+            /// each is an explicit error, logged and counted
+            /// (`testing::unbounded_rasters`), never a crop and never an unbounded
+            /// raster. Nothing waits for the present: every draw reads its inputs —
+            /// textures, clips, transformations, opacity — when it is drawn, so a
+            /// cache recorded again later in the frame leaves it as it was (on `wgpu`
+            /// the record writes a new texture while a draw of the frame still reads
+            /// the old one: `WgpuCacheStore::reusable`).
+            fn bounded(&mut self) -> bool {
+                if self.target.is_some() || self.viewport.is_some() {
+                    return true;
+                }
+                log::error!(
+                    "a raster was drawn for a target whose size and scale are not known (a \
+                     renderer neither reset nor begun with `TextureRenderer::begin_frame`): it \
+                     is not drawn"
+                );
+                crate::diagnostics::count(&crate::diagnostics::gpu().unbounded_rasters);
+                false
+            }
+
+            /// Ends the frame drawn since the last frame boundary, for a
+            /// target of `physical` pixels at `scale_factor` — the present's
+            /// or the capture's — exactly once; the present and the
+            /// captures call it before anything else.
+            ///
+            /// The frame is checked against the target: the one it was
+            /// begun for (see [`TextureRenderer::begin_frame`]), or else
+            /// the scale it was drawn at. On a mismatch the error says why,
+            /// and the frame is not to be shown. Either way the renderer
+            /// adopts `scale_factor`, so the next frame is drawn at it.
+            pub(crate) fn finish_frame(
+                &mut self,
+                physical: Size<u32>,
+                scale_factor: f32,
+            ) -> Result<(), crate::FrameError> {
+                let begun = self.frame.take();
+                let drawn = self.scale_factor;
+                self.set_scale_factor(scale_factor);
+                let requested = match crate::FrameTarget::new(physical, scale_factor) {
+                    Ok(requested) => requested,
+                    // An empty target shows nothing, so nothing wrongly
+                    // scaled — unless the frame was drawn at another scale.
+                    Err(crate::FrameError::EmptyTarget(_)) if begun.is_none() => {
+                        return if drawn == scale_factor {
+                            Ok(())
+                        } else {
+                            Err(crate::FrameError::ScaleMismatch {
+                                drawn,
+                                requested: scale_factor,
+                            })
+                        };
+                    }
+                    Err(error) => return Err(error),
+                };
+                match begun {
+                    Some(begun) if begun != requested => {
+                        Err(crate::FrameError::TargetMismatch { begun, requested })
+                    }
+                    None if drawn != scale_factor => Err(crate::FrameError::ScaleMismatch {
+                        drawn,
+                        requested: scale_factor,
+                    }),
+                    _ => Ok(()),
+                }
+            }
+
+            /// See [`TextureRenderer::screenshot_frame`].
+            fn capture_frame(
+                &mut self,
+                target: crate::FrameTarget,
+                background: Color,
+            ) -> Result<Vec<u8>, crate::FrameError> {
+                if self.target.is_some() {
+                    return Err(crate::FrameError::InsideRecord);
+                }
+                if self.frame.is_none() {
+                    return Err(crate::FrameError::NotBegun);
+                }
+                let finished = self.finish_frame(target.physical(), target.scale_factor());
+                self.store.begin_frame();
+                if let Err(error) = finished {
+                    frame_mismatch(&error);
+                    return Err(error);
+                }
+                Ok(Headless::screenshot(
+                    &mut self.inner,
+                    target.physical(),
+                    target.scale_factor(),
+                    background,
+                ))
+            }
+
+            /// See [`TextureRenderer::begin_frame`].
+            fn begin(&mut self, target: crate::FrameTarget) -> Result<(), crate::FrameError> {
+                if self.target.is_some() {
+                    return Err(crate::FrameError::InsideRecord);
+                }
+                self.set_scale_factor(target.scale_factor());
+                renderer::Renderer::reset(self, target.logical());
+                self.frame = Some(target);
+                Ok(())
+            }
+
+            /// The device pixels the frame can show: the viewport the
+            /// renderer was reset to, within the texture it records into.
+            /// `None` until a reset, or when they do not meet.
+            fn shown_device(&self) -> Option<Rectangle> {
+                let viewport = self.viewport?;
+                let s = self.scale_factor;
+                let device = Rectangle::new(
+                    Point::new(viewport.x * s, viewport.y * s),
+                    Size::new(viewport.width * s, viewport.height * s),
+                );
+                match self.target {
+                    #[allow(clippy::cast_precision_loss)] // a texture's side
+                    Some((_, size)) => device.intersection(&Rectangle::with_size(Size::new(
+                        size.width as f32,
+                        size.height as f32,
+                    ))),
+                    None => Some(device),
                 }
             }
 
@@ -764,6 +967,13 @@ macro_rules! half {
             }
 
             fn reset(&mut self, new_bounds: Rectangle) {
+                // The frame's drawing starts here: what `iced_animate`
+                // snaps to is this renderer's scale, whichever window was
+                // presented last.
+                if self.target.is_none() {
+                    iced_animate::set_scale_factor(self.scale_factor);
+                }
+                self.viewport = Some(new_bounds);
                 self.transformations.clear();
                 self.primitives.clear();
                 self.clips.clear();
@@ -971,19 +1181,34 @@ macro_rules! half {
                 Headless::name(&self.inner)
             }
 
-            /// Also marks a frame boundary and adopts `scale_factor` as the
-            /// recording scale, so caches drawn before the *next* screenshot
-            /// match it (`iced_test::Simulator` draws, then screenshots, then
-            /// draws again).
+            /// Ends the frame (exactly once: a frame boundary) and captures
+            /// it, as [`TextureRenderer::screenshot_frame`] does, but for a
+            /// target this trait cannot refuse.
+            ///
+            /// A frame drawn for another target — begun for another
+            /// (see [`TextureRenderer::begin_frame`]), or not begun and
+            /// drawn at another scale — is never captured: the mismatch is
+            /// logged, counted (`testing::frame_mismatches`) and answered
+            /// with an empty image, and the renderer adopts `scale_factor`
+            /// for the next frame. Use
+            /// [`TextureRenderer::screenshot_frame`] to get the error.
             fn screenshot(
                 &mut self,
                 size: Size<u32>,
                 scale_factor: f32,
                 background_color: Color,
             ) -> Vec<u8> {
+                let finished = self.finish_frame(size, scale_factor);
                 self.store.begin_frame();
-                self.set_scale_factor(scale_factor);
-                Headless::screenshot(&mut self.inner, size, scale_factor, background_color)
+                match finished {
+                    Ok(()) | Err(crate::FrameError::InvalidScale(_)) => {
+                        Headless::screenshot(&mut self.inner, size, scale_factor, background_color)
+                    }
+                    Err(error) => {
+                        frame_mismatch(&error);
+                        Vec::new()
+                    }
+                }
             }
         }
     };
@@ -1090,15 +1315,18 @@ impl WgpuRenderer {
     fn draw_context_gpu(&mut self, planes: &[crate::ContextPlane], clip: Rectangle) {
         use iced_wgpu::primitive::Renderer as _;
 
-        if !self.draws() || !crate::geometry::is_finite(clip) {
+        if !self.draws() || !crate::geometry::is_finite(clip) || !self.bounded() {
             return;
         }
         let current = self.transformations.current();
         let to_device =
             Affine::with_scale(self.scale_factor, self.scale_factor) * Affine::from(current);
         let scale = self.scale_factor * current.scale_factor();
-        let Some(prepared) =
-            crate::context::prepare(planes, to_device, scale, to_device.bounds_of(clip))
+        // Only what the target shows: see `bounded`.
+        let Some(prepared) = self
+            .shown_device()
+            .and_then(|shown| to_device.bounds_of(clip).intersection(&shown))
+            .and_then(|shown| crate::context::prepare(planes, to_device, scale, shown))
         else {
             return;
         };
@@ -1114,6 +1342,7 @@ impl WgpuRenderer {
         if !crate::geometry::is_finite(drawn) {
             return;
         }
+        note_primitive(prepared.device);
         self.with_layer(clip, |renderer| {
             renderer.drawing().draw_primitive(drawn, primitive);
         });
@@ -1134,6 +1363,10 @@ impl WgpuRenderer {
         if backend.is_some_and(|backend| backend != "wgpu") {
             return None;
         }
+        // A share of the cross-process device budget, before the probe lock
+        // (a wait for it must not stall this process's other probes); the
+        // store keeps it while the device lives.
+        let permit = crate::gpu_permit::acquire();
         // One probe at a time in the process: see `ProbeLock`.
         let _probe = ProbeLock::acquire();
 
@@ -1162,7 +1395,8 @@ impl WgpuRenderer {
         .await
         .ok()?;
 
-        let store = Arc::new(WgpuCacheStore::new(gpu, default_font, default_text_size));
+        let store =
+            Arc::new(WgpuCacheStore::new(gpu, default_font, default_text_size).holding(permit));
         Some(Self::new(store.new_renderer(), store, 1.0))
     }
 }
@@ -1180,6 +1414,18 @@ impl TextureRenderer for WgpuRenderer {
 
     fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    fn begin_frame(&mut self, target: crate::FrameTarget) -> Result<(), crate::FrameError> {
+        self.begin(target)
+    }
+
+    fn screenshot_frame(
+        &mut self,
+        target: crate::FrameTarget,
+        background: Color,
+    ) -> Result<Vec<u8>, crate::FrameError> {
+        self.capture_frame(target, background)
     }
 
     fn filter_quality(&self) -> FilterQuality {
@@ -1352,7 +1598,7 @@ impl TextureRenderer for WgpuRenderer {
         }) {
             return;
         }
-        if !self.draws() {
+        if !self.draws() || !self.bounded() {
             return;
         }
 
@@ -1420,12 +1666,16 @@ impl TextureRenderer for WgpuRenderer {
             return;
         };
 
-        let Some((device, drawn)) = visible(
-            &self.transformations,
-            self.scale_factor,
-            placed_device,
-            clip,
-        ) else {
+        // Only what the target shows: see `bounded`.
+        let Some((device, drawn)) = self.shown_device().and_then(|shown| {
+            visible(
+                &self.transformations,
+                self.scale_factor,
+                placed_device,
+                clip,
+                shown,
+            )
+        }) else {
             return;
         };
         let projection =
@@ -1460,12 +1710,18 @@ impl TextureRenderer for WgpuRenderer {
             composite
                 .owned
                 .map_or(crate::composite::EVERYTHING, |(owned, whole, scale)| {
+                    // Finite: an open end of a part (far past the layer's
+                    // edge, `node::open_edge`) of a layer narrower than a
+                    // unit is far past every point drawn either way.
+                    let along = |edge: f32, origin: f32, length: f32| {
+                        ((edge - origin) / length).clamp(-1e6, 1e6)
+                    };
                     let uv = |[left, top, right, bottom]: [f32; 4]| {
                         [
-                            (left - whole.x) / whole.width,
-                            (top - whole.y) / whole.height,
-                            (right - whole.x) / whole.width,
-                            (bottom - whole.y) / whole.height,
+                            along(left, whole.x, whole.width),
+                            along(top, whole.y, whole.height),
+                            along(right, whole.x, whole.width),
+                            along(bottom, whole.y, whole.height),
                         ]
                     };
                     [
@@ -1473,10 +1729,13 @@ impl TextureRenderer for WgpuRenderer {
                         crate::geometry::tile_window(bounds, whole, scale),
                     ]
                 }),
-        );
+        )
+        // In the uv of `layer`, the rectangle the shader's `local` measures.
+        .cut(crate::composite::CutUv::new(composite.cut.as_ref(), layer));
         if !primitive.is_finite() {
             return;
         }
+        note_primitive(device);
         self.with_layer(clip, |renderer| {
             renderer.drawing().draw_primitive(drawn, primitive);
         });
@@ -1504,7 +1763,7 @@ impl TextureRenderer for WgpuRenderer {
         }) {
             return;
         }
-        if !self.draws() {
+        if !self.draws() || !self.bounded() {
             return;
         }
 
@@ -1544,9 +1803,16 @@ impl TextureRenderer for WgpuRenderer {
         // frame, straight edges and corners alike, ramping across one
         // device pixel as drawn.
         let unit = Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
-        let Some((device, drawn)) =
-            visible(&self.transformations, self.scale_factor, glass.device, clip)
-        else {
+        // Only what the target shows: see `bounded`.
+        let Some((device, drawn)) = self.shown_device().and_then(|shown| {
+            visible(
+                &self.transformations,
+                self.scale_factor,
+                glass.device,
+                clip,
+                shown,
+            )
+        }) else {
             return;
         };
         let projection =
@@ -1584,6 +1850,7 @@ impl TextureRenderer for WgpuRenderer {
         if !primitive.is_finite() {
             return;
         }
+        note_primitive(device);
 
         self.with_layer(clip, |renderer| {
             renderer.drawing().draw_primitive(drawn, primitive);
@@ -1627,6 +1894,18 @@ impl TextureRenderer for TinySkiaRenderer {
 
     fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    fn begin_frame(&mut self, target: crate::FrameTarget) -> Result<(), crate::FrameError> {
+        self.begin(target)
+    }
+
+    fn screenshot_frame(
+        &mut self,
+        target: crate::FrameTarget,
+        background: Color,
+    ) -> Result<Vec<u8>, crate::FrameError> {
+        self.capture_frame(target, background)
     }
 
     // A rasterizer has no adapter to read a tier from, and `Bilinear` is what
@@ -1773,22 +2052,28 @@ impl TextureRenderer for TinySkiaRenderer {
         if self.keep(|| crate::display_list::Command::Context(planes.to_vec(), clip)) {
             return;
         }
-        if !self.draws() || !crate::geometry::is_finite(clip) {
+        if !self.draws() || !crate::geometry::is_finite(clip) || !self.bounded() {
             return;
         }
         let current = self.transformations.current();
         let to_device =
             Affine::with_scale(self.scale_factor, self.scale_factor) * Affine::from(current);
         let scale = self.scale_factor * current.scale_factor();
-        let Some(prepared) =
-            crate::context::prepare(planes, to_device, scale, to_device.bounds_of(clip))
+        // Only what the target shows is rasterised: see `bounded`.
+        let Some(shown) = self
+            .shown_device()
+            .and_then(|shown| to_device.bounds_of(clip).intersection(&shown))
         else {
+            return;
+        };
+        let Some(prepared) = crate::context::prepare(planes, to_device, scale, shown) else {
             return;
         };
         let raster = prepared.device;
         let size = Size::new(raster.width as u32, raster.height as u32);
         if !crate::record::fits_cpu(size) {
-            log::warn!(
+            oversized_raster();
+            log::error!(
                 "a 3D rendering context over {}x{} device pixels exceeds the software texture \
                  limit; it is not drawn",
                 size.width,
@@ -1848,7 +2133,7 @@ impl TextureRenderer for TinySkiaRenderer {
         }) {
             return;
         }
-        if !self.draws() {
+        if !self.draws() || !self.bounded() {
             return;
         }
 
@@ -1900,10 +2185,12 @@ impl TextureRenderer for TinySkiaRenderer {
         else {
             return;
         };
+        // Only what the target shows is rasterised: see `bounded`.
         let Some(raster) = placed
             .device
             .intersection(&clip_device.bounds_of(clip))
             .and_then(|raster| raster.intersection(&clip_bounds))
+            .and_then(|raster| raster.intersection(&self.shown_device()?))
             .map(whole_pixels)
         else {
             return;
@@ -1913,7 +2200,8 @@ impl TextureRenderer for TinySkiaRenderer {
             return;
         }
         if !crate::record::fits_cpu(size) {
-            log::warn!(
+            oversized_raster();
+            log::error!(
                 "{} composited over {}x{} device pixels exceeds the software texture limit; \
                  it is not drawn",
                 cache.id(),
@@ -1946,6 +2234,7 @@ impl TextureRenderer for TinySkiaRenderer {
             window: composite
                 .owned
                 .map(|(_, whole, scale)| crate::geometry::tile_window(bounds, whole, scale)),
+            cut: composite.cut.clone(),
         };
         let origin = (raster.x as i32, raster.y as i32);
         let Some(handle) = self
@@ -2008,7 +2297,7 @@ impl TextureRenderer for TinySkiaRenderer {
         }) {
             return;
         }
-        if !self.draws() {
+        if !self.draws() || !self.bounded() {
             return;
         }
 
@@ -2038,6 +2327,7 @@ impl TextureRenderer for TinySkiaRenderer {
         // pane in its own frame: the shader's arithmetic, so the two
         // backends read the same texels.
         let mut raster = None;
+        let shown = self.shown_device();
         let handle = self.store.frosted(source.id(), frost, |placement, window| {
             let glass = Glass::new(
                 &self.transformations,
@@ -2046,16 +2336,19 @@ impl TextureRenderer for TinySkiaRenderer {
                 bounds,
                 placement,
             )?;
+            // Only what the target shows is rasterised: see `bounded`.
             let device = glass
                 .device
-                .intersection(&clip_device.bounds_of(clip))
+                .intersection(&clip_device.bounds_of(clip))?
+                .intersection(&shown?)
                 .map(whole_pixels)?;
             let size = Size::new(device.width as u32, device.height as u32);
             if size.width == 0 || size.height == 0 {
                 return None;
             }
             if !crate::record::fits_cpu(size) {
-                log::warn!(
+                oversized_raster();
+                log::error!(
                     "{} as glass over {}x{} device pixels exceeds the software texture limit; \
                      it is not drawn",
                     source.id(),
@@ -2088,6 +2381,7 @@ impl TextureRenderer for TinySkiaRenderer {
                 // A glass input cut from a tiled layer: read in the layer's
                 // grid, as the layer in one texture is.
                 window,
+                cut: None,
             };
             Some((resample, (device.x as i32, device.y as i32), size))
         });
@@ -2132,6 +2426,24 @@ impl TextureRenderer for Renderer {
         match self {
             Self::Primary(renderer) => renderer.scale_factor,
             Self::Secondary(renderer) => renderer.scale_factor,
+        }
+    }
+
+    fn begin_frame(&mut self, target: crate::FrameTarget) -> Result<(), crate::FrameError> {
+        match self {
+            Self::Primary(renderer) => renderer.begin(target),
+            Self::Secondary(renderer) => renderer.begin(target),
+        }
+    }
+
+    fn screenshot_frame(
+        &mut self,
+        target: crate::FrameTarget,
+        background: Color,
+    ) -> Result<Vec<u8>, crate::FrameError> {
+        match self {
+            Self::Primary(renderer) => renderer.capture_frame(target, background),
+            Self::Secondary(renderer) => renderer.capture_frame(target, background),
         }
     }
 
@@ -2515,7 +2827,7 @@ pub(crate) fn read_back_for_tests(
     let row = (size.width * 4).div_ceil(256) * 256;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: u64::from(row * size.height),
+        size: u64::from(row) * u64::from(size.height),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -2542,13 +2854,13 @@ pub(crate) fn read_back_for_tests(
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     // The crate's one blocking read-back: counted, so that a test can tell a
     // frame made none (`testing::synchronous_readbacks`).
-    let _ = crate::node::SYNC_READBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::diagnostics::add(|local| &local.sync_readbacks, 1);
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     let mapped = buffer.slice(..).get_mapped_range();
-    let mut out = Vec::with_capacity((size.width * size.height * 4) as usize);
+    let mut out = Vec::with_capacity(size.width as usize * size.height as usize * 4);
     for y in 0..size.height {
-        let start = (y * row) as usize;
-        out.extend_from_slice(&mapped[start..start + (size.width * 4) as usize]);
+        let start = y as usize * row as usize;
+        out.extend_from_slice(&mapped[start..start + size.width as usize * 4]);
     }
     out
 }
@@ -2586,6 +2898,29 @@ pub(crate) fn holds_texture(renderer: &Renderer, id: crate::TextureCacheId) -> b
     }
 }
 
+/// Texture versions kept for a draw of the frame they were replaced in:
+/// ever kept, and still alive. Only `wgpu` keeps any: see
+/// `WgpuCacheStore::reusable`.
+#[allow(clippy::missing_const_for_fn)] // const only without `wgpu`
+pub(crate) fn retained_versions(renderer: &Renderer) -> (u64, usize) {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.retained_versions(),
+            Renderer::Secondary(_) => (0, 0),
+        }
+    }
+    #[cfg(all(feature = "wgpu", not(feature = "tiny-skia")))]
+    {
+        renderer.store.retained_versions()
+    }
+    #[cfg(all(not(feature = "wgpu"), feature = "tiny-skia"))]
+    {
+        let _ = renderer;
+        (0, 0)
+    }
+}
+
 pub(crate) fn texture_count(renderer: &Renderer) -> usize {
     #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
     {
@@ -2600,27 +2935,36 @@ pub(crate) fn texture_count(renderer: &Renderer) -> usize {
     }
 }
 
-/// When set, every texture larger than a tile counts as too large, so that
-/// tests can compare tiled content with the same content in one texture.
-pub(crate) static FORCE_TILES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// A simulated maximum texture side, in texels (0: none): see
-/// `testing::simulate_max_texture_size`.
-pub(crate) static SIMULATED_MAX_TEXTURE_SIZE: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-
-/// Whether `size` is past the simulated maximum texture side, if any.
+/// Whether `size` is past the simulated maximum texture side, if any: see
+/// `testing::simulate_max_texture_size` (a setting of the drawing thread).
 fn past_simulated_limit(size: Size<u32>) -> bool {
-    let max = SIMULATED_MAX_TEXTURE_SIZE.load(std::sync::atomic::Ordering::Relaxed);
-    max != 0 && (size.width.max(1) > max || size.height.max(1) > max)
+    crate::diagnostics::settings()
+        .max_texture_size
+        .is_some_and(|max| size.width.max(1) > max || size.height.max(1) > max)
 }
 
-/// Whether tiles are forced on: see [`FORCE_TILES`].
+/// Whether tiles are forced on for `size`: see `testing::force_tiles` (a
+/// setting of the drawing thread).
 fn tiles_forced(size: Size<u32>) -> bool {
-    FORCE_TILES.load(std::sync::atomic::Ordering::Relaxed)
+    crate::diagnostics::settings().force_tiles
         && (size.width as f32 > crate::node::TILE_TEXELS
             || size.height as f32 > crate::node::TILE_TEXELS)
+}
+
+/// Gradient snapshot tiles held by the rasters this renderer's store drew.
+/// Diagnostics only.
+pub(crate) fn snapshot_tiles(renderer: &Renderer) -> usize {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.grids.live_tiles(),
+            Renderer::Secondary(renderer) => renderer.store.grids.live_tiles(),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.grids.live_tiles()
+    }
 }
 
 /// Live derived blur textures. Diagnostics only.
@@ -2638,86 +2982,168 @@ pub(crate) fn derived_len(renderer: &Renderer) -> usize {
     }
 }
 
+/// The logical-to-device map of a renderer: `d = p·scale + offset`, from
+/// the inherited transformation (iced's are scale and translation) and the
+/// device scale factor.
+fn device_map(transformation: Transformation, scale_factor: f32) -> (f32, [f32; 2]) {
+    let translation = transformation.translation();
+    (
+        transformation.scale_factor() * scale_factor,
+        [translation.x * scale_factor, translation.y * scale_factor],
+    )
+}
+
+/// The device pixels a paint may touch: its own pixels within every open
+/// clip, the recording target, the viewport the renderer was reset to and
+/// the widget's visible area. The viewport bounds what is drawn directly
+/// (into no texture) as the target bounds a recording: a paint billions of
+/// pixels across rasterises only what a frame can show.
+#[allow(clippy::too_many_arguments)] // one paint's placement and every bound on it
+fn visible_pixels(
+    device: &crate::gradient::Device,
+    visible: Option<Rectangle>,
+    clips: &[(Rectangle, ClipKind)],
+    target: Option<Size<u32>>,
+    viewport: Option<Rectangle>,
+    scale: f32,
+    offset: [f32; 2],
+    scale_factor: f32,
+) -> Option<[i32; 4]> {
+    use crate::gradient::{device_rect, intersect};
+    let mut pixels = device.pixels;
+    if let Some(viewport) = viewport {
+        pixels = intersect(pixels, device_rect(viewport, scale_factor, [0.0, 0.0]))?;
+    }
+    for (clip, _) in clips {
+        pixels = intersect(pixels, device_rect(*clip, scale_factor, [0.0, 0.0]))?;
+    }
+    if let Some(size) = target {
+        let side = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        pixels = intersect(pixels, [0, 0, side(size.width), side(size.height)])?;
+    }
+    if let Some(visible) = visible {
+        pixels = intersect(pixels, device_rect(visible, scale, offset))?;
+    }
+    Some(pixels)
+}
+
 #[cfg(feature = "wgpu")]
-impl crate::RadialRenderer for WgpuRenderer {
-    fn draw_radial(
-        &mut self,
-        bounds: Rectangle,
-        fill: crate::Radial,
-        corners: iced_core::border::Radius,
-        opacity: f32,
-        _cache: &mut crate::RadialCache,
-    ) {
+impl crate::GradientRenderer for WgpuRenderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        crate::layer_context::to_layer(self)
+    }
+
+    fn draw_gradient(&mut self, paint: &crate::GradientPaint, cache: &crate::GradientCache) {
         use iced_wgpu::primitive::Renderer as _;
-        if self.keep(|| crate::display_list::Command::Radial(bounds, fill, corners, opacity)) {
+        if self.keep(|| crate::display_list::Command::Gradient(paint.clone(), cache.clone())) {
             return;
         }
-        if !self.draws() {
+        if !self.draws() || !self.bounded() {
             return;
         }
-        if crate::radial::drawable(bounds, fill, opacity) {
-            self.drawing().draw_primitive(
+        self.store.grids.note(paint.terms());
+        // The primitive is placed on whole device pixels (outwards), so
+        // iced's scissor (its rounded bounds) never cuts the anti-aliased
+        // edge pixels; the shader computes coverage itself.
+        let (scale, offset) = device_map(self.transformations.current(), self.scale_factor);
+        let Some(device) = paint.device(scale, offset) else {
+            return;
+        };
+        let Some(pixels) = visible_pixels(
+            &device,
+            paint.visible(),
+            &[],
+            None,
+            self.viewport,
+            scale,
+            offset,
+            self.scale_factor,
+        ) else {
+            return;
+        };
+        // In the inherited transformation's space (iced applies it to the
+        // primitive's bounds): device / scale_factor, untransformed.
+        let transformation = self.transformations.current();
+        let t = transformation.translation();
+        let k = transformation.scale_factor();
+        let root = crate::gradient::logical(pixels, self.scale_factor, [0.0, 0.0]);
+        let bounds = Rectangle {
+            x: (root.x - t.x) / k,
+            y: (root.y - t.y) / k,
+            width: root.width / k,
+            height: root.height / k,
+        };
+        self.drawing().draw_primitive(
+            bounds,
+            crate::gradient::gpu::GradientPrimitive::new(paint, bounds),
+        );
+    }
+}
+
+#[cfg(feature = "tiny-skia")]
+impl crate::GradientRenderer for TinySkiaRenderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        crate::layer_context::to_layer(self)
+    }
+
+    fn draw_gradient(&mut self, paint: &crate::GradientPaint, cache: &crate::GradientCache) {
+        if self.keep(|| crate::display_list::Command::Gradient(paint.clone(), cache.clone())) {
+            return;
+        }
+        if !self.draws() || !self.bounded() {
+            return;
+        }
+        self.store.grids.note(paint.terms());
+        let (scale, offset) = device_map(self.transformations.current(), self.scale_factor);
+        let Some(device) = paint.device(scale, offset) else {
+            return;
+        };
+        let target = self.target.map(|(_, size)| size);
+        let Some(pixels) = visible_pixels(
+            &device,
+            paint.visible(),
+            &self.clips,
+            target,
+            self.viewport,
+            scale,
+            offset,
+            self.scale_factor,
+        ) else {
+            return;
+        };
+        for (handle, rect) in cache.strips(paint, device, pixels) {
+            // 1:1 on whole device pixels: nearest sampling copies the bytes.
+            let bounds = crate::gradient::logical(rect, scale, offset);
+            image::Renderer::draw_image(
+                self.drawing(),
+                image::Image {
+                    handle,
+                    filter_method: image::FilterMethod::Nearest,
+                    rotation: iced_core::Radians(0.0),
+                    border_radius: iced_core::border::Radius::default(),
+                    opacity: 1.0,
+                    snap: false,
+                },
                 bounds,
-                crate::radial::gpu::RadialPrimitive::new(bounds, fill, corners, opacity),
+                bounds,
             );
         }
     }
 }
 
-#[cfg(feature = "tiny-skia")]
-impl crate::RadialRenderer for TinySkiaRenderer {
-    fn draw_radial(
-        &mut self,
-        bounds: Rectangle,
-        fill: crate::Radial,
-        corners: iced_core::border::Radius,
-        opacity: f32,
-        cache: &mut crate::RadialCache,
-    ) {
-        if self.keep(|| crate::display_list::Command::Radial(bounds, fill, corners, opacity)) {
-            return;
-        }
-        if !self.draws() {
-            return;
-        }
-        if !crate::radial::drawable(bounds, fill, opacity) {
-            return;
-        }
-        let scale = self.scale_factor * self.transformations.current().scale_factor();
-        let Some(handle) = cache.image(bounds, fill, corners, scale) else {
-            return;
-        };
-        image::Renderer::draw_image(
-            self.drawing(),
-            image::Image {
-                handle,
-                filter_method: image::FilterMethod::Linear,
-                rotation: iced_core::Radians(0.0),
-                border_radius: iced_core::border::Radius::default(),
-                opacity: opacity.min(1.0),
-                snap: false,
-            },
-            bounds,
-            bounds,
-        );
-    }
-}
-
 #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
-impl crate::RadialRenderer for Renderer {
-    fn draw_radial(
-        &mut self,
-        bounds: Rectangle,
-        fill: crate::Radial,
-        corners: iced_core::border::Radius,
-        opacity: f32,
-        cache: &mut crate::RadialCache,
-    ) {
+impl crate::GradientRenderer for Renderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
         match self {
-            Self::Primary(renderer) => renderer.draw_radial(bounds, fill, corners, opacity, cache),
-            Self::Secondary(renderer) => {
-                renderer.draw_radial(bounds, fill, corners, opacity, cache);
-            }
+            Self::Primary(renderer) => renderer.to_layer(),
+            Self::Secondary(renderer) => renderer.to_layer(),
+        }
+    }
+
+    fn draw_gradient(&mut self, paint: &crate::GradientPaint, cache: &crate::GradientCache) {
+        match self {
+            Self::Primary(renderer) => renderer.draw_gradient(paint, cache),
+            Self::Secondary(renderer) => renderer.draw_gradient(paint, cache),
         }
     }
 }
@@ -2886,7 +3312,10 @@ mod tests {
         inherited.push(Transformation::translate(10.0, 0.0));
         let flung = Rectangle::new(Point::new(-4e21, -8e21), Size::new(8e21, 1.6e22));
         let clip = Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0));
-        let (device, drawn) = visible(&inherited, 2.0, flung, clip).expect("it covers the clip");
+        // A target showing all of it.
+        let shown = Rectangle::new(Point::new(-1e9, -1e9), Size::new(2e9, 2e9));
+        let (device, drawn) =
+            visible(&inherited, 2.0, flung, clip, shown).expect("it covers the clip");
         assert_eq!(
             device,
             Rectangle::new(Point::new(20.0, 0.0), Size::new(160.0, 160.0))
@@ -2894,7 +3323,17 @@ mod tests {
         assert_eq!(drawn, clip);
 
         let away = Rectangle::new(Point::new(1e30, 0.0), Size::new(10.0, 10.0));
-        assert!(visible(&inherited, 2.0, away, clip).is_none());
+        assert!(visible(&inherited, 2.0, away, clip, shown).is_none());
+
+        // And only what the target shows of that.
+        let target = Rectangle::new(Point::ORIGIN, Size::new(64.0, 32.0));
+        let (device, drawn) =
+            visible(&inherited, 2.0, flung, clip, target).expect("it covers the target");
+        assert_eq!(
+            device,
+            Rectangle::new(Point::new(20.0, 0.0), Size::new(44.0, 32.0))
+        );
+        assert_eq!(drawn, Rectangle::new(Point::ORIGIN, Size::new(22.0, 16.0)));
     }
 
     /// Glass hanging off a source's right-hand edge covers only where the

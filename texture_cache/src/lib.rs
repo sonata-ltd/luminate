@@ -11,11 +11,16 @@ mod content_stack;
 mod context;
 #[cfg(feature = "wgpu")]
 mod context_gpu;
+mod diagnostics;
 mod discovery;
 mod display_list;
 mod filter;
+mod frame;
 mod frosted;
 mod geometry;
+#[cfg(feature = "wgpu")]
+mod gpu_permit;
+mod gradient;
 #[cfg(any(feature = "tiny-skia", test))]
 mod hash;
 #[cfg(feature = "wgpu")]
@@ -24,7 +29,6 @@ mod layer_context;
 mod morph;
 mod node;
 mod pager;
-mod radial;
 mod reaction;
 mod record;
 mod reduce;
@@ -59,6 +63,7 @@ pub use content_stack::{ContentStack, content_stack};
 pub use context::ContextPlane;
 pub use display_list::DisplayList;
 pub use filter::{FilterQuality, filter_quality, set_filter_quality};
+pub use frame::{FrameError, FrameTarget};
 pub use frosted::{Frosted, frosted};
 pub use morph::{Morph, MorphFrame, MorphPath};
 pub use pager::{Pager, pager};
@@ -82,7 +87,9 @@ pub mod keyed {
 pub mod __private {
     pub use iced_core::Element;
 }
-pub use radial::{Radial, RadialCache, RadialGradient, RadialRenderer, radial_gradient};
+pub use gradient::{
+    Corners, GradientCache, GradientLayer, GradientPaint, GradientRenderer, gradient,
+};
 pub use record::{Composite, Frost, Record, TextureRenderer};
 pub use renderer::{Backend, Renderer};
 pub use texture_cache::{TextureCache, TextureCacheId};
@@ -109,9 +116,19 @@ pub type Element<'a, Message, Theme = iced_core::Theme> =
 
 /// Test scaffolding shared with downstream crates' tests. Not part of the
 /// stable API.
+///
+/// Every setting and counter here is **scoped to the thread that draws**:
+/// a setting applies to what is drawn on the thread that set it, and a
+/// counter counts what was drawn on the thread that reads it — including
+/// what happens later in the GPU pipelines or in a read-back's callback,
+/// which carry the drawing thread's settings and counters with them. A
+/// test (libtest runs each on a thread of its own) therefore sees only its
+/// own, and tests run in parallel. The exceptions are named:
+/// `snapshot_tiles` is a renderer's, and `set_filter_quality`
+/// (an application's preference, not a test hook) is process-wide.
 #[doc(hidden)]
 pub mod testing {
-    /// What member discovery did, process-wide, since the last
+    /// What member discovery did on this thread since the last
     /// [`reset_discovery_counts`]: see `crate::report`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub struct DiscoveryCounts {
@@ -165,16 +182,16 @@ pub mod testing {
         }
     }
 
-    /// Zeroes the [`DiscoveryCounts`].
+    /// Zeroes this thread's [`DiscoveryCounts`].
     pub fn reset_discovery_counts() {
         crate::discovery::reset_counts();
     }
 
-    /// Whether layers may draw their content culled (`true`, the default)
-    /// or always traverse it in full: the mechanism switched off, for
-    /// comparisons. Process-wide.
+    /// Whether layers drawn on this thread may draw their content culled
+    /// (`true`, the default) or always traverse it in full: the mechanism
+    /// switched off, for comparisons.
     pub fn cull_members(on: bool) {
-        crate::discovery::set_enabled(on);
+        crate::diagnostics::configure(|settings| settings.cull_members = on);
     }
 
     /// A software [`Renderer`](crate::Renderer) with cache storage that
@@ -217,7 +234,7 @@ pub mod testing {
     /// layer's texture is invalidated (on this thread); `false` stops and
     /// clears the log. Diagnostics only.
     pub fn log_received_regions(on: bool) {
-        crate::ancestors::LOG.store(on, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::configure(|settings| settings.log_received_regions = on);
         let _ = crate::ancestors::take_received();
     }
 
@@ -232,44 +249,40 @@ pub mod testing {
         crate::ancestors::take_received()
     }
 
-    /// Texels of the glass inputs recorded over tiled layers in the process
-    /// so far. Diagnostics only; process-wide.
+    /// Texels of the glass inputs recorded over tiled layers on this
+    /// thread so far. Diagnostics only.
     #[must_use]
     pub fn glass_texels() -> u64 {
-        crate::node::GLASS_TEXELS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::get(|local| &local.glass_texels)
     }
 
-    /// Makes glass over tiled layers record every input it uses, every
-    /// frame, choosing the same cells as with its cache: the uncached
-    /// picture. Diagnostics only; process-wide.
+    /// Makes glass over tiled layers drawn on this thread record every
+    /// input it uses, every frame, choosing the same cells as with its
+    /// cache: the uncached picture. Diagnostics only.
     pub fn glass_uncached(on: bool) {
-        crate::node::GLASS_UNCACHED.store(on, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::configure(|settings| settings.glass_uncached = on);
     }
 
-    /// Makes glass over tiled layers cut every pane at cells of `side`
-    /// texels (a power of two from 64), or choose again with `None`.
-    /// Diagnostics only; process-wide.
+    /// Makes glass over tiled layers drawn on this thread cut every pane at
+    /// cells of `side` texels (a power of two from 64), or choose again
+    /// with `None`. Diagnostics only.
     pub fn force_glass_level(side: Option<f32>) {
-        *crate::node::GLASS_FORCE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = side;
+        crate::diagnostics::configure(|settings| settings.glass_level = side);
     }
 
-    /// The last glass draw over a tiled layer: its cell side, the pane's
-    /// footprint (gutter included) and the gutter, in texels, and how many
-    /// cells it read. Diagnostics only; process-wide.
+    /// The last glass draw over a tiled layer on this thread: its cell
+    /// side, the pane's footprint (gutter included) and the gutter, in
+    /// texels, and how many cells it read. Diagnostics only.
     #[must_use]
     pub fn last_glass_plan() -> (f32, f32, f32, usize) {
-        *crate::node::GLASS_PLAN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::diagnostics::get(|local| &local.glass_plan)
     }
 
-    /// Glass inputs recorded over tiled layers in the process so far: each
-    /// is blurred afresh; one kept is not. Diagnostics only; process-wide.
+    /// Glass inputs recorded over tiled layers on this thread so far: each
+    /// is blurred afresh; one kept is not. Diagnostics only.
     #[must_use]
     pub fn glass_records() -> u64 {
-        crate::node::GLASS_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::get(|local| &local.glass_records)
     }
 
     /// Derived blur textures the renderer's store is holding. Diagnostics
@@ -285,6 +298,26 @@ pub mod testing {
     #[must_use]
     pub fn resample_count(renderer: &crate::Renderer) -> u64 {
         crate::renderer::resample_count(renderer)
+    }
+
+    /// Frames ended on this thread for a target they were not drawn for
+    /// (see [`FrameError`](crate::FrameError)'s mismatches), and so
+    /// neither presented nor captured. Diagnostics only.
+    #[must_use]
+    pub fn frame_mismatches() -> u64 {
+        crate::diagnostics::read(&crate::diagnostics::gpu().frame_mismatches)
+    }
+
+    /// Texture versions the renderer's store kept for a draw of the frame
+    /// they were replaced in — a cache recorded again after a draw that
+    /// reads it at the present — as `(ever kept, still alive)`. A kept
+    /// version is released once the frame's draws are gone: after the
+    /// renderer's next reset and the present after it. Only `wgpu` keeps
+    /// any (`(0, 0)` on `tiny_skia`, whose composites read the texture when
+    /// drawn). Diagnostics only.
+    #[must_use]
+    pub fn retained_versions(renderer: &crate::Renderer) -> (u64, usize) {
+        crate::renderer::retained_versions(renderer)
     }
 
     /// Textures the renderer's store is holding: layers', tiles', surfaces'.
@@ -303,14 +336,14 @@ pub mod testing {
     }
 
     /// Makes every texture larger than one tile count as too large for the
-    /// backend's [`fits`](crate::TextureRenderer::fits), process-wide, so
-    /// that tiled content can be compared with the same content drawn from
-    /// one texture. It exercises the tiled path only: a texture that does
-    /// not ask `fits` first is still recorded (see
-    /// [`simulate_max_texture_size`] for a limit that refuses it). Diagnostics only; a test that
-    /// sets it must run alone (it is global).
+    /// backend's [`fits`](crate::TextureRenderer::fits), for what is drawn
+    /// on this thread, so that tiled content can be compared with the same
+    /// content drawn from one texture. It exercises the tiled path only: a
+    /// texture that does not ask `fits` first is still recorded (see
+    /// [`simulate_max_texture_size`] for a limit that refuses it).
+    /// Diagnostics only.
     pub fn force_tiles(on: bool) {
-        crate::renderer::FORCE_TILES.store(on, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::configure(|settings| settings.force_tiles = on);
     }
 
     /// Of the derived textures (prefiltered levels, glass inputs, tiles)
@@ -325,32 +358,32 @@ pub mod testing {
     }
 
     /// Simulates a device whose largest texture side is `max` texels
-    /// (`None`: the backend's own limit), process-wide, on both backends:
+    /// (`None` or `Some(0)`: the backend's own limit), for what is drawn on
+    /// this thread, on both backends:
     /// [`fits`](crate::TextureRenderer::fits) says no past it, and a
     /// [`record`](crate::TextureRenderer::record) past it is refused
     /// ([`Record::Uncacheable`](crate::Record::Uncacheable)), as the device
     /// would refuse the allocation — so that the paths that fall back when
     /// a texture is too large can be tested at small sizes. Below a tile
     /// with its gutters (1 032 texels) tiled content cannot be recorded
-    /// either, as on a device that small. Diagnostics only; a test that
-    /// sets it must run alone.
+    /// either, as on a device that small. Diagnostics only.
     pub fn simulate_max_texture_size(max: Option<u32>) {
-        crate::renderer::SIMULATED_MAX_TEXTURE_SIZE
-            .store(max.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::configure(|settings| {
+            settings.max_texture_size = max.filter(|max| *max != 0);
+        });
     }
 
-    /// The levels of detail layers' tiles were recorded at since the last
-    /// call, one bit per level (bit 0: full resolution, bit 1: half, …).
-    /// Diagnostics only; process-wide.
+    /// The levels of detail layers' tiles were recorded at on this thread
+    /// since the last call, one bit per level (bit 0: full resolution, bit
+    /// 1: half, …). Diagnostics only.
     #[must_use]
     pub fn recorded_tile_levels() -> u32 {
-        crate::node::TILE_LEVELS.swap(0, std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::local(|local| local.tile_levels.replace(0))
     }
 
-    /// Reads every texture texel by texel on wgpu (`true`), never through
-    /// the hardware's filtering, process-wide: the reference the hardware
-    /// path is compared with. Diagnostics only; a test that sets it must
-    /// run alone.
+    /// Reads every texture drawn on this thread texel by texel on wgpu
+    /// (`true`), never through the hardware's filtering: the reference the
+    /// hardware path is compared with. Diagnostics only.
     ///
     /// By default wgpu reads a texture that is all of its layer (not a
     /// tile, not a surface of part of a layer) through the hardware's
@@ -364,25 +397,34 @@ pub mod testing {
     /// and llvmpipe. Tiles never take that path, so the tiles of one layer
     /// never round apart.
     pub fn exact_sampling(on: bool) {
-        #[cfg(feature = "wgpu")]
-        crate::composite::EXACT_SAMPLING.store(on, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(feature = "wgpu"))]
-        let _ = on;
+        crate::diagnostics::configure(|settings| {
+            settings.exact_sampling = on;
+            settings.gpu.exact_sampling = on;
+        });
     }
 
     /// Content draws into tiles and full-resolution areas, areas drawn,
     /// reduction passes issued (on wgpu, gated ones included), and areas
     /// found changed (on wgpu, once their readings arrive: see
-    /// [`settle_hashes`]), in the process so far. Diagnostics only;
-    /// process-wide.
+    /// [`settle_hashes`]), on this thread so far. Diagnostics only.
     #[must_use]
     pub fn content_draws() -> (u64, u64, u64, u64) {
-        use std::sync::atomic::Ordering::Relaxed;
         (
-            crate::node::CONTENT_DRAWS.load(Relaxed),
-            crate::node::AREA_DRAWS.load(Relaxed),
-            crate::node::AREA_REDUCTIONS.load(Relaxed),
-            crate::node::AREA_CHANGES.load(Relaxed),
+            crate::diagnostics::get(|local| &local.content_draws),
+            crate::diagnostics::get(|local| &local.area_draws),
+            crate::diagnostics::get(|local| &local.area_reductions),
+            crate::diagnostics::read(&crate::diagnostics::gpu().area_changes),
+        )
+    }
+
+    /// Cells of tile grids looked at, and own tiles of tiled layers
+    /// recorded, on this thread so far: the work tiling does per frame,
+    /// bounded whatever a layer's extent. Diagnostics only.
+    #[must_use]
+    pub fn tile_work() -> (u64, u64) {
+        (
+            crate::diagnostics::get(|local| &local.tile_visits),
+            crate::diagnostics::get(|local| &local.tile_records),
         )
     }
 
@@ -392,66 +434,253 @@ pub mod testing {
         crate::renderer::settle_hashes(renderer);
     }
 
-    /// Blocking waits on the GPU made while drawing, in the process so far:
+    /// Blocking waits on the GPU made while drawing on this thread so far:
     /// none is expected (area hashes are read back asynchronously).
     /// Diagnostics only.
     #[must_use]
     pub fn synchronous_readbacks() -> u64 {
-        crate::node::SYNC_READBACKS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::get(|local| &local.sync_readbacks)
     }
 
-    /// The bytes and textures every tiled layer's reduction pyramid holds
-    /// now, and the budget of bytes each is kept within. Diagnostics only.
+    /// The bytes and textures the reduction pyramids of every tiled layer
+    /// of this thread hold now, and the budget of bytes each is kept
+    /// within. Diagnostics only.
     #[must_use]
     pub fn pyramid() -> (u64, u64, u64) {
-        use std::sync::atomic::Ordering::Relaxed;
         (
-            crate::node::PYRAMID_BYTES.load(Relaxed),
-            crate::node::PYRAMID_TEXTURES.load(Relaxed),
+            crate::diagnostics::get(|local| &local.pyramid_bytes),
+            crate::diagnostics::get(|local| &local.pyramid_textures),
             crate::node::PYRAMID_BUDGET,
         )
     }
 
-    /// Tiles of layers' group surfaces recorded in the process so far.
+    /// Tiles of layers' group surfaces recorded on this thread so far.
     /// Diagnostics only, for tests that assert a scroll records only what
-    /// comes into view; process-wide, so read it alone.
+    /// comes into view.
     #[must_use]
     pub fn surface_tile_records() -> u64 {
-        crate::node::SURFACE_TILE_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::get(|local| &local.surface_tile_records)
     }
 
-    /// Clips allocated to be carried since the process started: a layer
-    /// keeps the clip it is drawn under while it is unchanged, so an
-    /// unchanged clip allocates nothing frame after frame. Diagnostics only;
-    /// process-wide, so read it alone.
+    /// Clips allocated to be carried on this thread so far: a layer keeps
+    /// the clip it is drawn under while it is unchanged, so an unchanged
+    /// clip allocates nothing frame after frame. Diagnostics only.
     #[must_use]
     pub fn clip_allocations() -> u64 {
-        crate::clip::ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::get(|local| &local.clip_allocations)
     }
 
-    /// Clip polygons alive now, wherever they are held: nothing keeps one
-    /// past the composites, display lists and layers that carry it.
-    /// Diagnostics only; process-wide, so read it alone.
+    /// Clip polygons this thread made that are alive now, wherever they
+    /// are held (a polygon dropped on another thread is still counted
+    /// here): nothing keeps one past the composites, display lists and
+    /// layers that carry it. Diagnostics only.
     #[must_use]
     pub fn live_clips() -> i64 {
-        crate::clip::LIVE.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::gpu()
+            .live_clips
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Makes `wgpu` renderers created from now on keep their clips' planes
-    /// in a texture, as a device without storage buffers (WebGL2) does,
-    /// rather than in a storage buffer: so a test can compare the two on one
-    /// adapter. Process-wide; reset it after.
+    /// Makes what is drawn on this thread keep its clips' planes in a
+    /// texture on `wgpu`, as a device without storage buffers (WebGL2) does,
+    /// rather than in a storage buffer: so a test can compare the two on
+    /// one adapter. A pipeline follows from its next frame. Reset it after.
     #[cfg(feature = "wgpu")]
     pub fn force_clip_texture(force: bool) {
-        crate::composite::FORCE_CLIP_TEXTURE.store(force, std::sync::atomic::Ordering::Relaxed);
+        crate::diagnostics::configure(|settings| settings.gpu.clip_texture = force);
     }
 
-    /// Clip storages the `wgpu` composite pipelines allocated (created, or
-    /// grown for more planes than they held) since the process started.
+    /// Simulates, for what is drawn on this thread, a device whose clip
+    /// storage holds at most `planes` planes (`None`: the device's own
+    /// limit; a texture holds at least one row of 1 024), so a test reaches
+    /// the limit without millions of clips. A storage past the simulated
+    /// limit fails as `wgpu`'s validation would. Reset it after.
+    #[cfg(feature = "wgpu")]
+    pub fn simulate_clip_plane_limit(planes: Option<u32>) {
+        crate::diagnostics::configure(|settings| settings.gpu.clip_plane_limit = planes);
+    }
+
+    /// Simulates, for what is drawn on this thread, a device whose
+    /// textures hold at most `side` texels a side for a clip's coverage
+    /// mask (`None`: 2 048, or the device's limit if lower), so a test
+    /// reaches several mask tiles. Reset it after.
+    #[cfg(feature = "wgpu")]
+    pub fn simulate_clip_mask_tile(side: Option<u32>) {
+        crate::diagnostics::configure(|settings| settings.gpu.clip_mask_tile = side);
+    }
+
+    /// Clip coverage-mask tiles rasterised for what was drawn on this
+    /// thread (the fallback for a clip with more planes than a store
+    /// holds). Diagnostics only.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn clip_masks_made() -> u64 {
+        crate::diagnostics::read(&crate::diagnostics::gpu().clip_masks_made)
+    }
+
+    /// Clip storage pages past each pipeline's first made for what was
+    /// drawn on this thread (see `simulate_clip_plane_limit`). Diagnostics
+    /// only.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn clip_pages() -> u64 {
+        crate::diagnostics::read(&crate::diagnostics::gpu().clip_pages)
+    }
+
+    /// Makes `wgpu` gradient pipelines keep the segments of what is drawn
+    /// on this thread in a texture (the WebGL2 path) rather than a storage
+    /// buffer, so a test can compare the two on one adapter. A pipeline
+    /// follows from its next frame. Reset it after.
+    #[cfg(feature = "wgpu")]
+    pub fn force_gradient_texture(force: bool) {
+        crate::diagnostics::configure(|settings| settings.gpu.gradient_texture = force);
+    }
+
+    /// Simulates, for what is drawn on this thread, a device whose gradient
+    /// segment store holds at most `vectors` vectors a frame (`None`: the
+    /// device's own limit), so a test can reach the CPU fallback. Reset it
+    /// after.
+    #[cfg(feature = "wgpu")]
+    pub fn simulate_gradient_store_limit(vectors: Option<u64>) {
+        crate::diagnostics::configure(|settings| settings.gpu.gradient_store_limit = vectors);
+    }
+
+    /// Gradient draws made on this thread that the `wgpu` pipeline gave to
+    /// the CPU's raster because their geometry is past the shader's `f32`
+    /// range: diagnostics.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn gradient_range_fallbacks() -> usize {
+        usize::try_from(crate::diagnostics::read(
+            &crate::diagnostics::gpu().gradient_range_fallbacks,
+        ))
+        .unwrap_or(usize::MAX)
+    }
+
+    /// Device pixels the CPU's gradient raster has computed for what was
+    /// drawn on this thread (the software path's strips and the `wgpu`
+    /// pipeline's CPU fallback): diagnostics, to bound its work.
+    #[must_use]
+    pub fn gradient_raster_pixels() -> u64 {
+        crate::diagnostics::read(&crate::diagnostics::gpu().gradient_raster_pixels)
+    }
+
+    /// Rasters (a gradient, composite, pane of glass or 3D context, on
+    /// either backend) drawn on this thread with no target to bound them —
+    /// by a renderer neither reset nor begun
+    /// ([`TextureRenderer::begin_frame`](crate::TextureRenderer::begin_frame)),
+    /// and not recording: each is an error (logged) and draws nothing.
+    /// Diagnostics.
+    #[must_use]
+    pub fn unbounded_rasters() -> u64 {
+        crate::diagnostics::read(&crate::diagnostics::gpu().unbounded_rasters)
+    }
+
+    /// Software rasters (a composite, pane of glass or 3D context) refused
+    /// on this thread because what the target shows of them exceeds the
+    /// software texture limit: each is an error (logged) and draws
+    /// nothing. Diagnostics.
+    #[must_use]
+    pub fn oversized_rasters() -> u64 {
+        crate::diagnostics::local(|local| local.oversized_rasters.get())
+    }
+
+    /// The widest side, in device pixels, of the `wgpu` composite, pane of
+    /// glass and 3D context primitives drawn on this thread since this was
+    /// last called (0 for none); resets it. Diagnostics: a primitive's
+    /// bounds are the render pass's viewport, which a device limits.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn take_widest_primitive() -> f32 {
+        crate::diagnostics::local(|local| local.widest_primitive.replace(0.0))
+    }
+
+    /// Gradient snapshot tiles held by the live snapshots `renderer`'s
+    /// store drew (see `GradientMix::frozen`); unused ones go at its frame
+    /// boundaries. Diagnostics only.
+    #[must_use]
+    pub fn snapshot_tiles(renderer: &crate::Renderer) -> usize {
+        crate::renderer::snapshot_tiles(renderer)
+    }
+
+    /// Makes the CPU fallback of gradients drawn on this thread tile at
+    /// most `side` texels a side (`None`: the device's limit, at most
+    /// 4 096), so a test reaches several tiles. Reset it after.
+    #[cfg(feature = "wgpu")]
+    pub fn simulate_gradient_fallback_tile(side: Option<u32>) {
+        crate::diagnostics::configure(|settings| settings.gpu.gradient_fallback_tile = side);
+    }
+
+    /// Simulates, for what is drawn on this thread, a device whose textures
+    /// hold at most `side` texels a side for a gradient snapshot (`None`:
+    /// the device's own limit), so a test reaches the CPU fallback without
+    /// a 100 000 px box. Reset it after.
+    #[cfg(feature = "wgpu")]
+    pub fn simulate_gradient_snapshot_side(side: Option<u32>) {
+        crate::diagnostics::configure(|settings| settings.gpu.gradient_snapshot_side = side);
+    }
+
+    /// Gradient segment stores the `wgpu` pipelines allocated for what was
+    /// drawn on this thread, as storage buffers and as textures.
     /// Diagnostics only.
     #[cfg(feature = "wgpu")]
     #[must_use]
+    pub fn gradient_store_allocations() -> (usize, usize) {
+        let gpu = crate::diagnostics::gpu();
+        let read =
+            |counter| usize::try_from(crate::diagnostics::read(counter)).unwrap_or(usize::MAX);
+        (
+            read(&gpu.gradient_buffer_stores),
+            read(&gpu.gradient_texture_stores),
+        )
+    }
+
+    /// Clip storages the `wgpu` composite pipelines allocated (created, or
+    /// grown for more planes than they held) for what was drawn on this
+    /// thread. Diagnostics only.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
     pub fn clip_storage_allocations() -> u64 {
-        crate::composite::CLIP_STORAGE_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+        crate::diagnostics::read(&crate::diagnostics::gpu().clip_storage_allocations)
+    }
+
+    /// Runs `f` while no headless `wgpu` renderer is being created in this
+    /// process: for a test that makes its own `wgpu::Instance`, since the
+    /// Vulkan loader crashes on concurrent instance creation (see
+    /// `compositor::ProbeLock`). The one thing kept serial.
+    #[cfg(feature = "wgpu")]
+    pub fn probing_wgpu<T>(f: impl FnOnce() -> T) -> T {
+        let _probe = crate::compositor::ProbeLock::acquire();
+        f()
+    }
+
+    /// The cross-process budget of `wgpu` devices, and of the video memory
+    /// they use, that headless renderers keep to: pools of `flock`ed lock
+    /// files, which the kernel releases when a holder exits. On by default
+    /// for every headless renderer (downstream `iced_test` runs included);
+    /// `LUMINATE_GPU_PERMITS=off` opts out.
+    ///
+    /// A test whose renderer draws large textures builds it inside
+    /// [`gpu_permit::with_device_mib`], or its file's renderer helper inside
+    /// [`gpu_permit::weighted`] (MiB by test name); a test that requests its
+    /// own device
+    /// holds a [`GpuPermit`](gpu_permit::GpuPermit) from
+    /// [`gpu_permit::acquire`] (or [`gpu_permit::acquire_mib`]) until the
+    /// device has dropped.
+    ///
+    /// Set by `LUMINATE_GPU_PERMITS` (device slots, default
+    /// [`DEFAULT_PERMITS`](gpu_permit::DEFAULT_PERMITS), or `off`),
+    /// `LUMINATE_GPU_VRAM_MIB` (default
+    /// [`DEFAULT_VRAM_MIB`](gpu_permit::DEFAULT_VRAM_MIB), or `off`),
+    /// `LUMINATE_GPU_DEVICE_MIB` (default
+    /// [`DEFAULT_DEVICE_MIB`](gpu_permit::DEFAULT_DEVICE_MIB)),
+    /// `LUMINATE_GPU_PERMIT_DIR` (default
+    /// `$XDG_RUNTIME_DIR/luminate-gpu-permits`),
+    /// `LUMINATE_GPU_PERMIT_TIMEOUT` (seconds, default 1 800) and
+    /// `LUMINATE_GPU_PERMIT_LOG` (a file each acquisition and release is
+    /// appended to).
+    #[cfg(feature = "wgpu")]
+    pub mod gpu_permit {
+        pub use crate::gpu_permit::*;
     }
 }

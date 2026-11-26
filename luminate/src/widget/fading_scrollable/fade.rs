@@ -218,8 +218,9 @@ mod tests {
         for scale in [1.0, 1.25, 2.0] {
             let mut renderer = iced_texture_cache::testing::headless_tiny_skia();
             let size = Size::new((80.0 * scale) as u32, (80.0 * scale) as u32);
-            // Set the renderer's recording scale before testing composition.
-            let _ = renderer.screenshot(size, scale, Color::TRANSPARENT);
+            // The frame's target, scale included, before anything is drawn.
+            let target = iced_texture_cache::FrameTarget::new(size, scale).unwrap();
+            renderer.begin_frame(target).unwrap();
             let cache = TextureCache::new();
             let bounds = Rectangle::new(iced::Point::new(10.0, 10.0), Size::new(60.0, 60.0));
             draw(
@@ -266,7 +267,8 @@ mod tests {
     ) -> (Vec<u8>, Size<u32>) {
         let mut renderer = iced_texture_cache::testing::headless_tiny_skia();
         let size = Size::new((80.0 * scale) as u32, (80.0 * scale) as u32);
-        let _ = renderer.screenshot(size, scale, Color::TRANSPARENT);
+        let target = iced_texture_cache::FrameTarget::new(size, scale).unwrap();
+        renderer.begin_frame(target).unwrap();
         let bounds = Rectangle::new(iced::Point::new(10.0, 10.0), Size::new(60.0, 60.0));
         draw(
             &mut renderer,

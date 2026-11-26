@@ -1,10 +1,10 @@
 //! Progress geometry, theme tokens, percentage composition and animation pixels.
 
-use std::sync::Mutex;
+// Each test builds its own renderer; iced's process-wide text system is
+// behind a lock of its own (`iced_graphics::text::font_system`), and no test
+// here loads a font, so they run in parallel.
 
-// The headless renderer and Simulator share iced's process-wide text system.
-// Keep layout and rasterization on one thread at a time in this test binary.
-static RENDER_LOCK: Mutex<()> = Mutex::new(());
+mod digest;
 
 use iced_luminate::iced::advanced::{
     Renderer as _, clipboard,
@@ -45,11 +45,11 @@ fn render(root: Element<'_, ()>, theme: &Theme, seconds: f32, size: Size) -> Vec
         },
         mouse::Cursor::Unavailable,
     );
-    renderer.screenshot(
+    crate::digest::note(renderer.screenshot(
         Size::new(size.width as u32, size.height as u32),
         1.0,
         Color::TRANSPARENT,
-    )
+    ))
 }
 
 fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
@@ -60,7 +60,6 @@ fn pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
 
 #[test]
 fn all_variants_use_custom_theme_tokens_and_errors_have_the_requested_extent() {
-    let _guard = RENDER_LOCK.lock().unwrap();
     let theme = Theme::light(iced_luminate::theme::palette::Palette {
         accent: Color::from_rgb8(10, 150, 70),
         red: iced_luminate::theme::palette::ColorScale {
@@ -107,7 +106,6 @@ fn all_variants_use_custom_theme_tokens_and_errors_have_the_requested_extent() {
 
 #[test]
 fn percentage_uses_the_range_and_is_hidden_only_while_indeterminate() {
-    let _guard = RENDER_LOCK.lock().unwrap();
     let kit = Luminate::new();
     for (indeterminate, error, visible) in [
         (false, false, true),
@@ -128,7 +126,6 @@ fn percentage_uses_the_range_and_is_hidden_only_while_indeterminate() {
 
 #[test]
 fn rendered_highlights_match_css_source_over_at_startup_and_across_cycles() {
-    let _guard = RENDER_LOCK.lock().unwrap();
     let kit = Luminate::new();
     let theme = *kit.theme();
     for seconds in [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.25, 5.25] {
@@ -175,7 +172,6 @@ fn rendered_highlights_match_css_source_over_at_startup_and_across_cycles() {
 
 #[test]
 fn vertical_progress_fills_from_the_bottom() {
-    let _guard = RENDER_LOCK.lock().unwrap();
     let kit = Luminate::new();
     let pixels = render(
         kit.progress_bar(descriptor::ProgressBar::new(0.0..=100.0, 25.0).vertical()),
@@ -195,7 +191,6 @@ fn vertical_progress_fills_from_the_bottom() {
 
 #[test]
 fn fixed_length_includes_the_percentage_label() {
-    let _guard = RENDER_LOCK.lock().unwrap();
     let kit = Luminate::new();
     for vertical in [false, true] {
         let mut descriptor = descriptor::ProgressBar::new(0.0..=100.0, 30.0)

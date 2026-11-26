@@ -9,6 +9,12 @@
 //! debugger pause advances the spring by wall-clock time without any risk of
 //! numerical blow-up.
 //!
+//! The oscillator runs in `f64`: a move across most of `f32`'s range has
+//! intermediates (`ω·x₀`, the displacement `from − to` itself) far past
+//! `f32`, and in `f64` every one of them is representable. Only what is
+//! read out is `f32`, saturated at `±f32::MAX` where a bounce or a speed
+//! goes past it.
+//!
 //! [`Curve`]: crate::Curve
 
 use std::time::Duration;
@@ -108,19 +114,27 @@ impl Default for SpringParams {
 /// one directly and [`tick`](Self::tick) it on every frame instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
-    omega: f32,
-    zeta: f32,
+    omega: f64,
+    zeta: f64,
     // Displacement from `target`, which is what the oscillator integrates:
     // an absolute position far from zero rounds every frame's step to its
-    // ulp, and a slow approach stops advancing short of the target.
-    offset: f32,
-    velocity: f32,
+    // ulp, and a slow approach stops advancing short of the target. In
+    // `f64`, as all the oscillator's state: `from − to` across `f32`'s
+    // range is past `f32`.
+    offset: f64,
+    velocity: f64,
     target: f32,
     /// The excursion the current move set out to make, which is what the
     /// settling tolerance is a fraction of. See [`is_settled`].
     ///
     /// [`is_settled`]: Self::is_settled
-    span: f32,
+    span: f64,
+}
+
+/// `x` in `f32`, saturated at `±f32::MAX` rather than overflowing to an
+/// infinity; `NaN` stays `NaN`.
+pub(crate) const fn saturate(x: f64) -> f32 {
+    x.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
 }
 
 impl Spring {
@@ -130,8 +144,8 @@ impl Spring {
         let (omega, zeta) = params.coefficients();
 
         Self {
-            omega,
-            zeta,
+            omega: f64::from(omega),
+            zeta: f64::from(zeta),
             offset: 0.0,
             velocity: 0.0,
             target: initial,
@@ -143,14 +157,15 @@ impl Spring {
     /// that takes over from another one without a jolt.
     #[must_use]
     pub const fn with_velocity(mut self, velocity: f32) -> Self {
-        self.velocity = velocity;
+        self.velocity = velocity as f64;
         self
     }
 
-    /// Current position.
+    /// Current position, saturated at `±f32::MAX` where a bounce carries it
+    /// past `f32`.
     #[must_use]
     pub fn position(&self) -> f32 {
-        self.target + self.offset
+        saturate(f64::from(self.target) + self.offset)
     }
 
     /// Where the spring is headed.
@@ -159,10 +174,11 @@ impl Spring {
         self.target
     }
 
-    /// Current velocity, in units per second.
+    /// Current velocity, in units per second, saturated at `±f32::MAX`
+    /// (a short spring across most of `f32`'s range moves faster).
     #[must_use]
     pub const fn velocity(&self) -> f32 {
-        self.velocity
+        saturate(self.velocity)
     }
 
     /// Retargets the spring, preserving its velocity so a change of direction
@@ -180,16 +196,30 @@ impl Spring {
         // Shifted by the change alone: rebuilt from the rounded absolute
         // position, the offset would lose the precision it exists to keep,
         // and a target restated every frame would stall the spring again.
-        self.offset += self.target - target;
+        self.offset += f64::from(self.target) - f64::from(target);
         self.target = target;
         self.span = self.peak_excursion();
+    }
+
+    /// Moves position and target together by `delta`: the oscillator's own
+    /// state (offset from the target, velocity, span) is untouched, so the
+    /// motion is the same, `delta` away. How a hue is renormalised.
+    ///
+    /// A target taken past `f32` saturates at `±f32::MAX`, and what is
+    /// past it moves into the offset: the position still moves by exactly
+    /// `delta` (to rounding), headed for the saturated target until the
+    /// next retarget.
+    pub(crate) fn shift(&mut self, delta: f32) {
+        let target = f64::from(self.target) + f64::from(delta);
+        self.target = saturate(target);
+        self.offset += target - f64::from(self.target);
     }
 
     /// Replaces the tuning while keeping position and velocity.
     pub(crate) fn retune(&mut self, params: SpringParams) {
         let (omega, zeta) = params.coefficients();
-        self.omega = omega;
-        self.zeta = zeta;
+        self.omega = f64::from(omega);
+        self.zeta = f64::from(zeta);
     }
 
     /// Advances the spring by `dt` seconds using the analytic solution of
@@ -202,9 +232,12 @@ impl Spring {
         }
 
         let (w, z) = (self.omega, self.zeta);
+        let dt = f64::from(dt);
 
-        // The envelope `e^{-ζωt}` underflows to zero here, so the closed form
-        // is exactly the target, and `sin_cos` of a huge argument is `NaN`.
+        // The envelope `e^{-ζωt}` is below `e⁻⁸⁷` (about `1.6·10⁻³⁸`) here:
+        // what remains of any move is a vanishing fraction of it, so the
+        // spring is on its target, and `sin_cos` of so large an argument
+        // has lost all precision.
         if z * w * dt > 87.0 {
             self.snap();
             return;
@@ -251,7 +284,7 @@ impl Spring {
     /// what keeps a settling spring running through the reversal this is
     /// meant to avoid.
     #[allow(clippy::many_single_char_names)] // the oscillator's own symbols
-    fn peak_excursion(&self) -> f32 {
+    fn peak_excursion(&self) -> f64 {
         let (w, z) = (self.omega, self.zeta);
         let x0 = self.offset;
         let v0 = self.velocity;
@@ -272,7 +305,7 @@ impl Spring {
             let t = if t > 0.0 {
                 t
             } else {
-                t + std::f32::consts::PI / wd
+                t + std::f64::consts::PI / wd
             };
 
             let e = (-s * t).exp();
@@ -282,7 +315,7 @@ impl Spring {
             // Critically damped: `x(t) = e^{-ωt}(x0 + b t)`, `x'(t) = 0` at
             // `t = 1/ω - x0/b`.
             let b = v0 + w * x0;
-            if b.abs() <= f32::EPSILON {
+            if b.abs() <= f64::from(f32::EPSILON) {
                 return x0.abs();
             }
             let t = 1.0 / w - x0 / b;
@@ -312,7 +345,7 @@ impl Spring {
     ///
     /// The floor keeps a move smaller than one unit — an opacity, a scale
     /// factor — from asking for a tolerance finer than the motion itself.
-    fn tolerance(&self) -> f32 {
+    fn tolerance(&self) -> f64 {
         5e-4 * self.span.max(1.0)
     }
 
@@ -337,7 +370,7 @@ impl Spring {
     /// ahead, stop when nothing does.
     #[must_use]
     pub fn is_settled(&self) -> bool {
-        self.is_settled_within(self.tolerance())
+        self.peak_excursion() < self.tolerance()
     }
 
     /// Returns `true` once the spring will never again be `tolerance` or more
@@ -349,7 +382,7 @@ impl Spring {
     /// states its own tolerance in its own units here.
     #[must_use]
     pub fn is_settled_within(&self, tolerance: f32) -> bool {
-        self.peak_excursion() < tolerance
+        self.peak_excursion() < f64::from(tolerance)
     }
 
     /// Places the spring exactly at its target and stops it.
@@ -530,7 +563,7 @@ mod tests {
                 if s.is_settled() {
                     break;
                 }
-                frames.push((s.position() - s.target, tolerance(&s)));
+                frames.push((f64::from(s.position() - s.target), tolerance(&s)));
             }
             assert!(!frames.is_empty(), "bounce {bounce}: settled before moving");
 
@@ -570,7 +603,7 @@ mod tests {
                 let bound = s.peak_excursion();
                 for _ in 0..2_000 {
                     s.tick(1.0 / 240.0);
-                    let error = (s.position() - s.target).abs();
+                    let error = f64::from((s.position() - s.target).abs());
                     assert!(
                         error <= bound + 1e-3,
                         "bounce {bounce}, v {velocity}: reached {error}, bound said {bound}"
@@ -689,6 +722,53 @@ mod tests {
         assert_eq!(s.position(), 100.0);
         assert_eq!(s.velocity(), 0.0);
         assert!(s.is_settled());
+    }
+
+    /// A move across most or all of `f32`'s range: the oscillator's
+    /// intermediates (`ω·x₀`, the offset `from − to` itself) are past `f32`,
+    /// but the spring reads finite throughout, never leaves the span of the
+    /// move without a bounce, and settles on its target.
+    #[test]
+    fn a_move_across_all_of_f32_stays_finite() {
+        let max = f32::MAX;
+        for (from, to) in [
+            (-max, 0.0),
+            (0.0, -max),
+            (max, 1e-38),
+            (-max, max),
+            (max, -max),
+            (-1e38, 3e38),
+        ] {
+            for bounce in [0.0, 0.35, 0.9] {
+                for ms in [1, 100, 400] {
+                    let case = format!("{from} → {to}, bounce {bounce}, {ms} ms");
+                    let mut s =
+                        Spring::new(SpringParams::new(bounce, Duration::from_millis(ms)), from);
+                    s.set_target(to);
+                    assert!(!s.is_settled(), "{case}: settled before moving");
+                    let (lo, hi) = (from.min(to), from.max(to));
+                    let mut settled = false;
+                    for frame in 0..10_000 {
+                        s.tick(1.0 / 60.0);
+                        let (x, v) = (s.position(), s.velocity());
+                        assert!(
+                            x.is_finite() && v.is_finite(),
+                            "{case}, frame {frame}: {x}, {v}"
+                        );
+                        if bounce == 0.0 {
+                            assert!((lo..=hi).contains(&x), "{case}, frame {frame}: {x}");
+                        }
+                        if s.is_settled() {
+                            settled = true;
+                            break;
+                        }
+                    }
+                    assert!(settled, "{case}: never settled, at {}", s.position());
+                    s.snap();
+                    assert_eq!(s.position(), to, "{case}");
+                }
+            }
+        }
     }
 
     #[test]

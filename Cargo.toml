@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check"]
+members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check", "gradient_reference"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,6 +32,7 @@ iced_animate = { version = "0.1.0", path = "animate" }
 iced_texture_cache = { version = "0.1.0", path = "texture_cache", default-features = false }
 iced_page_router = { version = "0.1.0", path = "router" }
 luminate_examples_support = { path = "luminate_examples_support" }
+gradient_reference = { path = "gradient_reference" }
 
 # Every crate opts in with `[lints] workspace = true`; CI runs clippy with
 # `-D warnings` on top of this table.
@@ -59,3 +60,8 @@ float_cmp = "allow"
 suboptimal_flops = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
+
+# The gradient evidence tests' f64 reference integrates every pixel by
+# cubature: optimised even in test builds, so `cargo test` stays quick.
+[profile.dev.package.gradient_reference]
+opt-level = 3

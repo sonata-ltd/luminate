@@ -6,12 +6,13 @@
 //! (`testing::cull_members(false)`); the work is counted (canvas
 //! generations, text draws, widget draws, culled passes, fallbacks).
 //!
-//! The counters are process-wide: one test at a time.
+//! The counters and settings are the drawing thread's (see `testing`), so
+//! the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
+mod digest;
+
 use std::cell::RefCell;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iced::advanced::layout::{self, Layout};
@@ -39,8 +40,10 @@ fn layer<'a>(content: impl Into<El<'a>>) -> iced_texture_cache::Layer<'a, ()> {
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-static ALONE: Mutex<()> = Mutex::new(());
-static GENERATED: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Geometry generations on this test's thread.
+    static GENERATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
@@ -48,14 +51,10 @@ const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
 const ORANGE: Color = Color::from_rgb(1.0, 0.6, 0.0);
 const SIZE: Size = Size::new(200.0, 100.0);
 
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn set_up() {
     exact_sampling(true);
     force_tiles(false);
     cull_members(true);
-    guard
 }
 
 /// A canvas that counts its geometry's generation.
@@ -72,7 +71,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Generated {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry<Renderer>> {
-        let _ = GENERATED.fetch_add(1, Ordering::Relaxed);
+        GENERATED.with(|count| count.set(count.get() + 1));
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.0);
         vec![frame.into_geometry()]
@@ -80,7 +79,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Generated {
 }
 
 fn generated() -> usize {
-    GENERATED.swap(0, Ordering::Relaxed)
+    GENERATED.with(|count| count.replace(0))
 }
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
@@ -165,11 +164,11 @@ impl Window {
             cursor,
         );
         self.cache = Some(ui.into_cache());
-        self.renderer.screenshot(
+        crate::digest::note(self.renderer.screenshot(
             Size::new(SIZE.width as u32, SIZE.height as u32),
             1.0,
             Color::WHITE,
-        )
+        ))
     }
 }
 
@@ -298,7 +297,7 @@ fn tall(live: bool, member: Option<(usize, Vector)>) -> El<'static> {
 // 1. An eligible path draws nothing out of view on its first frame.
 
 fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Live: the content kept as a display list, captured for what is in
     // view. Three rows touch the 100 px in view (grown by its margin).
     let (_, culled, full) = compare("live", renderer, 4, &|_| tall(true, None), &no_events);
@@ -353,7 +352,7 @@ fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer)
 // drawn; the cost of a member far from where it shows.
 
 fn assert_an_offscreen_member_moved_into_view_is_drawn(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let mut costs = Vec::new();
     for at in [4_usize, 20, 36] {
         let by = Vector::new(10.0, -(at as f32) * 50.0 + 10.0);
@@ -472,7 +471,7 @@ type Wrap = fn(El<'static>) -> El<'static>;
 
 #[allow(clippy::too_many_lines)] // one wrapper after another
 fn assert_unknown_wrappers_fall_back(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let stock: [(&str, Wrap); 9] = [
         ("stock column", |c| iced::widget::column![c].into()),
         ("stock row", |c| iced::widget::row![c].into()),
@@ -702,7 +701,7 @@ fn panel_list(reports: bool) -> El<'static> {
 }
 
 fn assert_custom_widgets_opt_in(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let (_, opted, _) = compare(
         "panel reporting",
         renderer,
@@ -758,7 +757,7 @@ fn assert_custom_widgets_opt_in(renderer: fn() -> Renderer) {
 
 #[allow(clippy::too_many_lines)] // one case after another, read top to bottom
 fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Layout: the member's row moves up into view at frame 2.
     let (shots, _, _) = compare(
         "layout",
@@ -978,7 +977,7 @@ fn wheel_at(at: usize, y: f32, cursor: Point) -> impl Fn(usize) -> (Vec<Event>, 
 }
 
 fn assert_refresh_layout(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Layout: row 0 grows at frame 3; the rows below and a member move down
     // 30 px. No widget is new, no member's composite or size changes, and
     // nothing is invalidated: only the walk sees the layout change.
@@ -1006,7 +1005,7 @@ fn assert_refresh_layout(renderer: fn() -> Renderer) {
 }
 
 fn assert_refresh_scroll(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Scroll: a scrollable inside a live layer jumps to its end at frame 3
     // (anchored at the bottom: no event, nothing invalidated); only the
     // scroll offset it reports tells the layer.
@@ -1036,7 +1035,7 @@ fn assert_refresh_scroll(renderer: fn() -> Renderer) {
 }
 
 fn assert_refresh_outer_scroll(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Outer scroll: the scrollable in the root layer scrolls at frame 3 (the
     // root does not invalidate itself on events): only the root's walk sees
     // the offset, and finds the live list again where it now is.
@@ -1071,7 +1070,7 @@ fn assert_refresh_outer_scroll(renderer: fn() -> Renderer) {
 }
 
 fn assert_refresh_coverage(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Coverage: the root layer is moved up 300 px at frame 3, which brings
     // rows 6–8 of a live member into view. Nothing is drawn again (a move
     // re-composites): only the visible region leaving what the member's
@@ -1108,7 +1107,7 @@ fn assert_refresh_coverage(renderer: fn() -> Renderer) {
 // with it a live member, each frame: found by the differential test.)
 
 fn assert_an_unreached_member_asks_once(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let scene = |_: usize, _: bool| -> El<'static> {
         layer(iced_texture_cache::column![
             solid(GREEN, 100.0, 150.0),
@@ -1153,7 +1152,7 @@ fn fresh_shot(renderer: fn() -> Renderer, scene: El<'static>) -> Vec<u8> {
 }
 
 fn assert_a_removed_member_lets_its_texture_go(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let mut handle = Some(TextureCache::new());
     let id = handle.as_ref().map(TextureCache::id).expect("set above");
     let mut window = Window::new(renderer());
@@ -1196,7 +1195,7 @@ fn assert_a_removed_member_lets_its_texture_go(renderer: fn() -> Renderer) {
 }
 
 fn assert_a_member_out_of_view_stays_valid(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let cache = TextureCache::new();
     let mut window = Window::new(renderer());
     // In view, then moved 1 500 px down (out of view) at frame 3, then back
@@ -1301,7 +1300,7 @@ fn away_and_back(frame: usize) -> Vec<Event> {
 }
 
 fn assert_a_member_culled_away_is_released(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Last used in frame 2; the culled pass of frame 3 (after the scroll)
     // does not reach it, and nothing uses it in frame 3: freed at that
     // frame's boundary, its handle still held. Back in view at frame 7, it
@@ -1323,7 +1322,7 @@ fn assert_a_member_culled_away_is_released(renderer: fn() -> Renderer) {
 }
 
 fn assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // A pane of glass ahead of the list reads the member's texture in
     // frames 0–3, the frame of the drop included: it stays past frame 3's
     // boundary for that use, and goes at frame 4's, the first frame it is
@@ -1380,7 +1379,7 @@ fn lifted_by(
 }
 
 fn assert_a_visible_transformed_member_stays_selected(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Its layout box far out of view, its transform shows it at the top:
     // every pass reaches it (by its transformed footprint), and it stays a
     // member with its texture, recorded once.
@@ -1397,7 +1396,7 @@ fn assert_a_visible_transformed_member_stays_selected(renderer: fn() -> Renderer
 }
 
 fn assert_a_member_moved_away_by_its_transform_is_released_that_frame(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Shown at the top by its transform for frames 0–2; at frame 3 the
     // transform (standing still, so the walk can say where it shows) takes
     // it back to its box, 1 500 px down: the walk sees it leave the view,
@@ -1423,7 +1422,7 @@ fn assert_a_member_moved_away_by_its_transform_is_released_that_frame(renderer: 
 }
 
 fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     // Shown at the top by its transform; from frame 3 it moves (a spring,
     // 200 ms) back to its box, 1 500 px down. While it moves the walk cannot
     // say where it shows (it is sampled when drawn), so it stays selected
@@ -1511,7 +1510,7 @@ fn list_with_tiled(cache: TextureCache, glass: bool, reference: bool) -> El<'sta
 }
 
 fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let cache = TextureCache::new();
     let kept_in_full = TextureCache::new();
@@ -1604,7 +1603,7 @@ fn scrolled_clip() -> El<'static> {
 }
 
 fn assert_a_scrolled_member_keeps_its_full_clip(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     // Over the outer scrollable, above the inner one.
     let cursor = mouse::Cursor::Available(Point::new(50.0, 30.0));
@@ -1724,7 +1723,7 @@ fn off_view_button(frame: usize) -> El<'static> {
 }
 
 fn assert_buttons_are_modelled_exactly(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let cursor = mouse::Cursor::Available(Point::new(50.0, 50.0));
     for case in 0..4 {
         let (_, culled, _) = compare(
@@ -1807,7 +1806,7 @@ fn viewports(root: El<'static>) -> Vec<Rectangle> {
 }
 
 fn assert_iced_behaviour_is_pinned() {
-    let _alone = alone();
+    set_up();
     // The viewport a parent hands: away from the widgets (laid out at the
     // origin), or over them.
     let away = Rectangle::new(Point::new(100.0, 50.0), Size::new(50.0, 50.0));

@@ -3,11 +3,12 @@
 //! tiles and drawn from one texture are the same picture.
 //!
 //! Tiles are forced (every texture larger than one tile counts as too
-//! large), which is process-wide; this binary's tests take a lock so that
-//! only one runs at a time.
+//! large) on the test's thread only (see `testing`), so the tests run in
+//! parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -23,7 +24,10 @@ use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_ski
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{FilterQuality, Renderer, layer};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Video memory a GPU renderer of a test here is expected to use, in MiB,
+/// where it is more than the file's default (`headless_wgpu`); measured
+/// per test on an RTX 3050 laptop GPU, with a quarter's headroom.
+const GPU_MIB: &[(&str, u64)] = &[("gpu::tiles_meet_without_a_seam", 224)];
 
 const WINDOW: Size = Size::new(120.0, 90.0);
 
@@ -54,7 +58,7 @@ fn shot(renderer: &mut Renderer, root: El<'_>) -> Vec<u8> {
         );
     }
     let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-    renderer.screenshot(physical, 1.0, Color::WHITE)
+    crate::digest::note(renderer.screenshot(physical, 1.0, Color::WHITE))
 }
 
 /// A one-pixel checkerboard of black and white with a red cross every 7
@@ -161,9 +165,6 @@ fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
 /// gap or overlap differs by far more: without the gutter, 157; without the
 /// partition, 68.
 fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Compared reconstruction for reconstruction: see `tests/lod.rs`.
     exact_sampling(true);
     for (turn, opacity, member) in [
@@ -203,9 +204,6 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
 /// A genie and a morph shape the layer as a whole: the same tiled as not,
 /// exactly.
 fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Compared reconstruction for reconstruction: see `tests/lod.rs`.
     exact_sampling(true);
     let warped = |kind: u8, resolution: f32| -> El<'static> {
@@ -269,9 +267,6 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
 fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
     use iced_texture_cache::scrollable;
     use iced_texture_cache::transform::scene::TransformStyle;
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Compared reconstruction for reconstruction: see `tests/lod.rs`.
     exact_sampling(true);
     let group = |context: bool| -> El<'static> {
@@ -352,11 +347,13 @@ mod gpu {
     use iced::Pixels;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 288, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 

@@ -23,6 +23,8 @@ use iced_test::Simulator;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_test::selector;
 
+mod watchdog;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Message {
     Picked(&'static str),
@@ -42,7 +44,24 @@ fn kit(root: Element<'_, Message>, size: Size) -> Simulator<'_, Message, Theme, 
     Simulator::with_size(Settings::default(), size, root)
 }
 
+/// The watchdog's own check: with `LUMINATE_WATCHDOG_SELFTEST` set this test
+/// sends redraws for ever, and a short `LUMINATE_TEST_TIMEOUT_SECS` must end
+/// the run with the diagnostics and a failure. Without it, it passes at once
+/// (so `--include-ignored` runs are unaffected).
+#[test]
+fn the_watchdog_ends_a_stuck_test_with_diagnostics() {
+    let _watchdog = watchdog::guard("the_watchdog_ends_a_stuck_test_with_diagnostics");
+    if std::env::var_os("LUMINATE_WATCHDOG_SELFTEST").is_none() {
+        return;
+    }
+    loop {
+        let _ = redraw();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn redraw() -> Event {
+    watchdog::note_redraw();
     Event::Window(window::Event::RedrawRequested(Instant::now()))
 }
 
@@ -62,6 +81,8 @@ fn recording(
 
 #[test]
 fn a_custom_focus_probe_drives_the_focused_state_without_a_click() {
+    let _watchdog =
+        watchdog::guard("a_custom_focus_probe_drives_the_focused_state_without_a_click");
     let status = Rc::new(Cell::new(Status::default()));
     let root = recording(
         status.clone(),
@@ -78,6 +99,7 @@ fn a_custom_focus_probe_drives_the_focused_state_without_a_click() {
 
 #[test]
 fn a_touch_press_inside_focuses() {
+    let _watchdog = watchdog::guard("a_touch_press_inside_focuses");
     let status = Rc::new(Cell::new(Status::default()));
     let root = recording(status.clone(), button(text("tap")).into(), Focus::Click);
     let mut ui = plain(root, Size::new(300.0, 100.0));
@@ -117,6 +139,9 @@ fn sidebar_bounds(axis: Axis, collapsed: bool) -> (Rectangle, Rectangle) {
 
 #[test]
 fn a_vertical_sidebar_collapses_its_width_and_keeps_children_below_the_header() {
+    let _watchdog = watchdog::guard(
+        "a_vertical_sidebar_collapses_its_width_and_keeps_children_below_the_header",
+    );
     let (open, item_open) = sidebar_bounds(Axis::Vertical, false);
     let (closed, _) = sidebar_bounds(Axis::Vertical, true);
     assert!(
@@ -131,6 +156,9 @@ fn a_vertical_sidebar_collapses_its_width_and_keeps_children_below_the_header() 
 
 #[test]
 fn a_horizontal_sidebar_collapses_its_height_and_keeps_children_right_of_the_header() {
+    let _watchdog = watchdog::guard(
+        "a_horizontal_sidebar_collapses_its_height_and_keeps_children_right_of_the_header",
+    );
     let (open, item_open) = sidebar_bounds(Axis::Horizontal, false);
     let (closed, _) = sidebar_bounds(Axis::Horizontal, true);
     assert!(
@@ -212,6 +240,7 @@ fn darkness(rgba: &[u8], width: usize, rows: std::ops::Range<usize>) -> u64 {
 
 #[test]
 fn the_header_shadow_moves_between_the_top_and_bottom_edges() {
+    let _watchdog = watchdog::guard("the_header_shadow_moves_between_the_top_and_bottom_edges");
     // The header occupies y=30..60. Equal ten-pixel bands on either side
     // reveal which way the same blurred shadow is offset.
     let trailing = header_shadow(ShadowSide::Trailing);
@@ -267,6 +296,7 @@ fn bubbled<'a>(padding: Padding) -> Plain<'a> {
 
 #[test]
 fn the_bubble_over_a_pick_list_still_lets_the_menu_open() {
+    let _watchdog = watchdog::guard("the_bubble_over_a_pick_list_still_lets_the_menu_open");
     // `pick_list` reports no text to operations, so the test works from
     // geometry: the list sits at (0, 100) and is ~31 px tall; its single
     // option opens below it, spanning roughly y ∈ [131, 162]. The bubble
@@ -302,6 +332,7 @@ fn the_bubble_over_a_pick_list_still_lets_the_menu_open() {
 
 #[test]
 fn the_bubble_is_clamped_to_the_right_edge() {
+    let _watchdog = watchdog::guard("the_bubble_is_clamped_to_the_right_edge");
     let view = || -> Plain<'_> {
         row![
             space().width(Length::Fill),
@@ -448,6 +479,8 @@ mod fading_scrollable {
     /// still mouse did nothing.
     #[test]
     fn a_click_on_the_rail_scrolls_without_the_cursor_moving() {
+        let _watchdog =
+            super::watchdog::guard("a_click_on_the_rail_scrolls_without_the_cursor_moving");
         let mut rig = Rig::new();
         let rail = Point::new(195.0, 75.0);
 
@@ -471,6 +504,9 @@ mod fading_scrollable {
     /// it really was: one notch down read `[60, 0]` and then the glide.
     #[test]
     fn a_smooth_wheel_turn_reports_only_offsets_the_content_is_drawn_at() {
+        let _watchdog = super::watchdog::guard(
+            "a_smooth_wheel_turn_reports_only_offsets_the_content_is_drawn_at",
+        );
         let mut rig = Rig::new();
         let cursor = Point::new(50.0, 50.0);
         let _ = rig.frame(cursor);
@@ -560,6 +596,7 @@ mod under_a_scrolled_ancestor {
 
     #[test]
     fn a_touch_selects_the_tab_it_lands_on() {
+        let _watchdog = super::watchdog::guard("a_touch_selects_the_tab_it_lands_on");
         let renderer = renderer();
         let mut widget = tabs([text("One").into(), text("Two").into()]).on_select(|index| index);
         let mut tree = Tree::new(&widget as &dyn Widget<usize, iced::Theme, Renderer>);
@@ -626,6 +663,7 @@ mod under_a_scrolled_ancestor {
     /// the content from 300 to the top.
     #[test]
     fn dragging_a_nested_pill_down_scrolls_down() {
+        let _watchdog = super::watchdog::guard("dragging_a_nested_pill_down_scrolls_down");
         let renderer = renderer();
         let mut widget = fading_scrollable(container(text("a long page")).height(900.0))
             .width(Length::Fill)

@@ -1531,6 +1531,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gradient_reference"
+version = "0.0.0"
+
+[[package]]
 name = "guillotiere"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1835,6 +1839,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "env_logger",
+ "gradient_reference",
  "iced",
  "iced_animate",
  "iced_core",

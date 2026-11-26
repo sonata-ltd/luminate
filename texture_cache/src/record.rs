@@ -153,6 +153,13 @@ pub struct Composite {
     /// on the whole layer's edges, as the layer's own would. Third, the
     /// layer's texels per logical pixel: its tiles lie on one texel grid.
     pub(crate) owned: Option<([f32; 4], Rectangle, f32)>,
+    /// For a group's surface: the shape the group paints (its extent and
+    /// what its members paint past it, cut by their explicit clips), in the
+    /// same space as `bounds`. It replaces the quad's edge ramp, and the
+    /// texture is read past the layer's grid as it was recorded there, so
+    /// how far the texture reaches and where its tiles meet decide nothing
+    /// a pixel shows. See [`Cut`](crate::geometry::Cut).
+    pub(crate) cut: Option<crate::geometry::Cut>,
 }
 
 impl Composite {
@@ -173,7 +180,15 @@ impl Composite {
             warp: Warp::None,
             clip: None,
             owned: None,
+            cut: None,
         }
+    }
+
+    /// Cuts the composite to the shape a group paints; see the field.
+    #[must_use]
+    pub(crate) fn cut(mut self, cut: Option<crate::geometry::Cut>) -> Self {
+        self.cut = cut;
+        self
     }
 
     /// Draws only the part of `bounds` the composite owns; see the field.
@@ -249,14 +264,64 @@ pub trait TextureRenderer: iced_core::Renderer {
 
     /// The scale factor this renderer records at.
     ///
-    /// In a window it is the window's scale factor as of the last presented
-    /// frame (1.0 before that): the first frame after creation or after a
-    /// DPI change records at the previous scale and is re-recorded on the
-    /// next frame. Headless, it is the `scale_factor` of the last
-    /// `Headless::screenshot` call (1.0 before that). Inside a record it is
-    /// the texture's own scale.
+    /// After [`begin_frame`](Self::begin_frame) it is that frame's target
+    /// scale. Otherwise it is the scale of the last frame presented or
+    /// captured (1.0 before that): in a window, a frame drawn before a
+    /// scale change is drawn at the previous scale and is not presented
+    /// (see [`begin_frame`](Self::begin_frame)). Inside a record it is the
+    /// texture's own scale.
     #[must_use]
     fn scale_factor(&self) -> f32;
+
+    /// Begins a frame for `target`: establishes the conditions every draw
+    /// of the frame depends on. The renderer adopts the target's scale —
+    /// [`scale_factor`](Self::scale_factor), at which widgets record their
+    /// textures and every raster is placed — and is reset to the target's
+    /// logical bounds, which bound what a raster computes. Whatever was
+    /// drawn since the last frame boundary is discarded with the previous
+    /// frame: call it before drawing, never midway.
+    ///
+    /// The frame ends exactly once, at its present or capture, where the
+    /// target is checked: a capture with
+    /// [`screenshot_frame`](Self::screenshot_frame) for another target, or
+    /// a present or `Headless::screenshot` of another size or scale, is a
+    /// [`FrameError::TargetMismatch`](crate::FrameError::TargetMismatch):
+    /// nothing is presented or captured, and the renderer adopts the
+    /// requested scale for the next frame. A later `reset` (iced's
+    /// `UserInterface::draw` resets to its own bounds) keeps the target.
+    ///
+    /// A frame not begun is drawn at the scale of the last frame presented
+    /// or captured, and is checked against it the same way
+    /// ([`FrameError::ScaleMismatch`](crate::FrameError::ScaleMismatch)).
+    /// A window presents through that path, since iced tells the renderer
+    /// the window's scale only at the present: a frame drawn before a scale
+    /// change is not presented (the present reports the surface outdated,
+    /// and iced redraws at once at the adopted scale). Headless callers
+    /// that draw the renderer directly must begin each frame they capture.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::InsideRecord`](crate::FrameError::InsideRecord) inside
+    /// a record, which draws at its texture's scale: nothing changes.
+    fn begin_frame(&mut self, target: crate::FrameTarget) -> Result<(), crate::FrameError>;
+
+    /// Ends the frame begun with [`begin_frame`](Self::begin_frame) and
+    /// captures it: RGBA of `target`'s physical pixels over `background`.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::NotBegun`](crate::FrameError::NotBegun) when no frame
+    /// was begun (nothing ends: the drawing waits for a later boundary),
+    /// [`FrameError::TargetMismatch`](crate::FrameError::TargetMismatch)
+    /// when it was begun for another target (the frame ends, uncaptured,
+    /// and the renderer adopts `target`'s scale), and
+    /// [`FrameError::InsideRecord`](crate::FrameError::InsideRecord)
+    /// inside a record. Never an image of a frame drawn for another target.
+    fn screenshot_frame(
+        &mut self,
+        target: crate::FrameTarget,
+        background: iced_core::Color,
+    ) -> Result<Vec<u8>, crate::FrameError>;
 
     /// The reconstruction tier in force on this renderer: the app-wide
     /// [`set_filter_quality`](crate::set_filter_quality) override if one is
@@ -1151,6 +1216,11 @@ mod gpu {
         /// [`Source::placement`]. [`UNPLACED`](super::UNPLACED), which no
         /// pane of glass can read through, until the first composite.
         placement: Homography,
+        /// The frame (`Entries::frame`) in which `view` was last handed to
+        /// a draw that reads it at the present: such a draw keeps this
+        /// version, so a record later in that frame writes a new texture
+        /// rather than this one (see [`WgpuCacheStore::reusable`]).
+        read_in: Option<u64>,
     }
 
     impl Texture for WgpuTexture {
@@ -1223,6 +1293,17 @@ mod gpu {
         targets: TargetPool,
         /// Blurs run so far, for [`WgpuCacheStore::blur_count`].
         blurs: AtomicU64,
+        /// The gradient snapshots drawn, for the frame boundary.
+        pub(crate) grids: crate::gradient::mix::Grids,
+        /// Texture versions kept for a draw of the frame they were replaced
+        /// in, ever: see [`WgpuCacheStore::reusable`].
+        versions: AtomicU64,
+        /// The versions so kept, watched until released.
+        retained: Mutex<Vec<Weak<wgpu::TextureView>>>,
+        /// A headless store's share of the cross-process device budget
+        /// (see `crate::gpu_permit`). Last, so it is released after every
+        /// field above that holds the device has dropped.
+        permit: Option<crate::gpu_permit::GpuPermit>,
     }
 
     impl WgpuCacheStore {
@@ -1247,7 +1328,17 @@ mod gpu {
                 windows: Mutex::new(HashMap::new()),
                 targets: TargetPool::new(),
                 blurs: AtomicU64::new(0),
+                grids: crate::gradient::mix::Grids::default(),
+                versions: AtomicU64::new(0),
+                retained: Mutex::new(Vec::new()),
+                permit: None,
             }
+        }
+
+        /// Keeps `permit` until the store, and with it the device, is gone.
+        pub(crate) fn holding(mut self, permit: crate::gpu_permit::GpuPermit) -> Self {
+            self.permit = Some(permit);
+            self
         }
 
         pub(crate) fn gpu(&self) -> &GpuContext {
@@ -1258,6 +1349,8 @@ mod gpu {
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
             self.entries.trim();
+            // Snapshot tiles follow the same rule as textures.
+            self.grids.frame_boundary();
             // An area's hash slot dies with the area; readings nobody takes
             // (only tests do) do not pile up.
             self.slots
@@ -1393,9 +1486,7 @@ mod gpu {
                     return false;
                 };
                 let existing = match entries.get(&target.id()) {
-                    Some(Entry::Recorded(target)) if target.size == size => {
-                        Some(target.view.clone())
-                    }
+                    Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
                     _ => None,
                 };
                 (texture.view.clone(), texture.size, existing)
@@ -1433,6 +1524,7 @@ mod gpu {
                     liveness: target.liveness(),
                     epoch: super::next_epoch(),
                     placement,
+                    read_in: None,
                 }),
             );
             drop(entries);
@@ -1478,7 +1570,8 @@ mod gpu {
                     Some(Entry::Recorded(texture))
                         if texture.size == size && texture.scale_factor == scale_factor =>
                     {
-                        texture.view.clone()
+                        self.reusable(texture)
+                            .unwrap_or_else(|| self.create_view(size))
                     }
                     _ => self.create_view(size),
                 }
@@ -1509,6 +1602,7 @@ mod gpu {
                     liveness: cache.liveness(),
                     epoch: super::next_epoch(),
                     placement,
+                    read_in: None,
                 }),
             );
             drop(entries);
@@ -1520,20 +1614,57 @@ mod gpu {
 
         /// The texture of `id`, if recorded.
         /// The texture of `id` and its size in texels.
+        ///
+        /// The view is handed to a draw that reads it at the present: this
+        /// version is kept for it (see [`Self::reusable`]).
         pub(crate) fn view_and_size(&self, id: Id) -> Option<(Arc<wgpu::TextureView>, Size<u32>)> {
             self.entries.touch(id);
-            match self.entries.lock().get(&id)? {
-                Entry::Recorded(texture) => Some((texture.view.clone(), texture.size)),
+            let frame = self.frame();
+            match self.entries.lock().get_mut(&id)? {
+                Entry::Recorded(texture) => {
+                    texture.read_in = Some(frame);
+                    Some((texture.view.clone(), texture.size))
+                }
                 Entry::Uncacheable { .. } => None,
             }
         }
 
+        /// The texture of `id`, if recorded, for a draw that reads it at
+        /// the present: this version is kept for it (see
+        /// [`Self::reusable`]).
         pub(crate) fn view(&self, id: Id) -> Option<Arc<wgpu::TextureView>> {
-            self.entries.touch(id);
-            match self.entries.lock().get(&id)? {
-                Entry::Recorded(texture) => Some(texture.view.clone()),
-                Entry::Uncacheable { .. } => None,
+            self.view_and_size(id).map(|(view, _)| view)
+        }
+
+        /// The view of `texture` to record into again in place, unless a
+        /// draw of this frame still reads it at the present: that draw
+        /// keeps its version, and the record writes a new texture
+        /// (`None`), counted and watched until released (see
+        /// [`Self::retained_versions`]). Without this a record later in the
+        /// frame would overwrite what an earlier draw shows: the record is
+        /// submitted at once, the draw only at the present.
+        fn reusable(&self, texture: &WgpuTexture) -> Option<Arc<wgpu::TextureView>> {
+            if texture.read_in != Some(self.frame()) {
+                return Some(texture.view.clone());
             }
+            let _ = self.versions.fetch_add(1, Ordering::Relaxed);
+            self.retained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::downgrade(&texture.view));
+            None
+        }
+
+        /// Texture versions kept for a draw of the frame they were replaced
+        /// in: how many were ever kept, and how many are still alive. A
+        /// kept version lives until the draws holding it are gone: the
+        /// frame's primitives, dropped when the renderer is next reset,
+        /// and the composite pipeline's binding, trimmed at the next
+        /// present after that.
+        pub(crate) fn retained_versions(&self) -> (u64, usize) {
+            let mut retained = self.retained.lock().unwrap_or_else(PoisonError::into_inner);
+            retained.retain(|view| view.strong_count() > 0);
+            (self.versions.load(Ordering::Relaxed), retained.len())
         }
 
         /// Records where the texture of `id` was just composited, so a pane
@@ -1814,6 +1945,8 @@ mod cpu {
         hashes: Mutex<HashMap<Id, KeptHash>>,
         /// Glass inputs that are windows of a grid: see `note_window`.
         windows: Mutex<HashMap<Id, super::Window>>,
+        /// The gradient snapshots drawn, for the frame boundary.
+        pub(crate) grids: crate::gradient::mix::Grids,
     }
 
     /// An area's kept hash, alive while its slot is.
@@ -1832,6 +1965,7 @@ mod cpu {
         owned: Option<[f32; 4]>,
         edges: Rectangle,
         window: Option<[f32; 4]>,
+        cut: Option<crate::geometry::Cut>,
     }
 
     impl ResampleKey {
@@ -1897,6 +2031,7 @@ mod cpu {
                 owned: resample.owned,
                 edges: resample.edges,
                 window: resample.window,
+                cut: resample.cut.clone(),
             }
         }
     }
@@ -1913,6 +2048,7 @@ mod cpu {
                 resamples: AtomicU64::new(0),
                 hashes: Mutex::new(HashMap::new()),
                 windows: Mutex::new(HashMap::new()),
+                grids: crate::gradient::mix::Grids::default(),
             }
         }
 
@@ -1920,6 +2056,8 @@ mod cpu {
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
             self.entries.trim();
+            // Snapshot tiles follow the same rule as textures.
+            self.grids.frame_boundary();
             // An area's hash goes with its slot.
             self.hashes
                 .lock()
@@ -2154,7 +2292,7 @@ mod cpu {
                 .map(|(_, hash)| hash);
             let changed = previous != Some(hash);
             if changed {
-                let _ = crate::node::AREA_CHANGES.fetch_add(1, Ordering::Relaxed);
+                crate::diagnostics::count(&crate::diagnostics::gpu().area_changes);
             }
             Some(changed)
         }
@@ -2993,6 +3131,7 @@ mod store_tests {
                 owned: None,
                 edges: UNIT,
                 window: None,
+                cut: None,
             };
             Some((resample, origin, size))
         })

@@ -4,11 +4,13 @@
 //! small region — and the picture, cached group tiles included, is the one
 //! a full redraw gives.
 //!
-//! Tiles are forced and the counters are process-wide: one test at a time.
+//! Tiles are forced and counted on the test's thread only (see `testing`),
+//! so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
+mod digest;
+
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -23,7 +25,9 @@ use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_ski
 use iced_texture_cache::{Renderer, TextureCache, cached};
 use iced_texture_cache::{container, scrollable};
 
-static ALONE: Mutex<()> = Mutex::new(());
+/// Tests here whose GPU renderer is expected to use more than the file's
+/// default video memory (`headless_wgpu`): none.
+const GPU_MIB: &[(&str, u64)] = &[];
 
 const WINDOW: Size = Size::new(1600.0, 1200.0);
 
@@ -215,7 +219,7 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
     }
 }
 
@@ -238,9 +242,6 @@ const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
 /// after it propagated) while `y` reports a small region. The frame shows
 /// both changes, and so does the next, each equal to a full redraw.
 fn assert_an_untold_change_is_accounted_beside_a_told_region(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     force_tiles(true);
     let caches = Caches::new();
@@ -278,9 +279,6 @@ fn assert_an_untold_change_is_accounted_beside_a_told_region(renderer: fn() -> R
 /// frames (a texture record), and after the parent is invalidated and
 /// recorded again while the member re-records too (a reach).
 fn assert_overflow_is_visible(renderer: fn() -> Renderer) {
-    let _alone = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exact_sampling(true);
     let (parent, member) = (TextureCache::new(), TextureCache::new());
     let scene = |colour: Color| -> El<'static> {
@@ -345,11 +343,13 @@ mod gpu {
     use super::*;
 
     fn headless_wgpu() -> Renderer {
-        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("wgpu"),
-        ))
+        iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ))
+        })
         .expect("a GPU adapter is available")
     }
 

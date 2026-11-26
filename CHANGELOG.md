@@ -310,8 +310,53 @@ The first release. What each crate provides:
 - `iced_animate::transform::Transform` may hold a 3D matrix: `to_affine` is
   `None` for one (lossless), `map_point`, `bounds_of`, `to_local` and `hits`
   work through perspective.
+- `iced_animate::transform::Offset` is defined in the new `iced_animate::values`
+  module (still re-exported from `transform`).
+- **Breaking:** transforms take CSS's value types (`iced_animate::values`).
+  - `TransformOrigin { x, y, z }` is `LengthPercentage`, `LengthPercentage`,
+    `Length` (was `Offset`, `Offset`, `f32`): `min()`, `max()` and
+    `clamp()` are kept and resolved against the current box, and the depth
+    takes no percentage by its type. It is no longer `Copy` nor
+    `Animatable`: `Motion::to` animates it leaf by leaf (structured
+    springs, see Added), each number keeping its velocity as before.
+    `TransformOrigin::new(x, y)` takes `impl Into<LengthPercentage>` and
+    `z(…)` an `impl Into<Length>` (an `f32` or an `Offset` still converts);
+    `resolve` takes `&self`.
+  - `TransformFunction::{Translate, TranslateX, TranslateY, Translate3d}`
+    hold `LengthPercentage`s; `TranslateZ`, `Translate3d`'s depth and
+    `Perspective` hold `Length`s. `TransformFunction` is no longer `Copy`;
+    its methods take `&self`. The `TransformList` builders take
+    `impl Into<LengthPercentage>` / `impl Into<Length>`, so existing calls
+    with `f32` or `Offset` compile unchanged.
+  - `Motion::to` takes any `iced_animate::Target` (every `Animatable`, and
+    the structured values) and returns `Anim<T::Output>`.
+- `iced_texture_cache::gradient(…)` takes `impl Into<Anim<GradientMix>>` (a
+  `Gradient`, a cross-fade, or a handle on either; an `Anim<Gradient>`
+  converts), and `GradientPaint::resolved` is `None` for a cross-fade.
 
 ### Removed
+
+- `iced_texture_cache::{Radial, RadialGradient, radial_gradient, RadialRenderer,
+  RadialCache}`: replaced by the general `Gradient` paint (see Added). To
+  migrate:
+  - `Radial::new().center([cx, cy]).radii([rx, ry]).add_stop(o, c)` becomes
+    `Gradient::radial(RadialShape::ellipse(EllipseSize::Radii(fraction(rx),
+    fraction(ry))).with_center(Position::new(fraction(cx), fraction(cy))))
+    .stop_at(c, LineOffset::fraction(o))`. Here `fraction` is
+    `LengthPercentage::fraction`; ellipse percentages are per axis, as the
+    old fractions were.
+  - `radial_gradient(fill)` becomes `gradient(fill)`. `RadialRenderer`
+    implementors implement `GradientRenderer::draw_gradient`.
+  - Animated `center`/`radii` become an animated gradient (`Anim<Gradient>`).
+  - Behaviour changes:
+    - equal offsets are a hard stop rather than a replacement;
+    - offsets outside 0..1 are honoured;
+    - there is no limit of eight stops;
+    - colours are not clamped;
+    - interpolation is explicit (iced colours default to sRGB, as CSS's
+      legacy colours do);
+    - edges are anti-aliased on both backends;
+    - large fills are drawn in strips and never vanish.
 
 - `iced_texture_cache::Composite::plain`: use `Composite::new`.
 - `iced_animate::MAX_COMPONENTS`: an `Animatable` may have any number of
@@ -453,9 +498,575 @@ The first release. What each crate provides:
   `None`; nothing is mutated before the check, so no later frame can find
   a track holding a value that does not fit it, and a handle on the old
   track never observes a value of the new meaning.
-- `iced_texture_cache::{Radial, RadialGradient, radial_gradient, RadialRenderer}`:
-  composable radial paint layers, analytic GPU rendering, bounded software
-  fallback, paint-tier animation and a dedicated Luminate overview page.
+- CSS gradients (`docs/design/gradient.md`):
+  - `iced_animate::gradient` holds the backend-free value and arithmetic.
+    - `Gradient`: linear (angles, sides, corners), radial (circle or
+      ellipse, extents including Images 4's two-value form, explicit sizes,
+      CSS's degenerate rules), conic, and repeating forms.
+    - Stops, two-position stops and transition hints, with CSS's fix-up.
+    - `StopColor`: any CSS Color 4 space, with missing components and
+      parse-time clamping.
+    - `Interpolation`: every CSS `<color-interpolation-method>`, with the
+      legacy-sRGB default.
+    - Ray Trace gamut mapping.
+    - `Resolved::pixel`, the box-filtered colour of a pixel's footprint.
+    - `paint`: coverage, dithering and quantisation.
+  - `iced_texture_cache::{gradient, GradientLayer, GradientPaint,
+    GradientRenderer, GradientCache, Corners}`: the paint on both backends,
+    one shared arithmetic (a per-pixel software raster and a mirroring
+    WGSL shader, with a WebGL2 texture fallback for its segment store).
+    Elliptical corners, a gradient box, deterministic dithering, and
+    region-only invalidation of enclosing layers.
+  - A **Gradients** page in the Luminate overview.
+  - Gradients animate (CSS Images 4 §7.4) under any curve:
+    `Motion::to(key, curve, gradient)`, and `Motion::gradient` with a
+    gradient box, a stop-colour space and the timing of discrete changes
+    (`GradientAnimation`, `StopAnimation`, `Discrete`). Corresponding
+    gradients move leaf by leaf; repeating ones meet in their common cycle;
+    the rest cross-fade (`GradientMix`), each term's weight a spring whose
+    rendered value is clamped, with continuity when retargeted while
+    clipped and at most 8 terms (older ones frozen into a `Snapshot`,
+    rasterised once, `Rgba16Float` on the GPU). See the design note's
+    Animation section.
+  - A gradient whose segments a frame's GPU store cannot hold is drawn from
+    the CPU's raster (never nothing), and a fill removed from a layer's
+    content invalidates its own region of that layer without the
+    application's help.
+- Gradient robustness (review findings 1–8): a fill tells its layer where
+  it painted in that layer's own space (scrolls and transformations
+  between included; `GradientRenderer::to_layer`, a provided method whose
+  default, `None`, invalidates whole); the GPU's CPU fallback rasterises only what shows, in
+  tiles, and never draws on stale parameters; snapshots keep the device's
+  resolution at any size (lazily rasterised tiles; the 2 048-texel cap is
+  gone); a changed curve alone retargets structured values and
+  transitions; converting a gradient for animation changes nothing drawn
+  (CSS's fix-up order, authored parts kept at rest); keyword directions
+  never accumulate turns; steep hints are filtered from whole-segment
+  moments and graded quadrature (CPU and shader); weights normalise in
+  `f64` (`gradient::motion::normalise`), and extreme finite inputs never
+  reach quantisation as NaN or infinity. Shaders decide finiteness by bit
+  pattern (WGSL guarantees no comparison with an infinity or a NaN, nor
+  any result of an overflow), and gradient geometry past 10¹⁸ is drawn
+  from the CPU's raster on `wgpu`. Snapshot tiles unused for a frame are
+  freed at the frame boundary, as textures are, and rasterised again on
+  demand.
+- Gradient robustness (review round 3): a snapshot whose sampled texels
+  exceed the device's texture limit (a box shrunk far below the size it
+  froze at) is drawn from the CPU's raster instead of failing validation
+  (`testing::simulate_gradient_snapshot_side`); a fill removed the frame
+  after it moved invalidates where it was last drawn, not where it was the
+  frame before; retired `min()`/`max()`/`clamp()` nodes inside an animated
+  gradient's geometry, stops and hints are pruned once at rest; hints
+  copied into a repeating gradient's common cycle, and size keywords
+  converted once the box is known, keep their motion; huge footprints no
+  longer underflow the filter's trapezoid weights to zero (an opaque
+  gradient turned transparent at a Jacobian of 10²³), and a footprint far
+  wider than a radial line takes the pad's colour.
+- Gradient robustness (review round 4): the filter integrates the decoded
+  colour accurately (stop pairs cut where colour conversion turns sharply:
+  an HSL hue turn was 14 steps off), integrates conic and radial centres
+  over the angles and radii the footprint actually covers (a stretched
+  footprint at a conic centre took the turn's average), and keeps a
+  footprint's width far along a line (an opaque gradient went transparent
+  10⁷ px along). `Segment` gains `origin` (`SEGMENT_LEN` is 8), `Field`
+  gains `t_offset` and `gradient_offset`. Copies made for a repeating
+  gradient's common cycle carry the motion of `min()`/`max()`/`clamp()`
+  positions — coefficients and operands — as well as affine ones; snapshot
+  grids are at most 2³¹ texels a side and their tile arithmetic cannot
+  overflow.
+- Representable gradient animation state (review round 4, P2): expanding
+  a repeating gradient to its common cycle no longer corrupts positions
+  past `f32` (stops at ±`f32::MAX` retargeted from two stops to three
+  published `[-MAX, MAX, 0, 0, 0, 0]`). Every number the state is built
+  from — period, copies, midpoints, their velocities, `LengthPercentage`
+  arithmetic and blends — is formed in `f64` and rounded once; a cycle
+  still not representable (a position or velocity past `f32`) cross-fades
+  instead, as a period past `f32` draws without repeating. A gradient
+  whose stop colour is past `f32` in its leaf space is held whole (shown
+  as authored, cross-fading), a size keyword whose radii are past `f32`
+  stays a keyword, and a weight rebased onto a near-zero total keeps a
+  finite velocity. Nothing is published before it is checked.
+- Gradient coordinate overflow and raster bounds (review round 5, findings
+  2 and 3): the dither's anchor is the gradient box origin's phase in the
+  64-pixel noise period, exact for any finite origin (a box starting at
+  −3·10⁹ px panicked with a subtraction overflow in debug), and
+  `paint::noise` is periodic over every `i32`. A paint drawn directly,
+  outside any texture recording, is rasterised only within the viewport
+  the renderer was last reset to (a 6·10⁹ px wide fill in a 4×2 viewport
+  overflowed, and a 4 096×64 fill computed all 262 144 of its pixels to
+  show 8);
+  the `wgpu` path places its primitive through the same bounds, and pixel
+  spans are measured in `i64` (`gradient::logical` overflowed on the `wgpu`
+  path). `testing::gradient_raster_pixels` counts the CPU raster's work.
+- Raster work bounded by the drawing target, without dropping pixels
+  (review round 5): a renderer never reset and not recording has no
+  target, so its first raster — a gradient on either backend; on the
+  software backend also a composite, pane of glass or 3D context — defers
+  itself and the rest of the frame (as a display list) to the present or
+  screenshot, which replays it bounded by the target (a 4 096×64 fill
+  drawn into a never-reset renderer computed all 262 144 pixels to show 8;
+  a 6·10⁹ px one did not finish). What cannot wait (a canvas's geometry or
+  an editor drawn after it) makes such a raster an explicit error
+  (`log::error!`, `testing::unbounded_rasters`) that draws nothing —
+  never a crop. The software composite, glass and 3D context rasterise
+  only what the target shows: a 4×4 texture composited 40 000 px a side
+  was refused past the 16 384 px software limit and drew nothing.
+- Deferred drawing at the target's scale (review round 6): the present
+  and the screenshot adopt the target's scale factor before replaying
+  what waited for it, not after, so a fresh renderer's deferred rasters
+  are drawn at that scale (a 4 px ramp read back at 2× drew
+  `[32, 32, 96, 96, …]`, each 1× pixel duplicated, for
+  `[16, 48, 80, 112, …]`; at 1.5× a composite of 1-device-pixel columns
+  drew blended pairs). Gradients on both backends, and the software
+  composite, pane of glass and 3D context, at 1×, 1.5× and 2×, draw as a
+  reset renderer draws them directly.
+- A fresh `wgpu` renderer's rasters at the target's scale (review round
+  7): a renderer never reset and not recording now defers its `wgpu`
+  composites, panes of glass and 3D contexts to the present or
+  screenshot as it deferred gradients and the software rasters, so they
+  are placed at the scale the frame is presented at (they drew at 1×
+  whatever the target: at 2× a composite of 1-device-pixel columns drew
+  at half size).
+- Canvas geometry and text editors wait with deferred drawing (review
+  round 7): drawn after a raster that waits for the target, they are held
+  (the geometry moved in, the editor by the weak reference the backends
+  keep themselves) and drawn in their place at the present. They forced
+  the deferred raster out unbounded instead, an error that drew nothing.
+  `testing::unbounded_rasters` now counts only a present at a scale that
+  is not positive and finite.
+- Frames drawn for their target, versions kept for their draws (review
+  round 8). `TextureRenderer::begin_frame(FrameTarget)` begins a frame
+  for a target — physical size and scale factor, validated by
+  `FrameTarget::new` — adopting its scale before anything is drawn, and
+  `screenshot_frame` captures it or returns a `FrameError`; both are
+  required trait methods. A frame is shown only at the scale it was drawn
+  at: a window's frame drawn before a scale change (iced gives the
+  renderer the scale only at the present) is not presented — the scale is
+  adopted, the present reports `SurfaceError::Outdated`, and `iced_winit`
+  redraws at once at it (pinned by `tests/iced_redraw.rs`) — so no frame
+  is presented at a scale it was not drawn for, though the previous frame
+  stays up until the redraw; `Headless::screenshot` and window
+  screenshots of such a frame are empty, never the wrong image
+  (`testing::frame_mismatches`). Deferred drawing is gone: it read a
+  texture at the present, after later records in the frame had changed
+  it. A renderer neither reset nor begun draws no raster (an explicit
+  error, `testing::unbounded_rasters`). On `wgpu`, a cache recorded again
+  at the same size after a draw of it in the same frame overwrote what
+  that draw showed (the record is submitted at once, the draw at the
+  present: the first of two draws showed the second version); it now
+  records into a new texture, the old one kept until the frame's draws
+  are gone (`testing::retained_versions`). Each frame's drawing publishes
+  its renderer's own scale to `iced_animate`, so windows at different
+  scales no longer snap to the last presented one.
+- The software size cap is an error (review round 7): a composite, pane
+  of glass or 3D context whose visible part exceeds 16 384 px or 256 MiB
+  is logged at `error` (was `warn`), as it draws nothing, and counted
+  (`testing::oversized_rasters`).
+- `wgpu` composites cut to the target (review round 7): the composite,
+  glass and 3D context primitives cover only what the target shows, as
+  the software rasters do. A 4×4 texture composited 40 000 px a side over
+  an 8×8 target failed wgpu validation (`set_viewport` of 40 000×40 000
+  past the 8 192 limit); it now draws the CPU's pixels through an 8 px
+  primitive (`testing::take_widest_primitive`).
+- Linear gradients measured from their first stop (round 7, decision 2):
+  a linear field's origin (`Field::origin`, `Field::Linear { origin,
+  direction }`, was `{ start, direction }`) is the point of its line at
+  its first stop, rounded to `f32`, and every `t` of a resolved linear
+  gradient — `Field::t`, `Resolved::sample`, `Segment` positions, the
+  period's start — is measured from it, so `t` is CSS's position on the
+  line less the first stop's (`Resolved::origin_t`, new, is the
+  difference; a point before the first stop has a negative `t`). Stops
+  10⁶ to 10⁹ along the line now draw exactly as at its start, on both
+  backends: one-unit ramps 10⁹ along (placed by the fix-up, in `f64`,
+  between two stops 64 units apart) drew as a few colours, one-unit
+  hard stripes and soft colours 10⁷ along differed in 100 to 7 613
+  pixels of a 120×90 view. A repeating linear gradient's origin moves by whole
+  periods to the one nearest the painted area (`Resolved::origin_near`,
+  new, placed in `f64`; a snapshot's texels likewise), so its stripes
+  2³¹ to 2³⁶ units from the first stop keep their phase (700 to 8 991
+  pixels differed). The filter-accuracy property's "stops far along the line"
+  class now reaches 10⁹ (16.3 steps from the line's start, 0.008 now);
+  `far_content.rs` checks the same on screen. A repeating gradient
+  whose period is tiny beside its distance from the line's start, but not
+  beside its stops' spacing, now repeats instead of drawing its average.
+  Remaining: detail far from the first stop itself (a first stop at or
+  before the line's start, detail 10⁹ past it) resolves as before
+  (`docs/design/gradient.md`, "Far from the origin").
+- A distant stop costs nearby stops no precision (review round 8): a
+  resolved gradient keeps every stop, hint, segment bound and period in
+  `f64` (each stop pair cut and integrated in its own frame), and
+  `Resolved::measured_from` (new; replaces round 7's
+  `Resolved::origin_near`) re-measures a linear gradient from any point,
+  subtracting in `f64` before narrowing to `f32` — positions, hints,
+  segment bounds, the period's start (its phase moved by whole periods
+  in `f64`); the moment tree is built from `f64` positions and shared.
+  The renderers measure from a whole device pixel near what they draw:
+  the software path from the centre of each 256-pixel square (anchored to
+  the gradient box, so scrolling by whole pixels and splitting a raster
+  change no byte), the GPU from one per draw (the gradient now packed per
+  draw), a snapshot from each tile's centre. `linear-gradient(red -1e9px,
+  blue 0, green 100px)` drew green at 128 (blue and green 10⁹ from the
+  first stop, rounded to multiples of 64; up to 8 991 pixels of a 120×90
+  view differed for stops 10⁶ to 10¹⁸ away), and an animation
+  moving the red stop re-rounded them every frame; both now draw as
+  without the red stop, on both backends. The quadrature of a part of a
+  stop pair takes the pair's ends from the integration interval, not
+  `origin + length` (rounded at the scale of the pair's start: near the
+  end of a pair 10⁹ long it dropped up to 64 units of footprint, half a
+  pixel's colour), and a hint's steep end is found by the piece's offset
+  from the pair's start (`filter.rs` and the shader alike). New tests:
+  the regression still and animated, and origin independence under
+  scrolling, clip changes, layer tile splits and a moved origin
+  (`far_content.rs`, `gradient/tests.rs` in both crates); the
+  filter-accuracy property gains a distant-stop class (0.010 of a step).
+  Remaining: a radial or conic gradient is still measured from its
+  centre (`docs/design/gradient.md`, "Far from the origin").
+- An easing that returns `NaN` holds the value shown, as intended and
+  documented (round 7, decision 1; `CurveKind::Ease`, `Curve::ease`):
+  the value the run started from on its first frame, else the last one
+  published, until the easing is a number again; the run still ends
+  exactly on its target. Tested on scalar tracks (mid-run, from the
+  start, after a retarget mid-flight, on an alternating repeat's way
+  back) and through a gradient animation.
+- Off-screen overflow to the left or the top never changes a heavily
+  minified group (round 7, item 7): every pyramid level's texels of a
+  group surface are anchored to the layer's corner, not to where the
+  surface starts (`Picture::grown_from`; each surface tile's texture and
+  the rectangle the compositor reads its texel grid from have their near
+  edges moved out to their level's grid, by less than one of its
+  texels), so views minified 32 to 8 192 times (levels 5 to 13; a scale
+  below `1e-4` hides a layer by design) keep their pixels however far a
+  member reaches out — tile keys, boundaries and counts unchanged. The
+  level a view of a group surface gets is no longer capped by the
+  surface's grid, so by how far its members reached (a surface 43 tiles
+  wide drew a view needing level 7 at level 6, one reaching farther at
+  level 7): a surface's quadtree starts at `MAX_TILE_LEVEL`. And a
+  surface's grown extent keeps its edges in `f64`: a member 6·10²³ units
+  to the left rounded the right edge to 0 and cut what was in view from
+  the surface's window.
+  `far_content.rs`'s property covers it on both backends (24 more cases;
+  before, 20 differed on the software backend and 21 on `wgpu`, by 52 to
+  2 080 pixels of 10 800).
+- A minified group looks the same from one texture or in tiles (round 8):
+  it is drawn in surface tiles, prefiltered level by level, wherever the
+  tiles it would show are coarser than full resolution, whatever its
+  overflow (`node::surface_minified`). Before, a group whose overflow fit
+  one texture was minified from that texture read at full resolution
+  (aliasing), and the same group with a member far off screen was drawn
+  prefiltered: they differed by 272 to 1 012 pixels of 10 800 from a
+  scale of 0.35 down to a sixteenth, and on every minified frame of a
+  scale animation. One texture now only ever holds a group drawn at full
+  resolution. The same for a group flattened in a 3D context, for a layer
+  with no members (prefiltered whenever minified, not only inside a coarse
+  surface tile), and for a layer too large for one texture (its tiles'
+  quadtree starts at the coarsest level its view needs, where it stopped at
+  its grid's coarsest level and aliased; a single texture's level is the
+  finest any visible point needs, and full resolution where the view
+  reaches the eye's plane). One texture and tiles agree up to level 4;
+  past it they differ (`docs/known-issues.md`). `tests/overflow_cut.rs`
+  and `far_content.rs` (both backends).
+- The backends sample Catmull-Rom alike (round 8): the software backend
+  clamps its taps to the layer's grid as `wgpu` does (it read a tile's
+  gutter past the grid), and both hold a sample to a premultiplied colour
+  before its coverage scales it (`wgpu`'s target let a channel ring past
+  its alpha at an edge into transparency, brightening the background by
+  up to 20 levels where the software backend clamped it).
+- A group is cut where it paints, not where its surface's texture ends
+  (round 8): `Composite`'s new `cut` is the shape a group paints — its
+  extent and each member's footprint cut by its explicit clip, as up to 8
+  rectangles by their edges in `f64` (past 8, the two whose union adds the
+  least area are merged). Both backends ramp each rectangle's edges as a
+  quad's and take the largest coverage, and read the texture past the
+  layer's grid as recorded (its gutter) rather than clamped to the grid's
+  edge; a rebased far tile has the cut moved to its corner
+  (`Cut::moved`). A member far up whose footprint was wider than the
+  layer moved the right edge out and a minified layer's edge bled past it
+  (24 to 66 pixels a frame); clipping no longer depends on how far a
+  surface's texture reaches or where its tiles end. The composite's
+  uniform `Params` is 448 bytes. Not cut yet: a group flattened in a 3D
+  context, and glass reading a group's surface.
+- An infinite corner radius is the largest that fits (round 7, decision
+  3), as CSS takes a huge radius, where it was a square corner (0 in
+  `paint::normalise_radii`, `NaN` from the composite's `clamp_radii`):
+  the limit of every infinite radius growing alike, so each finite radius
+  beside one goes to 0 and each infinite one to the smallest, over the
+  sides it meets, of the side's length over the infinite radii on it —
+  all four infinite is a capsule. In gradient shapes (elliptical radii
+  per axis) and in the composite mask, pane of glass, genie corners and
+  3D context (through `clamp_radii`), on both backends; `NaN` and
+  negative radii stay 0.
+- Exact corner coverage for gradients (round 7, decision 4): **pixels
+  near every rounded corner change.** A gradient's elliptical corner
+  covers a pixel by area — the square's area in the rectangle less what
+  the corner cuts away, its two arc bands integrated by three
+  Gauss–Legendre points between the points where the arc crosses the
+  pixel, solved exactly — instead of the box filter of the ellipse's
+  tangent half-plane. Against the `f64` reference over 5000 + 5000
+  random shapes the worst error of `paint::coverage` fell from 0.072 of
+  a pixel to 4.8·10⁻⁵, and by a corner curved more tightly than the pixel
+  from 0.302 to 4.7·10⁻⁵; the renderer's pixels now differ from it by
+  quantisation alone (at most half a step; they were 0.27 off by a sharp
+  corner). The stated tolerance is 10⁻⁴ (was 0.07, and 0.35 by a sharp
+  corner). The shader does the same arithmetic in bounded loops; CPU and
+  GPU stay byte-identical. The gradient evidence's corner classes keep
+  their 1-step maximum, with more pixels exact (Corners 94.4 % → 95.0 %,
+  CornerDiscontinuity 96.2 % → 96.9 %; CPU and the RTX 3050 alike). The
+  composite mask, pane of glass and 3D context keep their signed-distance
+  ramp: under an arbitrary affine or projective map it is a different
+  model, which this does not change.
+- Shaders audited for compiler algebra (round 7, item 6): every `wgpu`
+  shader was searched for sums whose rounding a compiler could fold or
+  reassociate away. A probe (`tests/shader_algebra.rs`) shows what each
+  adapter does: the RTX 3050's Vulkan compiler folds `(s + h) − (s − h)`,
+  `(a + b) − a`, `f + (x − f)`, `(y − o) − (x − o)`, `1 − (1 − x)` and
+  reassociates `((r + w) − r) − w` to 0; Intel's and llvmpipe's fold
+  `(a + b) − a` and `f + (x − f)`; none reassociates distinct operands,
+  distributes a product or fuses a multiply-add in the probe. One defect
+  followed: the gradient's exact disk and fan integrals test each piece's
+  resolution in its period (`piece`), which the RTX 3050 folded, so a
+  repeating radial gradient whose stops start 10⁸ px out drew its centre
+  pixels black or wrong (196 levels off the CPU); the test now passes
+  through `opaque`, and all three adapters draw that gradient within one
+  level of the CPU. The
+  composite, 3D-context, blur, reduction and hash shaders hold no such
+  pattern (the latter two are integer arithmetic) and are unchanged.
+  Not yet done: tests aimed at each `opaque` guard and ablations showing
+  which are needed (`docs/known-issues.md`, "Deferred").
+- Conic edges far from the centre under stretched footprints (review
+  round 8): past 16 reaches of a conic centre the filter took the angle
+  as affine across the footprint, so an edge's ray, which tilts across
+  it, was placed as if parallel to the radius. A repeating Oklch conic
+  gradient's seam near the end of a needle-thin footprint 62 units out
+  was 2.05 steps off a converged reference (far case 730 of
+  `FILTER_FAR_CASES=600`; 580 counted from the far class's own start).
+  `conic_bend` now measures the edge misplacement in closed form and
+  `conic_split` cuts such a footprint into pieces, in proportion to its
+  columns, until each is within a third of a step, on the CPU and in the
+  shader alike; 0.002 steps there, the far class 2.054 → 0.285 over 600
+  cases, the neighbouring sweep (hard sectors, isotropic, 4:1 and needle
+  footprints, 20 to 300 reaches) 2.60 → 0.26.
+- A dithered opaque gradient stays opaque (review round 8): a fully
+  covered opaque pixel's alpha, a sum normalised by its weights' own mass,
+  came out up to 5.1·10⁻⁵ under 1, and the dither, which kept only an
+  exact 1, stored 254 at random — on the CPU and on all three adapters, at
+  different pixels, so over white a level of every channel, and two
+  between the backends where the colour's dither also differed (the
+  llvmpipe "repeating radial @1.5, dithered, over white" difference of 2,
+  present before round 7's shader fixes too). `paint::OPAQUE` (new):
+  from `1 − 2⁻¹²` alpha is opaque, on both backends
+  (`a_dithered_opaque_gradient_stays_opaque_on_both_backends`).
+- A GPU budget shared across processes (round 8): a headless `wgpu`
+  renderer (this crate's tests and downstream `iced_test` runs alike) takes
+  a device slot and units of video memory (exclusive `flock`s on lock files
+  in `$XDG_RUNTIME_DIR/luminate-gpu-permits`) before it requests its device,
+  and keeps them until the device is gone; the kernel releases a killed or
+  crashed holder's. The RTX 3050 laptop GPU (4 GiB, driver 615.78.08)
+  refuses devices past 64 in one process, past about 103 across processes,
+  and when its memory runs short (nine devices failed while a game held
+  3.2 GiB), so two GPU test binaries run side by side (the ignored suite and
+  the differential sweep) failed renderer creation. On by default;
+  `LUMINATE_GPU_PERMITS` sets the device slots (default 48, or `off` to opt
+  out), `LUMINATE_GPU_VRAM_MIB` the memory (default 3 072 MiB, or `off`),
+  `LUMINATE_GPU_DEVICE_MIB` what a device is expected to use (default 32);
+  a heavy test builds its renderer inside `testing::gpu_permit::with_device_mib`
+  (or its file's helper inside `weighted`, by test name; the heavy tests
+  here carry their measured use, up to 3 200 MiB for `lod`'s perspective
+  group, which so runs alone),
+  a test requesting its own device holds `testing::gpu_permit::acquire()`
+  (`tests/shader_algebra.rs` does). `LUMINATE_GPU_PERMIT_TIMEOUT` bounds a
+  wait (default 30 min, then a panic naming the cause) and
+  `LUMINATE_GPU_PERMIT_LOG` records every acquisition and release.
+  `tests/gpu_permits.rs` shows slots and memory shared between processes
+  and a SIGKILLed holder's coming back.
+  Running GPU test binaries side by side under the pool is not yet
+  validated against running them one at a time (`docs/known-issues.md`,
+  "Deferred").
+- Springs and blends across all of `f32` (review round 5): a `Spring` runs
+  its oscillator in `f64`, so a move across most of `f32`'s range no longer
+  overflows (a scalar `Anim<f32>` from −`f32::MAX` to 0 read −∞, then NaN:
+  `ω·x₀` past `f32`); a position a bounce carries past `f32`, or a velocity
+  past it, reads saturated at ±`f32::MAX`. `Offset::lerp` blends in `f64`
+  and rounds once, so far-apart ends (−`f32::MAX` to `f32::MAX`) blend
+  finite with no fallback. The moving gradient-animation property now
+  covers positions, colours and boxes over the full finite range.
+- Eased animation across all of `f32` (review round 6, P2): an ease
+  blends `from + (to − from)·eased` in `f64`, rounded once and saturated
+  at ±`f32::MAX`, so a move across most of `f32`'s range no longer
+  overflows (gradient stops and hints eased linearly from −`f32::MAX` to
+  `f32::MAX` read +∞ by the second frame; a scalar track did too), and
+  an easing that overshoots past `f32` stops at its edge, as a spring's
+  bounce does; an easing that returns `NaN` holds the value shown. The
+  transform functions and decomposed matrices a transition blends do the
+  same (`scale(−MAX) → scale(MAX)` read `scale(∞)`), and a 2D matrix blend
+  recomposed past `f32` is discrete, as a 3D one already was. So do the
+  `Interpolate` blends of lengths: `Length` (−`f32::MAX` to `f32::MAX`
+  read `Length(∞)` at `t = 0.5`), `Offset::lerp` and `LengthPercentage`
+  expressions saturate where a `t` outside `[0, 1]` extrapolates past
+  `f32` (`translate(−MAX) → translate(MAX)` at 1.5 read `∞`); a copy a
+  period on still overflows, which is how it is found not representable. Renormalising
+  a hue saturates a far target or start the shift takes past `f32` (the
+  value still moves by exactly the shift), and a snapshot's summed weight,
+  velocity and target saturate. The gradient-animation property runs
+  under every curve family too: springs to the 0.9 bounce maximum, every
+  `Easing` and custom ones overshooting far either way, delays, and
+  counted, alternating, gapped and endless repeats.
+- Corners across all of `f32` (review round 6, findings 5 and 6): radii
+  are normalised ("Overlapping Curves") in `f64`, so radii whose sum
+  overflows still scale (`with_corners(f32::MAX)` on a 100 px square drew
+  square corners; now 50 px), and a corner's coverage is formed with
+  nothing squared past `f32` or below it (a circle of radius 10²³ painted
+  its excluded top-left pixel: the squared gradient underflowed to zero
+  and dropped the corner), measured from the nearer edge so a huge
+  corner's long sides keep pixel precision, and on the GPU without
+  dividing by a radius past 2¹²⁶ (which may flush to zero: `f32::MAX`
+  corners were dropped on the GPU only). The same class in the composite
+  mask, pane of glass and 3D context: `clamp_radii` sums in `f64`
+  (`border::Radius::from(f32::MAX)` gave square corners), a side's length
+  and an arc's or the genie's reach are no longer squared (a mask past
+  10¹⁹ units lost its straight edges' anti-aliasing on the CPU; the
+  shaders' `length` may square too, and their divisions by such lengths
+  are scaled as the gradient's are), and a clip polygon's edge past
+  `f32` gives a finite half-plane (from −2·10³⁸ to 2·10³⁸ it was `NaN`).
+  Property-tested against an `f64` box-filtered reference over the full
+  range, through the public renderer on both backends.
+- Gradient detail far from the origin (review round 6, findings 3 and
+  4): each field is measured from its own origin (`Field::origin`: a
+  linear line's start corner, `t = (p − start)·d`; a radial or conic
+  centre), placed on the device in `f64` and handed to the filter
+  relative to it (`Resolved::pixel_local`), on both backends, live and
+  frozen (a snapshot's texels are placed and sampled in `f64`, on the GPU
+  relative to the first uploaded one). One-pixel stripes at a box's near
+  edge drew uniform grey in a 5e9 box (from its centre, `p − centre`
+  rounded the first pixels to one value); they now draw as in a
+  2 048-unit box for boxes to 3·10³⁸ (to 2³⁶ with the near edge on the
+  right, to 2³⁰ frozen), and `to right` is exactly horizontal (`cos 90°`
+  tilted it 6·10¹³ units at the top of a 10³⁰ box). Runs of whole
+  segments are summed from a moment tree whose nodes are local to their
+  own segments (`filter::whole`), not as differences of prefix sums from
+  the line's start: five identical opaque greys 10⁶ along the line drew
+  0.5017 with alpha 1.0035 (the reviewer measured .515625 and 1.03125),
+  and now draw their colour (tested to 10⁹ along) (`Segment` loses `p0`/`p1`,
+  `Packed` gains `moments`, `Field::Linear` is `{ start, direction }` —
+  `{ origin, direction }` since round 7, measured from the first stop —,
+  `SEGMENT_LEN` is 6). The dither's
+  anchor is placed in `f64` too. On the GPU, sums whose rounding the
+  filter relies on pass through `opaque`, hiding them from the compiler's
+  algebra (the test machine's Vulkan driver folded `(s + h) − (s − h)`
+  into `2h`: transparent pixels
+  among stops 10⁸ along the line, on the GPU only). The filter-accuracy
+  property gains far classes (near the origin of boxes 5e3 to 3e38: 140
+  steps before, 0.14 now; stops 10² to 10⁴ along the line: 33 before,
+  0.02 now), and `far_content.rs` the same on screen on both backends.
+  Limits: `docs/design/gradient.md`, "Far from the origin".
+- Degenerate radial filtering (review round 5, findings 4 and 5): a
+  zero-width ellipse (`t = |x − c|`) is filtered exactly across its cusp
+  from the footprint's x extent alone (fixed subdivisions gave 0.959 for
+  an expected 0.98 at the reviewer's pixel, 5.4 steps), and no longer
+  takes the radial `far` shortcut, so stretching a footprint along y,
+  where the field does not vary, changes nothing (a y-stretch of 10⁸
+  turned 0.025 into 1.0); its dither flatness is decided from x alone
+  too. A radial pixel is integrated over the radii it covers wherever
+  the circles bow across its footprint, not only near the centre
+  (`curves_across`, 0.75 steps at a repeating ellipse's seam before), and
+  the near-centre gate is measured in the ellipse's metric. The radial
+  disk integral keeps radii that round to one `t` (they once made a NaN
+  mass and a 2-step fallback), finds circles far smaller than an edge's
+  distance from the centre (edge-frame crossings; 1.3 steps lost to
+  cancellation on a needle-thin footprint), fits each piece's density to
+  the exact areas of its halves instead of the noisy angle `Θ(τ)`, and
+  takes every angle by the shared `atan2` polynomial (with the GPU's
+  built-ins and `Θ(τ)`, a 1000-to-1 ellipse drew 3 steps from the CPU;
+  with the polynomial alone, 2). The filter-accuracy property
+  covers zero-width, zero-height and thin (to 10⁴ to 1) ellipses, hard
+  stops and y-stretches to 10⁸; over 5 000 cases against the reference
+  (next entry): within 0.09 of a step, 0.07 at radial
+  centres. `degenerate_radials_agree` checks both backends.
+- The filter's oracle checked (review round 5): the brute-force `f64`
+  reference reports its own convergence — an error estimate per pixel
+  (the leaves' differences from their quarters, summed), the leaves left
+  at the maximum depth, and whether a cell budget ran out — and the
+  filter-accuracy property no longer compares against a reference that
+  has not converged to 0.05 of a step after up to three more levels: it
+  fails, naming the case, or, on a repeat narrower than the footprint,
+  lists it as not verified (134 of 5 000, all repeating thin ellipses).
+  The estimate now also compares each cell with a 5×5 Gauss–Lobatto
+  rule where its exact `t` interval reaches a stop or seam, and such
+  cells are split to depth 7 regardless: the nested Gauss–Legendre
+  estimate was blind to an edge beside a cell's midline (a ring edge at
+  a dyadic position: 0.17 of a step off, estimate 0.005) and to stripes
+  narrower than the nodes' spacing. New closed-form cases
+  (`gradient/oracle_tests.rs`: hard stops under rotated, sheared and
+  needle footprints, narrow stripes, clamped ramps, zero-width bands,
+  zero height, conic wedges, hard and repeating rings, by exact polygon
+  and disk areas) check the filter (within 0.025 of a step in all 286)
+  and the reference (never beyond its own estimate);
+  `the_reference_converges` measures it against a deeper one (600
+  cases: never beyond its estimate, at most 0.012 of a step off where
+  converged; the round-4 reference converged falsely on two thin
+  ellipses, 0.11 and 0.084 off, now run by default). The global minimum
+  depth stays 4: depth 7 fixes those two too, at 6 to 70 times the time,
+  where the feature depth costs at most twice.
+- Test hooks scoped to the drawing thread (review round 4 follow-up): every
+  setting and counter of `iced_texture_cache::testing` (`force_tiles`,
+  `exact_sampling`, `cull_members`, the clip and gradient simulations,
+  `content_draws`, `discovery_counts`, `live_clips`, …) acts on, and counts,
+  what is drawn on the thread that sets or reads it; GPU primitives carry
+  their thread's settings and counters into the pipelines, which build
+  their clip and segment stores at the first `prepare` and rebuild them
+  when the settings change. `snapshot_tiles` now takes the renderer, and
+  snapshot tiles are aged by the frame boundaries of the stores that drew
+  them, not of every renderer in the process. `testing::probing_wgpu` runs
+  a closure under the probe lock (the Vulkan loader's concurrent-instance
+  crash). `iced_animate::testing::scale_factor_on_this_thread` puts a
+  scale factor in force on one thread. The test binaries' locks
+  (`ALONE`, `RENDER_LOCK`, `one_at_a_time`) are gone: their tests run in
+  parallel, `tests/differential.rs` runs its seeds on parallel threads
+  (`DIFFERENTIAL_WORKERS`), and `TEST_DIGEST=1` prints a digest of every
+  frame a test reads back, for comparing runs.
+- Tiled layers at extreme extents (the tile-overflow class): the grid a
+  layer's tiles are addressed on is at most 2²⁴ texels a side — a window
+  of the layer's grid around what is in view, at the layer's own
+  resolution, so content far away never lowers the resolution of what is
+  in view (recording the whole layer coarser to fit made a small
+  on-screen checkerboard lose its black pixels when a 10¹⁰-unit spacer
+  followed it in the same layer; content was cut at `u32::MAX` texels
+  before that); a group surface grown to a far member, or over a layer
+  longer than a grid, is tiled around what is in view at full resolution
+  (it overflowed `i32`: a panic in debug, nothing drawn in release), its
+  near edges on the grid of level 4's texels (an overflow off screen to the
+  left shifted a minified view's pixels); the software resampler no
+  longer panics on a layer thinner than one of its texels; tile, area and texel arithmetic is `i64`/`f64` (a coarse tile
+  past 2³¹ texels overflowed), each tile edge the grid line rounded once;
+  the open ends of a tile's part are relative to the layer (the fixed
+  ±10⁶ dropped content past a million units and let the backends diverge
+  on the last tile); finding a frame's tiles looks only at the cells in
+  view (24.5 million a frame at 3·10⁹ px before); levels go to 14, levels
+  past 4 assembled from areas drawn two levels finer, so a coarse tile
+  costs at most 324 area draws; glass reads only the cells of the extent
+  (a far or huge pane preimage overflowed or never ended); a view
+  narrower than `f32`'s spacing far along a layer still finds its tiles;
+  and tiles past 2¹⁶ texels from the origin are composited from their own
+  corner in `f64`, so a one-pixel pattern twelve million pixels along is
+  exact on both backends. `testing::tile_work` counts the cells looked
+  at and tiles recorded. Tested from 2·10⁴ to 3·10³⁸ px on both backends
+  (`tests/extremes.rs`), and with far content of any reach added to a
+  layer leaving its on-screen pixels unchanged (`tests/far_content.rs`).
+- A clip with more planes than one `wgpu` clip store holds is drawn from a
+  coverage mask computed on the CPU by the same rule, in tiles within the
+  texture limit, in the composite's own slot (it was not drawn).
+- The `wgpu` composite's clip storage never grows past the device's limits:
+  a frame with more clip planes than one store holds splits them across
+  stores, each composite bound to its own
+  (`testing::simulate_clip_plane_limit`, `testing::clip_pages`).
+- `iced_animate` structured springs: `LengthPercentage` expressions,
+  `TransformOrigin` and gradients animate number by number under
+  `Motion::to`, with leaf correspondence by structure, velocity kept on
+  retarget, nodes entering at coefficient 0 and removed exactly when they
+  rest there, and no depth caps.
+- `iced_animate::values`: `Length` (absolute) and `LengthPercentage` (an
+  allocation-free affine `Offset`, or `min()`/`max()`/`clamp()`
+  expressions), resolved against an explicit reference length and
+  interpolated as CSS Values 4 mixes.
 
 #### iced_animate
 

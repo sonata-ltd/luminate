@@ -7,10 +7,12 @@
 //! several surface parts reads every part; (5) an unchanged flattened live
 //! layer does not record its own texture again frame after frame.
 //!
-//! The counters are process-wide: one test at a time.
+//! The counters and settings are the drawing thread's (see `testing`), so
+//! the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
-use std::sync::Mutex;
+mod digest;
+
 use std::time::Duration;
 
 use iced::advanced::layout::{self, Layout};
@@ -33,22 +35,16 @@ use iced_texture_cache::{Renderer, TextureCache, cached, frosted, layer, report,
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-static ALONE: Mutex<()> = Mutex::new(());
-
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
 const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
 const ORANGE: Color = Color::from_rgb(1.0, 0.6, 0.0);
 
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    let guard = ALONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn set_up() {
     exact_sampling(true);
     force_tiles(false);
     simulate_max_texture_size(None);
     cull_members(true);
-    guard
 }
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
@@ -110,11 +106,11 @@ impl Window {
             mouse::Cursor::Unavailable,
         );
         self.cache = Some(ui.into_cache());
-        self.renderer.screenshot(
+        crate::digest::note(self.renderer.screenshot(
             Size::new(self.size.width as u32, self.size.height as u32),
             1.0,
             Color::WHITE,
-        )
+        ))
     }
 }
 
@@ -273,7 +269,7 @@ fn clips_when_tall(_: usize) -> El<'static> {
 }
 
 fn assert_an_invisible_viewport_dependent_wrapper_changes_nothing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 100.0);
     reset_discovery_counts();
     let culled = shots(renderer, size, true, 3, &clips_when_tall);
@@ -306,7 +302,7 @@ fn shrinks(_: usize) -> El<'static> {
 }
 
 fn assert_a_rejected_pass_leaves_the_full_picture(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(200.0, 100.0);
     reset_discovery_counts();
     let culled = shots(renderer, size, true, 3, &shrinks);
@@ -342,7 +338,7 @@ fn generations(frame: usize) -> El<'static> {
 }
 
 fn assert_generations_that_cancel_still_refresh(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let mut window = Window::new(renderer(), Size::new(200.0, 100.0));
     for frame in 0..2 {
         let _ = window.frame(generations(frame));
@@ -360,7 +356,7 @@ fn assert_generations_that_cancel_still_refresh(renderer: fn() -> Renderer) {
 // spanning both of the context's surface parts.
 
 fn assert_glass_reads_every_context_part(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     force_tiles(true);
     let size = Size::new(200.0, 100.0);
     let source = TextureCache::new();
@@ -456,7 +452,7 @@ fn wide_context(source: &TextureCache) -> El<'static> {
 }
 
 fn assert_glass_over_parts_too_large_for_one_texture(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(1200.0, 100.0);
     let shoot = |limited: bool| {
         force_tiles(limited);
@@ -502,7 +498,7 @@ fn assert_glass_over_parts_too_large_for_one_texture(renderer: fn() -> Renderer)
 
 fn assert_a_simulated_limit_refuses_oversized_textures(renderer: fn() -> Renderer) {
     use iced_texture_cache::{Record, TextureRenderer};
-    let _alone = alone();
+    set_up();
     let mut r = renderer();
     simulate_max_texture_size(Some(64));
     assert!(r.fits(Size::new(64, 64)));
@@ -539,7 +535,7 @@ fn assert_a_simulated_limit_refuses_oversized_textures(renderer: fn() -> Rendere
 // texture is not recorded again frame after frame.
 
 fn assert_an_unchanged_flattened_live_layer_records_nothing(renderer: fn() -> Renderer) {
-    let _alone = alone();
+    set_up();
     let size = Size::new(120.0, 120.0);
     let own = TextureCache::new();
     let scene = || -> El<'static> {

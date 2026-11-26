@@ -2,8 +2,11 @@
 //! dependency) under a layer: told the content is trusted, the layer finds
 //! its members with culled passes, and the picture and the messages are the
 //! full traversal's; not told, or holding a stock iced container, it
-//! traverses in full. The discovery counters are process-wide: one test.
+//! traverses in full. The discovery counters are the drawing thread's, so
+//! each test counts its own.
 #![cfg(feature = "tiny-skia")]
+
+mod digest;
 
 use std::time::Duration;
 
@@ -105,11 +108,11 @@ fn run(content: Content, trusted: bool) -> (Vec<Vec<u8>>, Vec<Message>, Discover
             mouse::Cursor::Unavailable,
         );
         cache = ui.into_cache();
-        shots.push(renderer.screenshot(
+        shots.push(crate::digest::note(renderer.screenshot(
             Size::new(SIZE.width as u32, SIZE.height as u32),
             1.0,
             Color::WHITE,
-        ));
+        )));
     }
     (shots, messages, discovery_counts())
 }
@@ -118,13 +121,23 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
     a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count()
 }
 
-#[test]
-fn facade_trees_cull_when_trusted_and_fall_back_otherwise() {
+/// Not told: no culled pass. The reference for the two tests below.
+fn full() -> (Vec<Vec<u8>>, Vec<Message>) {
     cull_members(true);
     let (full, full_messages, untrusted) = run(Content::Reporting, false);
     assert_eq!(untrusted.culled_passes, 0, "not trusted: {untrusted:?}");
     assert_eq!(full_messages, [Message::Pressed]);
+    (full, full_messages)
+}
 
+#[test]
+fn facade_trees_traverse_in_full_when_not_trusted() {
+    let _ = full();
+}
+
+#[test]
+fn facade_trees_cull_when_trusted() {
+    let (full, full_messages) = full();
     let (culled, messages, trusted) = run(Content::Reporting, true);
     assert!(
         trusted.culled_passes >= 1,
@@ -135,7 +148,11 @@ fn facade_trees_cull_when_trusted_and_fall_back_otherwise() {
     for (frame, (a, b)) in culled.iter().zip(&full).enumerate() {
         assert_eq!(differing(a, b), 0, "trusted, frame {frame}");
     }
+}
 
+#[test]
+fn facade_trees_with_a_stock_container_fall_back() {
+    let (full, full_messages) = full();
     let (stock, stock_messages, unknown) = run(Content::Stock, true);
     assert_eq!(
         unknown.culled_passes, 0,

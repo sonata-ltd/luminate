@@ -13,9 +13,7 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use iced_core::{
-    Background, Color, Point, Rectangle, Transformation, border, image, renderer, text,
-};
+use iced_core::{Background, Color, Point, Rectangle, Transformation, image, renderer, text};
 use iced_graphics::mesh;
 
 use iced_animate::transform::Transform;
@@ -44,7 +42,7 @@ pub(crate) enum Command<P, F> {
     Cached(TextureCache, Rectangle, Rectangle, Rectangle, Composite),
     Frosted(TextureCache, Rectangle, Rectangle, Transform, f32, Frost),
     Context(Vec<ContextPlane>, Rectangle),
-    Radial(Rectangle, crate::Radial, border::Radius, f32),
+    Gradient(crate::GradientPaint, crate::GradientCache),
 }
 
 /// A display list being captured, or captured.

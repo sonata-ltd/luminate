@@ -897,8 +897,9 @@ mod tests {
     /// from where it is going, and it comes to rest exactly there; unsnapped,
     /// the same motion passes through fractions.
     ///
-    /// One test for every scale factor and every snapped value: the factor
-    /// is process-wide, and nothing else in this binary snaps.
+    /// One test for every scale factor and every snapped value, each in
+    /// force on this thread alone (`testing::scale_factor_on_this_thread`):
+    /// tests running in parallel do not see it.
     #[test]
     fn a_pixel_snapped_box_moves_in_whole_device_pixels_and_rests_on_its_target() {
         use crate::curves::SMOOTH;
@@ -922,7 +923,7 @@ mod tests {
         };
 
         for scale in [1.0_f32, 1.25, 2.0] {
-            crate::set_scale_factor(scale);
+            let _scale = crate::testing::scale_factor_on_this_thread(scale);
 
             let snapped = heights(true);
             let (moving, rest) = snapped.split_at(snapped.len() - 1);
@@ -947,8 +948,6 @@ mod tests {
                 "{scale}x: unsnapped, the motion passes through fractions"
             );
         }
-
-        crate::set_scale_factor(1.0);
     }
 
     /// A snapped box that has been resting leaves exactly from there: the

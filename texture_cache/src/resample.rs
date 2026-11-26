@@ -72,6 +72,21 @@ impl Texels<'_> {
         offset: (i64, i64),
         grid: (f32, f32),
     ) -> [f32; 4] {
+        self.sample_in(kernel, x, y, offset, Some(grid))
+    }
+
+    /// [`sample_window`](Self::sample_window), its bilinear tap clamped to
+    /// the grid's edges only with `grid` (`None`: the texture is read past
+    /// them as it was recorded there, its gutter, as a composite with a
+    /// [`Cut`](crate::geometry::Cut) reads it).
+    pub(crate) fn sample_in(
+        &self,
+        kernel: Kernel,
+        x: f32,
+        y: f32,
+        offset: (i64, i64),
+        grid: Option<(f32, f32)>,
+    ) -> [f32; 4] {
         if self.size.width == 0 || self.size.height == 0 {
             return [0.0; 4];
         }
@@ -84,8 +99,15 @@ impl Texels<'_> {
         match kernel {
             Kernel::Nearest => self.texel(x.floor() as i64 - offset.0, y.floor() as i64 - offset.1),
             Kernel::Bilinear => {
-                let x = x.clamp(0.5, grid.0 - 0.5) - 0.5;
-                let y = y.clamp(0.5, grid.1 - 0.5) - 0.5;
+                // A grid narrower than a texel (a layer far thinner than
+                // its coarse texels) is clamped to its one texel's centre.
+                let (x, y) = match grid {
+                    Some(grid) => (
+                        x.clamp(0.5, (grid.0 - 0.5).max(0.5)) - 0.5,
+                        y.clamp(0.5, (grid.1 - 0.5).max(0.5)) - 0.5,
+                    ),
+                    None => (x - 0.5, y - 0.5),
+                };
                 let (x0, y0) = (x.floor(), y.floor());
                 let (fx, fy) = (x - x0, y - y0);
                 let (x0, y0) = (x0 as i64, y0 as i64);
@@ -95,12 +117,43 @@ impl Texels<'_> {
                 )
             }
             Kernel::CatmullRom => {
+                // Every texel clamped to the grid's (its last a partial one
+                // at a coarse level), as the shader's `reconstruct_at`
+                // clamps them: a tile's texture reaches past the grid (its
+                // gutter), which the layer in one texture does not, so a
+                // texel read there would depend on how the layer is tiled
+                // — and the backends differed at a minified group's edges
+                // (`tests/overflow_cut.rs`: 96 to 161 pixels, the first by
+                // 6 to 12 levels).
+                // With no grid (a composite with a cut) the taps are read
+                // as recorded, past the grid's edge (its gutter), clamped
+                // only to the texture itself by `texel`, as the shader's
+                // `reconstruct_at` reads them when `clamped_to_grid` is
+                // false.
+                let last = |length: f32| (length.ceil() as i64 - 1).max(0);
+                let (first, last_x, last_y) = match grid {
+                    Some(grid) => (0, last(grid.0), last(grid.1)),
+                    None => (i64::MIN, i64::MAX, i64::MAX),
+                };
+                let clamped = |taps: [(i64, f32); 4], last: i64| {
+                    taps.map(|(index, weight)| (index.clamp(first, last), weight))
+                };
                 let (cx, near_x) = phase(x);
                 let (cy, near_y) = phase(y);
                 if near_x && near_y {
-                    return self.texel(cx.round() as i64 - offset.0, cy.round() as i64 - offset.1);
+                    return self.texel(
+                        (cx.round() as i64)
+                            .clamp(first, last_x)
+                            .saturating_sub(offset.0),
+                        (cy.round() as i64)
+                            .clamp(first, last_y)
+                            .saturating_sub(offset.1),
+                    );
                 }
-                shifted(&weights(cx, near_x), &weights(cy, near_y))
+                shifted(
+                    &clamped(weights(cx, near_x), last_x),
+                    &clamped(weights(cy, near_y), last_y),
+                )
             }
         }
     }
@@ -279,6 +332,10 @@ pub(crate) struct Resample {
     /// (`edges` is the layer's rectangle). `None` for a texture that is the
     /// whole of `edges`. The shader's `window`.
     pub(crate) window: Option<[f32; 4]>,
+    /// The shape it is cut to, in local units, in place of the quad's
+    /// edges; its texture then read past the layer's grid as recorded. See
+    /// [`Cut`](crate::geometry::Cut).
+    pub(crate) cut: Option<crate::geometry::Cut>,
 }
 
 impl Resample {
@@ -331,7 +388,11 @@ impl Resample {
                 {
                     continue;
                 }
-                let coverage = self.edge_coverage(local, edge)
+                let shape = match &self.cut {
+                    Some(cut) => cut.coverage(local, edge),
+                    None => self.edge_coverage(local, edge),
+                };
+                let coverage = shape
                     * self.corner_coverage(local, jacobian)
                     * self.pane.map_or(1.0, |pane| pane.coverage(device))
                     * crate::clip::ClipPolygon::coverage(self.clip.as_slice(), device);
@@ -339,12 +400,12 @@ impl Resample {
                     continue;
                 }
 
-                let colour = texels.sample_window(
+                let colour = texels.sample_in(
                     self.kernel,
                     (local.x - layer.x) * per_unit.0,
                     (local.y - layer.y) * per_unit.1,
                     (offset_x as i64, offset_y as i64),
-                    (layer_w, layer_h),
+                    self.cut.is_none().then_some((layer_w, layer_h)),
                 );
                 let at = (row as usize * size.width as usize + column as usize) * 4;
                 write_straight(&mut out[at..at + 4], colour, coverage);
@@ -390,14 +451,19 @@ fn within_cut(to_local: Homography, device: Point, limit: f32) -> bool {
 /// Writes a premultiplied BGRA sample, scaled by `coverage`, as the
 /// straight-alpha RGBA an `image::Handle` takes (see `pixmap_to_rgba`).
 pub(crate) fn write_straight(out: &mut [u8], premultiplied_bgra: [f32; 4], coverage: f32) {
-    let [b, g, r, a] = premultiplied_bgra.map(|channel| channel * coverage);
-    // A Catmull-Rom lobe can ring below zero or above full; clamp as the
-    // GPU's unorm target does.
-    let alpha = a.clamp(0.0, 255.0);
+    // A Catmull-Rom lobe can ring below zero or above full, and past its
+    // own alpha at an edge into transparency: the sample is held to a
+    // premultiplied colour (alpha within `0..=255`, each channel within
+    // `0..=alpha`) before its coverage scales it, as the shader's
+    // `fs_main` holds it.
+    let [b, g, r, a] = premultiplied_bgra;
+    let held = a.clamp(0.0, 255.0);
+    let [b, g, r] = [b, g, r].map(|channel| channel.clamp(0.0, held) * coverage);
+    let alpha = held * coverage;
     if alpha <= 0.0 {
         return;
     }
-    let straight = |channel: f32| (channel.clamp(0.0, alpha) * 255.0 / alpha).round() as u8;
+    let straight = |channel: f32| (channel * 255.0 / alpha).round().min(255.0) as u8;
     out.copy_from_slice(&[straight(r), straight(g), straight(b), alpha.round() as u8]);
 }
 
@@ -419,6 +485,25 @@ mod tests {
         Texels {
             bytes,
             size: Size::new(width, height),
+        }
+    }
+
+    /// Catmull-Rom reads a tile's texture as the layer in one texture: its
+    /// taps clamped to the layer's grid, never into the tile's gutter past
+    /// it (the shader's `reconstruct_at`).
+    #[test]
+    fn catmull_rom_taps_stay_in_the_grid() {
+        // The layer: 4 texels of grey ramps. Its tile: the same 4 with a
+        // gutter of 2 bright texels on each side, the layer at offset -2.
+        let layer = strip();
+        let mut tiled: Vec<u8> = [255u8; 8].to_vec();
+        tiled.extend(&layer);
+        tiled.extend([255u8; 8]);
+        let (one, tile) = (texels(&layer, 4, 1), texels(&tiled, 8, 1));
+        for x in [0.1_f32, 0.3, 0.7, 1.2, 2.8, 3.3, 3.7, 3.95] {
+            let alone = one.sample_window(Kernel::CatmullRom, x, 0.5, (0, 0), (4.0, 1.0));
+            let in_tile = tile.sample_window(Kernel::CatmullRom, x, 0.5, (-2, 0), (4.0, 1.0));
+            assert_eq!(alone, in_tile, "at {x}");
         }
     }
 
@@ -530,6 +615,7 @@ mod tests {
             owned: None,
             edges: Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0)),
             window: None,
+            cut: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(60, 2));
         // x = 20.5: u = 20.5 / 0.4875 ≈ 42.05 of 400, texel 0 of 4.
@@ -555,6 +641,7 @@ mod tests {
             owned: None,
             edges: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             window: None,
+            cut: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(4, 1));
         let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();
@@ -581,6 +668,7 @@ mod tests {
             owned: None,
             edges: bounds,
             window: None,
+            cut: None,
         };
         let raster = resample.run(texels(&bytes, 20, 20), (-5, -5), Size::new(30, 30));
         let partial = raster
@@ -613,6 +701,7 @@ mod tests {
             owned: None,
             edges: bounds,
             window: None,
+            cut: None,
         };
         let raster = resample.run(texels(&bytes, 40, 40), (0, 0), Size::new(40, 40));
         assert_eq!(alpha(&raster, 40, 0, 0), 0, "outside the arc");
@@ -647,6 +736,7 @@ mod tests {
             owned: None,
             edges: bounds,
             window: None,
+            cut: None,
         };
         let raster = resample.run(texels(&bytes, 20, 20), (0, 0), Size::new(20, 20));
         for (x, y) in [(0, 0), (19, 0), (19, 19), (0, 19), (3, 3)] {
@@ -679,6 +769,7 @@ mod tests {
             owned: None,
             edges: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
             window: None,
+            cut: None,
         };
         let out = resample.run(texels(&bytes, 4, 1), (0, 0), Size::new(5, 1));
         let reds: Vec<u8> = out.chunks(4).map(|px| px[0]).collect();

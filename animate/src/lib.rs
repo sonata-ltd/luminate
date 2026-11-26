@@ -1,8 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 pub mod curves;
+pub mod gradient;
 pub mod path;
+mod structured;
 pub mod transform;
+pub mod values;
 pub mod widget;
 
 #[doc(hidden)]
@@ -28,7 +31,7 @@ mod track;
 mod value;
 
 pub use decay::Decay;
-pub use engine::{Motion, Presence, TickStatus};
+pub use engine::{Motion, Presence, Target, TickStatus};
 pub use key::MotionKey;
 pub use length::AnimLength;
 pub use pixel::{scale_factor, set_scale_factor, snap_between, snap_toward};

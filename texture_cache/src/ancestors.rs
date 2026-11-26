@@ -17,7 +17,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced_animate::transform::Matrix3d;
 use iced_core::Rectangle;
@@ -76,10 +75,6 @@ struct Ancestor {
     reach: f32,
 }
 
-/// Whether what each ancestor is told is logged, for
-/// `testing::take_received_regions`.
-pub(crate) static LOG: AtomicBool = AtomicBool::new(false);
-
 /// What each ancestor was told: its texture's id, the regions in its layout
 /// space (`None` for everything), and its own sampling reach there
 /// ([`Node::reach`]; `0` for a widget that is not a layer).
@@ -111,6 +106,12 @@ pub(crate) fn enclosing_layer() -> Option<Rc<Node>> {
             .find(|ancestor| ancestor.surface.is_some())
             .and_then(|ancestor| ancestor.node.clone())
     })
+}
+
+/// The cache of the innermost layer around the widget being updated or
+/// drawn: the texture a leaf's paint is baked into.
+pub(crate) fn innermost_cache() -> Option<TextureCache> {
+    ANCESTORS.with(|stack| stack.borrow().last().map(|ancestor| ancestor.cache.clone()))
 }
 
 /// Pops on the way out even if the scope unwinds, so a panic caught further
@@ -248,21 +249,34 @@ fn map_regions(
 /// further out are invalidated whole. A layer around a member is told on
 /// its node, per member (`Node::tell`), so that it accounts for each member
 /// on its own.
-fn invalidate_regions_outwards(
+fn invalidate_regions_outwards(member: bool, regions: Option<Vec<Rectangle>>, source: &Source) {
+    invalidate_regions_from(member, regions, source, false);
+}
+
+/// [`invalidate_regions_outwards`]; `own_plane` when the regions are of
+/// the innermost ancestor's own content (a leaf baked into its texture), so
+/// its perspective — which applies to its members only — is not applied.
+fn invalidate_regions_from(
     mut member: bool,
     mut regions: Option<Vec<Rectangle>>,
     source: &Source,
+    own_plane: bool,
 ) {
     let mut map = source.place;
     let mut grow = source.reach;
     let mut child = source.node.clone();
     ANCESTORS.with(|stack| {
-        for ancestor in stack.borrow().iter().rev() {
+        for (depth, ancestor) in stack.borrow().iter().rev().enumerate() {
+            let perspective = if own_plane && depth == 0 {
+                None
+            } else {
+                ancestor.perspective
+            };
             let here = regions
                 .take()
                 .zip(map)
-                .and_then(|(regions, map)| map_regions(&regions, grow, ancestor.perspective, map));
-            if LOG.load(Ordering::Relaxed) {
+                .and_then(|(regions, map)| map_regions(&regions, grow, perspective, map));
+            if crate::diagnostics::settings().log_received_regions {
                 let reach = ancestor.node.as_ref().map_or(0.0, |node| node.reach());
                 RECEIVED.with(|received| {
                     received
@@ -298,11 +312,31 @@ fn invalidate_regions_outwards(
 /// For a widget whose picture changes without any cache being invalidated
 /// (a `Pager` mid-slide composites its page textures at a moving offset):
 /// everything it is drawn into is stale.
+#[cfg(test)]
 pub(crate) fn invalidate_ancestors() {
     invalidate_outwards(false, None);
 }
 
-/// [`invalidate_ancestors`] for a [`Layer`](crate::Layer) whose composite
+/// Invalidates what a widget is drawn into, for a widget whose paint changed within
+/// `region` only (in its own layout space, which is the innermost enclosing
+/// layer's content space): each ancestor is told just that region, carried
+/// outwards through the layers' maps.
+pub(crate) fn invalidate_ancestors_region(region: Rectangle) {
+    let source = Source {
+        node: None,
+        place: Some(Matrix3d::IDENTITY),
+        reach: 0.0,
+    };
+    invalidate_regions_from(false, Some(vec![region]), &source, true);
+}
+
+/// Invalidates everything the widget being updated is drawn into: for a
+/// change whose place in the enclosing texture is not known.
+pub(crate) fn invalidate_ancestors_whole() {
+    invalidate_outwards(false, None);
+}
+
+/// Invalidates what a [`Layer`](crate::Layer) is drawn into, when its composite
 /// changed (a move, a fade, a warp): it is a member of the layer directly
 /// around it, whose own texture does not hold it.
 pub(crate) fn invalidate_from_layer(node: Option<&Rc<Node>>) {

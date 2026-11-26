@@ -19,7 +19,7 @@
 
 #![cfg(feature = "bundled-font")]
 
-use std::sync::{Mutex, MutexGuard};
+mod digest;
 
 use iced_luminate::animate::testing::FrameClock;
 use iced_luminate::animate::{Anim, Motion, MotionKey, Tier, curves::QUICK};
@@ -44,19 +44,8 @@ fn load_fonts() {
     Luminate::load_fonts();
 }
 
-/// Building a [`Simulator`] builds a renderer, and two threads reaching a
-/// cold graphics driver at once segfault inside it. The tests here are the
-/// only ones in this binary that measure, so serialising them costs nothing.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// The width the kit lays `content` out at, in `style`.
 fn width(content: &'static str, style: TextStyle) -> f32 {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let root: Element<'_, ()> = styled_text(content, style).into();
@@ -108,7 +97,6 @@ fn a_kerned_pair_is_tighter_than_its_letters_apart() {
 /// The width the kit lays `content` out at, in `style`, at an arbitrary
 /// `wght` value the nine-variant [`Weight`] cannot name.
 fn weighted_width(content: &'static str, style: TextStyle, weight: f32) -> f32 {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let root: Element<'_, ()> = animated_text(content, style)
@@ -186,7 +174,6 @@ fn moving(from: f32, to: f32) -> (Motion, Anim<f32>) {
 
 /// The width the widget lays `CONTENT` out at right now, under `policy`.
 fn moving_width(weight: &Anim<f32>, policy: WeightLayout) -> f32 {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let root: Element<'_, ()> = animated_text(CONTENT, MOVING_STYLE)
@@ -290,7 +277,6 @@ fn each_policy_marks_the_tier_it_reads_at() {
 /// line may take exactly two widths however many frames it is sampled over.
 #[test]
 fn a_moving_weight_is_rounded_to_its_step() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let (motion, weight) = moving(500.0, 600.0);
@@ -343,7 +329,6 @@ fn ink(weight: f32) -> usize {
 fn ink_of(root: Element<'_, ()>) -> usize {
     const SIZE: Size = Size::new(400.0, 120.0);
 
-    let _guard = one_at_a_time();
     load_fonts();
 
     let mut renderer = headless_tiny_skia();
@@ -371,11 +356,11 @@ fn ink_of(root: Element<'_, ()>) -> usize {
         mouse::Cursor::Unavailable,
     );
 
-    let rgba = renderer.screenshot(
+    let rgba = crate::digest::note(renderer.screenshot(
         Size::new(SIZE.width as u32, SIZE.height as u32),
         1.0,
         Color::WHITE,
-    );
+    ));
 
     rgba.as_chunks::<4>()
         .0
@@ -412,7 +397,6 @@ fn an_intermediate_weight_is_drawn_and_not_only_measured() {
 /// The box the kit lays `CONTENT` out in, in `style`, through the stock
 /// widget.
 fn stock_box(style: TextStyle) -> Size {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let root: Element<'_, ()> = styled_text(CONTENT, style).into();
@@ -428,7 +412,6 @@ fn stock_box(style: TextStyle) -> Size {
 /// The box the widget lays `CONTENT` out in right now, with `size` bound
 /// under `policy`.
 fn sized_box(size: &Anim<f32>, policy: SizeLayout) -> Size {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let root: Element<'_, ()> = animated_text(CONTENT, SMALL)
@@ -601,7 +584,6 @@ fn a_scaled_size_is_drawn_at_the_size_of_the_moment() {
 /// stating: text the kit asked for in its own family must be drawn in it.
 #[test]
 fn every_round_hundred_is_shaped_in_the_kits_family() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let mut system = iced::advanced::graphics::text::font_system()
@@ -679,11 +661,11 @@ fn frame(
         mouse::Cursor::Unavailable,
     );
 
-    let rgba = renderer.screenshot(
+    let rgba = crate::digest::note(renderer.screenshot(
         Size::new(WINDOW.width as u32, WINDOW.height as u32),
         1.0,
         Color::WHITE,
-    );
+    ));
 
     (rgba, ui.into_cache())
 }
@@ -726,7 +708,6 @@ fn composited(size: &Anim<f32>) -> Element<'static, ()> {
 /// exists to avoid.
 #[test]
 fn a_composited_transition_starts_and_ends_on_the_resting_text() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let motion = Motion::new();
@@ -829,7 +810,6 @@ fn a_composited_line_reads_both_tracks_at_the_layout_tier() {
 /// stood at and ends on the one it will stand at, to the pixel.
 #[test]
 fn a_composited_weight_transition_starts_and_ends_on_the_resting_text() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let label = |weight: &Anim<f32>| -> Element<'static, ()> {
@@ -897,7 +877,6 @@ fn a_composited_weight_transition_starts_and_ends_on_the_resting_text() {
 /// whole line, and it turns sharp in the frame the live text takes over.
 #[test]
 fn a_composited_transition_is_seamless_at_every_scale() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let composited = |weight: &Anim<f32>, size: &Anim<f32>| -> Element<'static, ()> {
@@ -960,7 +939,6 @@ fn a_composited_line_steps_vertically_with_the_live_text() {
     const WIDE: Size = Size::new(900.0, 200.0);
     let scale = 1.25;
 
-    let _guard = one_at_a_time();
     load_fonts();
 
     let draw = |root: Element<'_, ()>, cache: user_interface::Cache, renderer: &mut Renderer| {
@@ -978,11 +956,11 @@ fn a_composited_line_steps_vertically_with_the_live_text() {
             mouse::Cursor::Unavailable,
         );
 
-        let rgba = renderer.screenshot(
+        let rgba = crate::digest::note(renderer.screenshot(
             Size::new(WIDE.width as u32, WIDE.height as u32),
             scale,
             Color::WHITE,
-        );
+        ));
         (rgba, ui.into_cache())
     };
 
@@ -1131,15 +1109,15 @@ fn a_pixel_snapped_layout_moves_text_with_what_is_beside_it() {
     const WIDE: Size = Size::new(600.0, 160.0);
     let scale = 1.25;
 
-    let _guard = one_at_a_time();
     load_fonts();
 
     let drift = |snap: bool| {
         let mut renderer = headless_tiny_skia();
         let mut cache = user_interface::Cache::default();
-        // The first frame lays out before any screenshot at this scale; the
-        // factor is process-wide, and the last test may have left another.
-        iced_luminate::animate::set_scale_factor(scale);
+        // The first frame lays out before any screenshot at this scale.
+        // In force on this thread alone: tests drawing at other factors in
+        // parallel set the process-wide one (a screenshot does).
+        let _scale = iced_luminate::animate::testing::scale_factor_on_this_thread(scale);
 
         let motion = Motion::new();
         let key = MotionKey::unique();
@@ -1184,6 +1162,13 @@ fn a_pixel_snapped_layout_moves_text_with_what_is_beside_it() {
             let logical = Size::new(WIDE.width / scale, WIDE.height / scale);
             let mut ui: UserInterface<'_, (), Theme, Renderer> =
                 UserInterface::build(root, logical, cache, &mut renderer);
+            // The frame's target, its scale included, before it is drawn.
+            let target = iced_texture_cache::FrameTarget::new(
+                Size::new(WIDE.width as u32, WIDE.height as u32),
+                scale,
+            )
+            .unwrap();
+            iced_texture_cache::TextureRenderer::begin_frame(&mut renderer, target).unwrap();
             renderer.reset(Rectangle::with_size(logical));
             ui.draw(
                 &mut renderer,
@@ -1193,11 +1178,11 @@ fn a_pixel_snapped_layout_moves_text_with_what_is_beside_it() {
                 },
                 mouse::Cursor::Unavailable,
             );
-            let rgba = renderer.screenshot(
+            let rgba = crate::digest::note(renderer.screenshot(
                 Size::new(WIDE.width as u32, WIDE.height as u32),
                 scale,
                 Color::WHITE,
-            );
+            ));
             cache = ui.into_cache();
 
             let width = WIDE.width as usize;
@@ -1231,15 +1216,15 @@ fn a_pixel_snapped_label_moves_the_rows_below_it_in_step() {
     const WIDE: Size = Size::new(600.0, 200.0);
     let scale = 1.25;
 
-    let _guard = one_at_a_time();
     load_fonts();
 
     let drift = |policy: SizeLayout, snap: bool| {
         let mut renderer = headless_tiny_skia();
         let mut cache = user_interface::Cache::default();
-        // The first frame lays out before any screenshot at this scale; the
-        // factor is process-wide, and the last test may have left another.
-        iced_luminate::animate::set_scale_factor(scale);
+        // The first frame lays out before any screenshot at this scale.
+        // In force on this thread alone: tests drawing at other factors in
+        // parallel set the process-wide one (a screenshot does).
+        let _scale = iced_luminate::animate::testing::scale_factor_on_this_thread(scale);
 
         let motion = Motion::new();
         let key = MotionKey::unique();
@@ -1284,6 +1269,13 @@ fn a_pixel_snapped_label_moves_the_rows_below_it_in_step() {
             let logical = Size::new(WIDE.width / scale, WIDE.height / scale);
             let mut ui: UserInterface<'_, (), Theme, Renderer> =
                 UserInterface::build(root, logical, cache, &mut renderer);
+            // The frame's target, its scale included, before it is drawn.
+            let target = iced_texture_cache::FrameTarget::new(
+                Size::new(WIDE.width as u32, WIDE.height as u32),
+                scale,
+            )
+            .unwrap();
+            iced_texture_cache::TextureRenderer::begin_frame(&mut renderer, target).unwrap();
             renderer.reset(Rectangle::with_size(logical));
             ui.draw(
                 &mut renderer,
@@ -1293,11 +1285,11 @@ fn a_pixel_snapped_label_moves_the_rows_below_it_in_step() {
                 },
                 mouse::Cursor::Unavailable,
             );
-            let rgba = renderer.screenshot(
+            let rgba = crate::digest::note(renderer.screenshot(
                 Size::new(WIDE.width as u32, WIDE.height as u32),
                 scale,
                 Color::WHITE,
-            );
+            ));
             cache = ui.into_cache();
 
             // Only the lower row: below the label's tallest box, above
@@ -1354,11 +1346,11 @@ fn seams(
             mouse::Cursor::Unavailable,
         );
 
-        let rgba = renderer.screenshot(
+        let rgba = crate::digest::note(renderer.screenshot(
             Size::new(WIDE.width as u32, WIDE.height as u32),
             scale,
             Color::WHITE,
-        );
+        ));
         (rgba, ui.into_cache())
     };
 
@@ -1413,7 +1405,6 @@ fn seams(
 /// height, unrounded in between, is rounded again at both ends.
 #[test]
 fn a_live_transition_is_seamless_at_every_scale() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     for weight_step in [None, Some(1.0)] {
@@ -1472,7 +1463,6 @@ fn darkness(root: Element<'_, ()>) -> u64 {
 fn an_opacity_fades_the_text_on_every_path() {
     type Label = AnimatedText<'static, Theme, Renderer>;
 
-    let _guard = one_at_a_time();
     load_fonts();
 
     let motion = Motion::new();
@@ -1543,7 +1533,6 @@ fn an_opacity_costs_a_redraw_and_no_relayout() {
 /// frame for frame.
 #[test]
 fn a_composited_line_without_textures_is_drawn_live() {
-    let _guard = one_at_a_time();
     load_fonts();
 
     let (motion, size) = moving(SMALL.size, LARGE.size);

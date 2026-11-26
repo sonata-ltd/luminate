@@ -2,3 +2,7 @@
 /result
 /.direnv
 *-out/
+
+# The browser comparison harness: local tooling only, never used by ci.sh
+# or the tests (see docs/design/gradient.md).
+/tools/browser-harness/
