@@ -6,6 +6,9 @@
 //! `cargo test -p iced_texture_cache --test layers -- --include-ignored`.
 #![cfg(feature = "tiny-skia")]
 
+mod space;
+
+use space::{Space, clip, opaque_over};
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -164,6 +167,21 @@ fn close(got: [u8; 4], want: [u8; 3], tolerance: u8) -> bool {
         .all(|(g, w)| g.abs_diff(w) <= tolerance)
 }
 
+/// Whether `got` is, channel by channel, a store of the opaque `colour`
+/// drawn with `weight` over the opaque `under` in `space` (D62: wgpu blends
+/// in linear light, tiny-skia in encoded bytes; `space::composite`).
+fn holds_over(space: Space, got: [u8; 4], colour: [u8; 3], weight: f64, under: [u8; 3]) -> bool {
+    (0..3).all(|i| {
+        let (lo, hi) = opaque_over(space, colour[i], weight, under[i]);
+        (lo..=hi).contains(&got[i])
+    })
+}
+
+/// What `holds_over` accepts, for a message.
+fn over_range(space: Space, colour: [u8; 3], weight: f64, under: [u8; 3]) -> [(u8, u8); 3] {
+    std::array::from_fn(|i| opaque_over(space, colour[i], weight, under[i]))
+}
+
 // --- the assertions, each run on both backends ----------------------------
 
 /// A member moves without re-recording anything, and is drawn where it went
@@ -192,9 +210,12 @@ fn assert_a_member_moves_without_re_recording(renderer: Renderer) {
 
 /// A faded parent composites its member with its own plane, once: the member
 /// shows as red at half opacity over white, and nothing re-records when it
-/// moves.
+/// moves. Exact in the backend's own space (D62): the group's surface holds
+/// the opaque red and blue exactly, its composite at ½ stores once (until
+/// takeover 38: `[255, 128, 128]` within 4, an encoded-space value).
 fn assert_a_faded_parent_groups_its_member(renderer: Renderer) {
     let (outer, inner) = (TextureCache::new(), TextureCache::new());
+    let space = Space::of(&renderer);
     let mut harness = Harness::new(renderer);
     let _ = harness.frame(scene(&outer, &inner, 0.0, 0.5));
     let mut shot = Vec::new();
@@ -202,16 +223,14 @@ fn assert_a_faded_parent_groups_its_member(renderer: Renderer) {
         shot = harness.frame(scene(&outer, &inner, 50.0, 0.5));
     }
     assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
-    assert!(
-        close(pixel(&shot, 60, 10), [255, 128, 128], 4),
-        "{:?}",
-        pixel(&shot, 60, 10)
-    );
-    assert!(
-        close(pixel(&shot, 10, 10), [128, 128, 255], 4),
-        "{:?}",
-        pixel(&shot, 10, 10)
-    );
+    for ((x, y), colour) in [((60, 10), [255, 0, 0]), ((10, 10), [0, 0, 255])] {
+        assert!(
+            holds_over(space, pixel(&shot, x, y), colour, 0.5, [255; 3]),
+            "({x}, {y}) {:?}, want {:?} ({space:?})",
+            pixel(&shot, x, y),
+            over_range(space, colour, 0.5, [255; 3])
+        );
+    }
 }
 
 /// Under a rotation a member turns with its parent: the member at the
@@ -324,7 +343,9 @@ fn assert_the_card_in_front_takes_the_click(renderer: Renderer) {
 }
 
 /// A half-transparent card nearer the viewer blends over an opaque one
-/// behind it, whatever their order in the tree.
+/// behind it, whatever their order in the tree: exactly red at ½ over blue
+/// in the backend's own space (D62; until takeover 38 `[128, 0, 128]`
+/// within 6, an encoded-space value).
 fn assert_translucent_planes_blend_by_depth(renderer: Renderer) {
     let card = |colour: Color, depth: f32, opacity: f32| -> El<'static> {
         layer(block(40.0, colour))
@@ -335,10 +356,15 @@ fn assert_translucent_planes_blend_by_depth(renderer: Renderer) {
     let view = layer(container(stack![card(RED, 20.0, 0.5), card(BLUE, -20.0, 1.0)]).padding(20))
         .perspective(400.0)
         .transform_style(TransformStyle::Preserve3d);
+    let space = Space::of(&renderer);
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(view);
     let p = pixel(&shot, 40, 40);
-    assert!(close(p, [128, 0, 128], 6), "{p:?}");
+    assert!(
+        holds_over(space, p, [255, 0, 0], 0.5, [0, 0, 255]),
+        "{p:?}, want {:?} ({space:?})",
+        over_range(space, [255, 0, 0], 0.5, [0, 0, 255])
+    );
 }
 
 /// A card turned to show its back is not drawn, nor hit, when its back is
@@ -1129,6 +1155,74 @@ fn assert_a_turned_clip_cuts_its_member(renderer: Renderer) {
     assert!(red > 1_000 && red < 3_200, "{red} red pixels");
 }
 
+/// [`turned_clip_scene`] with only the clip at the member's edges: the
+/// scrollable's bars hidden (they draw nothing) and the member moved 10 px
+/// up and left, so that its own edges lie outside the clip. The clip, the
+/// scrollable's 60 × 30 box at (10, 10) of the 80 × 50 parent, is centred
+/// on the parent's centre (40, 25), the pivot of its turn.
+fn turned_clip_only_scene() -> El<'static> {
+    use iced_texture_cache::scrollable::{Direction, Scrollbar};
+    let hidden = || Scrollbar::new().with_width(0).with_scroller_width(0);
+    layer(
+        container(
+            iced_texture_cache::scrollable(
+                layer(block(80.0, RED)).transform(TransformList::new().translate(-10.0, -10.0)),
+            )
+            .direction(Direction::Both {
+                vertical: hidden(),
+                horizontal: hidden(),
+            })
+            .width(60)
+            .height(30),
+        )
+        .width(80)
+        .padding(10),
+    )
+    .transform(TransformList::new().rotate(Degrees(25.0)))
+    .into()
+}
+
+/// The turned clip's coverage on each backend is the EXACT area of the
+/// pixel the turned clip polygon covers (`space::clip::area`): every pixel
+/// red at that coverage over white, in the backend's own space (D62).
+/// Finish pass RUNSON (D77, D93): composition runs (on here) cut a plane to
+/// its clip by area; the earlier model was the centre ramps' product
+/// (`clip::coverage`), which reads 1 where a pixel's corner still lies
+/// outside a 25° edge (at (21, 0): ramp 1, area 0.996, stored 1 not 0).
+/// Until takeover 38 this compared the two backends' pictures of
+/// [`turned_clip_scene`] (within 12 levels, fewer than 40 pixels), which
+/// their spaces part by up to 73.
+fn assert_the_clip_covers_as_its_rule_says(renderer: Renderer) {
+    iced_texture_cache::testing::composition_runs(true);
+    let space = Space::of(&renderer);
+    let shot = Harness::new(renderer).frame(turned_clip_only_scene());
+    let polygon = clip::turned_rect((40.0, 25.0), (60.0, 30.0), 25.0, (40.0, 25.0));
+    let (mut misses, mut first, mut partial) = (0, Vec::new(), 0);
+    for y in 0..WINDOW.height as u32 {
+        for x in 0..WINDOW.width as u32 {
+            let covered = clip::area(&polygon, x, y);
+            partial += usize::from(covered > 0.0 && covered < 1.0);
+            let got = pixel(&shot, x, y);
+            if !holds_over(space, got, [255, 0, 0], covered, [255; 3]) {
+                misses += 1;
+                if first.len() < 6 {
+                    first.push(format!(
+                        "({x}, {y}) {got:?} want {:?} (coverage {covered:.4})",
+                        over_range(space, [255, 0, 0], covered, [255; 3])
+                    ));
+                }
+            }
+        }
+    }
+    assert!(misses == 0, "{space:?}: {misses} pixels, first {first:?}");
+    assert!(partial > 100, "{partial} pixels on the clip's edges");
+}
+
+#[test]
+fn the_clip_covers_as_its_rule_says() {
+    assert_the_clip_covers_as_its_rule_says(headless_tiny_skia());
+}
+
 // --- software -------------------------------------------------------------
 
 #[test]
@@ -1174,6 +1268,57 @@ fn the_crossing_line_is_anti_aliased() {
 #[test]
 fn extreme_planes_are_survived() {
     assert_extreme_planes_are_survived(headless_tiny_skia());
+}
+
+/// A filtered layer is a plane of its parent's 3D context still, filtered
+/// before projection (item 4 plan, §2.4): its drop shadow is drawn in the
+/// context, in front of the plane behind it, and a press on the shadow
+/// reaches that plane — the filter does not change what is hit.
+fn assert_a_filtered_plane_is_filtered_in_its_context(renderer: Renderer) {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    const GREEN: Color = Color::from_rgb(0.0, 1.0, 0.0);
+    let view = || -> El<'static> {
+        layer(stack![
+            shape().width(100.0).height(80.0).fill(Color::TRANSPARENT),
+            container(layer(mouse_area(block(60.0, BLUE)).on_press(Message::Blue))).padding(10),
+            container(
+                layer(mouse_area(block(20.0, RED)).on_press(Message::Red))
+                    .filter(FilterList::new([Filter::DropShadow(DropShadow::new(
+                        Vector::new(0.0, 25.0),
+                        GREEN,
+                    ))]))
+                    .transform(
+                        TransformList::new().translate_z(iced_animate::values::Length::px(10.0))
+                    ),
+            )
+            .padding(15),
+        ])
+        .transform_style(TransformStyle::Preserve3d)
+        .into()
+    };
+    let mut harness = Harness::new(renderer);
+    let shot = harness.frame(view());
+    for (at, want) in [
+        ((25, 25), [255, 0, 0]),
+        ((25, 50), [0, 255, 0]),
+        ((60, 50), [0, 0, 255]),
+    ] {
+        let got = pixel(&shot, at.0, at.1);
+        assert!(close(got, want, 1), "{at:?}: {got:?}, not {want:?}");
+    }
+    assert_eq!(
+        harness.click(view, iced::Point::new(25.5, 25.5)),
+        vec![Message::Red]
+    );
+    assert_eq!(
+        harness.click(view, iced::Point::new(25.5, 50.5)),
+        vec![Message::Blue]
+    );
+}
+
+#[test]
+fn a_filtered_plane_is_filtered_in_its_context() {
+    assert_a_filtered_plane_is_filtered_in_its_context(headless_tiny_skia());
 }
 
 #[test]
@@ -1234,6 +1379,12 @@ mod gpu {
             Some("wgpu"),
         ))
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_a_filtered_plane_is_filtered_in_its_context() {
+        assert_a_filtered_plane_is_filtered_in_its_context(headless_wgpu());
     }
 
     #[test]
@@ -1310,22 +1461,10 @@ mod gpu {
         assert_a_turned_clip_cuts_its_member(headless_wgpu());
     }
 
-    /// The clip's coverage is the same arithmetic on both backends.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn clip_coverage_agrees_on_both_backends() {
-        let cpu = Harness::new(headless_tiny_skia()).frame(turned_clip_scene());
-        let gpu = Harness::new(headless_wgpu()).frame(turned_clip_scene());
-        let differing = (0..80u32)
-            .flat_map(|y| (0..100u32).map(move |x| (x, y)))
-            .filter(|(x, y)| {
-                pixel(&cpu, *x, *y)
-                    .iter()
-                    .zip(pixel(&gpu, *x, *y))
-                    .any(|(a, b)| a.abs_diff(b) > 12)
-            })
-            .count();
-        assert!(differing < 40, "{differing} pixels differ");
+    fn the_clip_covers_as_its_rule_says() {
+        assert_the_clip_covers_as_its_rule_says(headless_wgpu());
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! [`Frosted`]: composite somebody else's cached texture, blurred, as the
 //! backdrop of a pane of glass.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use iced_animate::transform::Transform;
 use iced_animate::{Anim, Tier};
 use iced_core::layout::{self, Layout};
-use iced_core::widget::{Tree, Widget};
+use iced_core::widget::{Tree, Widget, tree};
 use iced_core::{Element, Length, Rectangle, Size, border, mouse, renderer};
 
 use crate::record::TextureRenderer;
@@ -31,19 +32,28 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 ///
 /// # What costs what
 ///
-/// The blur runs once per rasterisation of the source, at a reduced
-/// resolution, and is kept until the source is re-recorded. Moving the
-/// pane, resizing it, clipping it and fading it cost no blur, only the
-/// composite — which is what makes a sidebar over a page affordable.
-/// Changing the radius or the downscale is a re-blur.
+/// The blur runs once per immutable source snapshot version, into a picture
+/// at the source's own resolution (the shared filter kernel reduces only
+/// inside the blur, within its error bound), and is kept until the boundary
+/// publishes another version. Moving the pane, resizing it, clipping it and
+/// fading it cost no blur, only the composite — which is what makes a sidebar
+/// over a page affordable. Changing the radius or the filter is a re-blur.
+///
+/// # Past the source's edge
+///
+/// What lies past the source reads as transparent, and the blur spills
+/// past the source's edge as far as it reaches (its support under the error
+/// budget, and a drop shadow's offset): the pane shows that spill, not the
+/// source cut at its own edge. The pane's corners and clip cut the result,
+/// not the filter's input.
 ///
 /// # Ordering within a frame
 ///
-/// The source has to be drawn **before** the pane, which is the natural
-/// order for glass over content. Drawn the other way round, the pane shows
-/// the source's previous frame and catches up on the next one. This is
-/// documented behaviour, not a bug: the alternative is a two-phase draw of
-/// the whole widget tree.
+/// Like [`Backdrop::of`](crate::effect::Backdrop::of), this reads the
+/// source-owned immutable snapshot selected at the frame boundary. Every
+/// reader in that frame sees the same completed source version whatever draw
+/// order the widgets use. Before the source has completed a publishable frame,
+/// the read is transparent; it never falls back to the mutable live texture.
 ///
 /// # Degenerate cases
 ///
@@ -66,9 +76,11 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 /// ```
 pub struct Frosted<Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     source: TextureCache,
+    mapping: crate::effect::SourceMapping,
+    publisher: Option<crate::effect::Publisher>,
     radius: f32,
+    filter: iced_animate::filter::FilterList,
     opacity: Anim<f32>,
-    downscale: u32,
     corners: border::Radius,
     width: Length,
     height: Length,
@@ -79,13 +91,33 @@ pub struct Frosted<Message, Theme = iced_core::Theme, Renderer = crate::Renderer
     marker: PhantomData<Generics<Message, Theme, Renderer>>,
 }
 
+/// The plane identity lives in the retained widget tree, not the rebuilt
+/// `Frosted` value. It is generation-aware (a `TextureCacheId`) and distinct
+/// from the named source, which several panes may read.
+#[derive(Debug)]
+struct State {
+    identity: TextureCache,
+    read: RefCell<crate::node::ReadInstance>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            identity: TextureCache::new(),
+            read: RefCell::new(crate::node::ReadInstance::default()),
+        }
+    }
+}
+
 impl<Message, Theme, Renderer> std::fmt::Debug for Frosted<Message, Theme, Renderer> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Frosted")
             .field("source", &self.source)
+            .field("mapping", &self.mapping)
+            .field("publisher", &self.publisher)
             .field("radius", &self.radius)
+            .field("filter", &self.filter)
             .field("opacity", &self.opacity)
-            .field("downscale", &self.downscale)
             .field("corners", &self.corners)
             .field("width", &self.width)
             .field("height", &self.height)
@@ -108,9 +140,11 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     pub fn new(source: TextureCache) -> Self {
         Self {
             source,
+            mapping: crate::effect::SourceMapping::default(),
+            publisher: None,
             radius: 0.0,
+            filter: iced_animate::filter::FilterList::none(),
             opacity: Anim::constant(1.0),
-            downscale: 0,
             corners: border::Radius::default(),
             width: Length::Fill,
             height: Length::Fill,
@@ -118,18 +152,42 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
         }
     }
 
-    /// The blur radius: the sigma of the equivalent Gaussian, in **logical**
-    /// pixels.
-    ///
-    /// Stated as a sigma rather than as a number of passes so that the two
-    /// backends can be calibrated to it — the GPU runs a separable Gaussian
-    /// over a downscaled copy, the software backend three box passes, and
-    /// "radius 12" would otherwise mean two different pictures. Zero,
-    /// negative and non-finite values draw nothing. Changing it is a
-    /// re-blur, so animate [`opacity`](Self::opacity) instead.
+    /// Places the immutable named-source snapshot under this reader.
+    #[must_use]
+    pub fn with_mapping(mut self, mapping: impl Into<crate::effect::SourceMapping>) -> Self {
+        self.mapping = mapping.into();
+        self
+    }
+
+    /// Selects the application/window publisher of the named source.
+    #[must_use]
+    pub fn with_publisher(mut self, publisher: crate::effect::Publisher) -> Self {
+        self.publisher = Some(publisher);
+        self
+    }
+
+    /// The blur radius: the standard deviation of a true Gaussian, in
+    /// **logical** pixels — CSS's `blur()`, on the kernel both backends
+    /// share ([`iced_animate::filter`]), so it is the same picture on wgpu
+    /// and `tiny_skia`. It runs before [`filter`](Self::filter). Zero is no
+    /// blur (with no filter either, the pane draws nothing); negative and
+    /// non-finite values draw nothing. Changing it is a re-filter, so
+    /// animate [`opacity`](Self::opacity) instead.
     #[must_use]
     pub fn radius(mut self, radius: f32) -> Self {
         self.radius = radius;
+        self
+    }
+
+    /// CSS filter functions run on what the pane reads, after the
+    /// [`radius`](Self::radius)'s blur — `backdrop-filter`'s chain over this
+    /// pane's named source, read past the pane as far as the chain reaches
+    /// (the look of glass; a layer's
+    /// [`backdrop_filter`](crate::Layer::backdrop_filter) mirrors at its box
+    /// instead, as CSS does). Changing it is a re-filter.
+    #[must_use]
+    pub fn filter(mut self, filter: impl Into<iced_animate::filter::FilterList>) -> Self {
+        self.filter = filter.into();
         self
     }
 
@@ -140,36 +198,6 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     pub fn opacity(mut self, opacity: impl Into<Anim<f32>>) -> Self {
         self.opacity = opacity.into();
         self.opacity.mark_tier(Tier::Composite);
-        self
-    }
-
-    /// The factor the blur is computed and stored at, a power of two in
-    /// `1..=8`; other values are rounded to the nearest (a tie rounds up)
-    /// and clamped.
-    ///
-    /// A blur destroys high frequencies, so there is nowhere and no reason
-    /// to keep them: the default (derived from the radius) leaves three to
-    /// six pixels of residual blur in the reduced space, which cuts both
-    /// the passes and the memory by the square of the factor. Changing it
-    /// is a re-blur.
-    ///
-    /// Each step halves, so the residual lands anywhere in that range
-    /// rather than on a fixed value. Past a sigma of 24 pixels of the
-    /// *source* texture — radius times the scale the source was recorded
-    /// at, which is the device's scale factor times
-    /// [`Cached::supersample`](crate::Cached::supersample), not the
-    /// window's own scale — the default stops at 8, the coarsest the chain
-    /// supports, and a wider radius is paid for in kernel passes instead of
-    /// in resolution.
-    ///
-    /// Like [`Cached::supersample`](crate::Cached::supersample), `0` is not
-    /// a way to ask for the automatic choice from this builder: it is
-    /// clamped to `1` (no downscale) the same as any other out-of-range
-    /// value. The automatic choice is what you get by never calling
-    /// `downscale` at all.
-    #[must_use]
-    pub fn downscale(mut self, factor: u32) -> Self {
-        self.downscale = factor.max(1);
         self
     }
 
@@ -219,6 +247,14 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + TextureRenderer,
 {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::new())
+    }
+
     fn size(&self) -> Size<Length> {
         Size {
             width: self.width,
@@ -236,12 +272,53 @@ where
         // and every layer inside it, draws its content in full from now on,
         // for the blur reads past what is in view (`crate::discovery`).
         self.source.mark_glass_source();
+        if self.radius != 0.0 || !self.filter.filters().is_empty() {
+            crate::layer_context::declare_reader(crate::node::ReaderDeclaration {
+                source: self.source.id(),
+                publisher: self.publisher,
+                mapping: self.mapping,
+                opacity: self.opacity.clone(),
+            });
+        }
         layout::atomic(limits, self.width, self.height)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced_core::Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        renderer: &Renderer,
+        _clipboard: &mut dyn iced_core::Clipboard,
+        shell: &mut iced_core::Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            iced_core::Event::Window(iced_core::window::Event::RedrawRequested(_))
+        ) {
+            let state = tree.state.downcast_mut::<State>();
+            let read = crate::node::SourceRead::configured(
+                self.source.clone(),
+                self.publisher,
+                self.mapping,
+            );
+            if read
+                .resolve(renderer, &mut state.read.borrow_mut())
+                .is_none()
+            {
+                // The first boundary can only publish a source a completed
+                // frame has drawn. Keep the first transparent read moving
+                // until that immutable publication exists.
+                shell.request_redraw();
+            }
+        }
     }
 
     fn draw(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         renderer: &mut Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
@@ -259,16 +336,25 @@ where
             return;
         };
 
-        renderer.draw_frosted(
-            &self.source,
+        let state = tree.state.downcast_ref::<State>();
+        let identity = state.identity.id();
+        let read =
+            crate::node::SourceRead::configured(self.source.clone(), self.publisher, self.mapping);
+        let Some(snapshot) = read.resolve(renderer, &mut state.read.borrow_mut()) else {
+            return;
+        };
+        let input =
+            snapshot.frosted_input(self.source.id(), identity, crate::FilterQuality::Bilinear);
+        renderer.draw_frosted_snapshot(
+            &input,
             bounds,
             clip,
             Transform::IDENTITY,
             opacity.min(1.0),
             crate::Frost {
                 radius: self.radius,
-                downscale: self.downscale,
                 corners: self.corners,
+                filter: self.filter.clone(),
             },
         );
     }
@@ -294,6 +380,27 @@ mod tests {
     use crate::stack;
     use crate::test_support::Harness;
     use iced_animate::widget::shape;
+
+    #[test]
+    fn pane_identity_is_retained_and_distinct_from_its_source() {
+        type Pane = Frosted<(), iced_core::Theme, crate::Renderer>;
+
+        let source = TextureCache::new();
+        let first = Pane::new(source.clone());
+        let mut tree = Tree::new(&first as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        let identity = tree.state.downcast_ref::<State>().identity.id();
+        assert_ne!(identity, source.id());
+
+        // A rebuilt view in the same widget-tree slot keeps the plane.
+        let rebuilt = Pane::new(source.clone());
+        rebuilt.diff(&mut tree);
+        assert_eq!(tree.state.downcast_ref::<State>().identity.id(), identity);
+
+        // Another pane reading the same named source is another plane.
+        let other = Pane::new(source);
+        let second = Tree::new(&other as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        assert_ne!(second.state.downcast_ref::<State>().identity.id(), identity);
+    }
     use iced_core::time::Instant;
     use iced_core::{Color, Size};
 
@@ -371,11 +478,18 @@ mod tests {
         };
 
         let mut rounded = Harness::new(Size::new(60.0, 60.0), pane(25.0));
-        rounded.frame(Instant::now());
+        let now = Instant::now();
+        rounded.frame(now);
+        // Named source snapshots publish at a presented frame boundary;
+        // draw-only updates do not make their pixels available to glass.
+        let _ = rounded.screenshot(1.0);
+        rounded.frame(now + std::time::Duration::from_millis(16));
         let cut = rounded.screenshot(1.0);
 
         let mut square_pane = Harness::new(Size::new(60.0, 60.0), pane(0.0));
-        square_pane.frame(Instant::now());
+        square_pane.frame(now);
+        let _ = square_pane.screenshot(1.0);
+        square_pane.frame(now + std::time::Duration::from_millis(16));
         let uncut = square_pane.screenshot(1.0);
 
         // (41, 1) is the one place the radius can be seen: outside the
@@ -440,7 +554,9 @@ mod tests {
         .into();
 
         let mut harness = Harness::new(Size::new(60.0, 60.0), tree);
-        harness.frame(Instant::now());
+        let now = Instant::now();
+        harness.frame(now);
+        harness.frame(now + std::time::Duration::from_millis(16));
         let shot = harness.screenshot(1.0);
 
         // Just past the square's bottom-right corner (its own edge sits at

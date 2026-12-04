@@ -27,7 +27,7 @@ use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, Vector, mouse
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    exact_sampling, force_tiles, headless_tiny_skia, log_received_regions, recorded_tile_levels,
+    force_tiles, headless_tiny_skia, log_received_regions, recorded_tile_levels,
     take_received_regions,
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
@@ -234,7 +234,6 @@ fn changed(a: &[u8], b: &[u8], width: usize) -> Vec<(usize, usize)> {
 /// `P` was told, and that the frame of the change and the next equal a
 /// full redraw. Returns the levels `A`'s tiles were recorded at.
 fn assert_changed_pixels_lie_in_the_region(renderer: fn() -> Renderer, case: Case) -> u32 {
-    exact_sampling(true);
     force_tiles(true);
     let caches = Caches::new();
     let mut window = Window::new(renderer(), case.window);

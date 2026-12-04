@@ -156,6 +156,29 @@ right` by 6e-17, 6e13 units at the top of a box
 (`Grid::sample_device`, `texels_for`), and the shader samples relative to
 the first texel it was given, placed in `f64` on the CPU.
 
+**Far inputs: the contract (review round, 2026-12-02).** Exact (held to
+`gradient_reference` as stored, like any gradient) while the line
+coordinates the shown pixels are evaluated at — measured from the box,
+the centre or the line's start, in device pixels — are within 2^40
+(1.1·10^12): `f64` then places the point a paint is measured from to
+2^-12 of a pixel, so the phase of a repeating gradient and the position
+of every stop are a pixel's footprint's to the reference's precision
+(`gradient_evidence` `far_gradient_boxes_meet_the_stored_reference*`:
+boxes 1e9 and 1e12 px away, every pixel ≤ 1 level). Past 2^40, up to
+`f32::MAX`, the measuring point's place on the line is that `f64`
+rounded (at 1e30 to 2^47 pixels), so where a repeating gradient's
+periods fall, and which side of a stop that far out a pixel is, are not
+specified. What is: drawing does not panic or fail; every pixel is a
+colour of the gradient (opaque where the gradient is, each channel within
+its stop colours' stored range: never a value of overflowed or undefined
+arithmetic, the shader handed nothing it could overflow, `shader_safe`);
+and an unchanged draw gives the same bytes every frame
+(`gradient_evidence` `far_past_the_exact_range_keeps_the_contract*`:
+boxes 1e20, 1e30 and 1e38 px away, scales 1 and 1.5, both backends).
+Recommended over restricting the geometry (refusing such boxes): it
+keeps every finite `f32` input drawable; exact far evaluation would need
+the line coordinate in extended precision on both backends.
+
 Per sample, in `f32`, identical on both backends:
 5. Find the segment (a binary search), apply the hint, and lerp the
    premultiplied colour in the interpolation space.
@@ -417,6 +440,37 @@ Per pixel:
    kept, as before, pending a decision (see the round's report): each
    still guards a decision the CPU's rounding makes, but none of the 21
    tests reaches an input where it changes a byte.
+   **The quotient of a decision (D17, item 4 takeover 12).** `opaque`
+   guards the product `L·⌊x/L⌋`, not the quotient, and WGSL's `/` may be
+   2.5 ULP off: on the AMD Radeon RX Vega M (RADV) `x/L` for x = 10⁹ + 64,
+   L = 360 came out one ulp below the IEEE 2 777 778.0, so `⌊x/L⌋` took
+   the period before (`shader_algebra`: 320, the CPU 0). Every period and
+   turn decision `⌊x/L⌋` in the shader (the sample's and `reduce`'s period
+   reductions, the repeat's and the turn's piece indices `ja`/`jb`, the
+   conic's and the fan's `⌊s/360⌋`, `conic_angle`, the HSL hue's
+   `⌊x/12⌋`) now divides through `divide` (`divide.wgsl`, the filter
+   shader's integer long division, IEEE round-to-nearest-even, shared):
+   the CPU's quotient on every adapter. `shader_algebra`'s guarded forms
+   take it too: green on AMD and llvmpipe; with the old `/` (a probe since
+   removed) red on AMD. Parity unchanged: `gradients`, `gradient_evidence`
+   and `extremes` print the same numbers with either division on AMD and
+   llvmpipe. No rendered case was found that the old `/` gets wrong
+   (`far_periods_draw_as_on_the_cpu`: 288 far repeating lines, green with
+   both). Cost, wall time per 1600 × 1200 frame read back
+   (`tests/gradient_timing.rs`): on AMD, interleaved, median of three,
+   old → exact: conic 50.1 → 55.1 ms (+10 %), repeating conic 51.9 → 59.8
+   (+15 %), repeating radial 68.9 → 70.8 (+3 %), a minified repeating
+   line 49.0 → 51.5 (+5 %), a 7 px one 50.6 → 50.5 (0 %), against a
+   control that divides nothing at 40.3 → 41.7 (+3.5 %, the noise); on
+   llvmpipe, one run each, +2 to +3 % (the control +2.7 %), the repeating
+   conic +8 % (812.8 → 879.9 ms).
+   **Loop-free (2026-12-01).** That `divide` was 24 steps of long
+   division; inlined at its 14 call sites and unrolled, it made Mesa ANV's
+   compile of the shader take 66 s and 3 GB (36 s and 1.9 GB without it),
+   on the UI thread. It now estimates the quotient with `/` and corrects
+   it with an exact integer remainder: the same bits on every input
+   (§ The exact division).
+
    **Far from the origin** (review round 6): `t` is an `f32` in line
    units, so a pixel `X` units from the field's origin has `t` resolved to
    `f32`'s spacing at `X` — 1/1024 of a unit at 10⁴, 1/16 at 10⁶, 64 at
@@ -514,12 +568,78 @@ Per pixel:
     10⁵ px an arc's position is only as exact as `f32` holds those inputs.
     A device radius past `f32` (a shape past `f32` once scaled) is left
     square.
-11. **Dither** once, at this first 8-bit write (§ Dithering), then quantise.
+11. **Dither** once, at this first 8-bit write, then quantise, both in the
+    target's stored encoding (§ Dithering and quantisation).
 12. Composite (premultiplied source-over, by iced or the hardware).
 
 The destination is sRGB on both backends. Display-P3 and other wide-gamut
 input is supported and mapped to sRGB; this is not wide-gamut output. Only
 steps 6–8 depend on the destination.
+
+## The exact division
+
+`divide(x, a)` (`texture_cache/src/shader/divide.wgsl`; shared by
+`gradient.wgsl`'s period and turn decisions, `effect.wgsl`'s
+unpremultiplication and `composite.wgsl`'s read quotient) is `x / a`
+rounded to nearest, ties to even, as IEEE division rounds it. Until
+2026-12-01 it found the significands' quotient by 24 steps of integer long
+division; that function is kept as the reference
+(`texture_cache/tests/data/divide_long.wgsl`). The loop-free one equals it
+bit for bit on every input. Proof:
+
+- **The same cases.** Both read the biased exponents `xe`, `ae` and return
+  WGSL's `x / a` (the same expression) when either is 0 or 255: zero,
+  subnormal, infinite or NaN operands. Otherwise both form the 24-bit
+  significands `X`, `A` in `[2²³, 2²⁴)` and `e = xe − ae + 127`, and when
+  `X < A` set `N = 2X`, `e = e − 1`, else `N = X`. So `A ≤ N < 2A`,
+  `N < 2²⁵`, and `N` is even when `N ≥ 2²⁴`.
+- **What the long division computes.** Its loop keeps
+  `nₖ = 2ᵏ·N − 2·A·qₖ` with `0 ≤ nₖ < 2A` (each step subtracts `A` exactly
+  when `nₖ ≥ A`, then doubles). After 24 steps `q = Q := ⌊2²³·N / A⌋` and
+  `n = 2R` with `R = 2²³·N − A·Q`, `0 ≤ R < A`. `Q` is in `[2²³, 2²⁴)`
+  since `1 ≤ N/A < 2`.
+- **The estimate.** `f32(N)` and `f32(A)` are exact (`A < 2²⁴`; `N < 2²⁵`
+  is even past `2²⁴`). WGSL bounds `/` by 2.5 ULP for a divisor in
+  `[2⁻¹²⁶, 2¹²⁶]` (as Vulkan bounds `OpFDiv`), and `A` is; the quotient
+  `ρ = N/A` is in `[1, 2)`, where an ULP is `2⁻²³`. So the estimate `est`
+  is within `2.5·2⁻²³` of `ρ`; `est·2²³` is exact (a power of two, no
+  overflow), and `q0 = u32(est·2²³)` truncates a value in range: `|q0 −
+  2²³ρ| < 3.5`.
+- **The remainder, exactly.** `R0 = 2²³·N − q0·A = A·(2²³ρ − q0)`, so
+  `|R0| < 3.5·A < 2²⁶`. WGSL's `u32` arithmetic is modulo 2³²:
+  `(N << 23) − q0·A` is `R0 mod 2³²`, and its bits read as an `i32` are the
+  representative in `[−2³¹, 2³¹)`, which is `R0` itself.
+- **The correction.** `k = R0 / A` (WGSL's `i32` division truncates; `A >
+  0`), less 1 when `R0 − k·A < 0`, is `⌊R0 / A⌋`, and `r = R0 − k·A` is in
+  `[0, A)`. Then `2²³·N = (q0 + k)·A + r` with `0 ≤ r < A`; division with
+  remainder is unique, so `q0 + k = Q` and `r = R`. `2r` is the long
+  division's `n`.
+- **The rest is the same code** on the same values (`q = Q`, `2r = n`, `e`):
+  rounding up past half (a tie to even), the carry to `2²⁴`, the exponent
+  range (`e ≤ 0` or `e ≥ 255` take `x / a`), the sign. ∎
+
+The premise is the `/` bound, and the margin is wide: the remainder is
+exact while `|R0| < 2³¹`, i.e. for any estimate within 126 ULP of `ρ`
+(`|q0 − 2²³ρ| < 127` and `A < 2²⁴`), fifty times what WGSL allows. Integer
+operations are exact by the language. An adapter whose `/` is off by more
+than 126 ULP for divisors in `[2²³, 2²⁴)` is outside WGSL; `divide` would
+then be wrong there, as `/` itself is.
+
+Tested (`texture_cache/tests/divide.rs`): on the CPU, models of both
+functions operation for operation, the estimate the correctly rounded
+quotient stepped by every error within ±8 floats and by ±16 and ±32 (all
+within the bound; ±100 floats past 2 is 200 ULP and fails, as the proof
+says it may), over every divisor's quotients nearest a rounding boundary
+(an exact quotient, remainders 1, 2, `A − 1`, `A − 2` and around `A/2`,
+4096 divisors), all 256 × 256 exponent pairs and the special operands,
+600 000 random pairs, and, in release, every one of the 2²³ dividend
+significands over 64 divisors (`every_dividend_significand_over_64_divisors`,
+13 s; run once with `DIVIDE_SWEEP_DIVISORS=2048`: 2.9·10¹¹ checks,
+all equal, 296 s on 16 cores); the long division
+is checked against IEEE `/` too. On the GPU (Intel ANV, llvmpipe), the
+shader functions themselves, `divide` against `divide_long`, over
+1 074 888 inputs (937 719 on the exact path): bit for bit, and both the
+CPU's IEEE quotient wherever it is normal.
 
 ## Backends
 
@@ -583,6 +703,164 @@ steps 6–8 depend on the destination.
     200 000 px resized with their state kept, at scales 1 to 3, directly
     and in cached layers (tiled, under a simulated small limit): six cases
     by default, 40 with `GRADIENT_RESIZE_LONG=1`.
+  - **Specialised pipelines (2026-12-01).** The whole shader was one
+    pipeline, and drivers inline every call (Mesa ANV took 66 s and 3 GB
+    to compile it, on the UI thread, at the first gradient drawn). A draw
+    is now drawn by the pipeline of its `Variant` (`gpu.rs`): the field
+    kinds past linear and solid (radial, conic, zero-width), a period, a
+    snapshot term, and the colour spaces (none, one of the eleven decoder
+    kinds, or any) its terms use, read from the headers the shader reads;
+    a cross-fade's is the union of its terms'. Its shader is
+    `gradient.wgsl` with the blocks of every other feature left out
+    (`//#if a | b` … `//#else` … `//#endif`, resolved by `specialise`):
+    each block is code a runtime test of the term's header keeps every
+    term of that draw from reaching, so a variant executes the operations
+    the whole shader executes. With every feature on, the text is the old
+    shader token for token (`every_feature_is_the_shader_before_the_split`,
+    a hash), and `tests/gradient_variants.rs` draws ~60 paints (every
+    kind and space, repeating, unions, snapshots, far periods; 1× and
+    1.5×, dithered and not, over black and white) through their variants
+    and through the old shader (the long division included) on the same
+    adapter: byte-identical on Intel ANV and llvmpipe (33 variants
+    reached). 416 variants exist (32 feature sets × 13 colours); each is
+    built once per pipeline on first use. Their size is held to recorded
+    budgets: the instructions of the naga 27.0.3 SPIR-V after inlining
+    (each call replaced by its callee, recursively; loops counted once;
+    `inlined_instructions`), at most the line in
+    `src/gradient/shader_budgets.txt` (`every_variant_is_within_its_budget`;
+    the old shader was 76 653 for every draw and fails all 416). Sizes
+    ran from 18 329 (`linear/none`) and 19 265 (`linear/srgb_curve`) to
+    76 308 (every feature); since the CPU's share (below) from 10 523 and
+    10 985 to 21 353. Compile at the split, one pipeline, Mesa's cache off
+    (`shaderprobe`; today's, below):
+
+    | shader | Intel ANV | llvmpipe |
+    |---|---|---|
+    | before the exact `divide` (HEAD 2504116) | 36.3 s, 1.90 GB | 6.2 s, 0.67 GB |
+    | whole, long division (before) | 66.4 s, 3.02 GB | 16.3 s, 0.76 GB |
+    | whole, loop-free `divide` (every feature) | 38.8 s, 2.31 GB | 7.5 s, 0.68 GB |
+    | `linear/srgb_curve` | 2.7 s, 0.25 GB | 3.2 s, 0.39 GB |
+    | `linear/oklab` | 2.6 s, 0.25 GB | 2.8 s, 0.39 GB |
+    | `radial/oklab` | 8.4 s, 0.68 GB | 3.5 s, 0.46 GB |
+    | `conic/oklch` | 14.2 s, 0.99 GB | 4.7 s, 0.62 GB |
+
+    (Peak RSS of the probe process, `VmHWM`; llvmpipe's includes its own
+    ~80 MB.)
+  - **Pipelines built in the background (decision 4, 2026-12-01).** A
+    window's renderer never compiles on the UI thread. A draw whose
+    variant's pipeline is not built yet starts its build on a thread of
+    its own (`wgpu::Device` is `Send + Sync`; wgpu-core holds no device
+    lock across the driver's compile, and wgpu-hal's Vulkan device locks
+    only its render-pass cache before `vkCreateGraphicsPipelines`) and is
+    drawn from the CPU's raster meanwhile (the CPU fallback above: the
+    software path's bytes, blitted). Its widget's `GradientCache` keeps
+    the build it waited for. When the build is over, `gradient::wake`
+    wakes the application: iced 0.14 gives library code no handle on a
+    window from another thread (a widget may ask only its own window,
+    from its own `update`), so the wake goes through iced's runtime —
+    `wake_on_pipelines`, a task started with the application that issues
+    `window::Action::RedrawAll` after each build (no message), or
+    `pipeline_wakes`, a subscription whose items the application maps to a
+    message it ignores (iced redraws every window after a message).
+    `iced_luminate::application` and `daemon` start the task themselves
+    (a task in `boot`, not a subscription: iced's builder replaces the
+    program's subscription with the application's own). On the redraw the
+    fill sees its build over, invalidates its region in the layers around
+    it (as a change of paint does) and draws again: through the pipeline.
+    The settle mechanism (at most one frame per frame) and D15's
+    publication subscription (not built) were checked and give no hook for
+    a wake from another thread. A headless renderer (tests, screenshots)
+    builds at once: nothing would show a later frame. A build that fails
+    is logged and leaves its gradients on the CPU's raster. Builds run one
+    at a time in the process (side by side, the overview's six peaked at
+    2.7 GB on ANV; one at a time 1.6 GB, the page drawn at 2 s, every
+    pipeline in by 33 s, Mesa's cache off).
+    `tests/gradient_background.rs` follows the path end to end on a
+    headless renderer told to build in the background
+    (`testing::build_gradient_pipelines_in_background`): the first frame is
+    the CPU raster's bytes, the task yields `RedrawAll` when the build is
+    over, and the next frame is byte for byte the frame of a renderer that
+    built at once — drawn directly and inside a cached layer.
+  - **The CPU's share: the shader runs only the fast path (build round,
+    2026-12-02).** D89 put the exact footprint (sub-pixels cut to the
+    straight edges and refined until decided, the conic sweep, the radial
+    disk) into the shader: Mesa ANV then took 50–72 s to compile a conic
+    variant and a small conic+period/hwb paint cost 449 ms a frame. Now
+    every pixel the exact algorithm takes anywhere but its fast path is
+    computed on the CPU by the very function the CPU raster runs
+    (`Device::shade_local`, with the draw's own measuring point) and handed
+    to the shader as stored bytes (`gradient/edges.rs`): a pixel the shape
+    covers in part, one near a radial or conic centre, a conic or radial
+    pixel whose range of `t` holds a jump of the colour, a radial one
+    where the circles bow across it (`Resolved::takes_exact_path`, the same
+    predicates in the same order as `pixel_local`). They are found
+    geometrically — bands about the straight edges and the corners' arcs,
+    a disk about each centre, a band along each conic jump's ray, an
+    annulus about each radial jump's circle, the margins derived in
+    `edges.rs` — and each candidate is kept where the predicate holds;
+    `edges::tests::every_exact_pixel_is_listed` checks pixel by pixel that
+    nothing is missed. The store holds, per shown row, the columns the fast
+    path draws and the listed pixels by column; the shader looks a pixel
+    up (one row read, a binary search) and draws the fast path only where
+    it is not listed. The share is computed once per paint, placement and
+    visible area and kept while drawn (`testing::gradient_edge_work`
+    counts it); a share of many pixels is shaded on several threads. A
+    share past 4 Mi candidates, or a term with more than 4 096 jumps in
+    view, draws the paint from the CPU's raster whole. The shader also
+    reads each term's header and its tables (the blue noise, `DECODED`,
+    `CAPS`) as uniforms — WGSL `const` arrays read at a runtime index,
+    llvmpipe built on the stack for every pixel: a full-frame linear
+    gradient took 590 ms there, now 70 — keeps its colour decoding to one
+    site per integration path and its small loops from being unrolled.
+    Compile, the pipeline alone, Intel ANV, Mesa's cache off
+    (`measure_pipeline_compile_times`, a machine shared with other builds):
+    every measured variant 0.66–0.99 s (`linear/oklab` 0.80 s,
+    `radial/oklab` 0.66 s, `conic/oklch` 0.76 s, `conic+period/hwb`
+    0.99 s); llvmpipe 0.16–0.76 s (D89 in the shader: 50.7 s for
+    `conic/srgb_curve`, 71.8 s for `conic+period/hwb` on Intel). The
+    tables as `const` arrays alone had cost 1–3 s of that on Intel.
+    A paint drawn from the CPU's raster while its pipeline builds keeps
+    that raster while drawn unchanged, and the raster runs on several
+    threads.
+    The first frames (finish pass, 2026-12-02; llvmpipe, where a page's
+    first frame and the frames its pipelines land in were 199 ms): (1)
+    when a pipeline lands, a share not yet computed is computed on a
+    thread of its own if the paint's raster of the very same placement
+    was drawn last frame (a windowed renderer), and that raster is drawn
+    until the share is ready; the share then wakes the window
+    (`wake::notify`, as a build does) and the next frame is the shader's.
+    The screen shows the raster it already showed, then the one switch to
+    the shader the pipeline's landing makes anyway (above); a paint
+    without its raster at hand (moved, resized, a headless renderer, a
+    cached layer recorded again: its engine keeps no raster from its last
+    recording; `tests/gradient_background.rs`)
+    computes its share at once, as before. (2) A raster's tiles are
+    computed on threads of their own, started in `prepare` and waited for
+    in `render` (`FallbackTile::upload`, before the frame's commands are
+    submitted): one frame's rasters side by side, beside the rest of its
+    preparation; the frame draws the same complete raster. (3)
+    `radial_disk`'s edge frames are computed once per pixel instead of
+    per radius (the same operations on the same values: the same bits,
+    checked by hashing the CPU rasters of the `edges` corpus before and
+    after; 1.5–2× faster on the exact radial pixels on one core: 31–59 µs
+    each before, 18–27 after, on a loaded machine). The rest of a
+    page's first frame on the CPU is
+    the exact pixels' own arithmetic (the shared `atan2` polynomial and
+    the colour decoding), on llvmpipe beside the driver's own threads.
+    Eight full-frame gradients (1024×768, `tests/perf.rs` `gradients8`):
+    27.5 ms of GPU time a frame on Intel before, 10.3–11.5 ms after; on
+    llvmpipe 0.9–1.3 s before, 146 ms after.
+  - **The step from the CPU's raster to the shader** is visible in
+    principle: they agree to the byte on most draws but not all (measured,
+    `gradient_variants.rs` `measure_the_cpu_raster_against_the_shader`,
+    51 paints × 1×/1.5× × dither). Re-measured after D68 (takeover 36: both
+    now quantise in the stored encoding): on Intel ANV 132 of 204 draws
+    identical (64 of 102 undithered, 68 of 102 dithered), on llvmpipe 140
+    of 204 (73 and 67); every difference at most 1 level on both. Before
+    D68 the same corpus differed by up to 4 levels undithered (one outlier
+    of 13) and 13 dithered: a linear step near black. A gradient first
+    drawn while its pipeline builds changes by that much, once, when the
+    pipeline replaces the raster (accepted, decision 4 Q3).
   - WGSL's `atan2` may be off by 4096 ULP and `sin`/`cos` by 2⁻¹¹, so the
     angle is a shared polynomial (odd, degree 15, under 1.5e-7 rad in
     `f32`).
@@ -591,15 +869,79 @@ steps 6–8 depend on the destination.
     `f32` literal (`color::wgsl_constants`), so both paths compute with the
     same bits.
 
-## Dithering
+## Dithering and quantisation
 
 The dither is on by default; `GradientLayer::dither(false)` turns it off.
+Both are done in the encoding the target **stores** (D68, 2026-12-01).
+
+- **The stored encoding.** tiny-skia computes sRGB-encoded premultiplied
+  values (`Encoding::Srgb`) and stores them as computed. `wgpu` computes
+  linear-light premultiplied values (`Encoding::Linear`, D60/D62) and draws
+  into `*Srgb` targets (every cache is `CACHE_FORMAT`, `Rgba8UnormSrgb`;
+  the window's surface is sRGB whenever the adapter offers one): such a
+  target stores each colour channel as the sRGB encode of the linear
+  premultiplied value it is given, and alpha linearly. So on `wgpu` the
+  stored level of a colour channel is `255·encode(c)`, not `255·c`. (A
+  target whose format is not sRGB — the logged surface fallback — stores
+  values as computed, and is quantised as computed.) Until D68 the shader
+  rounded the linear value to `1/255` and let the target encode it: near
+  black one linear step is up to 13 stored levels (`encode(1/255)` is
+  level 12.7), and `gradient_evidence` measured pixels 7 levels high on
+  Intel, undithered, against the reference in linear storage.
+- **What 1/255 means:** one quantisation interval of the stored encoding:
+  one stored level. The noise is triangular (TPDF), its support (−1, 1)
+  level: peak amplitude just under one level either way, peak to peak just
+  under two, added in levels before the single rounding to nearest.
+- **The noise sequence:** `n(x, y, c) = (B[p₁] + B[p₂] + 1)/256 − 1` for
+  channel `c` (0–3), `B` the 64×64 blue-noise table (void-and-cluster;
+  `paint::BLUE_NOISE`, the same bytes in the shader), `p₁ = ((x + 13c) mod
+  64, (y + 7c) mod 64)`, `p₂ = ((x + 13c + 19) mod 64, (y + 7c + 32) mod 64)`,
+  `(x, y)` the device texel less the gradient box's rounded device origin
+  (see Coordinates). Deterministic and the same on both backends and the
+  `wgpu` CPU raster (`paint::noise`, `gradient.wgsl` `noise`). Every value
+  is a multiple of `1/256` in (−1, 1); each table value appears 16 times,
+  so over every 64×64 period each channel's noise sums to exactly 0
+  (`gradient_storage.rs` `the_noise_is_unbiased_over_its_period`). It is
+  anchored to the gradient box, never to a target, tile or texture.
+- **The quantisation, exactly** (`paint::quantise`, the shader's
+  `quantise`), of a premultiplied `(r, g, b, a)` with noise `n`, `NaN`
+  read as 0:
+  1. `a` is clamped to `[0, 1]`; `a = 0` stores `(0, 0, 0, 0)`, no noise.
+  2. Alpha's level: 255 from `1 − 2⁻¹²` up (no noise; see below), else
+     `round(255·a + n_a)` clamped to `[0, 255]`. Alpha is linear in every
+     target, so it is never encoded.
+  3. Each colour channel `v`, clamped to `[0, 1]`, in the stored encoding:
+     `e = v` as computed, `e = encode_srgb(v)` for an sRGB target (the
+     extended sRGB encode, the same `f32` function as the colour code).
+  4. Its level `k = round(255·e + n)`, clamped to `[0, cap(qa)]`. As
+     computed `cap(qa) = qa`; for an sRGB target `cap(qa)` is the largest
+     `k` with `decode(k/255) ≤ qa/255` (a table made in `f64`,
+     `paint::srgb_cap`): the stored premultiplied colour never exceeds its
+     alpha in the space the target blends in.
+  5. Rounding is to nearest, an exact half away from zero, on both
+     backends (Rust's `f32::round`; the shader's `round_away`, as WGSL's
+     `round` takes a half to even). Clamping follows the rounding.
+  6. Written: `k/255` as computed; for an sRGB target, the colour as
+     `D[k]`, the `f32` nearest `decode(k/255)` (a table made in `f64`,
+     `paint::srgb_decoded`, emitted into the shader and the fallback's
+     blit), which the target stores back as `k`: it is a level's centre,
+     so a conversion off by less than half a level stores it exactly
+     (checked for every level, `every_level_stores_itself`).
+- **Where (once):** in the gradient's own draw — the shader's `quantise`,
+  or `paint::quantise` for tiny-skia and the `wgpu` CPU raster — before its
+  source-over onto the target. The decode-then-encode around an sRGB
+  target is the identity on `k`, not a second rounding. Drawn over other
+  content, the blend's result is stored with the target's own rounding:
+  that is the composite (one rounding per store, D57), not a second
+  quantisation of the gradient. Layer textures, tiles, surfaces, LOD
+  reductions and composites never dither again.
+- **Endpoints:** a value at 0 or at its cap can only move inwards by the
+  noise and is clamped back, so within a level of either end the noise is
+  clipped (at an exact 0 a pixel stores 1 with probability 1/8: the mean
+  is up 1/8 level there); elsewhere the triangular noise makes the
+  rounding error's mean independent of the value.
 - **When:** exactly once, when the gradient's own pixel is first written to
-  an 8-bit target. Layer textures, tiles, surfaces, LOD reductions and
-  composites never dither again.
-- **How much:** triangular noise in (−1, 1) LSB, from two reads of one
-  64×64 blue-noise table (void-and-cluster, the same bytes on CPU and GPU),
-  added to the premultiplied values before rounding. Colour stays ≤ alpha.
+  an 8-bit target.
 - **Where not:** alpha 0 and 1 are kept — 1 from `1 − 2⁻¹²` up
   (`paint::OPAQUE`, review round 8): a fully covered opaque pixel's
   alpha is a sum normalised by its own mass and came out up to
@@ -846,9 +1188,44 @@ existed: seed 31).
 - Arithmetic unit tests against the drafts' own worked examples (fix-up,
   line length, extents, degenerate radials, repeating, hints, conversions,
   hue methods, missing components).
-- `texture_cache/tests/gradients.rs`: both backends compared byte for byte.
+- `texture_cache/tests/gradients.rs`: the shader against the CPU model in
+  each backend's own storage (D62, takeover 36: on `wgpu` the same
+  renderer drawing through the CPU's raster; tiny-skia is that model in
+  sRGB-encoded storage).
+- `texture_cache/tests/gradient_storage.rs` (D68): every 8-bit level and
+  every alpha level stored as such, near-black and translucent ramps
+  within rounding of the reference (undithered: the reference rounded, to
+  0.03 of a level at a near tie; dithered: within 1.5 levels), the noise's
+  zero mean, partitions, the CPU raster's hand-off to the shader.
 - `texture_cache/tests/gradient_evidence.rs`: each backend against the
-  `f64` reference, per case class.
+  `f64` reference AS STORED, per case class (D73, takeover 37). The
+  reference's pixel is the box filter of the point colour times the shape,
+  with the shape's coverage analytic (`gradient_reference::exact`: each
+  column integrated over the exact `y` interval the rounded rectangle
+  covers, its corner arcs solved in closed form; adaptive Gauss–Kronrod
+  split at the shape's and the stops' curves), then stored by
+  `gradient_reference::storage` — the declared 8-bit contract above, typed
+  independently of `paint.rs` — for the backend's target (`Srgb` on
+  `wgpu`: colour encoded, alpha linear, the cap in linear light; `Encoded`
+  on tiny-skia), taken over the reference's demonstrated error bound
+  (`1e-8`: every pixel, integrated to an estimate of `1e-12`, moves by at
+  most `5.5e-10` recomputed at `1e-13`; the integrator's own estimate is
+  NOT a bound — at `1e-10` a pixel moved `3.9e-9` — because the colour
+  conversions have kinks no breakpoint marks). The targets are held in STORED LEVELS (colour and alpha,
+  read over a transparent target); the displayed bytes over black and
+  white are checked to be exactly that store composited (either neighbour
+  of the exact value). What storing itself costs against the continuous
+  ideal — on `wgpu` up to 6.3 displayed steps in these cases (Intel,
+  takeover 37: a corner pixel whose alpha is under half a level stores
+  nothing where the ideal shows encode(0.002)), and up to 12.7 possible,
+  one linear alpha level near opaque over white — is reported apart, not
+  counted as the implementation's error. Two `wgpu` classes still miss
+  their targets there (Discontinuous 4, CornerDiscontinuity 5: the shared
+  footprint model's error at hard edges, ~0.001–0.005 linear, magnified by
+  the encode near black; D89). Cross-fades are held to the reference's
+  cross-fade (`gradient_reference::mix`) the same way. Alpha under half a
+  level, dithered and not, is checked to store exactly as the reference
+  (`gradient_storage.rs`).
 - The differential harness's gradient leaves (fills added, replaced and
   removed with no application invalidation).
 - `animate/src/gradient/motion_tests.rs` and the `structured` tests in

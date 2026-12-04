@@ -10,9 +10,17 @@
 //! the same blur over the same layer share cells. Tiles are forced; the
 //! settings and counters are the test's thread's (see `testing`), so the
 //! tests run in parallel.
+//!
+//! Since the finish pass (GLASS), a pane over a tiled layer off the device
+//! lattice takes D56's canonical order cut to the pane, not the cells; the
+//! cells remain for a layer with a CSS filter and a pane past one texture,
+//! and are what these tests cover. The direct glass protocol and
+//! `glass_in_cells` select the cell cache for these fixtures.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
+#[path = "support/direct_glass.rs"]
+mod direct_glass;
 
 use std::time::Duration;
 
@@ -26,10 +34,10 @@ use iced::{Color, Event, Point, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    blur_count, exact_sampling, force_glass_level, force_tiles, glass_records, glass_texels,
+    blur_count, force_glass_level, force_tiles, glass_in_cells, glass_records, glass_texels,
     glass_uncached, headless_tiny_skia, last_glass_plan,
 };
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
+use iced_texture_cache::{Frost, Renderer, TextureCache, cached};
 use iced_texture_cache::{container, scrollable};
 
 const WINDOW: Size = Size::new(1300.0, 80.0);
@@ -164,12 +172,17 @@ fn pane(
     (top, height): (f32, f32),
     radius: f32,
 ) -> El<'static> {
-    container(
-        frosted(source.clone())
-            .radius(radius)
-            .width(width)
-            .height(height),
-    )
+    let frost = Frost {
+        radius,
+        corners: 0.0.into(),
+        filter: iced_animate::filter::FilterList::none(),
+    };
+    container(direct_glass::pane(
+        source,
+        frost,
+        1.0,
+        Size::new(width, height),
+    ))
     .padding(Padding::default().left(left).top(top))
     .into()
 }
@@ -265,15 +278,16 @@ fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
     (worst, pixels)
 }
 
-fn setup() {
-    exact_sampling(true);
+fn setup() -> direct_glass::CompositionRuns {
     force_tiles(true);
+    glass_in_cells(true);
+    direct_glass::CompositionRuns::select(false)
 }
 
 /// A static pane over static content records and blurs nothing after it
 /// settles.
 fn assert_a_static_pane_reblurs_nothing(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let mut window = Window::new(renderer());
     let (_, first) = window.counted(STILL);
     let _ = window.frame(STILL);
@@ -289,7 +303,7 @@ fn assert_a_static_pane_reblurs_nothing(renderer: fn() -> Renderer) {
 /// A change of the member under the first cell records and blurs only that
 /// cell's input; the picture is the from-scratch one.
 fn assert_a_member_change_reblurs_only_its_part(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let mut window = Window::new(renderer());
     for _ in 0..3 {
         let _ = window.frame(STILL);
@@ -321,7 +335,7 @@ fn cells(x0: f32, x1: f32, side: f32) -> std::ops::Range<i64> {
 /// the level it keeps; moved back, nothing; the picture is the from-scratch
 /// one.
 fn assert_moving_the_pane_reblurs_only_new_parts(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let mut window = Window::new(renderer());
     let left = State {
         pane: (0.0, 600.0),
@@ -369,7 +383,7 @@ fn assert_moving_the_pane_reblurs_only_new_parts(renderer: fn() -> Renderer) {
 /// `4 · (1.25 · max(64, 2F) + 2(g + d))²` texels — and
 /// under half of one cell of a fixed 512 grid.
 fn assert_a_small_pane_records_bounded_work(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let mut window = Window::new(renderer());
     let small = State {
         pane: (300.0, 16.0),
@@ -412,9 +426,11 @@ fn assert_a_small_pane_records_bounded_work(renderer: fn() -> Renderer) {
 /// two sizes; and the pictures equal the uncached ones (every input
 /// recorded every frame, on the same cells).
 fn assert_resizing_across_a_level_does_not_thrash(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
+    // Footprints (the pane and the chain's reach, 33 texels, each side):
+    // 246 and 326, either side of the 256 level.
     let narrow = State {
-        pane: (100.0, 200.0),
+        pane: (100.0, 180.0),
         rows: (10.0, 60.0),
         ..STILL
     };
@@ -481,7 +497,7 @@ fn assert_resizing_across_a_level_does_not_thrash(renderer: fn() -> Renderer) {
 /// the same place record and blur what one does; two overlapping, the
 /// union of their cells.
 fn assert_panes_share_cells(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let one = State {
         pane: (0.0, 600.0),
         ..STILL
@@ -514,25 +530,34 @@ fn assert_panes_share_cells(renderer: fn() -> Renderer) {
 /// twelve cells and their parts down to one — is the same picture, byte
 /// for byte, and that of a fresh window choosing for itself.
 fn assert_every_level_gives_the_same_picture(renderer: fn() -> Renderer) {
-    setup();
-    let state = State {
-        pane: (100.0, 300.0),
-        rows: (10.0, 60.0),
-        ..STILL
-    };
-    let chosen = from_scratch(renderer(), state);
-    let mut cells = Vec::new();
-    for side in [64.0, 128.0, 256.0, 512.0] {
-        force_glass_level(Some(side));
-        let shot = from_scratch(renderer(), state);
-        let plan = last_glass_plan();
-        force_glass_level(None);
-        assert_eq!(plan.0, side, "the level forced");
-        cells.push(plan.3);
-        assert_eq!(worst(&shot, &chosen), (0, 0), "{side}-texel cells differ");
+    let _runs = setup();
+    // σ 6 reduces by 2, σ 12 by 4 (`FrostPlan::block`): cells start on
+    // multiples of that block, so their reductions fall on the layer's.
+    for radius in [6.0, 12.0] {
+        let state = State {
+            pane: (100.0, 300.0),
+            rows: (10.0, 60.0),
+            radius,
+            ..STILL
+        };
+        let chosen = from_scratch(renderer(), state);
+        let mut cells = Vec::new();
+        for side in [64.0, 128.0, 256.0, 512.0] {
+            force_glass_level(Some(side));
+            let shot = from_scratch(renderer(), state);
+            let plan = last_glass_plan();
+            force_glass_level(None);
+            assert_eq!(plan.0, side, "the level forced");
+            cells.push(plan.3);
+            assert_eq!(
+                worst(&shot, &chosen),
+                (0, 0),
+                "σ {radius}: {side}-texel cells differ"
+            );
+        }
+        eprintln!("GLASS σ {radius}: cells per level: {cells:?}");
     }
     force_tiles(false);
-    eprintln!("GLASS cells per level: {cells:?}");
 }
 
 /// Under strong minification (the layer at a sixteenth: a device pixel
@@ -542,7 +567,7 @@ fn assert_every_level_gives_the_same_picture(renderer: fn() -> Renderer) {
 /// reads at pixel centres, so a one-pixel part needs only the input around
 /// one point, which its cell holds.
 fn assert_a_minified_layer_reads_alike_at_every_level(renderer: fn() -> Renderer) {
-    setup();
+    let _runs = setup();
     let shots: Vec<Vec<u8>> = [64.0, 512.0]
         .into_iter()
         .map(|side| {

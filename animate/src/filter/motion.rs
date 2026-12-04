@@ -1,0 +1,513 @@
+//! Filter lists animated function by function (Filter Effects 1 §14.1),
+//! every number of every function a leaf of its own spring or ease (R4).
+//!
+//! - **Correspondence.** A new target corresponds to the state when one's
+//!   kinds are a prefix of the other's (`none` being the empty prefix).
+//!   Corresponding functions retarget leaf by leaf, keeping position and
+//!   velocity; functions the target lacks head for their identities (their
+//!   "initial values for interpolation") and keep moving; functions new in
+//!   the target enter at their identities, at rest.
+//! - **Exact removal.** A function past the target's length, resting at its
+//!   identity, is removed: an identity draws nothing (dropping it is
+//!   exact), so repeated retargets never grow the state.
+//! - **Discrete.** Lists that do not correspond switch abruptly, once, from
+//!   what is shown to the target, timed by [`Discrete`] (item 3's R4.8):
+//!   under an ease at progress ½ (CSS), under a spring at the middle of a
+//!   monotonic timeline as long as the spring's perceptual duration.
+//!   Retargeting back to what is shown cancels the switch; retargeting to a
+//!   list that corresponds to what is shown animates from it.
+//! - **Clamping.** Leaves are never clamped, so a spring may overshoot; what
+//!   a handle reads holds used values (negatives at 0, the four "UAs must
+//!   clamp" amounts at 1, colours in range), and a value is settled only
+//!   when every leaf is (R4.10). A target's amounts over 1 clamp before it
+//!   is animated to (F8).
+//! - **Colours.** A drop shadow's colour moves premultiplied through
+//!   [`FilterAnimation::shadow_colors`]: by default CSS `<color>`
+//!   interpolation's space, gamma-encoded sRGB for the legacy colours an
+//!   `iced::Color` is (R4.7's rules, shared with gradient stops).
+//! - **Hues** in degrees are never normalised: `hue-rotate(10deg)` to
+//!   `hue-rotate(1turn)` passes 185°.
+//! - **Exact rest.** A function whose leaves all rest shows its target
+//!   exactly, as authored.
+
+use iced_core::{Color, Vector};
+
+use super::{DropShadow, Filter, FilterKind, FilterList, number, used, with_number};
+use crate::engine::Target;
+use crate::gradient::color::{self, ColorSpace, StopColor};
+use crate::gradient::motion::{
+    LeafSpace, apply_color, components, instant, leaf_space, plan_color, premultiply, timeline,
+    unpremultiply,
+};
+use crate::gradient::{Discrete, StopAnimation};
+use crate::key::MotionKey;
+use crate::structured::{Leaf, Leaves, Reader, Structure};
+use crate::track::Curve;
+use crate::values::Length;
+use crate::{Anim, Motion};
+
+/// How [`Motion::filter`] animates.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FilterAnimation {
+    /// The space drop-shadow colours move through: by default CSS
+    /// `<color>` interpolation's (gamma-encoded sRGB, premultiplied, for
+    /// the legacy colours `iced::Color` holds).
+    pub shadow_colors: StopAnimation,
+    /// How a change between lists that do not correspond — §14.1's
+    /// discrete case — is timed.
+    pub discrete: Discrete,
+}
+
+impl Motion {
+    /// Animates a filter list toward `target` under `curve`, function by
+    /// function; see the [module](super::motion). [`to`](Self::to) is this
+    /// with [`FilterAnimation::default`].
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn filter(
+        &self,
+        key: MotionKey,
+        curve: Curve,
+        target: FilterList,
+        options: FilterAnimation,
+    ) -> Anim<FilterList> {
+        self.structured(
+            key,
+            curve,
+            Animated {
+                list: target,
+                options,
+            },
+        )
+        .0
+    }
+}
+
+impl Target for FilterList {
+    type Output = FilterList;
+
+    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<FilterList> {
+        motion.filter(key, curve, self, FilterAnimation::default())
+    }
+}
+
+/// A list and how it animates: what the structured engine holds as the
+/// target.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Animated {
+    pub(crate) list: FilterList,
+    pub(crate) options: FilterAnimation,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ListState {
+    body: Body,
+}
+
+#[derive(Debug, Clone)]
+enum Body {
+    Live(Live),
+    Switch(Box<Switch>),
+}
+
+/// A pending discrete change: `shown` until the timeline reaches its
+/// threshold (or its instant passes), then `next`.
+#[derive(Debug, Clone)]
+struct Switch {
+    shown: FilterList,
+    timeline: Leaf,
+    threshold: f32,
+    /// The engine-clock instant of the switch, computed once.
+    at: Option<u64>,
+    next: Live,
+}
+
+impl Switch {
+    fn switched(&self, value: f32, clock: u64) -> bool {
+        match self.at {
+            Some(at) => clock >= at,
+            None => value >= self.threshold,
+        }
+    }
+}
+
+/// A list's functions, leaf by leaf.
+#[derive(Debug, Clone)]
+struct Live {
+    functions: Vec<Function>,
+    /// How many functions the target has: those past it head for their
+    /// identities and go once they rest.
+    target_len: usize,
+    options: FilterAnimation,
+}
+
+#[derive(Debug, Clone)]
+struct Function {
+    kind: FilterKind,
+    /// What it shows once every leaf rests.
+    target: Filter,
+    leaves: Numbers,
+}
+
+#[derive(Debug, Clone)]
+enum Numbers {
+    One(Leaf),
+    Shadow {
+        x: Leaf,
+        y: Leaf,
+        blur: Leaf,
+        color: [Leaf; 4],
+        space: LeafSpace,
+    },
+}
+
+/// The leaves as they are now: what a switch freezes.
+struct Now<'a, 'b>(&'a Leaves<'b>);
+
+impl Reader for Now<'_, '_> {
+    fn at(&self, leaf: Leaf) -> f32 {
+        self.0.value(leaf)
+    }
+
+    fn rests(&self, leaf: Leaf) -> bool {
+        self.0.rests_at(leaf, self.0.target(leaf))
+    }
+
+    fn clock(&self) -> u64 {
+        self.0.clock
+    }
+}
+
+impl Function {
+    fn rest(filter: Filter, options: FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
+        let leaves_of = match filter {
+            Filter::DropShadow(shadow) => {
+                let x = leaves.rest(shadow.offset().x);
+                let y = leaves.rest(shadow.offset().y);
+                let blur = leaves.rest(shadow.blur().to_px());
+                let (color, space) = rest_color(shadow.color(), options, leaves);
+                Numbers::Shadow {
+                    x,
+                    y,
+                    blur,
+                    color,
+                    space,
+                }
+            }
+            other => Numbers::One(leaves.rest(number(&other))),
+        };
+        Self {
+            kind: filter.kind(),
+            target: filter,
+            leaves: leaves_of,
+        }
+    }
+
+    /// Points the function at `filter` (of its kind), keeping its motion.
+    fn retarget(&mut self, filter: Filter, options: FilterAnimation, leaves: &mut Leaves<'_>) {
+        self.target = filter;
+        match (&mut self.leaves, filter) {
+            (Numbers::One(leaf), other) => leaves.retarget(*leaf, number(&other)),
+            (
+                Numbers::Shadow {
+                    x,
+                    y,
+                    blur,
+                    color,
+                    space,
+                },
+                Filter::DropShadow(shadow),
+            ) => {
+                leaves.retarget(*x, shadow.offset().x);
+                leaves.retarget(*y, shadow.offset().y);
+                leaves.retarget(*blur, shadow.blur().to_px());
+                let target = StopColor::from(shadow.color());
+                if let Some(plan) =
+                    plan_color(color, *space, &target, options.shadow_colors, leaves)
+                {
+                    apply_color(color, space, plan, leaves);
+                } else {
+                    // Not representable leaf by leaf (a leaf past `f32` in
+                    // the new space): the colour jumps to the target.
+                    for leaf in *color {
+                        leaves.release(leaf);
+                    }
+                    (*color, *space) = rest_color(shadow.color(), options, leaves);
+                }
+            }
+            (Numbers::Shadow { .. }, _) => unreachable!("a shadow retargets to a shadow"),
+        }
+    }
+
+    fn leaves(&self) -> Vec<Leaf> {
+        match &self.leaves {
+            Numbers::One(leaf) => vec![*leaf],
+            Numbers::Shadow {
+                x, y, blur, color, ..
+            } => {
+                let mut all = vec![*x, *y, *blur];
+                all.extend(color);
+                all
+            }
+        }
+    }
+
+    fn release(&self, leaves: &mut Leaves<'_>) {
+        for leaf in self.leaves() {
+            leaves.release(leaf);
+        }
+    }
+
+    fn read(&self, reader: &dyn Reader) -> Filter {
+        if self.leaves().iter().all(|leaf| reader.rests(*leaf)) {
+            return self.target;
+        }
+        used(match &self.leaves {
+            Numbers::One(leaf) => with_number(self.kind, reader.at(*leaf)),
+            Numbers::Shadow {
+                x,
+                y,
+                blur,
+                color,
+                space,
+            } => Filter::DropShadow(
+                DropShadow::new(
+                    Vector::new(reader.at(*x), reader.at(*y)),
+                    read_color(*space, color.map(|l| reader.at(l))),
+                )
+                .with_blur(Length::px(reader.at(*blur))),
+            ),
+        })
+    }
+}
+
+/// Colour leaves resting at `color`, premultiplied in the leaf space the
+/// options give a legacy colour.
+fn rest_color(
+    color: Color,
+    options: FilterAnimation,
+    leaves: &mut Leaves<'_>,
+) -> ([Leaf; 4], LeafSpace) {
+    let space = leaf_space(options.shadow_colors, true, true);
+    let (c, alpha) = components(&StopColor::from(color), space.space);
+    let values = premultiply(
+        space.space,
+        c.map(|v| v.unwrap_or(0.0)),
+        alpha.unwrap_or(0.0),
+    );
+    (values.map(|v| leaves.rest(v)), space)
+}
+
+/// A colour's leaves as the colour they show: in sRGB, clamped there for
+/// sRGB leaves (a spring's overshoot), gamut-mapped (CSS Color 4 §13) from
+/// any other space.
+fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
+    let (c, alpha) = unpremultiply(space.space, values);
+    let alpha = alpha.clamp(0.0, 1.0) as f32;
+    let rgb = if space.space == ColorSpace::Srgb {
+        c.map(|v| v as f32)
+    } else {
+        let linear = color::from_xyz(ColorSpace::SrgbLinear, color::to_xyz(space.space, c));
+        color::gamut_map(linear.map(|v| v as f32)).map(color::encode_srgb)
+    };
+    let [r, g, b] = rgb.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+    Color { r, g, b, a: alpha }
+}
+
+impl Live {
+    fn rest(list: &FilterList, options: FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
+        Self {
+            functions: list
+                .filters()
+                .iter()
+                .map(|f| Function::rest(*f, options, leaves))
+                .collect(),
+            target_len: list.filters().len(),
+            options,
+        }
+    }
+
+    /// Retargets to `list` if it corresponds (§14.1); `false`, nothing
+    /// changed, otherwise.
+    fn retarget(
+        &mut self,
+        list: &FilterList,
+        options: FilterAnimation,
+        leaves: &mut Leaves<'_>,
+    ) -> bool {
+        let target = list.filters();
+        let corresponds = self
+            .functions
+            .iter()
+            .zip(target)
+            .all(|(f, t)| f.kind == t.kind());
+        if !corresponds {
+            return false;
+        }
+        self.options = options;
+        for (i, function) in self.functions.iter_mut().enumerate() {
+            let to = target
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| function.kind.identity());
+            function.retarget(to, options, leaves);
+        }
+        for to in target.iter().skip(self.functions.len()) {
+            let mut entering = Function::rest(to.kind().identity(), options, leaves);
+            entering.retarget(*to, options, leaves);
+            self.functions.push(entering);
+        }
+        self.target_len = target.len();
+        true
+    }
+
+    fn release(&self, leaves: &mut Leaves<'_>) {
+        for function in &self.functions {
+            function.release(leaves);
+        }
+    }
+
+    /// Removes, from the end, functions past the target that rest at their
+    /// identities.
+    fn prune(&mut self, leaves: &mut Leaves<'_>) {
+        while self.functions.len() > self.target_len {
+            let last = self.functions.last().expect("past the target");
+            let rests = last
+                .leaves()
+                .iter()
+                .all(|leaf| leaves.rests_at(*leaf, leaves.target(*leaf)));
+            if !rests {
+                break;
+            }
+            let last = self.functions.pop().expect("past the target");
+            last.release(leaves);
+        }
+    }
+
+    fn read(&self, reader: &dyn Reader) -> FilterList {
+        FilterList::from_used(self.functions.iter().map(|f| f.read(reader)).collect())
+    }
+}
+
+/// A switch from what `live` shows now to `list`.
+fn switch(
+    live: &Live,
+    list: &FilterList,
+    options: FilterAnimation,
+    leaves: &mut Leaves<'_>,
+) -> Switch {
+    let shown = live.read(&Now(leaves));
+    let next = Live::rest(list, options, leaves);
+    let (curve, threshold, after) = timeline(leaves.curve(), options.discrete);
+    let at = instant(leaves.clock, after);
+    let timeline = leaves.enter_with(curve, 0.0, 1.0);
+    Switch {
+        shown,
+        timeline,
+        threshold,
+        at,
+        next,
+    }
+}
+
+impl Structure for Animated {
+    type State = ListState;
+    type Output = FilterList;
+
+    fn rest(&self, leaves: &mut Leaves<'_>) -> ListState {
+        ListState {
+            body: Body::Live(Live::rest(&self.list, self.options, leaves)),
+        }
+    }
+
+    fn retarget(&self, state: &mut ListState, leaves: &mut Leaves<'_>) {
+        match &mut state.body {
+            Body::Live(live) => {
+                if live.retarget(&self.list, self.options, leaves) {
+                    return;
+                }
+                let pending = switch(live, &self.list, self.options, leaves);
+                live.release(leaves);
+                state.body = Body::Switch(Box::new(pending));
+            }
+            Body::Switch(pending) => {
+                let switched = pending.switched(leaves.value(pending.timeline), leaves.clock);
+                leaves.release(pending.timeline);
+                if switched {
+                    // It has switched: what shows is `next`, live.
+                    let next = pending.next.clone();
+                    state.body = Body::Live(next);
+                    self.retarget(state, leaves);
+                    return;
+                }
+                pending.next.release(leaves);
+                // From what is shown: back to it, or on to a list that
+                // corresponds to it, animates; anything else switches anew.
+                let mut from = Live::rest(&pending.shown, self.options, leaves);
+                if from.retarget(&self.list, self.options, leaves) {
+                    state.body = Body::Live(from);
+                } else {
+                    let fresh = switch(&from, &self.list, self.options, leaves);
+                    from.release(leaves);
+                    state.body = Body::Switch(Box::new(fresh));
+                }
+            }
+        }
+    }
+
+    fn timelines(state: &ListState) -> Vec<Leaf> {
+        match &state.body {
+            Body::Switch(pending) => vec![pending.timeline],
+            Body::Live(_) => Vec::new(),
+        }
+    }
+
+    /// A pending switch's timeline comes from the curve: a new curve starts
+    /// a new one (R4.8's retarget mid-timeline); one that has switched shows
+    /// its next state for good.
+    fn restart_timelines(state: &mut ListState, leaves: &mut Leaves<'_>) {
+        let Body::Switch(pending) = &mut state.body else {
+            return;
+        };
+        let switched = pending.switched(leaves.value(pending.timeline), leaves.clock);
+        leaves.release(pending.timeline);
+        if switched {
+            state.body = Body::Live(pending.next.clone());
+            return;
+        }
+        let (curve, threshold, after) = timeline(leaves.curve(), pending.next.options.discrete);
+        pending.timeline = leaves.enter_with(curve, 0.0, 1.0);
+        pending.threshold = threshold;
+        pending.at = instant(leaves.clock, after);
+    }
+
+    fn prune(state: &mut ListState, leaves: &mut Leaves<'_>) {
+        if let Body::Switch(pending) = &state.body
+            && leaves.rests_at(pending.timeline, 1.0)
+        {
+            leaves.release(pending.timeline);
+            state.body = Body::Live(pending.next.clone());
+        }
+        if let Body::Live(live) = &mut state.body {
+            live.prune(leaves);
+        }
+    }
+
+    fn read(state: &ListState, reader: &dyn Reader) -> FilterList {
+        match &state.body {
+            Body::Live(live) => live.read(reader),
+            Body::Switch(pending) => {
+                if pending.switched(reader.at(pending.timeline), reader.clock()) {
+                    pending.next.read(reader)
+                } else {
+                    pending.shown.clone()
+                }
+            }
+        }
+    }
+}

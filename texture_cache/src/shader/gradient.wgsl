@@ -1,17 +1,39 @@
-// CSS gradients, filtered per pixel. Mirrors `iced_animate::gradient`
-// (field.rs, filter.rs, resolve.rs, color.rs, paint.rs) operation for
-// operation; see docs/design/gradient.md. Built-ins with loose WGSL
+// CSS gradients, filtered per pixel: the FAST PATH of `iced_animate::gradient`
+// (field.rs, filter.rs, resolve.rs, color.rs, paint.rs), mirrored operation
+// for operation; see docs/design/gradient.md. Built-ins with loose WGSL
 // accuracy bounds (atan2: 4096 ULP) are replaced by the same polynomial
 // the CPU uses.
+//
+// Build round (2026-12-02, the release blocker): every pixel the exact
+// algorithm takes anywhere but its fast path — a pixel the painted shape
+// covers in part (its sub-pixels, D89's refinement), a conic or radial
+// pixel near its centre, a conic pixel over a jump of the colour (its
+// sweep), a radial one over a jump or where the circles bow across it (its
+// disk) — is computed on the CPU, with the very algorithm the CPU raster
+// runs (`gradient/edges.rs`), and handed to this shader as stored bytes in
+// the draw's store: per shown row, the columns the fast path draws and the
+// CPU's pixels, sorted. What is left here is the wholly covered pixel's
+// footprint filter (`Resolved::pixel_local` past its exact branches),
+// dithering and quantisation.
+//
+// Specialised (2026-12-01): `gpu.rs` builds one pipeline per `Variant`, the
+// features its draw's terms use, from this text with the lines between
+// `//#if a | b` and `//#endif` (`//#else` the alternative) kept only when
+// one of the features named is on. Each block left out is code a runtime
+// test of a term's header keeps every term of that draw from reaching
+// (its field kind, its period, its colour space, a snapshot term); an
+// `//#else` stands where the language needs a value or a block for it,
+// unreached. With every feature on, the text is the shader `gpu.rs`'s
+// hash pins.
 
 struct Params {
     // The device placement.
     origin_scale: vec4<f32>,  // box origin (device px, f32: unused, see `fields`), 1/scale, opacity
-    rect: vec4<f32>,          // painted straight edges [l, t, r, b]
-    corners_rect: vec4<f32>,  // the shape's own rectangle
-    radii01: vec4<f32>,       // (rx, ry) top-left, top-right
-    radii23: vec4<f32>,       // bottom-right, bottom-left
-    anchor_dither: vec4<f32>, // anchor x, y, dither, unused
+    rect: vec4<f32>,          // painted straight edges [l, t, r, b] (unused: the CPU's rows)
+    corners_rect: vec4<f32>,  // the shape's own rectangle (unused: the CPU's rows)
+    radii01: vec4<f32>,       // (rx, ry) top-left, top-right (unused: the CPU's rows)
+    radii23: vec4<f32>,       // bottom-right, bottom-left (unused: the CPU's rows)
+    anchor_dither: vec4<f32>, // anchor x, y, dither, 1 for an sRGB target (D68)
     counts: vec4<u32>,        // terms, unused, unused, 0 (`opaque`'s key)
     box_size: vec4<f32>,      // the gradient box, logical px; the snapshot's extent, texels
     snapshot: vec4<u32>,      // the uploaded texels' first column, row; the grid's width, height
@@ -22,28 +44,41 @@ struct Params {
     // (`Field::origin`), computed in f64 on the CPU, so a point's offset
     // from it keeps f32's precision however far the box's corner is.
     fields: array<vec4<f32>, 8>,
+    // The CPU's pixels (`edges.rs`): x the store offset of the rows'
+    // table, y the first row (framebuffer), z the rows, w the store offset
+    // of the listed pixels.
+    edges: vec4<u32>,
+    // Per gradient term, its header (`iced_animate::gradient::Packed::
+    // header`, 16 vectors; also in the store, before its segments): read
+    // here, where every pixel reads the same vectors, as uniforms.
+    headers: array<vec4<f32>, 128>,
+    // The shader's tables (`gpu.rs` `tables`), as words: the blue noise's
+    // 4 096 bytes (1 024 words, four bytes each), the 256 `CAPS` levels (64
+    // words), `DECODED`'s 256 values (their bits), then padding.
+    tables: array<vec4<u32>, 512>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 //@BINDING
 @group(0) @binding(1) var snapshot: texture_2d<f32>;
 
-// The term being evaluated: its header
-// (`iced_animate::gradient::Packed::header`) and where its segments start.
-var<private> header: array<vec4<f32>, 16>;
+// The term being evaluated: its index, and where its segments start in
+// the store. Its header is read where it is used, not copied into a
+// private array a thread would hold throughout.
+var<private> term_index: u32;
 var<private> seg_base: u32;
 
 fn load_term(t: u32) {
-    let base = params.terms[t].x;
-    for (var i = 0u; i < 16u; i += 1u) {
-        header[i] = fetch(base + i);
-    }
-    seg_base = base + 16u;
+    term_index = t;
+    seg_base = params.terms[t].x + 16u;
 }
+
+fn hdr(i: u32) -> vec4<f32> { return params.headers[term_index * 16u + i]; }
 
 fn is_snapshot(t: u32) -> bool { return params.terms[t].z == 1u; }
 fn term_weight(t: u32) -> f32 { return bitcast<f32>(params.terms[t].y); }
 
+//#if snapshot
 // As `Grid::sample_device`: bilinear, clamped to the edge texels, the
 // raster stretched over the current gradient box; `point` a device point, term
 // `t`'s `fields` the device position of the first uploaded texel's centre
@@ -78,6 +113,7 @@ fn snapshot_sample(point: vec2<f32>, t: u32) -> vec4<f32> {
     let bottom = c + (d - c) * fx;
     return top + (bottom - top) * fy;
 }
+//#endif
 
 //@CONSTANTS
 
@@ -121,30 +157,39 @@ fn segment_start(k: u32) -> f32 {
     return fetch(seg_base + k * SEGMENT_LEN).x;
 }
 
+// The last segment's end.
+fn segment_end(k: u32) -> f32 {
+    return fetch(seg_base + k * SEGMENT_LEN).y;
+}
+
 fn constant(s: Segment) -> bool {
     return all(s.c0 == s.c1);
 }
 
-fn count() -> u32 { return u32(header[6].x); }
-fn has_period() -> bool { return header[6].y != 0.0; }
-fn period_first() -> f32 { return header[6].z; }
-fn period_length() -> f32 { return header[6].w; }
-fn is_solid() -> bool { return header[7].x != 0.0; }
-fn field_kind() -> u32 { return u32(header[0].x); }
+fn count() -> u32 { return u32(hdr(6u).x); }
+fn has_period() -> bool { return hdr(6u).y != 0.0; }
+fn period_first() -> f32 { return hdr(6u).z; }
+fn period_length() -> f32 { return hdr(6u).w; }
+fn is_solid() -> bool { return hdr(7u).x != 0.0; }
+fn field_kind() -> u32 { return u32(hdr(0u).x); }
 fn is_conic() -> bool { return field_kind() == 4u; }
 
 // ---- colour (color.rs) ------------------------------------------------
 
+//#if a98 | prophoto | rec2020
 fn sign_pow(v: f32, e: f32) -> f32 {
     if v == 0.0 { return 0.0; }
     return sign(v) * pow(abs(v), e);
 }
+//#endif
 
+//#if srgb_curve | hsl | hwb
 fn decode_srgb(v: f32) -> f32 {
     let a = abs(v);
     if a <= 0.04045 { return v / 12.92; }
     return sign(v) * pow((a + 0.055) / 1.055, 2.4);
 }
+//#endif
 
 fn encode_srgb(v: f32) -> f32 {
     let a = abs(v);
@@ -161,9 +206,9 @@ fn mul3(m: array<f32, 9>, v: vec3<f32>) -> vec3<f32> {
 }
 
 fn mat(v: vec3<f32>) -> vec3<f32> {
-    let m0 = header[3];
-    let m1 = header[4];
-    let m2 = header[5];
+    let m0 = hdr(3u);
+    let m1 = hdr(4u);
+    let m2 = hdr(5u);
     return vec3(
         m0.x * v.x + m0.y * v.y + m0.z * v.z,
         m1.x * v.x + m1.y * v.y + m1.z * v.z,
@@ -171,11 +216,14 @@ fn mat(v: vec3<f32>) -> vec3<f32> {
     );
 }
 
+//#if lch | oklch
 fn polar_to_rect(c: vec3<f32>) -> vec3<f32> {
     let h = c.z * RADIANS;
     return vec3(c.x, c.y * cos(h), c.y * sin(h));
 }
+//#endif
 
+//#if lab | lch
 fn lab_to_xyz_d50(lab: vec3<f32>) -> vec3<f32> {
     let kappa = KAPPA;
     let epsilon = EPSILON;
@@ -193,26 +241,30 @@ fn lab_to_xyz_d50(lab: vec3<f32>) -> vec3<f32> {
     if f2 * f2 * f2 > epsilon { z = f2 * f2 * f2; }
     return vec3(x, y, z) * D50_WHITE;
 }
+//#endif
 
 fn oklab_to_lms_cubed(lab: vec3<f32>) -> vec3<f32> {
     let lms = mul3(OKLAB_TO_LMS, lab);
     return lms * lms * lms;
 }
 
+//#if hsl | hwb
 fn hsl_to_srgb(h: f32, s0: f32, l0: f32) -> vec3<f32> {
     let s = s0 / 100.0;
     let l = l0 / 100.0;
     var out: vec3<f32>;
-    for (var i = 0u; i < 3u; i += 1u) {
+    for (var i = 0u; i < kept(3u); i += 1u) {
         let n = select(select(4.0, 8.0, i == 1u), 0.0, i == 0u);
         let x = n + h / 30.0;
-        let k = x - 12.0 * floor(x / 12.0);
+        let k = x - 12.0 * floor(divide(x, 12.0));
         let a = s * min(l, 1.0 - l);
         out[i] = l - a * max(min(min(k - 3.0, 9.0 - k), 1.0), -1.0);
     }
     return out;
 }
+//#endif
 
+//#if hwb
 fn hwb_to_srgb(h: f32, w0: f32, b0: f32) -> vec3<f32> {
     let w = w0 / 100.0;
     let b = b0 / 100.0;
@@ -222,15 +274,23 @@ fn hwb_to_srgb(h: f32, w0: f32, b0: f32) -> vec3<f32> {
     }
     return hsl_to_srgb(h, 100.0, 50.0) * (1.0 - w - b) + vec3(w);
 }
+//#endif
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
-    switch u32(header[2].x) {
+    switch u32(hdr(2u).x) {
+//#if srgb_curve
         case 0u: { return mat(vec3(decode_srgb(c.x), decode_srgb(c.y), decode_srgb(c.z))); }
+//#endif
+//#if linear_rgb
         case 1u: { return mat(c); }
+//#endif
+//#if a98
         case 2u: {
             let e = A98_GAMMA;
             return mat(vec3(sign_pow(c.x, e), sign_pow(c.y, e), sign_pow(c.z, e)));
         }
+//#endif
+//#if prophoto
         case 3u: {
             var v = c;
             for (var i = 0u; i < 3u; i += 1u) {
@@ -238,24 +298,42 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
             }
             return mat(v);
         }
+//#endif
+//#if rec2020
         case 4u: { return mat(vec3(sign_pow(c.x, 2.4), sign_pow(c.y, 2.4), sign_pow(c.z, 2.4))); }
+//#endif
+//#if lab
         case 5u: { return mat(lab_to_xyz_d50(c)); }
+//#endif
+//#if lch
         case 6u: { return mat(lab_to_xyz_d50(polar_to_rect(c))); }
+//#endif
+//#if oklab
         case 7u: { return mat(oklab_to_lms_cubed(c)); }
+//#endif
+//#if oklch
         case 8u: { return mat(oklab_to_lms_cubed(polar_to_rect(c))); }
+//#endif
+//#if hsl
         case 9u: {
             let s = hsl_to_srgb(c.x, c.y, c.z);
             return mat(vec3(decode_srgb(s.x), decode_srgb(s.y), decode_srgb(s.z)));
         }
+//#endif
         default: {
+//#if hwb
             let s = hwb_to_srgb(c.x, c.y, c.z);
             return mat(vec3(decode_srgb(s.x), decode_srgb(s.y), decode_srgb(s.z)));
+//#else
+            // No term of this draw is in a space left out (unreached).
+            return c;
+//#endif
         }
     }
 }
 
 fn hue_index() -> i32 {
-    let kind = u32(header[2].x);
+    let kind = u32(hdr(2u).x);
     if kind == 6u || kind == 8u { return 2; }
     if kind == 9u || kind == 10u { return 0; }
     return -1;
@@ -289,7 +367,7 @@ fn cast_ray(start: vec3<f32>, end: vec3<f32>) -> Ray {
     var out: Ray;
     out.found = false;
     let direction = end - start;
-    for (var i = 0u; i < 3u; i += 1u) {
+    for (var i = 0u; i < kept(3u); i += 1u) {
         let a = start[i];
         let d = direction[i];
         length = max(length, abs(d));
@@ -330,7 +408,7 @@ fn gamut_map(rgb: vec3<f32>) -> vec3<f32> {
     let high = 1.0 - 1e-5;
     var current = rgb;
     var last = rgb;
-    for (var i = 0u; i < 4u; i += 1u) {
+    for (var i = 0u; i < kept(4u); i += 1u) {
         if i > 0u {
             let here = srgb_to_oklab(current);
             let c = length(here.yz);
@@ -353,7 +431,8 @@ fn gamut_map(rgb: vec3<f32>) -> vec3<f32> {
 fn decode(sample: vec4<f32>) -> vec4<f32> {
     let alpha = sample.w;
     if alpha <= 0.0 { return vec4(0.0); }
-    if header[2].z != 0.0 && alpha <= 1.0
+    let flags = hdr(2u);
+    if flags.z != 0.0 && alpha <= 1.0
         && all(sample.xyz >= vec3(0.0)) && all(sample.xyz <= vec3(alpha)) {
         return sample;
     }
@@ -365,7 +444,7 @@ fn decode(sample: vec4<f32>) -> vec4<f32> {
     let linear = gamut_map(to_linear(c));
     let a = min(alpha, 1.0);
     var out = linear;
-    if header[2].y != 0.0 {
+    if flags.y != 0.0 {
         out = vec3(encode_srgb(linear.x), encode_srgb(linear.y), encode_srgb(linear.z));
     }
     return vec4(out * a, a);
@@ -401,21 +480,29 @@ fn find(t: f32) -> u32 {
     return max(lo, 1u) - 1u;
 }
 
-fn sample_line(t0: f32) -> vec4<f32> {
-    if is_solid() { return header[8]; }
+// As resolve.rs `sample` at `t0` (`given` false), or `sample_in` of
+// segment `k` at `t0` (`given` true): the colour at one point, from one
+// call site (`filtered`'s), so the colour decoding is inlined once.
+fn sample_point(t0: f32, k_given: u32, given: bool) -> vec4<f32> {
     var t = t0;
-    if has_period() {
-        let first = period_first();
-        let length = period_length();
-        let x = opaque(t - first);
-        t = first + (x - length * floor(x / length));
+    var k = k_given;
+    if !given {
+        if is_solid() { return hdr(8u); }
+//#if period
+        if has_period() {
+            let first = period_first();
+            let length = period_length();
+            let x = opaque(t - first);
+            t = first + (x - length * floor(divide(x, length)));
+        }
+//#endif
+        let n = count();
+        if n == 0u { return hdr(9u); }
+        if t < segment_start(0u) { return hdr(9u); }
+        if t >= segment_end(n - 1u) { return hdr(10u); }
+        k = find(t);
     }
-    let n = count();
-    if n == 0u { return header[9]; }
-    if t < segment_start(0u) { return header[9]; }
-    let last = segment(n - 1u);
-    if t >= last.end { return header[10]; }
-    return sample_in(segment(find(t)), t);
+    return sample_in(segment(k), t);
 }
 
 // ---- integration (filter.rs) ------------------------------------------
@@ -468,17 +555,23 @@ fn graded_piece(k: u32, levels: u32, toward_end: bool) -> vec2<f32> {
     return vec2(near, far);
 }
 
-// As filter.rs `partial`: a whole segment from its moments; a part by
-// 3-point Gauss–Legendre on pieces graded toward a steep hint's end.
+// As filter.rs `partial`: a constant segment's colour times the weight's
+// mass; a whole segment from its moments; a part by 3-point
+// Gauss–Legendre on pieces graded toward a steep hint's end. One decoding
+// site, in a loop the compiler cannot unroll (`kept`): the constant's one
+// value, or each piece's three nodes in turn.
 fn partial(s: Segment, a: f32, b: f32, w: Weight) -> vec4<f32> {
     if b <= a { return vec4(0.0); }
-    if constant(s) { return decode(s.c0) * weight_over(w, a, b); }
-    let whole = a <= s.start && b >= s.end;
-    if whole && header[7].z != 0.0 {
-        return weight_at(w, s.start) * s.m0 + w.w1 * s.m1;
+    let flat = constant(s);
+    if !flat {
+        let whole = a <= s.start && b >= s.end;
+        if whole && hdr(7u).z != 0.0 {
+            return weight_at(w, s.start) * s.m0 + w.w1 * s.m1;
+        }
     }
     // As filter.rs `quadrature`: graded over the stop pair's own interval.
-    let levels = grading_levels(s.hint);
+    var levels = 0u;
+    if !flat { levels = grading_levels(s.hint); }
     let toward_end = s.hint > 1.0;
     var origin = s.start;
     var length = s.end - s.start;
@@ -489,20 +582,32 @@ fn partial(s: Segment, a: f32, b: f32, w: Weight) -> vec4<f32> {
     var nodes = array<f32, 3>(-G3X, 0.0, G3X);
     var weights = array<f32, 3>(G3W0, G3W1, G3W0);
     var out = vec4(0.0);
-    for (var k = 0u; k <= levels; k += 1u) {
-        let piece = graded_piece(k, levels, toward_end);
-        // The pair's own ends are [a, b]'s, as filter.rs `quadrature`.
-        var pa = a;
-        if piece.x != 0.0 { pa = max(origin + piece.x * length, a); }
-        var pb = b;
-        if piece.y != 1.0 { pb = min(origin + piece.y * length, b); }
-        if pb <= pa { continue; }
-        let mid = 0.5 * (pa + pb);
-        let half = 0.5 * (pb - pa);
-        for (var i = 0u; i < 3u; i += 1u) {
+    var steps = 3u * (levels + 1u);
+    if flat { steps = 1u; }
+    for (var q = 0u; q < kept(steps); q += 1u) {
+        var c = s.c0;
+        var factor = 0.0;
+        if flat {
+            factor = weight_over(w, a, b);
+        } else {
+            let k = q / 3u;
+            let i = q % 3u;
+            let piece = graded_piece(k, levels, toward_end);
+            // The pair's own ends are [a, b]'s, as filter.rs `quadrature`.
+            var pa = a;
+            if piece.x != 0.0 { pa = max(origin + piece.x * length, a); }
+            var pb = b;
+            if piece.y != 1.0 { pb = min(origin + piece.y * length, b); }
+            if pb <= pa { continue; }
+            let mid = 0.5 * (pa + pb);
+            let half = 0.5 * (pb - pa);
             let u = mid + half * nodes[i];
-            out += sample_in(s, u) * (weights[i] * half * weight_at(w, u));
+            // As `sample_in` (the segment is not constant).
+            let p = clamp((u - s.origin) * s.inv_len, 0.0, 1.0);
+            c = s.c0 + (s.c1 - s.c0) * ease(p, s.hint);
+            factor = weights[i] * half * weight_at(w, u);
         }
+        out += decode(c) * factor;
     }
     return out;
 }
@@ -513,7 +618,7 @@ fn partial(s: Segment, a: f32, b: f32, w: Weight) -> vec4<f32> {
 // in the CPU's order. The tree follows the segments: node v's two vectors
 // at 2v, 2v + 1; header[7].w its leaf count.
 fn whole(lo: u32, hi: u32) -> array<vec4<f32>, 2> {
-    let size = u32(header[7].w);
+    let size = u32(hdr(7u).w);
     let tree = seg_base + count() * SEGMENT_LEN;
     let r = segment_start(lo);
     var d0 = vec4(0.0);
@@ -549,12 +654,12 @@ fn line_integral(a0: f32, b0: f32, w: Weight) -> vec4<f32> {
     if b0 <= a0 { return out; }
     let n = count();
     if n == 0u {
-        return header[9] * weight_over(w, a0, b0);
+        return hdr(9u) * weight_over(w, a0, b0);
     }
     let lo = segment_start(0u);
-    let hi = segment(n - 1u).end;
-    if a0 < lo { out += header[9] * weight_over(w, a0, min(b0, lo)); }
-    if b0 > hi { out += header[10] * weight_over(w, max(a0, hi), b0); }
+    let hi = segment_end(n - 1u);
+    if a0 < lo { out += hdr(9u) * weight_over(w, a0, min(b0, lo)); }
+    if b0 > hi { out += hdr(10u) * weight_over(w, max(a0, hi), b0); }
     let a = max(a0, lo);
     let b = min(b0, hi);
     if b <= a { return out; }
@@ -565,7 +670,7 @@ fn line_integral(a0: f32, b0: f32, w: Weight) -> vec4<f32> {
     var highs = array<f32, 2>(b, b);
     var pieces = 1u;
     if i != j {
-        highs[0] = segment(i).end;
+        highs[0] = segment_end(i);
         pieces = 2u;
         if j > i + 1u {
             let r = segment_start(i + 1u);
@@ -574,7 +679,7 @@ fn line_integral(a0: f32, b0: f32, w: Weight) -> vec4<f32> {
             out += k0 * sums[0] + w.w1 * sums[1];
         }
     }
-    for (var k = 0u; k < pieces; k += 1u) {
+    for (var k = 0u; k < kept(pieces); k += 1u) {
         out += partial(segment(which[k]), lows[k], highs[k], w);
     }
     return out;
@@ -586,11 +691,12 @@ fn repeated_integral(a: f32, b: f32, w: Weight) -> vec4<f32> {
     var shift = array<f32, 2>(0.0, 0.0);
     var pieces = 1u;
     var out = vec4(0.0);
+//#if period
     if has_period() {
         let origin = period_first();
         let length = period_length();
-        let ja = floor((a - origin) / length);
-        let jb = floor((b - origin) / length);
+        let ja = floor(divide(a - origin, length));
+        let jb = floor(divide(b - origin, length));
         shift[0] = ja * length;
         lows[0] = opaque(a - shift[0]);
         highs[0] = opaque(b - shift[0]);
@@ -604,27 +710,29 @@ fn repeated_integral(a: f32, b: f32, w: Weight) -> vec4<f32> {
             if n > 0.0 {
                 let mean_j = 0.5 * (ja + jb);
                 let k0 = n * weight_at(w, origin + mean_j * length);
-                out += k0 * header[11] + n * w.w1 * header[13];
+                out += k0 * hdr(11u) + n * w.w1 * hdr(13u);
             }
         }
     }
-    for (var k = 0u; k < pieces; k += 1u) {
+//#endif
+    for (var k = 0u; k < kept(pieces); k += 1u) {
         out += line_integral(lows[k], highs[k], shifted(w, shift[k]));
     }
     return out;
 }
 
 fn integral(a: f32, b: f32, w: Weight) -> vec4<f32> {
-    if is_solid() { return header[8] * weight_over(w, a, b); }
+    if is_solid() { return hdr(8u) * weight_over(w, a, b); }
     var lows = array<f32, 2>(a, 0.0);
     var highs = array<f32, 2>(b, 0.0);
     var shift = array<f32, 2>(0.0, 0.0);
     var pieces = 1u;
     var out = vec4(0.0);
+//#if conic
     if is_conic() {
         let length = 360.0;
-        let ja = floor(a / length);
-        let jb = floor(b / length);
+        let ja = floor(divide(a, length));
+        let jb = floor(divide(b, length));
         shift[0] = ja * length;
         lows[0] = opaque(a - shift[0]);
         highs[0] = opaque(b - shift[0]);
@@ -638,24 +746,29 @@ fn integral(a: f32, b: f32, w: Weight) -> vec4<f32> {
             if n > 0.0 {
                 let mean_j = 0.5 * (ja + jb);
                 let k0 = n * weight_at(w, mean_j * length);
-                out += k0 * header[14] + n * w.w1 * header[15];
+                out += k0 * hdr(14u) + n * w.w1 * hdr(15u);
             }
         }
     }
-    for (var k = 0u; k < pieces; k += 1u) {
+//#endif
+    for (var k = 0u; k < kept(pieces); k += 1u) {
         out += repeated_integral(lows[k], highs[k], shifted(w, shift[k]));
     }
     return out;
 }
 
 fn reduce(s: f32) -> f32 {
-    if is_conic() { return s - 360.0 * floor(s / 360.0); }
+//#if conic
+    if is_conic() { return s - 360.0 * floor(divide(s, 360.0)); }
+//#endif
+//#if period
     if has_period() {
         let first = period_first();
         let length = period_length();
         let x = opaque(s - first);
-        return first + (x - length * floor(x / length));
+        return first + (x - length * floor(divide(x, length)));
     }
+//#endif
     return s;
 }
 
@@ -669,6 +782,11 @@ fn reduce(s: f32) -> f32 {
 // passes through here: an XOR with a uniform that is always 0, which a
 // compiler cannot fold without knowing the uniform's value.
 fn opaque(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ params.counts.w); }
+
+// A loop bound the compiler cannot see (`counts.w` is 0): a small loop
+// around the colour decoding stays a loop, not unrolled into copies of it
+// (Mesa inlines every call and unrolls every loop it can count).
+fn kept(n: u32) -> u32 { return n | params.counts.w; }
 
 // Finiteness by bit pattern (the exponent field all ones: an infinity or a
 // NaN), which WGSL guarantees; comparisons with infinities and NaNs it
@@ -697,13 +815,14 @@ struct Limit {
 // As filter.rs `limit`: a centre or footprint past f32, a footprint over a
 // million periods or turns, and integrals past f32.
 fn limit(s: f32, a: f32, wild: bool) -> Limit {
-    let moments = header[7].z != 0.0;
+    let moments = hdr(7u).z != 0.0;
+//#if conic | period
     if is_conic() || has_period() {
         var length = 360.0;
-        var average = header[14] / 360.0;
+        var average = hdr(14u) / 360.0;
         if !is_conic() {
             length = period_length();
-            average = header[11] / length;
+            average = hdr(11u) / length;
         }
         if !moments {
             if finite(s) { return Limit(true, true, vec4(0.0)); }
@@ -712,10 +831,11 @@ fn limit(s: f32, a: f32, wild: bool) -> Limit {
         if wild || !reach_finite(s, a) || a * 1e-6 >= length { return Limit(true, false, average); }
         return Limit(false, false, vec4(0.0));
     }
-    let middle = 0.5 * header[9] + 0.5 * header[10];
+//#endif
+    let middle = 0.5 * hdr(9u) + 0.5 * hdr(10u);
     if is_nan(s) || (finite(s) && (wild || !reach_finite(s, a))) { return Limit(true, false, middle); }
-    if !finite(s) && !sign_bit(s) { return Limit(true, false, header[10]); }
-    if !finite(s) { return Limit(true, false, header[9]); }
+    if !finite(s) && !sign_bit(s) { return Limit(true, false, hdr(10u)); }
+    if !finite(s) { return Limit(true, false, hdr(9u)); }
     if !moments { return Limit(true, true, vec4(0.0)); }
     return Limit(false, false, vec4(0.0));
 }
@@ -730,101 +850,152 @@ fn filtered(s0: f32, alpha: f32, beta: f32, fold: bool) -> vec4<f32> {
     let a = max(abs(alpha), abs(beta));
     let b = min(abs(alpha), abs(beta));
     var s = s0;
-    if fold {
-        if a < 1e-6 { return sample_line(abs(s0)); }
-    } else {
-        s = reduce(s0);
-        // A footprint that is not a number reaches past f32 (filter.rs).
-        let wild = !finite(alpha) || !finite(beta);
-        let limited = limit(s, a, wild);
-        if limited.hit && !limited.sample { return limited.value; }
-        if a < 1e-6 || limited.hit { return sample_line(s); }
-    }
-    let n = count();
-    // As filter.rs: a footprint wholly in a pad, from the distances to the
-    // line's ends, before any endpoint is built.
-    if !fold && !has_period() && !is_conic() && n > 0u {
-        let reach = 0.5 * a + 0.5 * b;
-        if segment(n - 1u).end - s <= -reach { return header[10]; }
-        if segment_start(0u) - s >= reach { return header[9]; }
-    }
-    // Within one segment (one smooth piece): the centre value, or the
-    // trapezoid in the footprint's own coordinate (filter.rs `local`).
-    if !fold && !is_solid() && n > 0u {
-        let half = 0.5 * a + 0.5 * b;
-        let lo = s - half;
-        let hi = s + half;
-        let first = segment_start(0u);
-        let last_end = segment(n - 1u).end;
-        let conic_ok = !is_conic() || (lo >= 0.0 && hi < 360.0);
-        if lo >= first && hi < last_end && conic_ok {
-            let k = find(lo);
-            if find(hi) == k {
-                let seg = segment(k);
-                if !steep_end_in(seg) && half < (seg.end - seg.start) / 128.0 {
-                    return sample_in(seg, s);
-                }
-                return local(seg, s, a, b);
-            }
-        }
-    }
-    // The ends as f32 rounds them, kept from the compiler's algebra (see
-    // `opaque`): their difference, and each one's from s, is what the
-    // mass is normalised by.
-    var lows = array<f32, 3>(opaque(s - 0.5 * a), 0.0, 0.0);
-    var highs = array<f32, 3>(opaque(s + 0.5 * a), 0.0, 0.0);
-    let width = highs[0] - lows[0];
-    var weights = array<Weight, 3>(
-        Weight(1.0 / width, 0.0, s), Weight(0.0, 0.0, s), Weight(0.0, 0.0, s),
-    );
-    var pieces = 1u;
-    var divisors = array<f32, 3>(1.0, 1.0, 1.0);
-    if b >= 1e-4 * a {
-        let outer = 0.5 * a + 0.5 * b;
-        let inner = 0.5 * a - 0.5 * b;
-        // As filter.rs: the ramps against (v ± outer)/a, then divided by b,
-        // so neither a·b nor 1/(a·b) is formed.
-        let ramp = 1.0 / a;
-        let ends = array<f32, 4>(opaque(s - outer), opaque(s - inner), opaque(s + inner), opaque(s + outer));
-        lows = array<f32, 3>(ends[0], ends[1], ends[2]);
-        highs = array<f32, 3>(ends[1], ends[2], ends[3]);
-        weights = array<Weight, 3>(
-            Weight(outer * ramp, ramp, s), Weight(1.0 / a, 0.0, s), Weight(outer * ramp, -ramp, s),
-        );
-        divisors = array<f32, 3>(b, 1.0, b);
-        pieces = 3u;
-    } else if !(width > 0.0) {
-        return sample_line(select(s, abs(s), fold));
-    }
-    // Normalised by the weights' own mass over what f32 represents (but
-    // not one box, as filter.rs). Folded: each piece twice, u ≥ 0 as it
-    // is, u < 0 as v = −u in [−min(hi, 0), −lo] with the weight mirrored.
-    var out = vec4(0.0);
-    var mass = 0.0;
-    var sides = 1u;
-    if fold { sides = 2u; }
-    for (var k = 0u; k < pieces * sides; k += 1u) {
-        let i = k / sides;
-        var w = weights[i];
-        var x = lows[i];
-        var y = highs[i];
+    // How the pixel ends where it is not the value computed (`ending` 0):
+    // the line's point sample at `point` (1), or segment `seg_k`'s at it
+    // (2): taken after the block, from one site.
+    var ending = 0u;
+    var point = 0.0;
+    var seg_k = 0u;
+    var value = vec4(0.0);
+    loop {
+//#if zero_width
         if fold {
-            if k % 2u == 0u {
-                x = max(x, 0.0);
-            } else {
-                w = Weight(w.w0, -w.w1, -w.origin);
-                let lo = x;
-                x = -min(y, 0.0);
-                y = -lo;
+            if a < 1e-6 {
+                ending = 1u;
+                point = abs(s0);
+                break;
             }
-            if !(y > x) { continue; }
+        } else {
+//#else
+        {
+//#endif
+            s = reduce(s0);
+            // A footprint that is not a number reaches past f32 (filter.rs).
+            let wild = !finite(alpha) || !finite(beta);
+            let limited = limit(s, a, wild);
+            if limited.hit && !limited.sample {
+                value = limited.value;
+                break;
+            }
+            if a < 1e-6 || limited.hit {
+                ending = 1u;
+                point = s;
+                break;
+            }
         }
-        mass += weight_over(w, x, y) / divisors[i];
-        out += integral(x, y, w) / divisors[i];
+        let n = count();
+        // As filter.rs: a footprint wholly in a pad, from the distances to
+        // the line's ends, before any endpoint is built.
+        if !fold && !has_period() && !is_conic() && n > 0u {
+            let reach = 0.5 * a + 0.5 * b;
+            if segment_end(n - 1u) - s <= -reach {
+                value = hdr(10u);
+                break;
+            }
+            if segment_start(0u) - s >= reach {
+                value = hdr(9u);
+                break;
+            }
+        }
+        // Within one segment (one smooth piece): the centre value, or the
+        // trapezoid in the footprint's own coordinate (filter.rs `local`).
+        if !fold && !is_solid() && n > 0u {
+            let half = 0.5 * a + 0.5 * b;
+            let lo = s - half;
+            let hi = s + half;
+            let first = segment_start(0u);
+            let last_end = segment_end(n - 1u);
+            let conic_ok = !is_conic() || (lo >= 0.0 && hi < 360.0);
+            if lo >= first && hi < last_end && conic_ok {
+                let k = find(lo);
+                if find(hi) == k {
+                    let seg = segment(k);
+                    ending = 2u;
+                    point = s;
+                    seg_k = k;
+                    if !steep_end_in(seg) && half < (seg.end - seg.start) / 128.0 {
+                        break;
+                    }
+                    let l = local(seg, s, a, b);
+                    if l.found {
+                        ending = 0u;
+                        value = l.value;
+                    }
+                    break;
+                }
+            }
+        }
+        // The ends as f32 rounds them, kept from the compiler's algebra
+        // (see `opaque`): their difference, and each one's from s, is what
+        // the mass is normalised by.
+        var lows = array<f32, 3>(opaque(s - 0.5 * a), 0.0, 0.0);
+        var highs = array<f32, 3>(opaque(s + 0.5 * a), 0.0, 0.0);
+        let width = highs[0] - lows[0];
+        var weights = array<Weight, 3>(
+            Weight(1.0 / width, 0.0, s), Weight(0.0, 0.0, s), Weight(0.0, 0.0, s),
+        );
+        var pieces = 1u;
+        var divisors = array<f32, 3>(1.0, 1.0, 1.0);
+        if b >= 1e-4 * a {
+            let outer = 0.5 * a + 0.5 * b;
+            let inner = 0.5 * a - 0.5 * b;
+            // As filter.rs: the ramps against (v ± outer)/a, then divided by
+            // b, so neither a·b nor 1/(a·b) is formed.
+            let ramp = 1.0 / a;
+            let ends = array<f32, 4>(opaque(s - outer), opaque(s - inner), opaque(s + inner), opaque(s + outer));
+            lows = array<f32, 3>(ends[0], ends[1], ends[2]);
+            highs = array<f32, 3>(ends[1], ends[2], ends[3]);
+            weights = array<Weight, 3>(
+                Weight(outer * ramp, ramp, s), Weight(1.0 / a, 0.0, s), Weight(outer * ramp, -ramp, s),
+            );
+            divisors = array<f32, 3>(b, 1.0, b);
+            pieces = 3u;
+        } else if !(width > 0.0) {
+            ending = 1u;
+            point = select(s, abs(s), fold);
+            break;
+        }
+        // Normalised by the weights' own mass over what f32 represents
+        // (but not one box, as filter.rs). Folded: each piece twice, u ≥ 0
+        // as it is, u < 0 as v = −u in [−min(hi, 0), −lo] with the weight
+        // mirrored.
+        var out = vec4(0.0);
+        var mass = 0.0;
+        var sides = 1u;
+        if fold { sides = 2u; }
+        for (var k = 0u; k < kept(pieces * sides); k += 1u) {
+            let i = k / sides;
+            var w = weights[i];
+            var x = lows[i];
+            var y = highs[i];
+            if fold {
+                if k % 2u == 0u {
+                    x = max(x, 0.0);
+                } else {
+                    w = Weight(w.w0, -w.w1, -w.origin);
+                    let lo = x;
+                    x = -min(y, 0.0);
+                    y = -lo;
+                }
+                if !(y > x) { continue; }
+            }
+            mass += weight_over(w, x, y) / divisors[i];
+            out += integral(x, y, w) / divisors[i];
+        }
+        if pieces == 1u && !fold {
+            value = out;
+            break;
+        }
+        if !(mass > 0.0) || !finite(mass) {
+            ending = 1u;
+            point = select(s, abs(s), fold);
+            break;
+        }
+        value = out / mass;
+        break;
     }
-    if pieces == 1u && !fold { return out; }
-    if !(mass > 0.0) || !finite(mass) { return sample_line(select(s, abs(s), fold)); }
-    return out / mass;
+    if ending == 0u { return value; }
+    return sample_point(point, seg_k, ending == 2u);
 }
 
 // As filter.rs `steep_end_in`.
@@ -843,8 +1014,15 @@ const G5W0: f32 = 0.2369268850561891;
 const G5W1: f32 = 0.4786286704993665;
 const G5W2: f32 = 0.5688888888888889;
 
-// As filter.rs `local`: the trapezoid in v = u − s, 5-point Gauss–Legendre.
-fn local(seg: Segment, s: f32, a: f32, b: f32) -> vec4<f32> {
+struct Found {
+    found: bool,
+    value: vec4<f32>,
+}
+
+// As filter.rs `local`: the trapezoid in v = u − s, 5-point Gauss–Legendre
+// (in loops the compiler cannot unroll: one decoding site). Not `found`
+// where the weights have no mass: the caller takes the centre's value.
+fn local(seg: Segment, s: f32, a: f32, b: f32) -> Found {
     let base = (s - seg.origin) * seg.inv_len;
     var los = array<f32, 3>(-0.5 * a, 0.0, 0.0);
     var his = array<f32, 3>(0.5 * a, 0.0, 0.0);
@@ -862,13 +1040,13 @@ fn local(seg: Segment, s: f32, a: f32, b: f32) -> vec4<f32> {
     var ws = array<f32, 5>(G5W0, G5W1, G5W2, G5W1, G5W0);
     var out = vec4(0.0);
     var mass = 0.0;
-    for (var k = 0u; k < 3u; k += 1u) {
+    for (var k = 0u; k < kept(3u); k += 1u) {
         let lo = los[k];
         let hi = his[k];
         if !(hi > lo) { continue; }
         let mid = 0.5 * (lo + hi);
         let half = 0.5 * (hi - lo);
-        for (var i = 0u; i < 5u; i += 1u) {
+        for (var i = 0u; i < kept(5u); i += 1u) {
             let x = xs[i];
             let v = mid + half * x;
             let weight = ws[i] * half * (wlos[k] + (whis[k] - wlos[k]) * 0.5 * (x + 1.0));
@@ -881,12 +1059,13 @@ fn local(seg: Segment, s: f32, a: f32, b: f32) -> vec4<f32> {
             mass += weight;
         }
     }
-    if !(mass > 0.0) { return sample_in(seg, s); }
-    return out / mass;
+    if !(mass > 0.0) { return Found(false, vec4(0.0)); }
+    return Found(true, out / mass);
 }
 
 // ---- the field (field.rs) ---------------------------------------------
 
+//#if conic
 fn atan2_degrees(y: f32, x: f32) -> f32 {
     let ax = abs(x);
     let ay = abs(y);
@@ -908,6 +1087,7 @@ fn atan2_degrees(y: f32, x: f32) -> f32 {
     if y < 0.0 { r = -r; }
     return r * DEGREES;
 }
+//#endif
 
 // As field.rs `t_at` / `gradient_at` / `singular_distance_at`: at the point
 // `p` relative to the field's origin (a linear line's point at its first
@@ -915,31 +1095,40 @@ fn atan2_degrees(y: f32, x: f32) -> f32 {
 // the CPU's header keeps (h0.yz) but the shader never needs: every point it
 // is handed is relative to it already (review round 6, finding 3).
 fn field_t(p: vec2<f32>) -> f32 {
-    let h0 = header[0];
+    let h0 = hdr(0u);
     switch field_kind() {
         case 0u: {
-            let d = header[1].xy;
+            let d = hdr(1u).xy;
             return p.x * d.x + p.y * d.y;
         }
+//#if radial
         case 1u: {
             let dx = p.x;
             let dy = p.y * h0.w;
             return sqrt(dx * dx + dy * dy);
         }
+//#endif
+//#if zero_width
         case 2u: { return abs(p.x); }
+//#endif
         case 3u: { return 0.0; }
         default: {
+//#if conic
             let angle = atan2_degrees(p.x, -p.y);
             let x = angle - h0.w;
-            return x - 360.0 * floor(x / 360.0);
+            return x - 360.0 * floor(divide(x, 360.0));
+//#else
+            return 0.0;
+//#endif
         }
     }
 }
 
 fn field_gradient(p: vec2<f32>) -> vec2<f32> {
-    let h0 = header[0];
+    let h0 = hdr(0u);
     switch field_kind() {
-        case 0u: { return header[1].xy; }
+        case 0u: { return hdr(1u).xy; }
+//#if radial
         case 1u: {
             let dx = p.x;
             let dy = p.y;
@@ -948,35 +1137,49 @@ fn field_gradient(p: vec2<f32>) -> vec2<f32> {
             if t == 0.0 { return vec2(0.0); }
             return vec2(dx / t, dy * ratio * ratio / t);
         }
+//#endif
+//#if zero_width
         case 2u: { return vec2(select(1.0, -1.0, p.x < 0.0), 0.0); }
+//#endif
         case 3u: { return vec2(0.0); }
         default: {
+//#if conic
             let dx = p.x;
             let dy = p.y;
             let r2 = dx * dx + dy * dy;
             if r2 == 0.0 { return vec2(0.0); }
             let k = DEGREES / r2;
             return vec2(-dy * k, dx * k);
+//#else
+            return vec2(0.0);
+//#endif
         }
     }
 }
 
 // The distance to where t is not smooth; negative where it is smooth.
 fn singular_distance(p: vec2<f32>) -> f32 {
-    let h0 = header[0];
+    let h0 = hdr(0u);
     switch field_kind() {
+//#if radial
         case 1u: {
             let dx = p.x;
             let dy = p.y;
             let ratio = h0.w;
             return sqrt(dx * dx + dy * ratio * dy * ratio) / max(ratio, 1.0);
         }
+//#endif
+//#if zero_width
         case 2u: { return abs(p.x); }
+//#endif
+//#if conic
         case 4u: { return sqrt(p.x * p.x + p.y * p.y); }
+//#endif
         default: { return -1.0; }
     }
 }
 
+//#if zero_width
 // As filter.rs `crosses_cusp`.
 fn crosses_cusp(u: f32, alpha: f32, beta: f32) -> bool {
     if !finite(u) || !finite(alpha) || !finite(beta) { return false; }
@@ -987,6 +1190,7 @@ fn crosses_cusp(u: f32, alpha: f32, beta: f32) -> bool {
     if !(b < 1e-4 * a) { outer = 0.5 * a + 0.5 * b; }
     return abs(u) < outer;
 }
+//#endif
 
 fn affine_pixel(p: vec2<f32>, delta: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> vec4<f32> {
     let q = p + delta;
@@ -995,6 +1199,7 @@ fn affine_pixel(p: vec2<f32>, delta: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) ->
     var alpha = g.x * j0.x + g.y * j0.y;
     var beta = g.x * j1.x + g.y * j1.y;
     var fold = false;
+//#if zero_width
     if field_kind() == 2u {
         // As filter.rs `affine_pixel_at`: t = |u| from the x extent alone;
         // across the cusp, folded.
@@ -1004,28 +1209,27 @@ fn affine_pixel(p: vec2<f32>, delta: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) ->
         fold = crosses_cusp(u, alpha, beta);
         s = select(abs(u), u, fold);
     }
+//#endif
     return filtered(s, alpha, beta, fold);
 }
 
+//#if radial
 // As filter.rs `Resolved::far`: a non-repeating radial gradient under a
 // footprint a million times wider than where its line lies from `p` is the
 // last pad's colour. Not a zero-width one: its `t` does not vary along y,
 // so the whole footprint's reach says nothing (filter.rs `folded`).
 fn far(p: vec2<f32>, reach: f32) -> bool {
     if field_kind() != 1u || has_period() || !finite(reach) { return false; }
-    let ratio = header[0].w;
+    let ratio = hdr(0u).w;
     let n = count();
     var end = 0.0;
-    if n > 0u { end = max(segment(n - 1u).end, 0.0); }
+    if n > 0u { end = max(segment_end(n - 1u), 0.0); }
     let extent = max(abs(p.x), abs(p.y)) + end * max(1.0 / ratio, 1.0);
     return reach * 1e-6 >= extent;
 }
 
-fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 { return a.x * b.y - a.y * b.x; }
-
-// As filter.rs `curves_across`: the footprint (in the disk's metric,
-// `rel` from the centre) within 16 of its reaches of the centre, or the
-// level circles bowing across it by more than a small part of t's spread.
+// As filter.rs `curves_across` (here only for `is_flat`: a pixel where it
+// holds is the CPU's).
 fn curves_across(rel: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
     let reach = 0.5 * (length(j0) + length(j1));
     let r = length(rel);
@@ -1036,344 +1240,9 @@ fn curves_across(rel: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
     let along = abs(j0.x * u.y - j0.y * u.x) + abs(j1.x * u.y - j1.y * u.x);
     return along * along * 32.0 > r * spread;
 }
+//#endif
 
-// As filter.rs `Resolved::piece`.
-fn piece(lo: f32, hi: f32, w: Weight) -> vec4<f32> {
-    // Every step of the resolution test as f32 rounds it (`opaque`): left
-    // to the compiler, `((r + w) − r) − w` reassociates to
-    // `(r + w) − (r + w)`, 0 (this machine's NVIDIA adapter; review round
-    // 7, `tests/shader_algebra.rs`), and an unresolved piece is integrated
-    // over ends that coincide: nothing, its weight still counted.
-    let width = opaque(hi - lo);
-    var reduced = lo;
-    if is_conic() {
-        reduced = lo - 360.0 * floor(lo / 360.0);
-    } else if has_period() {
-        let first = period_first();
-        let length = period_length();
-        let x = opaque(lo - first);
-        reduced = first + (x - length * floor(x / length));
-    }
-    if abs(opaque(opaque(reduced + width) - reduced) - width) > 1e-3 * width {
-        return sample_line(0.5 * (lo + hi)) * weight_over(w, lo, hi);
-    }
-    return integral(lo, hi, w);
-}
-
-fn sort_cuts(cuts: ptr<function, array<f32, 256>>, n: u32) {
-    for (var i = 1u; i < n; i += 1u) {
-        let x = (*cuts)[i];
-        var j = i;
-        loop {
-            if j == 0u || (*cuts)[j - 1u] <= x { break; }
-            (*cuts)[j] = (*cuts)[j - 1u];
-            j -= 1u;
-        }
-        (*cuts)[j] = x;
-    }
-}
-
-const FAN_PIECES: u32 = 32u;
-
-fn conic_angle(x: vec2<f32>) -> f32 {
-    let a = atan2_degrees(x.x, -x.y) - header[0].w;
-    return a - 360.0 * floor(a / 360.0);
-}
-
-// As filter.rs `Resolved::conic_fan`. Returns w < 0 for "none".
-fn conic_fan(p: vec2<f32>, j0w: vec2<f32>, j1w: vec2<f32>, reach: f32) -> vec4<f32> {
-    if !(reach > 0.0) || !finite(reach) { return vec4(-1.0); }
-    let k = 1.0 / reach;
-    let rel = p * k;
-    let j0 = j0w * k;
-    let j1 = j1w * k;
-    var v = array<vec2<f32>, 4>(
-        rel + j0 * -0.5 + j1 * -0.5,
-        rel + j0 * 0.5 + j1 * -0.5,
-        rel + j0 * 0.5 + j1 * 0.5,
-        rel + j0 * -0.5 + j1 * 0.5,
-    );
-    var area = 0.0;
-    var out = vec4(0.0);
-    for (var i = 0u; i < 4u; i += 1u) {
-        let a = v[i];
-        let b = v[(i + 1u) % 4u];
-        let e = b - a;
-        let big_k = cross2(a, e);
-        if big_k == 0.0 || !finite(big_k) { continue; }
-        area += big_k;
-        let start = conic_angle(a);
-        let end = conic_angle(b);
-        var sweep = end - start;
-        if sweep > 180.0 { sweep -= 360.0; } else if sweep < -180.0 { sweep += 360.0; }
-        var cuts: array<f32, 256>;
-        var n = 0u;
-        for (var c = 0u; c <= FAN_PIECES; c += 1u) {
-            cuts[n] = f32(c) / f32(FAN_PIECES);
-            n += 1u;
-        }
-        for (var c = 1u; c < FAN_PIECES; c += 1u) {
-            let r = radians(start + sweep * f32(c) / f32(FAN_PIECES));
-            let dir = vec2(sin(r), -cos(r));
-            let denom = cross2(dir, e);
-            if denom != 0.0 {
-                cuts[n] = clamp(-cross2(dir, a) / denom, 0.0, 1.0);
-                n += 1u;
-            }
-        }
-        let length2 = dot(e, e);
-        if length2 > 0.0 {
-            let foot = clamp(-dot(a, e) / length2, 0.0, 1.0);
-            let h = abs(big_k) / sqrt(length2);
-            cuts[n] = foot;
-            n += 1u;
-            var step = h / sqrt(length2);
-            var count = 0u;
-            loop {
-                if !(step < 1.0) || count >= 60u { break; }
-                let lo = foot - step;
-                let hi = foot + step;
-                if lo >= 0.0 && lo <= 1.0 { cuts[n] = lo; n += 1u; }
-                if hi >= 0.0 && hi <= 1.0 { cuts[n] = hi; n += 1u; }
-                step *= 1.25;
-                count += 1u;
-            }
-        }
-        sort_cuts(&cuts, n);
-        var edge = vec4(0.0);
-        var mass = 0.0;
-        var l0 = 0.0;
-        let x0 = a;
-        var d0 = dot(x0, x0) * (PI / 180.0) / abs(big_k);
-        var unwrapped = start;
-        var t0 = unwrapped;
-        for (var c = 1u; c < n; c += 1u) {
-            let l1 = cuts[c];
-            if l1 <= l0 { continue; }
-            let x = a + e * l1;
-            let raw = conic_angle(x);
-            let d1 = dot(x, x) * (PI / 180.0) / abs(big_k);
-            var st = raw - (unwrapped - 360.0 * floor(unwrapped / 360.0));
-            if st > 180.0 { st -= 360.0; } else if st < -180.0 { st += 360.0; }
-            let t1 = unwrapped + st;
-            var lo = t0; var hi = t1; var dlo = d0; var dhi = d1;
-            if t1 < t0 { lo = t1; hi = t0; dlo = d1; dhi = d0; }
-            let dl = l1 - l0;
-            if hi > lo {
-                let linear = 0.5 * (dlo + dhi) * (hi - lo);
-                var scale = 0.0;
-                if linear > 0.0 { scale = dl / linear; }
-                let w = Weight(dlo * scale, (dhi - dlo) / (hi - lo) * scale, lo);
-                mass += dl;
-                edge += piece(lo, hi, w);
-            } else if dl > 0.0 {
-                mass += dl;
-                edge += sample_line(lo) * dl;
-            }
-            unwrapped = t1;
-            l0 = l1; t0 = t1; d0 = d1;
-        }
-        if mass > 0.0 { out += edge * (big_k / mass); }
-    }
-    if area == 0.0 || !finite(area) || !finite(out.x) || !finite(out.y) || !finite(out.z) || !finite(out.w) {
-        return vec4(-1.0);
-    }
-    return out / area;
-}
-
-const DISK_PIECES: u32 = 16u;
-
-struct Disk {
-    v: array<vec2<f32>, 4>,
-    inside: bool,
-}
-
-// As filter.rs `angle_of`: atan2 in radians by the shared polynomial.
-fn angle_of(y: f32, x: f32) -> f32 {
-    return atan2_degrees(y, x) * 0.017453292;
-}
-
-// As filter.rs `radial_disk`'s `disk_area`: per edge, in its own frame
-// (x along it from the foot of the perpendicular from the centre, d that
-// perpendicular's signed length), the crossings at x = ±√(r² − d²).
-fn disk_area(d: Disk, r: f32) -> f32 {
-    var total = 0.0;
-    for (var i = 0u; i < 4u; i += 1u) {
-        let a = d.v[i];
-        let b = d.v[(i + 1u) % 4u];
-        let e = b - a;
-        let len = length(e);
-        if !(len > 0.0) { continue; }
-        let u = e / len;
-        let dd = cross2(u, a);
-        let xa = dot(a, u);
-        let xb = dot(b, u);
-        let crosses = r > abs(dd);
-        var h = 0.0;
-        if crosses { h = sqrt((r - abs(dd)) * (r + abs(dd))); }
-        var stops = array<f32, 4>(xa, xb, xb, xb);
-        var n = 1u;
-        if crosses && -h > xa && -h < xb { stops[n] = -h; n += 1u; }
-        if crosses && h > xa && h < xb { stops[n] = h; n += 1u; }
-        stops[n] = xb;
-        for (var k = 0u; k < n; k += 1u) {
-            let x1 = stops[k];
-            let x2 = stops[k + 1u];
-            let inside = crosses && abs(0.5 * (x1 + x2)) <= h;
-            let turn = dd * (x1 - x2);
-            if inside {
-                total += 0.5 * turn;
-            } else if turn != 0.0 {
-                total += 0.5 * r * r * angle_of(turn, x1 * x2 + dd * dd);
-            }
-        }
-    }
-    return total;
-}
-
-// As filter.rs `Resolved::radial_disk`. Returns w < 0 for "none".
-fn radial_disk(p: vec2<f32>, j0w: vec2<f32>, j1w: vec2<f32>) -> vec4<f32> {
-    let ratio = header[0].w;
-    let rel = vec2(p.x, p.y * ratio);
-    let j0 = vec2(j0w.x, j0w.y * ratio);
-    let j1 = vec2(j1w.x, j1w.y * ratio);
-    let scale = max(max(abs(rel.x), abs(rel.y)), max(abs(j0.x) + abs(j1.x), abs(j0.y) + abs(j1.y)));
-    if !(scale > 0.0) || !finite(scale) { return vec4(-1.0); }
-    let k = 1.0 / scale;
-    var d: Disk;
-    d.v = array<vec2<f32>, 4>(
-        (rel + j0 * -0.5 + j1 * -0.5) * k,
-        (rel + j0 * 0.5 + j1 * -0.5) * k,
-        (rel + j0 * 0.5 + j1 * 0.5) * k,
-        (rel + j0 * -0.5 + j1 * 0.5) * k,
-    );
-    var area = 0.0;
-    for (var i = 0u; i < 4u; i += 1u) { area += cross2(d.v[i], d.v[(i + 1u) % 4u]); }
-    if area == 0.0 || !finite(area) { return vec4(-1.0); }
-    if area < 0.0 {
-        let t = d.v[1]; d.v[1] = d.v[3]; d.v[3] = t;
-    }
-    var cuts: array<f32, 256>;
-    var n = 0u;
-    cuts[n] = 0.0; n += 1u;
-    var feet = array<f32, 5>(-1.0, -1.0, -1.0, -1.0, -1.0);
-    var nf = 0u;
-    d.inside = true;
-    for (var i = 0u; i < 4u; i += 1u) {
-        let a = d.v[i];
-        let e = d.v[(i + 1u) % 4u] - a;
-        if cross2(e, -a) < 0.0 { d.inside = false; }
-    }
-    var nearest = 0.0;
-    if !d.inside { nearest = 3.0e38; }
-    var farthest = 0.0;
-    for (var i = 0u; i < 4u; i += 1u) {
-        let a = d.v[i];
-        let e = d.v[(i + 1u) % 4u] - a;
-        let len = length(e);
-        if len == 0.0 { continue; }
-        farthest = max(farthest, length(a));
-        cuts[n] = length(a); n += 1u;
-        let l = clamp(-dot(a, e) / (len * len), 0.0, 1.0);
-        let q = a + e * l;
-        let dq = length(q);
-        if !d.inside { nearest = min(nearest, dq); }
-        if l > 0.0 && l < 1.0 {
-            feet[nf] = dq; nf += 1u;
-            cuts[n] = dq; n += 1u;
-        }
-    }
-    if !d.inside {
-        cuts[n] = nearest; n += 1u;
-        feet[nf] = nearest; nf += 1u;
-    }
-    if !finite(farthest * scale) { return vec4(-1.0); }
-    cuts[n] = farthest; n += 1u;
-    sort_cuts(&cuts, n);
-    // The fine cuts, in a second array.
-    var fine: array<f32, 256>;
-    var m = 0u;
-    var prev = -1.0;
-    for (var c = 0u; c + 1u < n; c += 1u) {
-        let lo = cuts[c];
-        let hi = cuts[c + 1u];
-        if !(hi > lo) || lo == prev { continue; }
-        prev = lo;
-        for (var q = 0u; q < DISK_PIECES; q += 1u) {
-            if m < 254u { fine[m] = lo + (hi - lo) * f32(q) / f32(DISK_PIECES); m += 1u; }
-        }
-        var lo_foot = false;
-        var hi_foot = false;
-        for (var f = 0u; f < nf; f += 1u) {
-            if feet[f] == lo { lo_foot = true; }
-            if feet[f] == hi { hi_foot = true; }
-        }
-        if lo_foot {
-            var step = (hi - lo) / f32(DISK_PIECES);
-            for (var g = 0u; g < 8u; g += 1u) {
-                step *= 0.5;
-                if m < 254u { fine[m] = lo + step; m += 1u; }
-            }
-        }
-        if hi_foot {
-            var step = (hi - lo) / f32(DISK_PIECES);
-            for (var g = 0u; g < 8u; g += 1u) {
-                step *= 0.5;
-                if m < 254u { fine[m] = hi - step; m += 1u; }
-            }
-        }
-    }
-    fine[m] = farthest; m += 1u;
-    sort_cuts(&fine, m);
-    // As filter.rs: dA/dt linear on each piece, fitted to the exact areas
-    // of its two halves.
-    var out = vec4(0.0);
-    var mass = 0.0;
-    // A(0) = 0 (fine[0] is radius 0). Half pieces, one area each: one call
-    // site of `disk_area` (the driver inlines every call).
-    var below = 0.0;
-    var left = 0.0;
-    for (var q = 0u; q + 2u < 2u * m; q += 1u) {
-        let c = q / 2u;
-        let lo = fine[c];
-        let hi = fine[c + 1u];
-        if !(hi > lo) { continue; }
-        let area = disk_area(d, select(hi, 0.5 * (lo + hi), q % 2u == 0u));
-        if q % 2u == 0u {
-            left = area - below;
-            below = area;
-            continue;
-        }
-        let right = area - below;
-        below = area;
-        let pc = max(left + right, 0.0);
-        if pc == 0.0 { continue; }
-        let tlo = lo * scale;
-        let thi = hi * scale;
-        if !(thi > tlo) {
-            // Distinct radii that are one t once scaled back (filter.rs).
-            mass += pc * scale;
-            out += sample_line(tlo) * (pc * scale);
-            continue;
-        }
-        // The density per unit τ; in t its slope divided by the scale.
-        let half = 0.5 * (hi - lo);
-        var w1 = (right - left) / half / half;
-        var w0 = left / half - 0.5 * w1 * half;
-        if !finite(w1) || !finite(w0) {
-            w0 = 0.5 * pc / half;
-            w1 = 0.0;
-        }
-        let w = Weight(w0, w1 / scale, tlo);
-        mass += weight_over(w, tlo, thi);
-        out += piece(tlo, thi, w);
-    }
-    if !(mass > 0.0) || !finite(mass) || !finite(out.x) || !finite(out.y) || !finite(out.z) || !finite(out.w) {
-        return vec4(-1.0);
-    }
-    return out / mass;
-}
-
+//#if conic
 // As filter.rs `conic_bend`: how far the conic angle is from affine over
 // the footprint (`rel` from the centre), times `|rel|`: the largest share
 // of it an edge's ray can be misplaced by, from the columns across (τ) and
@@ -1398,7 +1267,7 @@ fn conic_bend(rel: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> f32 {
     var most = plateau * plateau * (abs(hb) / tb) / tb;
     if ts > 0.0 {
         let k = hs - hb * (ts / tb);
-        for (var i = 0u; i <= 16u; i += 1u) {
+        for (var i = 0u; i < kept(17u); i += 1u) {
             let d = plateau + ts * (f32(i) / 16.0);
             let a1 = (d - 0.5 * tb) / ts;
             let m = d * (hb / tb) + k * (0.5 * a1 + 0.25);
@@ -1411,51 +1280,39 @@ fn conic_bend(rel: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> f32 {
 // As filter.rs `conic_split`: the pieces along each column a conic
 // footprint is cut into so each piece bends by at most a third of a step
 // at its nearest point to the centre; (1, 1) where the whole one does.
+// The whole footprint first (n 1), then n = 2, 4, … 32, from one
+// `conic_bend` site.
 fn conic_split(rel: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>, reach: f32) -> vec2<u32> {
     let limit = (length(rel) - reach) * (1.0 / 768.0);
-    if conic_bend(rel, j0, j1) <= limit { return vec2(1u); }
     let l0 = length(j0);
     let l1 = length(j1);
     let longest = max(l0, l1);
-    var n = 2u;
+    var n = 1u;
     loop {
-        let split = vec2(
-            clamp(u32(ceil(f32(n) * l0 / longest)), 1u, n),
-            clamp(u32(ceil(f32(n) * l1 / longest)), 1u, n),
-        );
-        if n >= 32u || conic_bend(rel, j0 / f32(split.x), j1 / f32(split.y)) <= limit { return split; }
+        var split = vec2(1u);
+        if n > 1u {
+            split = vec2(
+                clamp(u32(ceil(f32(n) * l0 / longest)), 1u, n),
+                clamp(u32(ceil(f32(n) * l1 / longest)), 1u, n),
+            );
+        }
+        if conic_bend(rel, j0 / f32(split.x), j1 / f32(split.y)) <= limit || n >= 32u { return split; }
         n = n * 2u;
     }
     return vec2(1u);
 }
+//#endif
 
-fn pixel(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> vec4<f32> {
-    if is_solid() { return header[8]; }
+// As filter.rs `Resolved::pixel_local` for a pixel it takes by its fast
+// path (`takes_exact_path` false; every other pixel is the CPU's): a
+// solid, the far pad, the affine footprint, or a conic footprint cut where
+// its rays tilt across it (`n`, `conic_split`'s, from the caller).
+fn pixel(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>, n: vec2<u32>) -> vec4<f32> {
+    if is_solid() { return hdr(8u); }
+//#if radial
     let reach = 0.5 * (length(j0) + length(j1));
-    if far(p, reach) { return header[10]; }
-    let kind = field_kind();
-    let d = singular_distance(p);
-    var n = vec2(1u);
-    if kind != 2u {
-        // (A zero-width field: exact in `affine_pixel`, never subdivided.)
-        // As filter.rs: near a centre, a conic pixel over its angles and a
-        // radial one over its radii; a radial one also near its centre in
-        // the disk's metric, or where the circles bow across it.
-        let near = d >= 0.0 && reach * 16.0 > d;
-        var disk = near && kind == 1u;
-        if kind == 1u && !near {
-            let ratio = header[0].w;
-            let rel = vec2(p.x, p.y * ratio);
-            disk = curves_across(rel, vec2(j0.x, j0.y * ratio), vec2(j1.x, j1.y * ratio));
-        }
-        var exact = vec4(-1.0);
-        if near && is_conic() { exact = conic_fan(p, j0, j1, reach); }
-        else if disk { exact = radial_disk(p, j0, j1); }
-        if exact.w >= 0.0 { return exact; }
-        if d >= 0.0 && reach > d { n = vec2(8u); } else if near { n = vec2(4u); }
-        // As filter.rs: a conic footprint cut where its rays tilt across it.
-        else if is_conic() { n = conic_split(p, j0, j1, reach); }
-    }
+    if far(p, reach) { return hdr(10u); }
+//#endif
     let nf = vec2<f32>(n);
     let s0 = j0 / nf.x;
     let s1 = j1 / nf.y;
@@ -1472,7 +1329,8 @@ fn pixel(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> vec4<f32> {
     return out / (nf.x * nf.y);
 }
 
-fn is_flat(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
+// `split`: `conic_split`'s, from the caller.
+fn is_flat(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>, split: vec2<u32>) -> bool {
     if is_solid() { return true; }
     let reach = 0.5 * (length(j0) + length(j1));
     let d = singular_distance(p);
@@ -1480,13 +1338,17 @@ fn is_flat(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
     // footprint stays within the interval tested), and none past the
     // circles bowing across the footprint.
     if field_kind() != 2u && d >= 0.0 && reach * 16.0 > d { return false; }
+//#if radial
     if field_kind() == 1u {
-        let ratio = header[0].w;
+        let ratio = hdr(0u).w;
         let rel = vec2(p.x, p.y * ratio);
         if curves_across(rel, vec2(j0.x, j0.y * ratio), vec2(j1.x, j1.y * ratio)) { return false; }
     }
+//#endif
+//#if conic
     // Nor where a conic footprint's rays tilt across it.
-    if is_conic() && any(conic_split(p, j0, j1, reach) != vec2(1u)) { return false; }
+    if is_conic() && any(split != vec2(1u)) { return false; }
+//#endif
     let s0 = field_t(p);
     let g = field_gradient(p);
     let alpha = g.x * j0.x + g.y * j0.y;
@@ -1498,13 +1360,17 @@ fn is_flat(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
     var end = 3.4e38;
     var start = -3.4e38;
     if is_conic() {
-        s = s0 - 360.0 * floor(s0 / 360.0);
+//#if conic
+        s = s0 - 360.0 * floor(divide(s0, 360.0));
         end = 360.0;
         start = 0.0;
+//#endif
     } else if has_period() {
+//#if period
         s = reduce(s0);
         end = period_first() + period_length();
         start = period_first();
+//#endif
     }
     let lo = s - half;
     let hi = s + half;
@@ -1512,128 +1378,32 @@ fn is_flat(p: vec2<f32>, j0: vec2<f32>, j1: vec2<f32>) -> bool {
     let n = count();
     if n == 0u { return true; }
     let first = segment_start(0u);
-    let last_end = segment(n - 1u).end;
+    let last_end = segment_end(n - 1u);
     if hi < first || lo >= last_end { return true; }
     if lo < first || hi >= last_end { return false; }
     let k = find(lo);
     return find(hi) == k && constant(segment(k));
 }
 
-// ---- painting (paint.rs) ----------------------------------------------
+// ---- dithering and quantisation (paint.rs) ----------------------------
 
-fn coverage_rect(rect: vec4<f32>, p: vec2<f32>, size: f32) -> f32 {
-    let h = 0.5 * size;
-    let cx = clamp((min(p.x + h, rect.z) - max(p.x - h, rect.x)) / size, 0.0, 1.0);
-    let cy = clamp((min(p.y + h, rect.w) - max(p.y - h, rect.y)) / size, 0.0, 1.0);
-    return cx * cy;
+// Word `index` of the tables (`Params::tables`). Uniforms, not WGSL `const`
+// arrays: indexed by a runtime value, llvmpipe built such an array on the
+// stack for every pixel (a full-frame linear gradient 590 ms there, 69 ms
+// read from memory).
+fn table_word(index: u32) -> u32 {
+    return params.tables[index / 4u][index % 4u];
 }
 
-// `x / y`, as the CPU's division, for a `y` past 2^126 too: a GPU may
-// divide as `x · (1 / y)`, and `1 / y` is then subnormal, which it may
-// flush to zero (a corner of radius 1.7e38 measured `q = 0` and was
-// dropped). Both scaled by 2^-64 first, which is exact.
-fn ratio(x: f32, y: f32) -> f32 {
-    if abs(y) > 1.8446744e19 { return (x * 5.421011e-20) / (y * 5.421011e-20); }
-    return x / y;
+// Byte `index` of the tables' words from word `first` on.
+fn table_byte(first: u32, index: u32) -> f32 {
+    return f32((table_word(first + index / 4u) >> ((index % 4u) * 8u)) & 255u);
 }
-
-// `paint::SQUARE_CORNER`.
-const SQUARE_CORNER: f32 = 1.0 / 1048576.0;
-// `paint::DIAGONAL`: 1/√2.
-const DIAGONAL: f32 = 0.70710677;
-// `paint::GAUSS`: three-point Gauss–Legendre on [−1, 1].
-const GAUSS_NODE: array<f32, 3> = array<f32, 3>(-0.7745967, 0.0, 0.7745967);
-const GAUSS_WEIGHT: array<f32, 3> = array<f32, 3>(0.5555556, 0.8888889, 0.5555556);
-
-// `paint::band`: the square `along × across` in one band of a top-left
-// corner's cut-away, between the edge and the arc where the arc is
-// within 45° of that edge.
-fn band(along: vec2<f32>, centre: f32, ra: f32, across: vec2<f32>, edge: f32, rb: f32) -> f32 {
-    let start = max(along.x, centre - ra * DIAGONAL);
-    let end = min(along.y, centre);
-    let w0 = max(across.x, edge);
-    let w1 = across.y;
-    if end <= start || w1 <= w0 { return 0.0; }
-    let deepest = edge + band_depth(start, centre, ra, rb);
-    if deepest <= w0 { return 0.0; }
-    var outer = start;
-    if deepest > w1 { outer = clamp(centre - band_reach(w1, edge, ra, rb), start, end); }
-    let inner = min(centre - band_reach(w0, edge, ra, rb), end);
-    var area = (w1 - w0) * (outer - start);
-    if inner > outer {
-        let mid = 0.5 * (outer + inner);
-        let half = 0.5 * (inner - outer);
-        var sum = 0.0;
-        for (var k = 0u; k < 3u; k += 1u) {
-            let arc = clamp(edge + band_depth(mid + half * GAUSS_NODE[k], centre, ra, rb), w0, w1);
-            sum += GAUSS_WEIGHT[k] * (arc - w0);
-        }
-        area += half * sum;
-    }
-    return area;
-}
-
-// How far in from the edge the arc is at `z`: `rb·u² / (1 + √(1 − u²))`.
-fn band_depth(z: f32, centre: f32, ra: f32, rb: f32) -> f32 {
-    let u = ratio(centre - z, ra);
-    return rb * u * u / (1.0 + sqrt(1.0 - u * u));
-}
-
-// How far out from the centre the arc is at `w`: `ra·√(β·(2 − β))`.
-fn band_reach(w: f32, edge: f32, ra: f32, rb: f32) -> f32 {
-    let beta = ratio(w - edge, rb);
-    return ra * sqrt(beta * (2.0 - beta));
-}
-
-// `paint::cut_away`: the area of the square `x × y` a top-left corner
-// cuts away.
-fn cut_away(x: vec2<f32>, y: vec2<f32>, edge: vec2<f32>, centre: vec2<f32>, radius: vec2<f32>) -> f32 {
-    let k = vec2(centre.x - radius.x * DIAGONAL, centre.y - radius.y * DIAGONAL);
-    let sx = max(min(x.y, k.x) - max(x.x, edge.x), 0.0);
-    let sy = max(min(y.y, k.y) - max(y.x, edge.y), 0.0);
-    return sx * sy
-        + band(x, centre.x, radius.x, y, edge.y, radius.y)
-        + band(y, centre.y, radius.y, x, edge.x, radius.x);
-}
-
-// `paint::coverage`: the square's area within the rectangle, less what
-// each corner cuts away, formed as there.
-fn coverage(p: vec2<f32>, size: f32) -> f32 {
-    let cover = coverage_rect(params.rect, p, size);
-    if cover <= 0.0 { return 0.0; }
-    let r = params.corners_rect;
-    var corner_cover = coverage_rect(r, p, size);
-    if corner_cover <= 0.0 { return 0.0; }
-    let h = 0.5 * size;
-    var radii = array<vec2<f32>, 4>(params.radii01.xy, params.radii01.zw, params.radii23.xy, params.radii23.zw);
-    for (var i = 0u; i < 4u; i += 1u) {
-        let rad = radii[i];
-        if !finite(rad.x) || !finite(rad.y) { continue; }
-        let m = min(rad.x, rad.y);
-        if !(m > SQUARE_CORNER * size) { continue; }
-        let left = i == 0u || i == 3u;
-        let top = i < 2u;
-        // Mirrored (exactly) so the corner is a top-left one.
-        let x = select(vec2(-(p.x + h), -(p.x - h)), vec2(p.x - h, p.x + h), left);
-        let y = select(vec2(-(p.y + h), -(p.y - h)), vec2(p.y - h, p.y + h), top);
-        let edge = vec2(select(-r.z, r.x, left), select(-r.w, r.y, top));
-        let centre = vec2(edge.x + rad.x, edge.y + rad.y);
-        if x.y <= edge.x || x.x >= centre.x || y.y <= edge.y || y.x >= centre.y { continue; }
-        corner_cover -= cut_away(x, y, edge, centre, rad) / (size * size);
-    }
-    return min(cover, clamp(corner_cover, 0.0, 1.0));
-}
-
-const NOISE: array<u32, 1024> = array<u32, 1024>(
-//@NOISE
-);
 
 fn noise_at(u: i32, v: i32) -> f32 {
     let x = ((u % 64) + 64) % 64;
     let y = ((v % 64) + 64) % 64;
-    let index = u32(y * 64 + x);
-    let word = NOISE[index / 4u];
-    return f32((word >> ((index % 4u) * 8u)) & 255u);
+    return table_byte(0u, u32(y * 64 + x));
 }
 
 fn noise(x: i32, y: i32, channel: i32) -> f32 {
@@ -1642,6 +1412,36 @@ fn noise(x: i32, y: i32, channel: i32) -> f32 {
     return (first + second + 1.0) / 256.0 - 1.0;
 }
 
+// D68 (paint.rs `Storage`, `srgb_decoded`, `srgb_cap`): an sRGB target
+// (`anchor_dither.w` 1) is given linear values and stores each colour
+// channel sRGB-encoded, so a colour is dithered and quantised as its
+// ENCODED level and written as that level decoded: `DECODED[k]`, the f32
+// nearest decode(k/255), which the target stores back as k. `CAPS` (four
+// levels a word): the largest colour level whose linear value is at most
+// alpha level qa's. Both in the tables (`table`).
+fn decoded(k: u32) -> f32 { return bitcast<f32>(table_word(1088u + k)); }
+
+fn srgb_cap(qa: u32) -> f32 { return table_byte(1024u, qa); }
+
+// To nearest, an exact half away from zero, as the CPU's `f32::round`
+// (WGSL's `round` takes a half to even).
+fn round_away(x: f32) -> f32 {
+    let f = floor(x);
+    if x - f == 0.5 { return select(f + 1.0, f, x < 0.0); }
+    return round(x);
+}
+
+// The stored levels `q` (colour, alpha; 0..255) as the target is handed
+// them: on an sRGB target each colour level decoded (`DECODED`).
+fn stored(q: vec4<f32>) -> vec4<f32> {
+    if params.anchor_dither.w != 0.0 {
+        return vec4(decoded(u32(q.x)), decoded(u32(q.y)), decoded(u32(q.z)), q.w / 255.0);
+    }
+    return q / 255.0;
+}
+
+// The stored levels (colour, alpha; 0..255) of `color0` dithered by `n`,
+// as paint.rs `quantise`: handed to the target by `stored`.
 fn quantise(color0: vec4<f32>, n: vec4<f32>) -> vec4<f32> {
     // A NaN (which no path should produce) quantises as 0, as on the CPU.
     var color = color0;
@@ -1654,9 +1454,59 @@ fn quantise(color0: vec4<f32>, n: vec4<f32>) -> vec4<f32> {
     // dither (a fully covered opaque pixel's normalised alpha can come out
     // up to 5.1e-5 under 1).
     var qa = 255.0;
-    if a < 0.999755859375 { qa = clamp(round(a * 255.0 + n.w), 0.0, 255.0); }
-    let q = clamp(round(clamp(color.xyz, vec3(0.0), vec3(1.0)) * 255.0 + n.xyz), vec3(0.0), vec3(qa));
-    return vec4(q, qa) / 255.0;
+    if a < 0.999755859375 { qa = clamp(round_away(a * 255.0 + n.w), 0.0, 255.0); }
+    // The colour in the stored encoding, and its cap.
+    var v = clamp(color.xyz, vec3(0.0), vec3(1.0));
+    var cap = qa;
+    let srgb = params.anchor_dither.w != 0.0;
+    if srgb {
+        v = vec3(encode_srgb(v.x), encode_srgb(v.y), encode_srgb(v.z));
+        cap = srgb_cap(u32(qa));
+    }
+    let s = v * 255.0 + n.xyz;
+    let q = clamp(vec3(round_away(s.x), round_away(s.y), round_away(s.z)), vec3(0.0), vec3(cap));
+    return vec4(q, qa);
+}
+
+// ---- the fast path (mod.rs `Device::shade_local`, wholly covered) ------
+
+// A pixel the painted shape covers wholly and every term takes by its fast
+// path: each term's footprint-filtered colour, weighted (terms in order),
+// dithered unless every term is flat there, quantised: its stored levels.
+fn shade(pixel_index: vec2<f32>) -> vec4<f32> {
+    let centre = pixel_index + vec2(0.5);
+    let inverse = params.origin_scale.z;
+    let j0 = vec2(inverse, 0.0);
+    let j1 = vec2(0.0, inverse);
+    var flat = true;
+    var colour = vec4(0.0);
+    for (var t = 0u; t < params.counts.x; t += 1u) {
+        var value = vec4(0.0);
+        if is_snapshot(t) {
+            flat = false;
+//#if snapshot
+            value = snapshot_sample(centre, t);
+//#endif
+        } else {
+            load_term(t);
+            let rel = (centre - params.fields[t].xy) * inverse;
+            // Where a conic footprint is cut (once for both uses).
+            var split = vec2(1u);
+//#if conic
+            if is_conic() { split = conic_split(rel, j0, j1, 0.5 * (length(j0) + length(j1))); }
+//#endif
+            if flat && !is_flat(rel, j0, j1, split) { flat = false; }
+            value = pixel(rel, j0, j1, split);
+        }
+        colour += value * term_weight(t);
+    }
+    var noise_value = vec4(0.0);
+    if params.anchor_dither.z != 0.0 && !flat {
+        let x = i32(pixel_index.x) - i32(params.anchor_dither.x);
+        let y = i32(pixel_index.y) - i32(params.anchor_dither.y);
+        noise_value = vec4(noise(x, y, 0), noise(x, y, 1), noise(x, y, 2), noise(x, y, 3));
+    }
+    return quantise(colour * params.origin_scale.w, noise_value);
 }
 
 struct Vertex {
@@ -1670,77 +1520,39 @@ struct Vertex {
     return out;
 }
 
+// Per pixel: a row outside the shown rows, nothing; a pixel the CPU
+// listed, its stored bytes (`edges.rs`: row k of the table is (first
+// column of the fast path, its end, first listed pixel, count); a listed
+// pixel is (column, r·256 + g, b·256 + a, 0), by column); a column within
+// the row's fast span, the fast path; else nothing (the shape does not
+// cover it).
 @fragment fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
     let pixel_index = floor(in.position.xy);
-    let centre = pixel_index + vec2(0.5);
-    let cover = coverage(centre, 1.0);
-    if cover <= 0.0 { return vec4(0.0); }
-    let inverse = params.origin_scale.z;
-    let j0 = vec2(inverse, 0.0);
-    let j1 = vec2(0.0, inverse);
-    let terms = params.counts.x;
-    // A pixel covered in part: sub-pixels, each its own colour times its
-    // own coverage (as `Device::shade`): 4×4, finer while a sub-pixel
-    // spans more than a quarter of a term's period (`edge_subdivisions`).
-    var n = 1u;
-    var sub = 1.0;
-    if cover < 1.0 {
-        n = 4u;
-        for (var t = 0u; t < terms; t += 1u) {
-            if is_snapshot(t) { continue; }
-            load_term(t);
-            if has_period() {
-                var m = 4u;
-                let g = field_gradient((centre - params.fields[t].xy) * inverse);
-                let span = (abs(g.x) + abs(g.y)) * inverse;
-                loop {
-                    if m >= 32u || span / f32(m) <= 0.25 * period_length() { break; }
-                    m = m * 2u;
-                }
-                n = max(n, m);
-            }
-        }
-        sub = 1.0 / f32(n);
+    let row_index = i32(pixel_index.y) - i32(params.edges.y);
+    if row_index < 0 || row_index >= i32(params.edges.z) { return vec4(0.0); }
+    let row = fetch(params.edges.x + u32(row_index));
+    let x = pixel_index.x;
+    let first = u32(row.z);
+    let end = first + u32(row.w);
+    var lo = first;
+    var hi = end;
+    loop {
+        if lo >= hi { break; }
+        let mid = (lo + hi) / 2u;
+        if fetch(params.edges.w + mid).x < x { lo = mid + 1u; } else { hi = mid; }
     }
-    // Terms outside, sub-pixels inside: the CPU's order.
-    var color = vec4(0.0);
-    var flat = true;
-    for (var t = 0u; t < terms; t += 1u) {
-        let snap = is_snapshot(t);
-        if !snap { load_term(t); }
-        var sum = vec4(0.0);
-        for (var j = 0u; j < n; j += 1u) {
-            for (var i = 0u; i < n; i += 1u) {
-                var c = centre;
-                var k = 1.0;
-                if n > 1u {
-                    c = pixel_index + (vec2(f32(i), f32(j)) + vec2(0.5)) * sub;
-                    k = coverage(c, sub);
-                }
-                if k > 0.0 {
-                    var value: vec4<f32>;
-                    if snap {
-                        value = snapshot_sample(c, t);
-                    } else {
-                        value = pixel((c - params.fields[t].xy) * inverse, j0 * sub, j1 * sub);
-                    }
-                    sum += value * (k * sub * sub);
-                }
-            }
-        }
-        color += sum * term_weight(t);
-        if snap {
-            flat = false;
-        } else if flat && !is_flat((centre - params.fields[t].xy) * inverse, j0, j1) {
-            flat = false;
-        }
+    var listed = vec4(-1.0);
+    if lo < end { listed = fetch(params.edges.w + lo); }
+    var levels = vec4(0.0);
+    if listed.x == x {
+        let rg = u32(listed.y);
+        let ba = u32(listed.z);
+        levels = vec4(f32(rg >> 8u), f32(rg & 255u), f32(ba >> 8u), f32(ba & 255u));
+    } else if x >= row.x && x < row.y {
+        levels = shade(pixel_index);
+    } else {
+        return vec4(0.0);
     }
-    color = color * params.origin_scale.w;
-    var noise_value = vec4(0.0);
-    if params.anchor_dither.z != 0.0 && !flat {
-        let x = i32(pixel_index.x) - i32(params.anchor_dither.x);
-        let y = i32(pixel_index.y) - i32(params.anchor_dither.y);
-        noise_value = vec4(noise(x, y, 0), noise(x, y, 1), noise(x, y, 2), noise(x, y, 3));
-    }
-    return quantise(color, noise_value);
+    // One site hands either to the target.
+    return stored(levels);
 }

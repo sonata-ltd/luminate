@@ -9,18 +9,15 @@
 //! pixels puts everything on the same steps, which is what a browser does
 //! when it snaps its boxes to the pixel grid.
 //!
-//! Layout is measured in logical pixels, and nothing iced hands a widget in
-//! `layout` says how large a device pixel is, so the scale factor is kept
-//! here, process-wide. `iced_texture_cache`'s renderer sets it on every frame
-//! it presents: the factor the frame was drawn at, the application's own
-//! scale included. The window's `Rescaled` event is no substitute — it
-//! carries the window's factor without the application's, and would put the
-//! grid off the device pixels whenever the two differ. An application on
-//! another renderer calls [`set_scale_factor`] itself.
-//!
-//! With several windows at different scale factors the last one presented
-//! wins; a widget that can reach its own renderer's factor should prefer it,
-//! as `iced_luminate`'s animated text does.
+//! Layout is measured in logical pixels. A widget that receives its renderer
+//! during layout asks [`DeviceGrid`] for that window's scale;
+//! `iced_texture_cache` implements it with the scale adopted for the frame.
+//! Raw iced renderers do not expose one and therefore use the legacy
+//! process-wide [`scale_factor`] fallback. The window's `Rescaled` event alone
+//! is no substitute for the renderer value — it carries the window factor
+//! without an application's own scale and would put the grid off device
+//! pixels whenever the two differ. An application on another renderer either
+//! implements [`DeviceGrid`] or calls [`set_scale_factor`] for the fallback.
 //!
 //! A test can put a factor in force on its own thread alone
 //! (`testing::scale_factor_on_this_thread`), so that tests drawing at other
@@ -31,6 +28,50 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// `1.0_f32.to_bits()`: until a frame says otherwise, a device pixel is a
 /// logical one.
 static SCALE_FACTOR: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+/// The device-pixel grid belonging to one renderer.
+///
+/// Widget layout receives the window's renderer, so a multi-window
+/// application must ask it for the scale instead of observing whichever
+/// window last updated the legacy process-wide fallback. Renderers that do
+/// not expose a grid return `None`; animated layout then uses
+/// [`scale_factor`], preserving the existing integration contract.
+pub trait DeviceGrid {
+    /// Device pixels per logical pixel for this renderer's current frame.
+    fn device_scale(&self) -> Option<f32> {
+        None
+    }
+}
+
+// In a backend-enabled build `()` remains useful to renderer-free tests and
+// custom widgets. With no named backend, `iced_renderer::Renderer` itself is
+// the stock compatibility surface (and may be unified to a backend by the
+// application's iced features), so its impl below covers `()` as well.
+#[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
+impl DeviceGrid for () {}
+
+#[cfg(feature = "wgpu")]
+impl DeviceGrid for iced_wgpu::Renderer {}
+
+#[cfg(feature = "tiny-skia")]
+impl DeviceGrid for iced_tiny_skia::Renderer {}
+
+#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+impl<A, B> DeviceGrid for iced_renderer::fallback::Renderer<A, B>
+where
+    A: DeviceGrid,
+    B: DeviceGrid,
+{
+    fn device_scale(&self) -> Option<f32> {
+        match self {
+            Self::Primary(renderer) => renderer.device_scale(),
+            Self::Secondary(renderer) => renderer.device_scale(),
+        }
+    }
+}
+
+#[cfg(not(any(feature = "wgpu", feature = "tiny-skia")))]
+impl DeviceGrid for iced_renderer::Renderer {}
 
 thread_local! {
     /// A factor in force on this thread alone, over the process-wide one:

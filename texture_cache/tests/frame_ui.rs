@@ -19,6 +19,7 @@ use iced::time::Instant;
 use iced::widget::text;
 use iced::{Color, Degrees, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::iced_animate::DeviceGrid;
 use iced_texture_cache::iced_animate::gradient::Gradient;
 use iced_texture_cache::{
     FrameTarget, Renderer, TextureCache, TextureRenderer, cached, column, gradient, testing,
@@ -223,8 +224,43 @@ fn assert_windows_at_different_scales(make: impl Fn() -> Renderer) {
     }
 }
 
+/// A fresh window and a later rescale each reject the frame laid out before
+/// iced reveals the target scale, adopt that renderer-owned grid, and show
+/// the immediate redraw at exactly that target. No process-wide or
+/// thread-local scale override participates.
+fn assert_first_visible_frames_use_the_adopted_grid(make: impl Fn() -> Renderer) {
+    let mut window = Window::new(make(), SIZE);
+
+    for scale in [1.5, 1.25] {
+        let stale = window.present(scale);
+        assert!(stale.is_empty(), "the old-grid frame at {scale}x was shown");
+        assert_eq!(
+            window.renderer.device_scale(),
+            Some(scale),
+            "the rejected present adopts this window's grid"
+        );
+
+        let shown = window.present(scale);
+        assert!(
+            !shown.is_empty(),
+            "the immediate redraw at {scale}x was refused"
+        );
+        let expected = Window::new(make(), SIZE).capture(scale);
+        assert_same_pixels(
+            &shown,
+            &expected,
+            &format!("the first visible frame at {scale}x"),
+        );
+    }
+}
+
 mod tiny_skia {
     use super::*;
+
+    #[test]
+    fn first_visible_frames_use_the_renderer_grid_adopted_at_initial_and_changed_scale() {
+        assert_first_visible_frames_use_the_adopted_grid(testing::headless_tiny_skia);
+    }
 
     #[test]
     fn a_fresh_renderers_first_capture_is_at_its_scale() {
@@ -255,6 +291,12 @@ mod gpu {
             Some("wgpu"),
         ))
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn first_visible_frames_use_the_renderer_grid_adopted_at_initial_and_changed_scale() {
+        assert_first_visible_frames_use_the_adopted_grid(headless_wgpu);
     }
 
     #[test]

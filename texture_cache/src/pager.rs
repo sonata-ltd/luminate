@@ -53,7 +53,9 @@ use crate::record::TextureRenderer;
 /// * [`max_height`](Self::max_height) caps the pager's height; pages are laid
 ///   out within it and anything that overflows is clipped.
 /// * [`lock_height`](Self::lock_height) keeps the height of the page a slide
-///   arrived at, instead of following its later size changes.
+///   arrived at, instead of following its later size changes: explicit
+///   state, with what it keeps, when it is taken again and what resets it
+///   documented there.
 ///
 /// # Motion
 ///
@@ -155,7 +157,10 @@ struct State {
     /// for so operations (focus) reach it. Layout children are emitted in
     /// this order, so index order == layout-child order.
     visible: [Option<usize>; 3],
-    /// Set by `layout` while [`Pager::lock_height`] is on.
+    /// Set by `layout` while [`Pager::lock_height`] is on, cleared by it
+    /// when the lock is off or there are no pages. Taken at rest when the
+    /// page or the width differs from it; kept as is mid-slide. See
+    /// [`Pager::lock_height`].
     locked: Option<Locked>,
 }
 
@@ -423,13 +428,36 @@ where
 
     /// Holds the pager's height once a slide has arrived (default `false`).
     ///
-    /// The height still interpolates from the outgoing page to the incoming
-    /// one during the slide; on arrival the incoming page's height is kept, and
-    /// later changes to the page's own height no longer resize the pager (an
-    /// overflowing page is clipped). The height is measured again on the next
-    /// switch and when the pager's width changes. At rest the page is aligned
-    /// to the top instead of being centred, and is laid out within the held
-    /// height, so a page that fills its height fills the held one.
+    /// This is deliberate layout state, kept in the pager's widget tree:
+    ///
+    /// * **What is kept:** one record, the height of the page under the
+    ///   camera at rest, as that page measured when the record was taken
+    ///   (laid out at the pager's width, within the height available then),
+    ///   together with that page's index and that width.
+    /// * **When it is taken:** at a layout at rest (no slide in progress)
+    ///   whose page or width differs from the record's (widths compared
+    ///   exactly): the first layout at rest, the first layout at rest after
+    ///   a switch arrives at another page (with or without a
+    ///   [`Motion`]), after pages are removed so the shown page changes,
+    ///   and after the width changes.
+    /// * **What it does not follow:** changes to the page's own height
+    ///   (it grows: clipped; it shrinks: the pager stays as tall) and changes
+    ///   to the height available. The held height is cut to what is
+    ///   available ([`max_height`](Self::max_height) or the parent's
+    ///   limit) and comes back when more is available again, without being
+    ///   measured again. A slide that turns back and comes to rest on the
+    ///   held page without having rested on another keeps the record.
+    /// * **During a slide:** the height interpolates between the two pages
+    ///   under the camera; the held page contributes its held height, any
+    ///   other page its measured one. The record is unchanged until the
+    ///   slide comes to rest.
+    /// * **What resets it:** turning `lock_height` off (dropped at the next
+    ///   layout; turning it back on takes a new one), a pager with no pages,
+    ///   and a new widget tree state (the pager replaced in the view).
+    ///
+    /// At rest the page is aligned to the top instead of being centred, and
+    /// is laid out within the held height, so a page that fills its height
+    /// fills the held one.
     #[must_use]
     pub fn lock_height(mut self, lock: bool) -> Self {
         self.lock_height = lock;
@@ -1422,6 +1450,166 @@ mod tests {
         assert_eq!(state(&tree).locked.map(|l| l.width), Some(300.0));
         pager.layout(&mut tree, &renderer, &limits(200.0, 200.0));
         assert_eq!(state(&tree).locked.map(|l| l.width), Some(200.0));
+    }
+
+    /// Locked pager over `heights`, no engine (a switch arrives at once),
+    /// laid out `width` wide with `available` height.
+    fn locked_height(
+        tree: &mut Tree,
+        heights: &[f32],
+        current: usize,
+        lock: bool,
+        (width, available): (f32, f32),
+    ) -> f32 {
+        let renderer = crate::testing::headless_tiny_skia();
+        let mut pager: TestPager<'static> = Pager::new(growable_pages(heights))
+            .current(current)
+            .lock_height(lock);
+        pager.diff(tree);
+        pager
+            .layout(tree, &renderer, &limits(width, available))
+            .size()
+            .height
+    }
+
+    fn fresh_tree(heights: &[f32], current: usize) -> Tree {
+        tree_of(&Pager::new(growable_pages(heights)).current(current))
+    }
+
+    /// [`locked_height`] locked, 300 wide with 200 available.
+    fn at_rest(tree: &mut Tree, heights: &[f32], current: usize) -> f32 {
+        locked_height(tree, heights, current, true, (300.0, 200.0))
+    }
+
+    /// The record is taken by the first layout at rest, not only by a slide.
+    #[test]
+    fn lock_height_is_taken_by_the_first_layout_at_rest() {
+        let mut tree = fresh_tree(&[30.0], 0);
+        assert_eq!(at_rest(&mut tree, &[30.0], 0), 30.0);
+        let held = state(&tree).locked.expect("held");
+        assert_eq!((held.page, held.width, held.height), (0, 300.0, 30.0));
+        assert_eq!(at_rest(&mut tree, &[60.0], 0), 30.0);
+    }
+
+    #[test]
+    fn lock_height_keeps_the_held_height_when_the_page_shrinks() {
+        let mut tree = fresh_tree(&[50.0], 0);
+        assert_eq!(at_rest(&mut tree, &[50.0], 0), 50.0);
+        assert_eq!(at_rest(&mut tree, &[20.0], 0), 50.0);
+    }
+
+    /// The available height cuts the held height without measuring again:
+    /// with more room the held height comes back, not the page's new one.
+    #[test]
+    fn lock_height_is_cut_to_the_available_height_and_comes_back() {
+        let mut tree = fresh_tree(&[50.0], 0);
+        assert_eq!(at_rest(&mut tree, &[50.0], 0), 50.0);
+        let cut = locked_height(&mut tree, &[80.0], 0, true, (300.0, 30.0));
+        assert_eq!(cut, 30.0);
+        assert_eq!(state(&tree).locked.map(|held| held.height), Some(50.0));
+        assert_eq!(at_rest(&mut tree, &[80.0], 0), 50.0);
+    }
+
+    /// A different width takes the record again: the page's current height,
+    /// not only the new width.
+    #[test]
+    fn lock_height_takes_the_current_height_when_the_width_changes() {
+        let mut tree = fresh_tree(&[10.0], 0);
+        assert_eq!(at_rest(&mut tree, &[10.0], 0), 10.0);
+        assert_eq!(at_rest(&mut tree, &[40.0], 0), 10.0);
+        let narrower = locked_height(&mut tree, &[40.0], 0, true, (200.0, 200.0));
+        assert_eq!(narrower, 40.0);
+        // Back to the first width: a change again, so measured again.
+        assert_eq!(at_rest(&mut tree, &[25.0], 0), 25.0);
+    }
+
+    /// Without an engine a switch arrives at once: the next layout takes
+    /// the new page's height.
+    #[test]
+    fn lock_height_is_taken_again_when_a_switch_arrives_without_an_engine() {
+        let mut tree = fresh_tree(&[10.0, 50.0], 0);
+        assert_eq!(at_rest(&mut tree, &[10.0, 50.0], 0), 10.0);
+        assert_eq!(at_rest(&mut tree, &[10.0, 50.0], 1), 50.0);
+        assert_eq!(state(&tree).locked.map(|held| held.page), Some(1));
+    }
+
+    /// Removing pages so that the shown page changes takes the record again.
+    #[test]
+    fn lock_height_is_taken_again_when_removed_pages_change_the_shown_page() {
+        let mut tree = fresh_tree(&[10.0, 50.0], 1);
+        assert_eq!(at_rest(&mut tree, &[10.0, 50.0], 1), 50.0);
+        assert_eq!(at_rest(&mut tree, &[10.0], 1), 10.0);
+        assert_eq!(state(&tree).locked.map(|held| held.page), Some(0));
+    }
+
+    /// Turning the lock off drops the record at the next layout; turning it
+    /// back on takes a new one from the page as it is then.
+    #[test]
+    fn lock_height_off_then_on_takes_a_new_record() {
+        let mut tree = fresh_tree(&[10.0], 0);
+        assert_eq!(at_rest(&mut tree, &[10.0], 0), 10.0);
+        let unlocked = locked_height(&mut tree, &[40.0], 0, false, (300.0, 200.0));
+        assert_eq!(unlocked, 40.0);
+        assert!(state(&tree).locked.is_none());
+        assert_eq!(at_rest(&mut tree, &[40.0], 0), 40.0);
+        assert_eq!(at_rest(&mut tree, &[70.0], 0), 40.0);
+    }
+
+    #[test]
+    fn lock_height_is_dropped_by_a_pager_with_no_pages() {
+        let mut tree = fresh_tree(&[10.0], 0);
+        assert_eq!(at_rest(&mut tree, &[10.0], 0), 10.0);
+        assert_eq!(at_rest(&mut tree, &[], 0), 0.0);
+        assert!(state(&tree).locked.is_none());
+        assert_eq!(at_rest(&mut tree, &[40.0], 0), 40.0);
+    }
+
+    /// Mid-slide the record is unchanged; a slide that turns back and rests
+    /// on the held page, never having rested on the other, keeps it.
+    #[test]
+    fn lock_height_survives_a_slide_that_turns_back_to_the_held_page() {
+        let renderer = crate::testing::headless_tiny_skia();
+        let motion = Motion::new();
+        let build = |heights: &[f32], current: usize| -> TestPager<'static> {
+            Pager::new(growable_pages(heights))
+                .width(300.0)
+                .current(current)
+                .motion(motion.clone())
+                .lock_height(true)
+        };
+        let mut tree = tree_of(&build(&[10.0, 50.0], 0));
+        let node = build(&[10.0, 50.0], 0).layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        assert_eq!(node.size().height, 10.0);
+
+        // Page 0 grows, a switch to page 1 starts and is under way.
+        let mut away = build(&[40.0, 50.0], 1);
+        away.diff(&mut tree);
+        let start = Instant::now();
+        let _ = motion.tick(start);
+        let _ = motion.tick(start + Duration::from_millis(16));
+        let _ = motion.tick(start + Duration::from_millis(32));
+        assert!(state(&tree).is_sliding());
+        let _ = away.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        let held = state(&tree).locked.expect("held");
+        assert_eq!((held.page, held.height), (0, 10.0), "unchanged mid-slide");
+
+        // It turns back to page 0 and comes to rest there.
+        let mut back = build(&[40.0, 50.0], 0);
+        back.diff(&mut tree);
+        settle(&motion, &tree, start + Duration::from_millis(48));
+        let node = back.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        assert_eq!(node.size().height, 10.0, "the record is kept, not 40");
+    }
+
+    /// A new widget tree state (the pager replaced in the view) starts
+    /// without a record.
+    #[test]
+    fn lock_height_starts_afresh_with_a_new_tree() {
+        let mut tree = fresh_tree(&[10.0], 0);
+        assert_eq!(at_rest(&mut tree, &[10.0], 0), 10.0);
+        let mut replaced = fresh_tree(&[40.0], 0);
+        assert!(state(&replaced).locked.is_none());
+        assert_eq!(at_rest(&mut replaced, &[40.0], 0), 40.0);
     }
 
     #[test]

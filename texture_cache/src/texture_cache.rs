@@ -5,6 +5,14 @@ use std::sync::{Arc, Weak};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+fn advance(counter: &AtomicU64, kind: &str) -> u64 {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"))
+}
+
 /// Unique identity of a [`TextureCache`]; shared by all its clones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureCacheId(u64);
@@ -54,13 +62,20 @@ pub(crate) struct Inner {
 /// and [`Cached`](crate::Cached) invalidates on its own when the content
 /// reacts to an event.
 ///
-/// # One handle per widget
+/// # One writer per renderer publication
 ///
-/// A handle identifies **one** texture. Clone it to hold the same handle in
-/// several places (application state and a subscription, say), not to share
-/// a texture between two widgets: two `Cached` widgets driving the same
-/// handle re-record each other whenever their sizes differ, and whichever
+/// A handle identifies one logical source. Clone it to hold the same handle
+/// in several places (application state and a subscription, say). Within one
+/// renderer publication, do not drive it from two `Cached` widgets: they
+/// re-record the same store entry whenever their sizes differ, and whichever
 /// draws last wins.
+///
+/// Different window renderers may intentionally publish the same handle.
+/// Their store entries, placements and generations are independent. A named
+/// reader resolves the sole publisher or selects an explicit
+/// [`Publisher`](crate::effect::Publisher); several live publishers without
+/// an explicit selection are ambiguous and read transparently with a
+/// diagnostic, never by registration order.
 ///
 /// [`Frosted`](crate::Frosted) is the exception that is not one: it only
 /// *reads* the texture a `Cached` wrote, never records into it, so a handle
@@ -151,7 +166,7 @@ impl TextureCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id: TextureCacheId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+            id: TextureCacheId(advance(&NEXT_ID, "identity")),
             inner: Arc::new(Inner {
                 invalidated: AtomicBool::new(true),
                 generation: AtomicU64::new(1),
@@ -160,6 +175,12 @@ impl TextureCache {
                 glass_source: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Whether this is the only handle to the cache: no clone anywhere
+    /// else holds it (a snapshot tile no reader or transfer holds, D23).
+    pub(crate) fn is_sole_handle(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
     }
 
     /// Notes that a pane of glass reads this cache.
@@ -188,7 +209,7 @@ impl TextureCache {
             *damage = None;
             self.inner.invalidated.store(true, Ordering::Relaxed);
         }
-        let _ = self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        let _ = advance(&self.inner.generation, "generation");
     }
 
     /// Marks only `rect` of the cached content stale, in the layout space of
@@ -212,7 +233,7 @@ impl TextureCache {
             }
             self.inner.invalidated.store(true, Ordering::Relaxed);
         }
-        let _ = self.inner.generation.fetch_add(1, Ordering::Relaxed);
+        let _ = advance(&self.inner.generation, "generation");
     }
 
     fn damage(&self) -> std::sync::MutexGuard<'_, Option<Vec<iced_core::Rectangle>>> {
@@ -290,11 +311,21 @@ impl TextureCache {
     /// For implementors of [`TextureRenderer`](crate::TextureRenderer):
     /// call it once per `Record::Fresh`.
     pub fn note_record(&self) {
-        let _ = self.inner.records.fetch_add(1, Ordering::Relaxed);
+        let _ = advance(&self.inner.records, "record version");
     }
 
     pub(crate) fn liveness(&self) -> Weak<Inner> {
         Arc::downgrade(&self.inner)
+    }
+
+    /// A handle to the cache `id` whose liveness is `inner`, while any
+    /// other handle to it lives: what a store hands canonical glass to
+    /// composite the texture it reads (`record::GlassRead`).
+    pub(crate) fn from_weak(id: TextureCacheId, inner: &Weak<Inner>) -> Option<Self> {
+        Some(Self {
+            id,
+            inner: inner.upgrade()?,
+        })
     }
 }
 
@@ -393,6 +424,14 @@ mod tests {
         a.note_record();
         assert_eq!(b.record_count(), 2);
         assert_eq!(TextureCache::new().record_count(), 0);
+    }
+
+    #[test]
+    fn identities_and_versions_stop_before_wraparound() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(advance(&counter, "test"), u64::MAX - 1);
+        assert!(std::panic::catch_unwind(|| advance(&counter, "test")).is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

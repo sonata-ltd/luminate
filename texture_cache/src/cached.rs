@@ -6,11 +6,14 @@ use std::rc::Rc;
 
 use std::cell::Cell;
 
+use iced_animate::filter::FilterList;
+
+use crate::effect::Backdrop;
 use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
 use iced_animate::transform::{
     Affine, Homography, Matrix3d, Transform, TransformList, TransformOrigin, TransformPose,
 };
-use iced_animate::{Anim, Tier};
+use iced_animate::{Anim, Tier, settle};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Operation, Tree, Widget, tree};
 use iced_core::{
@@ -58,7 +61,7 @@ fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Ra
 }
 
 /// Whether `corners` round anything at all.
-fn has_corners(corners: border::Radius) -> bool {
+pub(crate) fn has_corners(corners: border::Radius) -> bool {
     <[f32; 4]>::from(corners).iter().any(|radius| *radius > 0.0)
 }
 
@@ -172,6 +175,9 @@ pub enum PixelSnap {
 ///
 /// * the cache is new or was [`invalidated`](TextureCache::invalidate);
 /// * the layout size or the window's scale factor changed;
+/// * the content's widget tree changed shape (another widget, or another
+///   number of children, anywhere above the layers it holds), as when one
+///   layer takes another's place in a view;
 /// * the [`supersample`](Self::supersample) factor changed, including the
 ///   1.5× step of [`supersample_in_motion`](Self::supersample_in_motion);
 /// * the content reacted to an event and
@@ -273,7 +279,13 @@ where
     pixel_snap: PixelSnap,
     supersample_in_motion: bool,
     /// `None` inherits the renderer's tier; see [`Cached::filter_quality`].
-    filter: Option<FilterQuality>,
+    quality: Option<FilterQuality>,
+    /// See [`Layer::filter`].
+    filter: Anim<FilterList>,
+    /// See [`Layer::backdrop_filter`].
+    backdrop_filter: Anim<FilterList>,
+    /// See [`Layer::backdrop`].
+    backdrop: Backdrop,
     /// The shape a genie collapses with, or `None` for no warp at all.
     warp_shape: Option<GenieShape>,
     /// Genie progress. Meaningless without an anchor.
@@ -315,7 +327,10 @@ where
             .field("live_at_rest", &self.live_at_rest)
             .field("pixel_snap", &self.pixel_snap)
             .field("supersample_in_motion", &self.supersample_in_motion)
+            .field("quality", &self.quality)
             .field("filter", &self.filter)
+            .field("backdrop_filter", &self.backdrop_filter)
+            .field("backdrop", &self.backdrop)
             .field("warp_shape", &self.warp_shape)
             .field("warp_progress", &self.warp_progress)
             .field("morph", &self.morph.is_some())
@@ -383,7 +398,10 @@ where
             culled_discovery: false,
             pixel_snap: PixelSnap::LayoutOnly,
             supersample_in_motion: false,
-            filter: None,
+            quality: None,
+            filter: Anim::constant(FilterList::none()),
+            backdrop_filter: Anim::constant(FilterList::none()),
+            backdrop: Backdrop::root(),
             warp_shape: None,
             warp_progress: Anim::constant(1.0),
             morph: None,
@@ -433,6 +451,20 @@ where
     /// below one, rounded corners, a running warp or a morph draws its
     /// members into its own plane, which then takes part in the context as
     /// one plane.
+    ///
+    /// So does any [`backdrop_filter`](Self::backdrop_filter) other than
+    /// `none`, an identity such as `invert(0)` or `blur(0)` included. This
+    /// is an interoperability choice: CSS Transforms 2 §7.1 does not list
+    /// `backdrop-filter` (fxtf-drafts#357 is open), but Chromium draws such
+    /// a layer flat (verified by its pixels). Safari's and Firefox's
+    /// engines point the same way in their source, but their pixels were
+    /// not checked. The authored style is kept: back at `none`, the layer
+    /// is 3D again.
+    ///
+    /// So does any [`filter`](Self::filter) other than `none`, identities
+    /// included, as CSS Transforms 2 §7.1 lists it ("other than none") and
+    /// as Chromium and Firefox draw `filter: invert(0)`. An identity list
+    /// still filters nothing, and back at `none` the layer is 3D again.
     #[must_use]
     pub fn transform_style(mut self, style: TransformStyle) -> Self {
         self.transform_style = style;
@@ -519,7 +551,57 @@ where
     /// ```
     #[must_use]
     pub fn filter_quality(mut self, quality: FilterQuality) -> Self {
-        self.filter = Some(quality);
+        self.quality = Some(quality);
+        self
+    }
+
+    /// CSS `filter`: the functions applied, in order, to this layer and its
+    /// members as one picture — a grouping property, so the layer is
+    /// flattened (as CSS Transforms 2 §7.1 has it, for any value other than
+    /// `none`, an identity such as `invert(0)` included) — in its own layout space,
+    /// before its corners' clip by an ancestor, its opacity and its
+    /// transform (Filter Effects 1 §5, Compositing 1 §3.1). Lengths are the
+    /// layer's own logical pixels; blurs and shadows draw past its box (the
+    /// filter's ink overflow), which hit testing ignores, as in CSS.
+    ///
+    /// The layer's [`border_radius`](Self::border_radius) is an overflow
+    /// clip of its content, so it cuts the picture before the filter: a
+    /// shadow follows the rounding. Animating the list re-runs the filter on
+    /// the recorded picture each frame; it never re-records the content.
+    #[must_use]
+    pub fn filter(mut self, filter: impl Into<Anim<FilterList>>) -> Self {
+        self.filter = filter.into();
+        self.filter.mark_tier(Tier::Composite);
+        self
+    }
+
+    /// CSS `backdrop-filter`: what lies behind the layer — everything
+    /// painted, in paint order, from its nearest backdrop root up to it
+    /// (Filter Effects 2 §2.1, §3) — filtered, cut to its border box with
+    /// its corners, and drawn under its own content; its opacity applies to
+    /// both. A backdrop root is a layer with an opacity below one, a filter,
+    /// a backdrop filter, a warp or a morph (corners are not one, as in
+    /// CSS), or else the outermost layer: content outside every layer is
+    /// not part of any backdrop.
+    ///
+    /// The backdrop is filtered in the layer's own grid — lengths are its
+    /// local pixels — with mirrored edges by default ([`Backdrop`]).
+    ///
+    /// Any list but `none`, identities included, gives a
+    /// [`preserve-3d`](Self::transform_style) layer a used style of flat:
+    /// its members are drawn into its plane, as Chromium draws them.
+    #[must_use]
+    pub fn backdrop_filter(mut self, filter: impl Into<Anim<FilterList>>) -> Self {
+        self.backdrop_filter = filter.into();
+        self.backdrop_filter.mark_tier(Tier::Composite);
+        self
+    }
+
+    /// Where a [`backdrop_filter`](Self::backdrop_filter) reads its
+    /// backdrop and how it treats its edges (default [`Backdrop::root`]).
+    #[must_use]
+    pub fn backdrop(mut self, backdrop: Backdrop) -> Self {
+        self.backdrop = backdrop;
         self
     }
 
@@ -882,6 +964,10 @@ where
             && !self.is_moving()
             && !self.opacity.is_animating()
             && self.opacity.get() >= 1.0
+            // A filter needs the picture's pixels.
+            && !self.filter.is_animating()
+            && !self.is_filtered()
+            && self.backdrop_filter.get().is_none()
             && !self.warp().is_live()
             && !self.is_morphing()
             // Drawn live there is no texture to cut, and a rounded layer
@@ -936,7 +1022,8 @@ where
         let placed = Affine::with_translation(carried) * affine;
         // Its own plane is cut to its box, as its texture would be; its
         // members are not (overflow is visible), only by the viewport.
-        let own_clip = geometry::composite_clip(bounds.expand(BLEED as f32), placed, viewport);
+        let inset = geometry::bleed_inset(BLEED, renderer.scale_factor());
+        let own_clip = geometry::composite_clip(bounds.expand(inset), placed, viewport);
         let members_viewport = *viewport * transform.inverse();
         if let Some(clip) = own_clip {
             renderer.with_layer(clip, |r| {
@@ -974,27 +1061,40 @@ where
     /// tap and the configured tier returns at rest.
     ///
     /// A rotated or skewed grid never lands on the device's, so `Snap` has
-    /// nothing to snap there and composites with the single bilinear tap it
-    /// shares with `Bilinear`, on both backends — unless the turn or skew
-    /// moves nothing visibly across the content at `bounds`.
+    /// nothing to snap there — unless the turn or skew moves nothing
+    /// visibly across the content at `bounds`.
+    ///
+    /// Two answers: the tier the geometry is snapped by, and the quality
+    /// the composite reads with (D54, D55.1). An explicit `Snap` (the
+    /// widget's own, or `read` being `Snap`: the app-wide override) reads
+    /// the nearest texel wherever it lands; the automatic `Snap` (`tier`
+    /// `Snap` but `read` not) snaps the same geometry and reads bilinearly.
+    /// `tiers` is the renderer's `(filter_quality, read_quality)`.
     fn composite_filter(
         &self,
-        tier: FilterQuality,
+        (tier, read): (FilterQuality, FilterQuality),
         scale: f32,
         warp: Warp,
         transform: Affine,
         bounds: Rectangle,
-    ) -> FilterQuality {
-        let filter = self.filter.unwrap_or(tier);
+    ) -> (FilterQuality, FilterQuality) {
+        let filter = self.quality.unwrap_or(tier);
+        let reads = self.quality.unwrap_or(read);
 
         let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
         let off_the_grid =
             filter.snaps() && !geometry::nearly_axis_aligned(transform, bounds, scale);
-        if minifies || off_the_grid {
+        let geometry = if minifies || off_the_grid {
             FilterQuality::Bilinear
         } else {
             filter
-        }
+        };
+        let reads = if minifies {
+            FilterQuality::Bilinear
+        } else {
+            reads
+        };
+        (geometry, reads)
     }
 
     /// What this layer draws, in its parent's layout space: its texture's
@@ -1008,7 +1108,7 @@ where
         state: &State,
         bounds: Rectangle,
         scale: f32,
-        tier: FilterQuality,
+        tiers: (FilterQuality, FilterQuality),
     ) -> Picture {
         let raw = self.opacity.get();
         let transparent = raw.is_nan() || raw <= 0.0;
@@ -1025,32 +1125,49 @@ where
                 Matrix3d::with_translation(carried.x, carried.y, 0.0) * matrix
             }
         };
-        let picture = |geometry, content, composite: Composite, children, hidden, crop| Picture {
-            geometry,
-            content,
-            crop,
-            composite: composite
-                .clone()
-                .transform(Transform::from(carry(composite.transform.to_matrix()))),
-            children: carry(children),
-            perspective: self.perspective_matrix(bounds),
-            preserves: self.preserves(),
-            grouped: self.grouped(),
-            backface: self.backface,
-            hidden,
-            grown_from: None,
+        let picture = |geometry, content, mut composite: Composite, children, hidden, crop| {
+            // The authored frame precedes all later overflow/filter storage
+            // growth and is also the frame used by the pointer inverse.
+            composite.warp_frame = Some(content);
+            Picture {
+                layout_origin: bounds.position(),
+                geometry,
+                content,
+                crop,
+                composite: composite
+                    .clone()
+                    .transform(Transform::from(carry(composite.transform.to_matrix()))),
+                // A flat layer's members are flattened into its plane (D29); a
+                // 3D context keeps their depth.
+                children: carry(if self.preserves() {
+                    children
+                } else {
+                    scene_node::flattening(children)
+                }),
+                perspective: self.perspective_matrix(bounds),
+                preserves: self.preserves(),
+                grouped: self.grouped(),
+                backface: self.backface,
+                hidden,
+                grown_from: None,
+                filter: self.filter.get(),
+                backdrop: {
+                    let list = self.backdrop_filter.get();
+                    (!list.is_none()).then_some((list, self.backdrop.clone()))
+                },
+            }
         };
 
         let Some(user_transform) = flat.to_affine() else {
-            // Under perspective nothing snaps, and `Snap` takes the single
-            // bilinear tap it takes under a rotation.
+            // Under perspective nothing snaps; an explicit `Snap` still
+            // reads the nearest texel (D45), the automatic one bilinearly.
             let filter = {
-                let filter = self.filter.unwrap_or(tier);
-                let minifies = warp.is_live() || self.is_morphing();
-                if filter.snaps() || minifies {
+                let filter = self.quality.unwrap_or(tiers.0);
+                let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
+                if minifies {
                     FilterQuality::Bilinear
                 } else {
-                    filter
+                    self.quality.unwrap_or(tiers.1)
                 }
             };
             let composite = self.projective_geometry(state, bounds, scale);
@@ -1094,7 +1211,7 @@ where
             );
         };
 
-        let filter = self.composite_filter(tier, scale, warp, user_transform, bounds);
+        let (snaps_by, filter) = self.composite_filter(tiers, scale, warp, user_transform, bounds);
         let supersample = geometry::record_supersample(
             self.supersample * self.test_resolution,
             self.supersample_in_motion,
@@ -1108,7 +1225,7 @@ where
         let composite =
             geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor);
         let snap = geometry::snap_decision(
-            filter,
+            snaps_by,
             self.pixel_snap,
             self.scale.is_live()
                 || self.transform.is_live()
@@ -1221,8 +1338,11 @@ where
             return Record::Reused;
         }
         // Too large for one texture: recorded in tiles of what is visible,
-        // through the content's own drawing, one logical layer still.
-        if !renderer.fits(geometry.physical) {
+        // through the content's own drawing, one logical layer still. So is
+        // a layer the plan draws minified past `EXACT_LEVELS` anywhere: its
+        // tiles' coarse levels and one texture's would show it a few levels
+        // apart (`node::minified_past_exact`).
+        if !renderer.fits(geometry.physical) || scene_node::tiled_past_exact(node) {
             node.covered.set(None);
             let was_tiled =
                 node.strategy.replace(scene_node::Strategy::Tiled) == scene_node::Strategy::Tiled;
@@ -1265,8 +1385,29 @@ where
     /// drops the tiles it no longer wants. When the content changed, every
     /// tile goes stale, and the content is drawn once more, primitives
     /// dropped, so that the layers inside join it as members.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn record_tiles(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        fresh: bool,
+    ) {
+        // Its tiles' content draws, made up for and settled as a pass's are
+        // (D30): the tiles draw alike.
+        self.first_draw(tree, renderer, theme, style, layout, cursor, None);
+        let counts = pass_counts();
+        self.record_tiles_counted(tree, renderer, theme, style, layout, cursor, fresh);
+        Self::settle(tree, renderer, layout, counts);
+    }
+
+    /// [`record_tiles`](Self::record_tiles), its content draws not yet
+    /// counted for [`settle`](Self::settle).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn record_tiles_counted(
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
@@ -1289,6 +1430,30 @@ where
         let picture = scene_node::addressed(node, &picture);
         let key = (picture.geometry.physical, picture.geometry.texture_scale);
         let content = picture.geometry.cache_bounds;
+        // Where the content's layout origin lies in the picture's frame: one
+        // texture records it `inset` (`BLEED` in whole texels) into the
+        // texture (`record`), at
+        // the composited origin, so a snapped origin (`PixelSnap::
+        // LayoutOnly`) displaces the image by the snap delta rather than
+        // resampling it. The tiles hold that same image (D87): the layout
+        // point `p` lands at `p - laid` in the picture's frame, `laid` the
+        // layout origin less the composited one (zero unsnapped). In `f64`:
+        // the two origins are close, their difference exact.
+        let bounds = layout.bounds();
+        let placed = picture.geometry.content_bounds;
+        let laid = (
+            f64::from(bounds.x) - f64::from(placed.x),
+            f64::from(bounds.y) - f64::from(placed.y),
+        );
+        let to_picture = |rect: Rectangle| {
+            Rectangle::new(
+                Point::new(
+                    (f64::from(rect.x) - laid.0) as f32,
+                    (f64::from(rect.y) - laid.1) as f32,
+                ),
+                rect.size(),
+            )
+        };
         // Full resolution: the layer's own texels per unit; an area drawn
         // at level `base` has `TILE_TEXELS` texels of `2^base` of those a
         // side, on a grid from the window's corner. In `f64`: indices and
@@ -1353,7 +1518,10 @@ where
                 state.tiled.set(Some(key));
             }
             Some(Some(rects)) => {
-                for rect in rects {
+                // Damage is given in layout space; the cells and tiles lie in
+                // the picture's frame.
+                for rect in rects.iter().map(|rect| to_picture(*rect)) {
+                    let rect = &rect;
                     // The areas kept that it overlaps, at whatever level they
                     // are drawn: never every cell under a large region.
                     for ((base, x, y), area) in node.areas.borrow_mut().iter_mut() {
@@ -1384,17 +1552,45 @@ where
             .iter()
             .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
             .collect();
+        if std::env::var_os("LUMINATE_TRACE_CULLING_TILES").is_some()
+            && picture.content.height >= 1000.0
+            && picture.content.width <= 64.0
+        {
+            eprintln!(
+                "culling tiles store={} frame={} source={:?} content={:?} fresh={fresh} changed={changed} version={version} wanted={:?} recorded_before={:?}",
+                renderer.frames_of(),
+                renderer.frame(),
+                self.cache.id(),
+                picture.content,
+                wanted.iter().map(|tile| tile.key).collect::<Vec<_>>(),
+                node.tiles
+                    .borrow()
+                    .iter()
+                    .map(|(key, entry)| (
+                        *key,
+                        entry.generation,
+                        entry.version,
+                        renderer.holds(&entry.cache)
+                    ))
+                    .collect::<Vec<_>>(),
+            );
+        }
         node.tiles
             .borrow_mut()
             .retain(|key, _| wanted.iter().any(|tile| tile.key == *key));
         // Content drawn at full resolution into `cache`, `physical` texels
-        // over `area` (in layout space), at `scale` texels per unit.
+        // over `area` (in the picture's frame), at `scale` texels per unit.
         let draw = |renderer: &mut Renderer,
                     cache: &TextureCache,
                     area: Rectangle,
                     physical: Size<u32>,
                     scale: f32| {
-            let origin = Vector::new(-area.x, -area.y);
+            // The layout point at the area's corner: `area` moved back by
+            // `laid` (see above), so the content lands where one texture
+            // holds it.
+            let corner = (f64::from(area.x) + laid.0, f64::from(area.y) + laid.1);
+            let origin = Vector::new(-(corner.0 as f32), -(corner.1 as f32));
+            let area = Rectangle::new(Point::new(corner.0 as f32, corner.1 as f32), area.size());
             cache.invalidate();
             let _ = renderer.record(cache, physical, scale, |r| {
                 r.with_translation(origin, |r| {
@@ -1556,7 +1752,7 @@ where
             let mut assembled = entry.areas;
             if level == 0 {
                 draw(renderer, &entry.cache, tile.texture, physical, scale);
-                generation += 1;
+                generation = scene_node::fresh_generation();
             } else {
                 // A coarser level is assembled from the reductions of the
                 // areas under it — its gutter included — each a whole
@@ -1629,7 +1825,7 @@ where
                         entry.cache.invalidate();
                         let _ = renderer.record(&entry.cache, physical, scale, |_| {});
                     }
-                    generation += 1;
+                    generation = scene_node::fresh_generation();
                     assembled = stamp;
                 }
             }
@@ -1689,10 +1885,8 @@ where
             // there: `crate::discovery`), else all of it; captured again in
             // full when the culled pass turns out unsound.
             let culling = self.culling(tree, layout, renderer.frame());
-            let mut sound = true;
-            let mut list = renderer.capture(|r| {
-                sound =
-                    self.draw_own_plane(tree, r, theme, style, layout, cursor, culling.as_ref());
+            let (mut list, sound) = Self::capture_plane(tree, renderer, |r| {
+                self.draw_own_plane(tree, r, theme, style, layout, cursor, culling.as_ref())
             });
             let covered = if sound {
                 culling.map(|culling| culling.viewport)
@@ -1751,6 +1945,103 @@ where
         });
     }
 
+    /// After a pass over the content that drew or kept quads soft-edged
+    /// where snapping is on (`unsnapped`, the count before the pass): the
+    /// layer is unsettled (D30). A widget may draw by what it drew before:
+    /// `iced_animate`'s `Shape` snaps its quad to the device grid only when
+    /// its box is where its last draw put it, so its first draw, and a draw
+    /// after a move, is soft-edged. Kept in a texture or a display list,
+    /// such a draw would stay for as long as nothing records the layer
+    /// again, and the pixels would depend on the history — whether an
+    /// earlier pass or frame drew the content where it is — so a retained
+    /// window would differ from a fresh one (by up to 128 at a half-covered
+    /// edge, on wgpu at fractional scales). An unsettled layer is recorded
+    /// again at the first frame its content holds still (`update`), once
+    /// for that layout: soft-edged then too, it is so at rest. Only where
+    /// the backend snaps: tiny-skia draws a quad alike either way.
+    ///
+    /// A first draw is not one: [`first_draw`](Self::first_draw) makes it
+    /// one drawn as at rest, as Shape draws content drawn there before.
+    fn settle(tree: &Tree, renderer: &Renderer, layout: Layout<'_>, counts: (u64, u64)) {
+        let state = tree.state.downcast_ref::<State>();
+        let (unsnapped, quads) = counts;
+        let soft = crate::renderer::UNSNAPPED.with(Cell::get) != unsnapped;
+        // A pass that drew no quad (its primitives dropped) tells nothing.
+        if crate::renderer::QUADS.with(Cell::get) != quads {
+            state.soft.set(soft);
+        }
+        if renderer.backend() != crate::Backend::Wgpu || !soft {
+            return;
+        }
+        let content = content_hash(state.shape, layout);
+        if state.retried.get() != Some(content) {
+            state.unsettled.set(Some(content));
+        }
+    }
+
+    /// Before the first pass over new content — the layer's first, or the
+    /// first after its content tree took another shape, which makes widget
+    /// states anew — a pass with every primitive dropped, under the same
+    /// culling (D30): a widget that draws by its last draw (`Shape`) then
+    /// draws new content as content drawn there before, whatever passes or
+    /// frames came first; a fresh window's first frame draws what a window
+    /// that drew the content before does. Only where the backend snaps
+    /// (see [`settle`](Self::settle)).
+    #[allow(clippy::too_many_arguments)]
+    fn first_draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        culling: Option<&discovery::Culling>,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        if renderer.backend() != crate::Backend::Wgpu
+            || state.first_drawn.replace(state.shape) == state.shape
+        {
+            return;
+        }
+        let node = Rc::as_ptr(&state.node) as usize;
+        let outer = WARMING.with(|warming| warming.replace(node));
+        renderer.with_primitives(false, |r| {
+            let _ = self.draw_own_plane(tree, r, theme, style, layout, cursor, culling);
+        });
+        WARMING.with(|warming| warming.set(outer));
+    }
+
+    /// A pass over the layer's own plane (`pass`, which returns whether it
+    /// was sound) captured as a display list, made up for as a first draw
+    /// is (D30) at no extra cost where nothing needs it (D33): instead of a
+    /// warm-up before, a first pass over new content is captured again
+    /// when it drew or kept quads soft-edged, which the capture before then
+    /// made up the history of — the list kept is the one a warm-up and a
+    /// pass make. The first capture is discarded whole, and so is what it
+    /// told `settle`. Content that draws by no history (no soft-edged
+    /// quad) is traversed once, as on tiny-skia.
+    fn capture_plane(
+        tree: &Tree,
+        renderer: &mut Renderer,
+        mut pass: impl FnMut(&mut Renderer) -> bool,
+    ) -> (crate::DisplayList, bool) {
+        let state = tree.state.downcast_ref::<State>();
+        let mut sound = true;
+        let first = renderer.backend() == crate::Backend::Wgpu
+            && state.first_drawn.replace(state.shape) != state.shape;
+        let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
+        let unsettled = state.unsettled.get();
+        let list = renderer.capture(|r| sound = pass(r));
+        if !first || crate::renderer::UNSNAPPED.with(Cell::get) == unsnapped {
+            return (list, sound);
+        }
+        state.unsettled.set(unsettled);
+        crate::renderer::UNSNAPPED.with(|count| count.set(unsnapped));
+        let list = renderer.capture(|r| sound = pass(r));
+        (list, sound)
+    }
+
     /// Draws the layer's own plane: its content, the layers inside joining
     /// it as members instead of drawing — for the layer's box, or, under
     /// `culling`, for its culled viewport (`crate::discovery`). Returns
@@ -1767,10 +2058,15 @@ where
         cursor: mouse::Cursor,
         culling: Option<&discovery::Culling>,
     ) -> bool {
+        self.first_draw(tree, renderer, theme, style, layout, cursor, culling);
+        let counts = pass_counts();
         #[cfg(test)]
         TRAVERSALS.with(|count| count.set(count.get() + 1));
-        let node = &tree.state.downcast_ref::<State>().node;
+        let state = tree.state.downcast_ref::<State>();
+        state.joined_for.set(Some(layout.bounds()));
+        let node = &state.node;
         let before = std::mem::take(&mut *node.members.borrow_mut());
+        node.members_drawn_again();
         node.changed();
         // Every pass that joins members draws the content for its own box,
         // whatever part of it the pass needs: a layer the content opens
@@ -1823,6 +2119,7 @@ where
         } else {
             node.untrusted.set(true);
         }
+        Self::settle(tree, renderer, layout, counts);
         sound
     }
 
@@ -1880,9 +2177,8 @@ where
             let _ = self.draw_own_plane(tree, renderer, theme, style, layout, cursor, None);
             return;
         };
-        let mut sound = true;
-        let list = renderer.capture(|r| {
-            sound = self.draw_own_plane(tree, r, theme, style, layout, cursor, Some(&culling));
+        let (list, sound) = Self::capture_plane(tree, renderer, |r| {
+            self.draw_own_plane(tree, r, theme, style, layout, cursor, Some(&culling))
         });
         if !sound {
             let _ = self.draw_own_plane(tree, renderer, theme, style, layout, cursor, None);
@@ -1988,7 +2284,8 @@ where
         // (up to ½ device pixel) instead of resampling it. The content is
         // drawn in full, for its box (`draw_own_plane`): the texture holds
         // all of it.
-        let origin = Vector::new(BLEED as f32 - bounds.x, BLEED as f32 - bounds.y);
+        // `inset` is `BLEED` made whole texels (D104).
+        let origin = Vector::new(composite.inset - bounds.x, composite.inset - bounds.y);
 
         // `test_resolution` of a power of two below one: the texture is the
         // content at full resolution halved that many times, as a tiled
@@ -2101,12 +2398,27 @@ where
             || has_corners(self.corners)
             || self.warp().is_live()
             || self.is_morphing()
+            || self.is_filtered()
+    }
+
+    /// Whether a filter changes what the layer draws: a list with anything
+    /// but identities.
+    fn is_filtered(&self) -> bool {
+        !self.filter.get().is_identity()
     }
 
     /// Whether this layer keeps its members in 3D: see
-    /// [`transform_style`](Self::transform_style).
+    /// [`transform_style`](Self::transform_style). The used style, derived
+    /// each frame: the authored one is kept as it is. A backdrop filter
+    /// other than `none` — an identity such as `invert(0)` included —
+    /// makes it flat (D16), and so does a `filter` other than `none` (D18:
+    /// a list that changes nothing groups nothing, but flattens); neither
+    /// identity makes the layer a group.
     fn preserves(&self) -> bool {
-        self.transform_style == TransformStyle::Preserve3d && !self.grouped()
+        self.transform_style == TransformStyle::Preserve3d
+            && !self.grouped()
+            && self.backdrop_filter.get().is_none()
+            && self.filter.get().is_none()
     }
 
     /// The map the content is drawn under this frame, before any snapping:
@@ -2153,7 +2465,7 @@ where
     /// [`flat_map`](Self::flat_map) of `placement`.
     fn flat_map_of(&self, placement: Transform, bounds: Rectangle, scale: f32) -> Homography {
         let flat = placement.flatten();
-        geometry::nearly_affine(flat, self.drawn_extent(bounds), scale)
+        geometry::nearly_affine(flat, self.drawn_extent(bounds, scale), scale)
             .map_or(flat, Homography::from)
     }
 
@@ -2163,9 +2475,17 @@ where
     /// layout snap, which moves the texture by up to half of one. Whether
     /// perspective may be drawn as an affine map is judged over all of it:
     /// judged over the layout box alone, a morph that grows the picture
-    /// would be drawn unforeshortened where the box never reached.
-    fn drawn_extent(&self, bounds: Rectangle) -> Rectangle {
-        let padded = bounds.expand(BLEED as f32 + 1.0);
+    /// would be drawn unforeshortened where the box never reached. The
+    /// padding is `BLEED` made whole texels at rest (D104), with the snap's
+    /// half device pixel: within `BLEED + 1` but for scales below 1.
+    fn drawn_extent(&self, bounds: Rectangle, scale: f32) -> Rectangle {
+        let snap = if scale > 0.0 && scale.is_finite() {
+            0.5 / scale
+        } else {
+            0.5
+        };
+        let reach = geometry::bleed_inset(BLEED, scale) + snap;
+        let padded = bounds.expand((BLEED as f32 + 1.0).max(reach));
         match self.morph_frame(bounds) {
             Some(morph) if !morph.is_empty() => padded.union(&morph.frame.expand(1.0)),
             _ => padded,
@@ -2270,14 +2590,16 @@ pub(crate) fn record_count(tree: &Tree) -> Option<u64> {
 }
 
 /// Leaving the tree: the layer around must reach its content again, or it
-/// keeps drawing this one as a member.
+/// keeps drawing this one as a member; and a snapshot source is kept for
+/// its renderer's next boundary, which takes it as the frame before
+/// completed it (D31: absence is published one boundary later).
 impl Drop for State {
     fn drop(&mut self) {
+        scene_node::left_tree(&self.node);
         if let Some(parent) = self.node.parent.borrow().upgrade() {
-            parent
-                .members
-                .borrow_mut()
-                .retain(|member| !Rc::ptr_eq(member, &self.node));
+            // Before the next boundary, which takes the parent as last drawn
+            // (D26).
+            parent.remove_member(&self.node);
             parent.pending.set(true);
             parent.mark_pending();
             parent.changed();
@@ -2327,6 +2649,12 @@ struct State {
     /// height. Comparing bounds between frames is how it finds out — the
     /// same question `Shape` asks, for the same reason.
     last_bounds: Option<Rectangle>,
+    /// The layout bounds the last pass that joined the members drew the
+    /// content for ([`Layer::draw_own_plane`]). The members' attachments
+    /// hold what the content opened around them where it drew them — a
+    /// stock `Stack`'s layer over this layer's box, a clip — in the layout
+    /// space; laid out anywhere else, the layer joins them again (D49).
+    joined_for: Cell<Option<Rectangle>>,
     /// Where the layout put this widget the last time nothing was moving it.
     ///
     /// [`PixelSnap::LayoutOnly`] snaps *this* rather than the live bounds, and
@@ -2350,6 +2678,23 @@ struct State {
     /// Starts `true`, so a layer that is moving from its very first frame
     /// records afresh even with a cache that holds another tree's picture.
     live: bool,
+    /// The content tree's shape after the last diff ([`content_shape`]): a
+    /// new one re-records the layer's own plane.
+    shape: Option<u64>,
+    /// A pass drew some of the content soft-edged as moving
+    /// ([`Layer::settle`], D30): the content as laid out last seen
+    /// ([`content_hash`]), recorded again once it holds still.
+    unsettled: Cell<Option<u64>>,
+    /// The content last recorded again by [`Layer::settle`]: soft-edged in
+    /// that record too, it is so at rest, and is not recorded once more.
+    retried: Cell<Option<u64>>,
+    /// The content tree's shape its first draw was last made up for
+    /// ([`Layer::first_draw`]): `None` before the first pass.
+    first_drawn: Cell<Option<u64>>,
+    /// The last pass over the content that drew or kept quads drew some
+    /// soft-edged ([`Layer::settle`]): a record of it asks for a settling
+    /// frame (D32).
+    soft: Cell<bool>,
 }
 
 impl State {
@@ -2374,14 +2719,91 @@ impl State {
             last_interaction: mouse::Interaction::None,
             last_transform: None,
             last_bounds: None,
+            joined_for: Cell::new(None),
             last_carried: None,
             snap_anchor: None,
             at_rest: false,
             propagated_generation: 0,
             last_composite: None,
             live: true,
+            shape: None,
+            unsettled: Cell::new(None),
+            retried: Cell::new(None),
+            first_drawn: Cell::new(None),
+            soft: Cell::new(false),
         }
     }
+}
+
+thread_local! {
+    /// A feedback read (D8) inside a layer asked for the next frame, for the
+    /// outermost layer to ask of the window (see `Layer::update`).
+    static FEEDBACK_ASK: Cell<bool> = const { Cell::new(false) };
+    /// The node of the layer whose warm-up pass is drawing
+    /// ([`Layer::first_draw`]), `0` outside one.
+    static WARMING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The quads drawn or kept so far, soft-edged and all, for
+/// [`Layer::settle`] to judge a pass by.
+fn pass_counts() -> (u64, u64) {
+    (
+        crate::renderer::UNSNAPPED.with(Cell::get),
+        crate::renderer::QUADS.with(Cell::get),
+    )
+}
+
+/// Whether `node`'s warm-up pass ([`Layer::first_draw`]) is drawing: its
+/// members join it, and do no work of their own (D33).
+fn warming(node: &Rc<Node>) -> bool {
+    WARMING.with(Cell::get) == Rc::as_ptr(node) as usize
+}
+
+/// The shape of a layer's content tree: each widget's tag and its number of
+/// children, down to the layers it holds (which keep their own planes and
+/// shapes) but not into them. iced keeps a widget's state, and with it the
+/// layer's texture, while the tags match; a new shape is new content, which
+/// no event or size change need announce. Widgets without state share one
+/// tag, so a stateless widget replaced by another with as many children
+/// keeps the shape: like a paint change, that must be told
+/// ([`TextureCache::invalidate`]).
+fn content_shape(tree: &Tree) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(tree: &Tree, hasher: &mut std::collections::hash_map::DefaultHasher) {
+        tree.tag.hash(hasher);
+        if tree.tag == tree::Tag::of::<State>() {
+            return;
+        }
+        tree.children.len().hash(hasher);
+        for child in &tree.children {
+            walk(child, hasher);
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    walk(tree, &mut hasher);
+    hasher.finish()
+}
+
+/// The content as a pass draws it (D30, [`Layer::settle`]): its tree's
+/// shape and every box of its layout, exactly.
+fn content_hash(shape: Option<u64>, layout: Layout<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn walk(layout: Layout<'_>, hasher: &mut std::collections::hash_map::DefaultHasher) {
+        let bounds = layout.bounds();
+        [bounds.x, bounds.y, bounds.width, bounds.height]
+            .map(f32::to_bits)
+            .hash(hasher);
+        let mut children = 0_usize;
+        for child in layout.children() {
+            walk(child, hasher);
+            children += 1;
+        }
+        children.hash(hasher);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    shape.hash(&mut hasher);
+    walk(layout, &mut hasher);
+    hasher.finish()
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -2407,6 +2829,14 @@ where
             tree.state = self.state();
         }
         tree.diff_children(std::slice::from_ref(&self.content));
+        // The same layer widget in the slot, with content of another shape
+        // (one layer replaced by another): its texture holds the old
+        // content, which nothing else would re-record.
+        let shape = content_shape(&tree.children[0]);
+        let state = tree.state.downcast_mut::<State>();
+        if state.shape.replace(shape).is_some_and(|old| old != shape) {
+            state.own.invalidate();
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -2428,9 +2858,24 @@ where
         if !self.explicit {
             self.cache = tree.state.downcast_ref::<State>().own.clone();
         }
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        // A new layer's shape, for the next diff to compare with.
+        if tree.state.downcast_ref::<State>().shape.is_none() {
+            let shape = content_shape(&tree.children[0]);
+            tree.state.downcast_mut::<State>().shape = Some(shape);
+        }
+        // A named backdrop is read as glass is: its source draws its content
+        // in full from now on (see `Frosted`'s layout).
+        if let Some(source) = self.backdrop.source()
+            && !self.backdrop_filter.get().is_none()
+        {
+            source.mark_glass_source();
+        }
+        let owner = Rc::clone(&tree.state.downcast_ref::<State>().node);
+        layer_context::with_reader_owner(owner, || {
+            self.content
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, limits)
+        })
     }
 
     fn operate(
@@ -2453,7 +2898,7 @@ where
                 state,
                 layout.bounds(),
                 renderer.scale_factor(),
-                renderer.filter_quality(),
+                (renderer.filter_quality(), renderer.read_quality()),
             )
         }));
         report::announce(
@@ -2498,6 +2943,11 @@ where
         } = tree;
         let state = state.downcast_mut::<State>();
         let content_tree = &mut children[0];
+        // Whether this frame records the layer's content (D32).
+        let mut records = false;
+
+        // Preserve first-draw detection before installing this frame's picture.
+        let undrawn = state.node.picture.get().is_none() && self.backdrop.source().is_some();
 
         if redraw_now.is_some() {
             // Rest is decided once per frame, here, so a second `draw` of the
@@ -2543,10 +2993,29 @@ where
                 state,
                 bounds,
                 renderer.scale_factor(),
-                renderer.filter_quality(),
+                (renderer.filter_quality(), renderer.read_quality()),
             );
             *state.node.own.borrow_mut() = self.cache.clone();
-            state.node.set_picture(Some(&picture));
+            state.node.set_picture(Some(&picture), renderer.frame());
+            // Laid out elsewhere than its members were joined for (moved by
+            // its layout alone, its texture kept): they are joined again
+            // this frame, as a fresh window joins them there, so the clips
+            // their attachments hold follow it (D49). The layers around
+            // reach it to do so.
+            if state
+                .joined_for
+                .get()
+                .is_some_and(|joined| joined != bounds)
+                && !state.node.members.borrow().is_empty()
+            {
+                state.node.pending.set(true);
+                state.node.mark_pending();
+            }
+            // A snapshot read asks for its source's snapshot before the
+            // frame's boundary, which then takes it for this frame (D19).
+            if redraw_now.is_some() {
+                scene_node::demand_backdrop(&state.node, renderer);
+            }
             let geometry = (picture.geometry.physical, picture.geometry.texture_scale);
             // Stale by what the layer's strategy keeps: its texture, or its
             // display list.
@@ -2555,10 +3024,23 @@ where
                 scene_node::Strategy::Texture | scene_node::Strategy::Tiled => state.recorded.get(),
                 scene_node::Strategy::Live => state.listed.get(),
             };
+            // D30 (`settle`): drawn soft-edged as moving, the layer records
+            // again at the first frame its content holds still, once.
+            if let Some(unsettled) = state.unsettled.get() {
+                let content = content_hash(state.shape, layout);
+                if unsettled == content {
+                    state.unsettled.set(None);
+                    state.retried.set(Some(content));
+                    self.cache.invalidate();
+                } else {
+                    state.unsettled.set(Some(content));
+                }
+            }
             let stale = self.cache.is_invalidated() || kept != Some(geometry);
             if stale && !picture.hidden && state.member.get() {
                 state.node.mark_pending();
             }
+            records = stale && !picture.hidden;
         }
 
         // New in the tree (never joined a layer around): the layer around
@@ -2583,19 +3065,22 @@ where
 
         let surface = state.node.surface_peek();
         // How a region of a member reaches the layers further out: this
-        // layer's node as last drawn (see `ancestors::with_layer`).
-        ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
-            layer_context::with_frame(frame.clone(), || {
-                self.content.as_widget_mut().update(
-                    content_tree,
-                    event,
-                    layout,
-                    cursor,
-                    renderer,
-                    clipboard,
-                    &mut local,
-                    viewport,
-                );
+        // layer's node as last drawn (see `ancestors::with_layer`). Its
+        // content's settling asks are this layer's to pass on (D32).
+        let ((), asks) = settle::capture(|| {
+            ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
+                layer_context::with_frame(frame.clone(), || {
+                    self.content.as_widget_mut().update(
+                        content_tree,
+                        event,
+                        layout,
+                        cursor,
+                        renderer,
+                        clipboard,
+                        &mut local,
+                        viewport,
+                    );
+                });
             });
         });
 
@@ -2693,6 +3178,56 @@ where
             state.last_composite = Some(composite);
         }
 
+        // A frame that draws some of the layer soft-edged as moving asks for
+        // the one after, which draws it at rest (D32): a layer inside that
+        // asked for itself; the layer composited in motion (`at_rest`, its
+        // origin unsnapped, its texture supersampled for motion), at rest
+        // next frame; and, on wgpu, a record of content that a `Shape`
+        // inside says it draws soft-edged as moved, or whose last pass drew
+        // soft-edged quads (`soft`): it is recorded again once it holds
+        // still (`settle`). New content asks for nothing: it is drawn as
+        // drawn before (`first_draw`).
+        if redraw_now.is_some() {
+            let shown = state
+                .node
+                .picture
+                .get()
+                .is_some_and(|picture| !picture.hidden);
+            let records = records || (self.cache.is_invalidated() && shown);
+            if asks.layer
+                || (!state.at_rest && shown)
+                || (renderer.backend() == crate::Backend::Wgpu
+                    && records
+                    && ((asks.moved && state.first_drawn.get() == state.shape) || state.soft.get()))
+            {
+                let _ = settle::ask(settle::Reason::Layer);
+            }
+        }
+
+        // Judge feedback against the picture and child inputs this update
+        // actually installed. An earlier check can mistake the old inputs
+        // for a fixed point, then miss a pane change applied later here.
+        // A source updated after its readers must also wake them for the
+        // boundary that adopts this frame's completed content (D11/D19).
+        if redraw_now.is_some()
+            && (state.node.feedback_redraw(renderer.frame())
+                || undrawn
+                || scene_node::read_late_changed(&state.node, renderer))
+        {
+            // Bypass ancestors' content observation: requesting feedback
+            // must not invalidate the source and prevent a fixed point.
+            if ancestors::enclosing_layer().is_some() {
+                FEEDBACK_ASK.with(|ask| ask.set(true));
+            } else {
+                shell.request_redraw();
+            }
+        }
+
+        // A feedback read inside asked for the next frame: the outermost
+        // layer asks the window, past every layer's observation.
+        if ancestors::enclosing_layer().is_none() && FEEDBACK_ASK.with(|ask| ask.replace(false)) {
+            shell.request_redraw();
+        }
         shell.merge(local, |m| m);
     }
 
@@ -2773,8 +3308,9 @@ where
             Role::Own | Role::Skip => None,
         });
         let (bounds, scale) = (layout.bounds(), renderer.scale_factor());
-        let picture = self.picture(state, bounds, scale, renderer.filter_quality());
-        node.set_picture(Some(&picture));
+        let tiers = (renderer.filter_quality(), renderer.read_quality());
+        let picture = self.picture(state, bounds, scale, tiers);
+        node.set_picture(Some(&picture), renderer.frame());
         node.walked.set(None);
 
         match role {
@@ -2793,19 +3329,35 @@ where
                         .unwrap_or(Rectangle::INFINITE);
                     scene_node::note_visible(&node, frame, shown, false);
                 }
-                if !picture.hidden {
+                // The parent's warm-up (`Layer::first_draw`) only makes up
+                // the history of its own plane's widgets: this layer's own
+                // passes make up theirs, in the parent's pass that follows
+                // (D33). Joined, so the warm-up keeps it as a member.
+                if !picture.hidden && !warming(&parent.node) {
                     self.leave_live(state);
-                    // Its own drawing is no part of the parent's pass.
+                    // Its own drawing is no part of the parent's pass, nor
+                    // are its soft-edged quads: they are in its own texture
+                    // or list, which settles itself (`Layer::settle`, D33).
+                    let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
                     let _ = discovery::outside(|| {
                         self.prepare(tree, renderer, theme, style, layout, cursor)
                     });
+                    crate::renderer::UNSNAPPED.with(|count| count.set(unsnapped));
                 }
             }
             Role::Own => {
+                // Before anything of the frame is drawn, feedback reads
+                // publish the frame before (D8).
+                scene_node::publish_feedback(renderer);
                 let shown = scene_node::visible_part(&picture, &picture.composite, *viewport);
                 scene_node::note_visible(&node, renderer.frame(), shown, true);
                 if state.at_rest && self.draws_live(bounds, scale) && !picture.preserves {
+                    let scoped = scene_node::passive_outer_scope(&node, &picture)
+                        .is_some_and(|scope| renderer.begin_authored_root(scope));
                     self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
+                    if scoped {
+                        renderer.end_authored_root();
+                    }
                     return;
                 }
                 self.leave_live(state);
@@ -2816,13 +3368,23 @@ where
                 // it, and plan again: a member that just joined, or a layer
                 // that just turned out too large for one texture, is planned
                 // in the same frame.
+                // Its records' soft-edged quads are in its own textures,
+                // which settle themselves, not in whatever this frame draws
+                // into (D33); what `render` draws of it is counted there.
+                let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
                 scene_node::plan(&node, renderer, *viewport);
                 let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
                 scene_node::plan(&node, renderer, *viewport);
                 if node.pending.get() || node.needs_tiles.get() {
                     let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
                 }
+                crate::renderer::UNSNAPPED.with(|count| count.set(unsnapped));
+                let scoped = scene_node::passive_outer_scope(&node, &picture)
+                    .is_some_and(|scope| renderer.begin_authored_root(scope));
                 scene_node::render(&node, renderer, None, None, None, *viewport);
+                if scoped {
+                    renderer.end_authored_root();
+                }
             }
         }
     }

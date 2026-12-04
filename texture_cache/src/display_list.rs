@@ -19,7 +19,7 @@ use iced_graphics::mesh;
 use iced_animate::transform::Transform;
 
 use crate::context::ContextPlane;
-use crate::record::{Composite, Frost};
+use crate::record::{Composite, Frost, FrostedSnapshotInput};
 use crate::texture_cache::TextureCache;
 
 /// One captured renderer call.
@@ -40,7 +40,23 @@ pub(crate) enum Command<P, F> {
     #[allow(dead_code)] // the wgpu half without `image` never captures one
     Image(image::Image<image::Handle>, Rectangle, Rectangle),
     Cached(TextureCache, Rectangle, Rectangle, Rectangle, Composite),
-    Frosted(TextureCache, Rectangle, Rectangle, Transform, f32, Frost),
+    Frosted(
+        TextureCache,
+        Rectangle,
+        Rectangle,
+        Transform,
+        f32,
+        Frost,
+        bool,
+    ),
+    FrostedSnapshot(
+        FrostedSnapshotInput,
+        Rectangle,
+        Rectangle,
+        Transform,
+        f32,
+        Frost,
+    ),
     Context(Vec<ContextPlane>, Rectangle),
     Gradient(crate::GradientPaint, crate::GradientCache),
 }
@@ -68,6 +84,7 @@ impl<P, F> Default for Captured<P, F> {
 pub struct DisplayList {
     pub(crate) list: Rc<dyn Any>,
     replayable: bool,
+    direct_reader: bool,
 }
 
 impl std::fmt::Debug for DisplayList {
@@ -79,9 +96,15 @@ impl std::fmt::Debug for DisplayList {
 impl DisplayList {
     /// Keeps `captured`.
     pub(crate) fn new<P: 'static, F: 'static>(captured: Captured<P, F>) -> Self {
+        let direct_reader = captured.commands.iter().any(|command| match command {
+            Command::Frosted(..) | Command::FrostedSnapshot(..) => true,
+            Command::Context(planes, _) => planes.iter().any(|plane| plane.glass.is_some()),
+            _ => false,
+        });
         Self {
             replayable: captured.replayable,
             list: Rc::new(captured),
+            direct_reader,
         }
     }
 
@@ -95,5 +118,11 @@ impl DisplayList {
     #[must_use]
     pub fn is_replayable(&self) -> bool {
         self.replayable
+    }
+
+    /// Explicit directly authored read operations; cached descendants do
+    /// not make their ordinary recording ancestors reader-derived.
+    pub(crate) fn directly_reads(&self) -> bool {
+        self.direct_reader
     }
 }

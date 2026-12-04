@@ -1033,6 +1033,17 @@ impl Resolved {
         header[9] = self.before;
         header[10] = self.after;
         header[11] = self.total0;
+        // D89: where the colour jumps (`jump.rs`), computed here once so
+        // the shader finds jumps without decoding a colour: a repeating
+        // line's wrap, the conic seam, the line's end (its last colour
+        // against the pad after it); each segment's start in its own
+        // vector 5's `y`.
+        header[12] = [
+            self.wrap_jump(),
+            self.seam_jump(),
+            self.end_jump_size(),
+            0.0,
+        ];
         header[13] = self.period1;
         header[14] = self.turn0;
         header[15] = self.turn1;
@@ -1047,7 +1058,7 @@ impl Resolved {
             };
             segments.push([s.start, s.end, s.inv_len, hint]);
             segments.extend([s.c0, s.c1, s.m0, s.m1]);
-            segments.push([s.origin, 0.0, 0.0, 0.0]);
+            segments.push([s.origin, self.jump_size_at(s.start), 0.0, 0.0]);
         }
         let moments = self.moments.iter().flatten().copied().collect();
         Packed {

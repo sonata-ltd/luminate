@@ -22,13 +22,25 @@ iced_core.workspace = true
 iced_graphics.workspace = true
 iced_renderer.workspace = true
 iced_widget.workspace = true
+# Waking windows when a gradient pipeline built in the background is ready
+# (`gradient::wake`: a `Task`'s `RedrawAll`, a `Subscription`).
+iced_runtime.workspace = true
 iced_wgpu = { workspace = true, optional = true }
 iced_tiny_skia = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 tiny-skia = { workspace = true, optional = true }
+# The software present (`soft_present`): the version `iced_tiny_skia` 0.14
+# presents through (Cargo.lock: 0.4.8), with its platform features.
+softbuffer = { version = "0.4", default-features = false, optional = true }
 iced_animate.workspace = true
 log.workspace = true
+# D71's exact geometry and coverage core (`coverage`): exact rationals for the
+# certified tiers (already in Cargo.lock through image's dependencies).
+num-bigint = "=0.4.8"
+num-rational = "=0.4.2"
+num-traits = "0.2"
+num-integer = "0.1"
 
 [dev-dependencies]
 # Tests and examples use the facade; the library never does. `x11`/`wayland`
@@ -39,34 +51,42 @@ iced = { workspace = true, features = [
     "canvas",
     "image",
     "crisp",
-    "web-colors",
     "thread-pool",
     "x11",
     "wayland",
 ] }
 iced_test.workspace = true
 iced_runtime.workspace = true
-naga = { version = "27", features = ["wgsl-in"] }
+# `spv-out`: the gradient shader's size budgets count its SPIR-V.
+naga = { version = "27", features = ["wgsl-in", "spv-out"] }
 # The examples install a logger so `RUST_LOG=info` shows the adapter and
 # surface-format choice.
 env_logger = "0.11"
 luminate_examples_support = { workspace = true, features = ["texture"] }
 # The independent f64 reference the gradient evidence tests measure against.
 gradient_reference.workspace = true
+# And the filter tests'.
+filter_reference.workspace = true
+# And D71's exact coverage reference (the `coverage` core's tests).
+coverage_reference.workspace = true
 
 [features]
-default = ["wgpu", "tiny-skia", "crisp", "web-colors", "x11", "wayland"]
+default = ["wgpu", "tiny-skia", "crisp", "x11", "wayland"]
 # Backends. At least one is required; with both, `Renderer`/`Compositor` are
 # iced's fallback pair (wgpu when an adapter exists, tiny_skia otherwise).
 wgpu = ["dep:iced_wgpu", "dep:wgpu", "dep:bytemuck", "iced_renderer/wgpu", "iced_animate/wgpu"]
 # Software caches are composited through iced_tiny_skia's raster path, which
-# is behind its `image` feature.
-tiny-skia = ["dep:iced_tiny_skia", "dep:tiny-skia", "iced_renderer/tiny-skia", "iced_tiny_skia/image", "iced_animate/tiny-skia"]
+# is behind its `image` feature. The frame is handed to iced_tiny_skia at its
+# end (`tape`): an editor's text goes over as a one-item geometry text group
+# (`geometry`), and luminate presents it itself (`softbuffer`, `bytemuck`).
+tiny-skia = ["dep:iced_tiny_skia", "dep:tiny-skia", "dep:softbuffer", "dep:bytemuck", "iced_renderer/tiny-skia", "iced_tiny_skia/image", "iced_tiny_skia/geometry", "iced_animate/tiny-skia"]
 # Pass-throughs.
 crisp = ["iced_core/crisp"]
-web-colors = ["iced_renderer/web-colors"]
-x11 = ["iced_renderer/x11"]
-wayland = ["iced_renderer/wayland"]
+# There is no `web-colors` pass-through: the crate's colour contract is
+# gamma-correct linear colour only, and iced's `web-colors` must be off in
+# the application's own `iced` line (see the README's "Colour").
+x11 = ["iced_renderer/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
+wayland = ["iced_renderer/wayland", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
 image = ["iced_renderer/image"]
 svg = ["iced_renderer/svg"]
 canvas = ["iced_renderer/geometry", "iced_animate/geometry"]

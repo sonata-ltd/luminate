@@ -1,8 +1,10 @@
 #![doc = include_str!("../README.md")]
 
 pub mod curves;
+pub mod filter;
 pub mod gradient;
 pub mod path;
+pub mod premultiplied;
 mod structured;
 pub mod transform;
 pub mod values;
@@ -23,6 +25,7 @@ mod path_widget;
 mod pixel;
 mod repeat;
 mod set;
+pub mod settle;
 mod shape;
 mod sized;
 mod slots;
@@ -34,7 +37,7 @@ pub use decay::Decay;
 pub use engine::{Motion, Presence, Target, TickStatus};
 pub use key::MotionKey;
 pub use length::AnimLength;
-pub use pixel::{scale_factor, set_scale_factor, snap_between, snap_toward};
+pub use pixel::{DeviceGrid, scale_factor, set_scale_factor, snap_between, snap_toward};
 pub use repeat::Repeat;
 pub use set::MotionSet;
 pub use spring::{Spring, SpringParams};

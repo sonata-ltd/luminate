@@ -840,6 +840,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "coverage_reference"
+version = "0.0.0"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,6 +1177,10 @@ checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
 ]
+
+[[package]]
+name = "filter_reference"
+version = "0.0.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -1634,6 +1648,7 @@ name = "iced_animate"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "filter_reference",
  "iced",
  "iced_core",
  "iced_graphics",
@@ -1756,6 +1771,7 @@ dependencies = [
  "iced_runtime",
  "iced_test",
  "iced_texture_cache",
+ "iced_wgpu",
  "luminate_examples_support",
 ]
 
@@ -1838,7 +1854,9 @@ name = "iced_texture_cache"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "coverage_reference",
  "env_logger",
+ "filter_reference",
  "gradient_reference",
  "iced",
  "iced_animate",
@@ -1853,6 +1871,11 @@ dependencies = [
  "log",
  "luminate_examples_support",
  "naga",
+ "num-bigint",
+ "num-integer",
+ "num-rational",
+ "num-traits",
+ "softbuffer",
  "tiny-skia",
  "wgpu",
 ]

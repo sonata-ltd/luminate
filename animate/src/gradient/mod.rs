@@ -20,6 +20,7 @@
 pub mod color;
 mod field;
 mod filter;
+mod jump;
 pub mod motion;
 pub mod paint;
 mod resolve;

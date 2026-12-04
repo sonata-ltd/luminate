@@ -330,6 +330,97 @@ fn quadrature(segment: &Segment, a: f32, b: f32, weight: Weight, decoder: &Decod
 /// Even pieces in λ (and in angle) along each edge of `conic_fan`.
 const FAN_PIECES: usize = 32;
 
+/// At most this many steps of [`bracketed_newton`].
+const NEWTON_STEPS: u32 = 32;
+
+/// The root in `[0, 1]` of an increasing function given as `(value,
+/// slope)` at `f`, from the guess `guess`: Newton, kept inside the
+/// bracket the signs give (a step that leaves it bisects instead), until
+/// the value is 0, the step does not move, or [`NEWTON_STEPS`]. Where the
+/// angle turns sharply (a ray passing close to the centre) Newton alone
+/// overshoots; bisection alone gains a bit a step. The shader runs the
+/// same steps.
+fn bracketed_newton(guess: f32, at: impl Fn(f32) -> (f32, f32)) -> f32 {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    let mut f = if (0.0..=1.0).contains(&guess) {
+        guess
+    } else {
+        0.5
+    };
+    for _ in 0..NEWTON_STEPS {
+        let (d, rate) = at(f);
+        if d == 0.0 || !d.is_finite() {
+            break;
+        }
+        if d > 0.0 {
+            hi = f;
+        } else {
+            lo = f;
+        }
+        let mut next = f - d / rate;
+        if !(next > lo && next < hi) {
+            next = 0.5 * lo + 0.5 * hi;
+        }
+        if next == f {
+            break;
+        }
+        f = next;
+    }
+    f
+}
+
+/// Pieces of `conic_sweep` between consecutive cuts, even in the angle:
+/// at least this many, and none wider than [`SWEEP_DEGREES`].
+const SWEEP_PIECES: u32 = 8;
+
+/// The widest piece of `conic_sweep`, in degrees: near the centre the
+/// area per degree varies like `1/cos²`, which a linear fit over 20° (a
+/// pixel spanning 170° in 8 pieces) missed by 8e-4 of the colour.
+const SWEEP_DEGREES: f32 = 2.0;
+
+/// The area of the parallelogram `corners` (relative to its centre, which
+/// is `rel` from a conic centre) at angles below the ray from the conic
+/// centre through `x` (relative to the parallelogram's centre; the side
+/// where `cross(q, w) + cross(x, rel) ≤ 0`, `q = rel + x`, as
+/// `conic_sweep`'s angle, `cross(rel, rel)` = 0 left out so nothing
+/// cancels): Green's theorem over the four edges clipped to that side and
+/// the chord along the ray. No polygon is stored (the shader's driver
+/// lowers dynamically indexed arrays into select chains); the area
+/// between two rays is the difference of two of these. The shader
+/// computes the same.
+fn sweep_below(corners: &[[f32; 2]; 4], rel: [f32; 2], x: [f32; 2]) -> f32 {
+    let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+    let q = [rel[0] + x[0], rel[1] + x[1]];
+    let offset = cross(x, rel);
+    let mut twice = 0.0;
+    let (mut exit_at, mut entry_at) = ([0.0_f32; 2], [0.0_f32; 2]);
+    let mut crossed = false;
+    for i in 0..4 {
+        let (p, r) = (corners[i], corners[(i + 1) % 4]);
+        let sp = -(cross(q, p) + offset);
+        let sr = -(cross(q, r) + offset);
+        let (pin, rin) = (sp >= 0.0, sr >= 0.0);
+        if pin && rin {
+            twice += cross(p, r);
+        } else if pin != rin {
+            let t = sp / (sp - sr);
+            let c = [p[0] + (r[0] - p[0]) * t, p[1] + (r[1] - p[1]) * t];
+            crossed = true;
+            if pin {
+                twice += cross(p, c);
+                exit_at = c;
+            } else {
+                twice += cross(c, r);
+                entry_at = c;
+            }
+        }
+    }
+    if crossed {
+        twice += cross(exit_at, entry_at);
+    }
+    (0.5 * twice).abs()
+}
+
 /// Even pieces between consecutive radii of `radial_disk`'s cuts.
 const DISK_PIECES: usize = 16;
 
@@ -1051,6 +1142,20 @@ fn conic_split(rel: [f32; 2], j0: [f32; 2], j1: [f32; 2], reach: f32) -> Option<
 }
 
 impl Resolved {
+    /// [`sample`](Self::sample) at `t` in the exact paths' coordinate: a
+    /// conic angle UNWRAPPED about the pixel (below 0 or past 360 by a
+    /// part of a turn) brought into the turn first. (Build round: the
+    /// sweep's piece just below the seam took the start pad's colour, not
+    /// the end's: 2.8 % of a seam pixel's area in the wrong colour, 7 levels,
+    /// `gradient_evidence` pixel (49, 5) of "conic from 20deg".)
+    fn sample_unwrapped(&self, t: f32) -> [f32; 4] {
+        if self.field.is_conic() {
+            self.sample(t.rem_euclid(360.0))
+        } else {
+            self.sample(t)
+        }
+    }
+
     /// A footprint a million times wider than where a non-repeating radial
     /// gradient's line lies from `p` (the centre's distance plus the line's
     /// reach along either axis): the pixel is all but entirely past the
@@ -1090,7 +1195,7 @@ impl Resolved {
         };
         if ((reduced + width) - reduced - width).abs() > 1e-3 * width {
             let mid = 0.5 * (lo + hi);
-            return self.sample(mid).map(|c| c * weight.over(lo, hi));
+            return self.sample_unwrapped(mid).map(|c| c * weight.over(lo, hi));
         }
         integral(self, lo, hi, weight)
     }
@@ -1109,7 +1214,12 @@ impl Resolved {
     /// by the reach first, so huge or tiny footprints neither overflow nor
     /// underflow. `None` for a degenerate (zero-area) footprint.
     #[allow(clippy::too_many_lines)] // one exact integral, its cuts and its weight
-    fn conic_fan(&self, rel: [f32; 2], jacobian: [[f32; 2]; 2], reach: f32) -> Option<[f32; 4]> {
+    pub(crate) fn conic_fan(
+        &self,
+        rel: [f32; 2],
+        jacobian: [[f32; 2]; 2],
+        reach: f32,
+    ) -> Option<[f32; 4]> {
         if !(reach > 0.0) || !reach.is_finite() {
             return None;
         }
@@ -1139,6 +1249,10 @@ impl Resolved {
         // from the gradient's start angle.
         let angle =
             |x: [f32; 2]| (super::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+        // A piece across a whole period (or turn) is the minified regime:
+        // integrated as one piece by the periodic sums, its jumps not cut.
+        let whole_period =
+            |width: f32| width >= 360.0 || self.period.is_some_and(|period| width >= period.length);
         let mut area = 0.0;
         let mut out = [0.0_f32; 4];
         for i in 0..4 {
@@ -1209,6 +1323,49 @@ impl Resolved {
                 }
             }
             cuts.sort_by(f32::total_cmp);
+            // λ where the (unwrapped) conic parameter `u` is reached on
+            // this edge (D89), within a piece from `(lo, llo)` to `(hi,
+            // lhi)`: Newton on the angle's own polynomial, `dθ/dλ =
+            // K/|x|²` (in degrees), from the piece's linear guess, kept
+            // within the piece; to `f32`'s resolution of the angle, so the
+            // mass either side of a jump there is the area's. (Not from
+            // the ray's direction by `sin`/`cos`: the shader's are good to
+            // 2⁻¹¹ only.)
+            let crossing = |u: f32, lo: f32, hi: f32, llo: f32, lhi: f32| {
+                // In the share `f` of the way from `llo` to `lhi`, where
+                // the angle rises from `lo` to `hi`: bracketed Newton.
+                let span = lhi - llo;
+                let f = bracketed_newton((u - lo) / (hi - lo), |f| {
+                    let l = llo + span * f;
+                    let x = [a[0] + e[0] * l, a[1] + e[1] * l];
+                    let mut d = angle(x) - u;
+                    d -= 360.0 * ((d + 180.0) / 360.0).floor();
+                    let rate = big_k / (x[0] * x[0] + x[1] * x[1]) * super::color::DEGREES * span;
+                    (d, rate)
+                });
+                llo + span * f
+            };
+            // One piece from `(t, density, λ)` `x` to `y` (`x.0 ≤ y.0`):
+            // the density linear in `t`, scaled to the piece's exact Δλ.
+            let mut sub = |x: (f32, f32, f32), y: (f32, f32, f32), mass: &mut f32| {
+                let ((lo, dlo, llo), (hi, dhi, lhi)) = (x, y);
+                let dl = (lhi - llo).abs();
+                if hi > lo {
+                    let linear = 0.5 * (dlo + dhi) * (hi - lo);
+                    let scale = if linear > 0.0 { dl / linear } else { 0.0 };
+                    let weight = Weight {
+                        w0: dlo * scale,
+                        w1: (dhi - dlo) / (hi - lo) * scale,
+                        origin: lo,
+                    };
+                    *mass += dl;
+                    add(&mut edge, self.piece(lo, hi, weight), 1.0);
+                } else if dl > 0.0 {
+                    // No turn at all over the piece: its colour, Δλ of it.
+                    *mass += dl;
+                    add(&mut edge, self.sample_unwrapped(lo), dl);
+                }
+            };
             let (mut l0, (_, mut d0)) = (0.0_f32, at(0.0));
             let mut unwrapped = start;
             let mut t0 = unwrapped;
@@ -1224,27 +1381,30 @@ impl Resolved {
                     step += 360.0;
                 }
                 let t1 = unwrapped + step;
-                let (lo, hi, dlo, dhi) = if t1 >= t0 {
-                    (t0, t1, d0, d1)
+                let (lo, hi, dlo, dhi, llo, lhi) = if t1 >= t0 {
+                    (t0, t1, d0, d1, l0, l1)
                 } else {
-                    (t1, t0, d1, d0)
+                    (t1, t0, d1, d0, l1, l0)
                 };
-                let dl = l1 - l0;
-                if hi > lo {
-                    let linear = 0.5 * (dlo + dhi) * (hi - lo);
-                    let scale = if linear > 0.0 { dl / linear } else { 0.0 };
-                    let weight = Weight {
-                        w0: dlo * scale,
-                        w1: (dhi - dlo) / (hi - lo) * scale,
-                        origin: lo,
-                    };
-                    mass += dl;
-                    add(&mut edge, self.piece(lo, hi, weight), 1.0);
-                } else if dl > 0.0 {
-                    // No turn at all over the piece: its colour, Δλ of it.
-                    mass += dl;
-                    add(&mut edge, self.sample(lo), dl);
+                // Cut at every jump of the colour inside the piece (D89),
+                // where the ray crosses the edge.
+                let mut from_here = (lo, dlo, llo);
+                if hi > lo && !whole_period(hi - lo) {
+                    let (lmin, lmax) = (l0.min(l1), l0.max(l1));
+                    let mut at_t = lo;
+                    while let Some((x, _)) = self.next_jump(at_t, hi) {
+                        let lx = crossing(x, lo, hi, llo, lhi);
+                        if lx.is_finite() {
+                            let lx = lx.clamp(lmin, lmax);
+                            let (_, dx) = at(lx);
+                            let to = (x, dx, lx);
+                            sub(from_here, to, &mut mass);
+                            from_here = to;
+                        }
+                        at_t = x;
+                    }
                 }
+                sub(from_here, (hi, dhi, lhi), &mut mass);
                 unwrapped = t1;
                 (l0, t0, d0) = (l1, t1, d1);
             }
@@ -1256,6 +1416,230 @@ impl Resolved {
             return None;
         }
         Some(out.map(|c| c / area))
+    }
+
+    /// A conic gradient over a pixel that does not hold its centre, by the
+    /// pixel's AREA in each angle (D89; the fan's four signed triangles
+    /// cancel to ~10⁻⁴ of the colour some 50 reaches out). Rays from the
+    /// centre sweep the pixel's parallelogram from its corner of least
+    /// angle `A` to its corner of most `B`, each through the point
+    /// `q(μ) = A + μ·(B − A)`; along a ray through `q` the parallelogram is
+    /// the chord `q + s·û`, `s ∈ [s_in, s_out]` (solved in the pixel's own
+    /// coordinates, so nothing cancels), and the area per radian there is
+    /// `½(r_out² − r_in²) = ½(s_out − s_in)(2|q| + s_in + s_out)`. The
+    /// sweep is cut where the colour jumps (each jump's `μ` by Newton on
+    /// the angle's polynomial), where the rays pass the other two corners
+    /// (the chord's kinks), and in [`SWEEP_PIECES`] even pieces between;
+    /// on each, the area per degree is taken linear, fitted to its two
+    /// halves' areas (3-point Gauss–Legendre in `μ` of a smooth function),
+    /// and the colour integrated against it exactly (`piece`); normalised
+    /// by the areas' sum. Scaled by the reach first. `None` where the
+    /// pixel holds the centre, is degenerate, or is past `f32`. The
+    /// shader computes the same.
+    #[allow(clippy::too_many_lines)] // one integral, its cuts and its weights
+    pub(crate) fn conic_sweep(
+        &self,
+        rel: [f32; 2],
+        jacobian: [[f32; 2]; 2],
+        reach: f32,
+    ) -> Option<[f32; 4]> {
+        let Field::Conic { from, .. } = self.field else {
+            return None;
+        };
+        if !(reach > 0.0) || !reach.is_finite() {
+            return None;
+        }
+        let k = 1.0 / reach;
+        let rel = [rel[0] * k, rel[1] * k];
+        let (j0, j1) = (
+            [jacobian[0][0] * k, jacobian[0][1] * k],
+            [jacobian[1][0] * k, jacobian[1][1] * k],
+        );
+        let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
+        let det = cross(j0, j1);
+        if det == 0.0 || !det.is_finite() || !rel[0].is_finite() || !rel[1].is_finite() {
+            return None;
+        }
+        let local = |dx: f32, dy: f32| [j0[0] * dx + j1[0] * dy, j0[1] * dx + j1[1] * dy];
+        let corners = [
+            local(-0.5, -0.5),
+            local(0.5, -0.5),
+            local(0.5, 0.5),
+            local(-0.5, 0.5),
+        ];
+        // Holds the centre (`-rel`, pixel-local): the fan's case.
+        let sides: [f32; 4] = std::array::from_fn(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            cross([b[0] - a[0], b[1] - a[1]], [-rel[0] - a[0], -rel[1] - a[1]])
+        });
+        if sides.iter().all(|&v| v >= 0.0) || sides.iter().all(|&v| v <= 0.0) {
+            return None;
+        }
+        let angle =
+            |x: [f32; 2]| (super::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+        let s = angle(rel);
+        let unwrap = |a: f32| {
+            let mut d = a - s;
+            if d > 180.0 {
+                d -= 360.0;
+            } else if d < -180.0 {
+                d += 360.0;
+            }
+            s + d
+        };
+        let theta_of = |w: [f32; 2]| unwrap(angle([rel[0] + w[0], rel[1] + w[1]]));
+        let th = corners.map(theta_of);
+        let (mut ia, mut ib) = (0, 0);
+        for i in 1..4 {
+            if th[i] < th[ia] {
+                ia = i;
+            }
+            if th[i] > th[ib] {
+                ib = i;
+            }
+        }
+        if !(th[ib] > th[ia]) {
+            return None;
+        }
+        let (wa, wb) = (corners[ia], corners[ib]);
+        let delta = [wb[0] - wa[0], wb[1] - wa[1]];
+        let at = |mu: f32| [wa[0] + mu * delta[0], wa[1] + mu * delta[1]];
+        // The parallelogram's area below the ray through q(μ)
+        // ([`sweep_below`]); a piece's is the difference at its ends.
+        let below = |mu: f32| -> f32 { sweep_below(&corners, rel, at(mu)) };
+        // The rays through the other two corners cross AB at these μ.
+        let mut cuts: Vec<(f32, f32)> = vec![(0.0, th[ia]), (1.0, th[ib])];
+        for (i, &wc) in corners.iter().enumerate() {
+            if i == ia || i == ib {
+                continue;
+            }
+            let num = cross(rel, [wa[0] - wc[0], wa[1] - wc[1]]) + cross(wc, wa);
+            let den = cross([rel[0] + wc[0], rel[1] + wc[1]], delta);
+            let mu = -num / den;
+            if mu > 0.0 && mu < 1.0 {
+                cuts.push((mu, th[i].clamp(th[ia], th[ib])));
+            }
+        }
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // μ where the angle is `u`, between (m0, t0) and (m1, t1).
+        let solve = |u: f32, m0: f32, t0: f32, m1: f32, t1: f32| {
+            let span = m1 - m0;
+            let f = bracketed_newton((u - t0) / (t1 - t0), |f| {
+                let x = at(m0 + span * f);
+                let q = [rel[0] + x[0], rel[1] + x[1]];
+                let mut d = theta_of(x) - u;
+                d -= 360.0 * ((d + 180.0) / 360.0).floor();
+                let rate =
+                    cross(q, delta) / (q[0] * q[0] + q[1] * q[1]) * super::color::DEGREES * span;
+                (d, rate)
+            });
+            m0 + span * f
+        };
+        // Jumps, inside each kink interval.
+        let mut breaks: Vec<(f32, f32)> = Vec::with_capacity(cuts.len() + 4);
+        for pair in cuts.windows(2) {
+            let ((m0, t0), (m1, t1)) = (pair[0], pair[1]);
+            breaks.push((m0, t0));
+            // As the fan: an interval across a whole period is the
+            // minified regime, its jumps not cut.
+            let whole = t1 - t0 >= 360.0 || self.period.is_some_and(|p| t1 - t0 >= p.length);
+            if t1 > t0 && !whole {
+                let mut at_t = t0;
+                while let Some((x, _)) = self.next_jump(at_t, t1) {
+                    breaks.push((solve(x, m0, t0, m1, t1), x));
+                    at_t = x;
+                }
+            }
+        }
+        breaks.push(cuts[cuts.len() - 1]);
+        let mut out = [0.0_f32; 4];
+        let mut mass = 0.0_f32;
+        for pair in breaks.windows(2) {
+            let ((m0, t0), (m1, t1)) = (pair[0], pair[1]);
+            if !(m1 > m0) {
+                continue;
+            }
+            // Pieces even in the angle, each's ends and middle placed by
+            // Newton (the angle turns fastest where the rays pass close):
+            // at least SWEEP_PIECES, none over SWEEP_DEGREES. No turn
+            // across the interval: one piece, split at its middle μ, its
+            // colour the interval's.
+            let turns = t1 > t0;
+            let pieces = if turns {
+                ((t1 - t0) / SWEEP_DEGREES).ceil().max(SWEEP_PIECES as f32) as u32
+            } else {
+                1
+            };
+            let mut a = m0;
+            let mut below_a = 0.0;
+            for p in 0..pieces {
+                let fa = p as f32 / pieces as f32;
+                let fb = (p + 1) as f32 / pieces as f32;
+                let ta = t0 + (t1 - t0) * fa;
+                let tb = if p + 1 == pieces {
+                    t1
+                } else {
+                    t0 + (t1 - t0) * fb
+                };
+                let b = if p + 1 == pieces {
+                    m1
+                } else {
+                    solve(tb, m0, t0, m1, t1)
+                };
+                let tm = 0.5 * ta + 0.5 * tb;
+                let mid = if turns {
+                    solve(tm, a, ta, b, tb)
+                } else {
+                    0.5 * m0 + 0.5 * m1
+                };
+                if p == 0 {
+                    below_a = below(a);
+                }
+                let (below_mid, below_b) = (below(mid), below(b));
+                let (left, right) = (below_mid - below_a, below_b - below_mid);
+                below_a = below_b;
+                a = b;
+                let total = left + right;
+                if !(total > 0.0) {
+                    continue;
+                }
+                mass += total;
+                if !(tb > ta) {
+                    add(&mut out, self.sample_unwrapped(ta), total);
+                    continue;
+                }
+                // Density w0 + w1·(θ − ta) with `left` over [ta, tm] and
+                // `right` over [tm, tb]; flat where that is degenerate.
+                let (h1, h) = (tm - ta, tb - ta);
+                let d = h1 * (h * h - h1 * h1) * 0.5 - (h - h1) * h1 * h1 * 0.5;
+                let (mut w0, mut w1) = if d != 0.0 && h1 > 0.0 && h > h1 {
+                    (
+                        (left * (h * h - h1 * h1) * 0.5 - right * h1 * h1 * 0.5) / d,
+                        (right * h1 - left * (h - h1)) / d,
+                    )
+                } else {
+                    (total / h, 0.0)
+                };
+                if !w0.is_finite() || !w1.is_finite() {
+                    (w0, w1) = (total / h, 0.0);
+                }
+                let weight = Weight { w0, w1, origin: ta };
+                // Normalised by its own mass over the piece, so the piece
+                // carries exactly `total`.
+                let own = weight.over(ta, tb);
+                let part = if own > 0.0 && own.is_finite() {
+                    self.piece(ta, tb, weight).map(|c| c * (total / own))
+                } else {
+                    self.sample_unwrapped(0.5 * ta + 0.5 * tb)
+                        .map(|c| c * total)
+                };
+                add(&mut out, part, 1.0);
+            }
+        }
+        if !(mass > 0.0) || !mass.is_finite() || out.iter().any(|c| !c.is_finite()) {
+            return None;
+        }
+        Some(out.map(|c| c / mass))
     }
 
     /// A radial gradient over the pixel at `p` near its centre, exactly as
@@ -1392,18 +1776,24 @@ impl Resolved {
         // crossings are `x = ±√(r² − d²)` with no cancellation (from the
         // ends' coordinates, `r² − |a|²` loses a circle much smaller than
         // the edge's distance from the centre entirely).
+        // Each edge's frame (`d`, and its ends' `x`), the same for every
+        // radius: computed once (finish pass, GRADIENT: the same operations
+        // on the same values, so the same bits, without recomputing them for
+        // every radius the integral asks for).
+        let frames: [Option<(f32, f32, f32)>; 4] = std::array::from_fn(|i| {
+            let (a, b) = (v[i], v[(i + 1) % 4]);
+            let e = [b[0] - a[0], b[1] - a[1]];
+            let length = e[0].hypot(e[1]);
+            if !(length > 0.0) {
+                return None;
+            }
+            let u = [e[0] / length, e[1] / length];
+            let d = cross(u, a);
+            Some((d, a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]))
+        });
         let disk_area = |r: f32| -> f32 {
             let mut total = 0.0_f32;
-            for i in 0..4 {
-                let (a, b) = (v[i], v[(i + 1) % 4]);
-                let e = [b[0] - a[0], b[1] - a[1]];
-                let length = e[0].hypot(e[1]);
-                if !(length > 0.0) {
-                    continue;
-                }
-                let u = [e[0] / length, e[1] / length];
-                let d = cross(u, a);
-                let (xa, xb) = (a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]);
+            for &(d, xa, xb) in frames.iter().flatten() {
                 let crosses = r > d.abs();
                 let h = if crosses {
                     ((r - d.abs()) * (r + d.abs())).sqrt()
@@ -1527,15 +1917,24 @@ impl Resolved {
             .field
             .singular_distance_at(p)
             .is_some_and(|d| reach * 16.0 > d);
+        // A conic pixel whose angles (or the affine model's spread of
+        // them) hold a jump of the colour: over its exact angles too (D89),
+        // since the affine model reaches past the pixel's own angles (the
+        // repeating checker's black pixel by a white ray, takeover 37). A
+        // radial pixel whose radii hold a jump likewise over its exact
+        // radii (build round: D89 for radial hard stops off the centre).
         let exact = match self.field {
-            Field::Conic { .. } if near => self.conic_fan(p, jacobian, reach),
+            Field::Conic { .. } if near || self.jumps_in_pixel(p, jacobian) => self
+                .conic_sweep(p, jacobian, reach)
+                .or_else(|| self.conic_fan(p, jacobian, reach)),
             Field::Radial { ratio, .. }
                 if near
                     || curves_across(
                         [p[0], p[1] * ratio],
                         [jacobian[0][0], jacobian[0][1] * ratio],
                         [jacobian[1][0], jacobian[1][1] * ratio],
-                    ) =>
+                    )
+                    || self.jumps_in_pixel(p, jacobian) =>
             {
                 self.radial_disk(p, jacobian, ratio)
             }
@@ -1579,6 +1978,41 @@ impl Resolved {
             }
         }
         out.map(|c| c / (n0 * n1))
+    }
+
+    /// Whether [`pixel_local`](Self::pixel_local) takes the pixel at `rel`
+    /// anywhere but its fast path (a solid, the far pad, the affine
+    /// footprint, or a conic footprint cut by `conic_split`): near a centre,
+    /// over a conic pixel's exact angles or a radial pixel's exact radii.
+    /// The same predicates, in the same order, as `pixel_local` decides
+    /// them. A renderer whose shader runs only the fast path (the `wgpu`
+    /// one) computes such pixels on the CPU (build round, D89).
+    #[must_use]
+    pub fn takes_exact_path(&self, rel: [f32; 2], jacobian: [[f32; 2]; 2]) -> bool {
+        let p = rel;
+        if self.solid.is_some() {
+            return false;
+        }
+        let reach =
+            0.5 * (jacobian[0][0].hypot(jacobian[0][1]) + jacobian[1][0].hypot(jacobian[1][1]));
+        if self.far(p, reach).is_some() {
+            return false;
+        }
+        let near = self
+            .field
+            .singular_distance_at(p)
+            .is_some_and(|d| reach * 16.0 > d);
+        match self.field {
+            Field::ZeroWidth { .. } | Field::Linear { .. } | Field::Solid => false,
+            Field::Conic { .. } => near || self.jumps_in_pixel(p, jacobian),
+            Field::Radial { ratio, .. } => {
+                near || curves_across(
+                    [p[0], p[1] * ratio],
+                    [jacobian[0][0], jacobian[0][1] * ratio],
+                    [jacobian[1][0], jacobian[1][1] * ratio],
+                ) || self.jumps_in_pixel(p, jacobian)
+            }
+        }
     }
 
     /// Whether the colour is the same over the whole footprint of the

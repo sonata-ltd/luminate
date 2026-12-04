@@ -1,0 +1,461 @@
+//! Filter lists animated function by function (§14.1) under the
+//! structured engine (R4): correspondence, padding with identities,
+//! discrete switches, exact removal, clamping, colours.
+#![allow(clippy::many_single_char_names)] // motion m, key k, lists a, b, progress p
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use iced_core::{Color, Degrees, Vector};
+
+use super::motion::{Animated, FilterAnimation};
+use super::tests::Rng;
+use super::{DropShadow, Filter, FilterList};
+use crate::gradient::{HueMethod, Interpolation, PolarSpace, StopAnimation};
+use crate::spring::SpringParams;
+use crate::structured::Shared;
+use crate::testing::FrameClock;
+use crate::transform::Interpolate;
+use crate::values::Length;
+use crate::{Anim, Curve, Easing, Motion, MotionKey, key};
+
+fn spring(bounce: f32, millis: u64) -> Curve {
+    Curve::spring(SpringParams::new(bounce, Duration::from_millis(millis)))
+}
+
+fn linear(millis: u64) -> Curve {
+    Curve::ease(Easing::Linear, Duration::from_millis(millis))
+}
+
+fn blur(px: f32) -> Filter {
+    Filter::Blur(Length::px(px))
+}
+
+fn shadow(x: f32, y: f32, sigma: f32, color: Color) -> Filter {
+    Filter::DropShadow(DropShadow::new(Vector::new(x, y), color).with_blur(Length::px(sigma)))
+}
+
+fn list<const N: usize>(filters: [Filter; N]) -> FilterList {
+    FilterList::new(filters)
+}
+
+fn animate(
+    m: &Motion,
+    k: MotionKey,
+    curve: Curve,
+    target: &FilterList,
+) -> (Anim<FilterList>, Arc<Shared<Animated>>) {
+    animate_with(m, k, curve, target, FilterAnimation::default())
+}
+
+fn animate_with(
+    m: &Motion,
+    k: MotionKey,
+    curve: Curve,
+    target: &FilterList,
+    options: FilterAnimation,
+) -> (Anim<FilterList>, Arc<Shared<Animated>>) {
+    m.structured(
+        k,
+        curve,
+        Animated {
+            list: target.clone(),
+            options,
+        },
+    )
+}
+
+fn amount(f: &Filter) -> f32 {
+    match f {
+        Filter::Blur(l) => l.to_px(),
+        Filter::Brightness(a)
+        | Filter::Contrast(a)
+        | Filter::Grayscale(a)
+        | Filter::Invert(a)
+        | Filter::Opacity(a)
+        | Filter::Saturate(a)
+        | Filter::Sepia(a) => *a,
+        Filter::HueRotate(d) => d.0,
+        Filter::DropShadow(s) => s.offset().x,
+    }
+}
+
+/// Leaf by leaf under an ease: every function at the same progress, the
+/// shorter list padded with identities (§14.1), and the rest exactly the
+/// target.
+#[test]
+fn corresponding_lists_move_together_and_rest_exactly() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let a = list([blur(4.0)]);
+    let b = list([blur(8.0), Filter::Grayscale(1.0), Filter::Brightness(3.0)]);
+    let _ = m.to(k, linear(1000), a);
+    let handle = m.to(k, linear(1000), b.clone());
+    let _ = clock.run(20);
+    let mid = handle.get();
+    assert_eq!(mid.filters().len(), 3, "{mid:?}");
+    let p = (amount(&mid.filters()[0]) - 4.0) / 4.0;
+    assert!(p > 0.05 && p < 0.95, "{mid:?}");
+    assert!((amount(&mid.filters()[1]) - p).abs() < 1e-5, "{mid:?}");
+    assert!(
+        (amount(&mid.filters()[2]) - (1.0 + 2.0 * p)).abs() < 1e-5,
+        "{mid:?}"
+    );
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), b);
+}
+
+/// The engine under a linear ease agrees with [`Interpolate`] at the
+/// progress it shows, for a mixed list with a shadow and a hue.
+#[test]
+fn the_engine_agrees_with_interpolate() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let a = list([
+        Filter::HueRotate(Degrees(10.0)),
+        shadow(1.0, 2.0, 0.0, Color::from_rgba(1.0, 0.0, 0.0, 0.5)),
+    ]);
+    let b = list([
+        Filter::HueRotate(Degrees(360.0)),
+        shadow(5.0, -2.0, 4.0, Color::from_rgb(0.0, 0.0, 1.0)),
+        Filter::Sepia(1.0),
+    ]);
+    let _ = m.to(k, linear(1000), a.clone());
+    let handle = m.to(k, linear(1000), b.clone());
+    for _ in 0..5 {
+        let _ = clock.run(9);
+        let shown = handle.get();
+        // Hue-rotate is never normalised: 10° → 360° passes 185° (F7).
+        let p = (amount(&shown.filters()[0]) - 10.0) / 350.0;
+        let want = a.interpolate(&b, p);
+        assert_eq!(shown.filters().len(), want.filters().len());
+        let (Filter::DropShadow(got), Filter::DropShadow(exp)) =
+            (shown.filters()[1], want.filters()[1])
+        else {
+            panic!("{shown:?}")
+        };
+        assert!(
+            (got.offset() - exp.offset()).x.abs() < 1e-4,
+            "{got:?} {exp:?}"
+        );
+        assert!((got.blur().to_px() - exp.blur().to_px()).abs() < 1e-4);
+        for (g, e) in [
+            (got.color().r, exp.color().r),
+            (got.color().b, exp.color().b),
+            (got.color().a, exp.color().a),
+        ] {
+            assert!((g - e).abs() < 1e-4, "{got:?} {exp:?}");
+        }
+        assert!((amount(&shown.filters()[2]) - amount(&want.filters()[2])).abs() < 1e-5);
+    }
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), b);
+}
+
+/// R4.3: a corresponding retarget keeps each leaf's position and velocity.
+#[test]
+fn corresponding_retargets_keep_velocity() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.0, 400);
+    let (_, shared) = animate(&m, k, curve, &list([Filter::Brightness(0.0)]));
+    let _ = animate(&m, k, curve, &list([Filter::Brightness(1.0)]));
+    let _ = clock.run(5);
+    let before = shared.leaf(0);
+    assert!(before.1 > 0.0, "{before:?}");
+    let _ = animate(
+        &m,
+        k,
+        curve,
+        &list([Filter::Brightness(2.0), Filter::Invert(1.0)]),
+    );
+    let after = shared.leaf(0);
+    assert_eq!(before, after);
+}
+
+/// Functions the target lacks go to their identities and are removed,
+/// exactly, once they rest there; `none` ends as `none`, with no leaves.
+#[test]
+fn identities_left_behind_are_removed_exactly() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.0, 300);
+    let (_, shared) = animate(
+        &m,
+        k,
+        curve,
+        &list([
+            blur(4.0),
+            Filter::Grayscale(1.0),
+            shadow(4.0, 4.0, 2.0, Color::BLACK),
+        ]),
+    );
+    let (handle, _) = animate(&m, k, curve, &list([blur(2.0)]));
+    let _ = clock.run(3);
+    assert_eq!(handle.get().filters().len(), 3);
+    let _ = clock.run_until_settled();
+    let _ = animate(&m, k, curve, &list([blur(2.0)]));
+    assert_eq!(handle.get(), list([blur(2.0)]));
+    assert_eq!(shared.leaf_count(), 1);
+    let (handle, _) = animate(&m, k, curve, &FilterList::none());
+    let _ = clock.run_until_settled();
+    let _ = animate(&m, k, curve, &FilterList::none());
+    assert!(handle.get().is_none(), "{:?}", handle.get());
+    assert_eq!(shared.leaf_count(), 0);
+    // A target that keeps an explicit identity keeps it.
+    let (handle, _) = animate(&m, k, curve, &list([Filter::Grayscale(0.0)]));
+    let _ = clock.run_until_settled();
+    let _ = animate(&m, k, curve, &list([Filter::Grayscale(0.0)]));
+    assert_eq!(handle.get(), list([Filter::Grayscale(0.0)]));
+}
+
+/// §14.1's discrete case under an ease: the old list until progress ½,
+/// the new one from it, nothing in between.
+#[test]
+fn mismatched_lists_switch_at_half_under_an_ease() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let gray = list([Filter::Grayscale(1.0)]);
+    let invert = list([Filter::Invert(1.0)]);
+    let _ = m.to(k, linear(1000), gray.clone());
+    let handle = m.to(k, linear(1000), invert.clone());
+    let mut switched_at = None;
+    for frame in 0..80 {
+        let _ = clock.run(1);
+        let shown = handle.get();
+        assert!(shown == gray || shown == invert, "{shown:?}");
+        if shown == invert && switched_at.is_none() {
+            switched_at = Some(frame);
+        }
+        if switched_at.is_some() {
+            assert_eq!(shown, invert, "switched back at frame {frame}");
+        }
+    }
+    // One second at 60 frames: the middle is near frame 30.
+    let at = switched_at.expect("a switch");
+    assert!((28..=33).contains(&at), "{at}");
+}
+
+/// Under a spring the switch happens once, on a monotonic timeline (R4.8),
+/// whatever the spring does.
+#[test]
+fn mismatched_lists_switch_once_under_a_bouncy_spring() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.6, 500);
+    let a = list([blur(4.0), Filter::Invert(1.0)]);
+    let b = list([Filter::Invert(0.0)]);
+    let _ = m.to(k, curve, a.clone());
+    let handle = m.to(k, curve, b.clone());
+    let mut changes = 0;
+    let mut last = handle.get();
+    for _ in 0..200 {
+        let _ = clock.run(1);
+        let shown = handle.get();
+        if shown != last {
+            changes += 1;
+        }
+        last = shown;
+    }
+    assert_eq!(changes, 1);
+    assert_eq!(handle.get(), b);
+}
+
+/// Going back to the list shown before a pending switch needs no switch.
+#[test]
+fn returning_to_the_shown_list_never_switches() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let gray = list([Filter::Grayscale(1.0)]);
+    let _ = m.to(k, linear(1000), gray.clone());
+    let _ = m.to(k, linear(1000), list([Filter::Invert(1.0)]));
+    let _ = clock.run(10);
+    let handle = m.to(k, linear(1000), gray.clone());
+    for _ in 0..80 {
+        let _ = clock.run(1);
+        assert_eq!(handle.get(), gray);
+    }
+}
+
+/// A retarget during a switch to a list that corresponds to the shown one
+/// animates from it, smoothly.
+#[test]
+fn a_pending_switch_redirected_to_a_corresponding_list_animates() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let _ = m.to(k, linear(1000), list([Filter::Grayscale(1.0)]));
+    let _ = m.to(k, linear(1000), list([Filter::Invert(1.0)]));
+    let _ = clock.run(10);
+    let handle = m.to(k, linear(1000), list([Filter::Grayscale(0.0)]));
+    let _ = clock.run(20);
+    let shown = handle.get();
+    assert_eq!(shown.filters().len(), 1);
+    let Filter::Grayscale(a) = shown.filters()[0] else {
+        panic!("{shown:?}")
+    };
+    assert!(a > 0.05 && a < 0.95, "{a}");
+}
+
+/// R4.10: leaves are never clamped (a spring overshoots below 0) but what
+/// is read is the used value; the value settles on the springs.
+#[test]
+fn overshooting_leaves_read_clamped() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.7, 400);
+    let (handle, shared) = animate(&m, k, curve, &list([Filter::Opacity(1.0)]));
+    let _ = animate(&m, k, curve, &list([Filter::Opacity(0.0)]));
+    let mut overshot = false;
+    for _ in 0..120 {
+        let _ = clock.run(1);
+        let (leaf, _) = shared.leaf(0);
+        let Filter::Opacity(shown) = handle.get().filters()[0] else {
+            panic!()
+        };
+        assert!((0.0..=1.0).contains(&shown), "{shown}");
+        if leaf < 0.0 {
+            overshot = true;
+            assert_eq!(shown, 0.0);
+        }
+    }
+    assert!(overshot);
+}
+
+/// F8: a target past 1 clamps before it is animated to: grayscale(.5) →
+/// grayscale(2) passes .75 halfway, and rests at 1.
+#[test]
+fn targets_clamp_before_animating() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let _ = m.to(k, linear(1000), list([Filter::Grayscale(0.5)]));
+    let handle = m.to(k, linear(1000), list([Filter::Grayscale(2.0)]));
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), list([Filter::Grayscale(1.0)]));
+}
+
+/// A shadow entering from `none` grows from a transparent, unshifted,
+/// unblurred shadow, its colour premultiplied: red's alpha rises, its
+/// colour stays red (browsers: `drop-shadow(rgba(255,0,0,.5) 2px 2px 1px)`
+/// halfway).
+#[test]
+fn entering_shadows_fade_in_premultiplied() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let _ = m.to(k, linear(1000), FilterList::none());
+    let handle = m.to(
+        k,
+        linear(1000),
+        list([shadow(4.0, 4.0, 2.0, Color::from_rgb(1.0, 0.0, 0.0))]),
+    );
+    let _ = clock.run(25);
+    let Filter::DropShadow(s) = handle.get().filters()[0] else {
+        panic!()
+    };
+    let p = s.offset().x / 4.0;
+    assert!(p > 0.1 && p < 0.9, "{s:?}");
+    assert!((s.blur().to_px() - 2.0 * p).abs() < 1e-5);
+    assert!((s.color().a - p).abs() < 1e-5, "{s:?}");
+    assert!(
+        (s.color().r - 1.0).abs() < 1e-5 && s.color().g == 0.0,
+        "{s:?}"
+    );
+}
+
+/// An opt-in polar space for shadow colours moves the hue and rests
+/// exactly on the target.
+#[test]
+fn shadow_colours_in_a_polar_space_rest_exactly() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let options = FilterAnimation {
+        shadow_colors: StopAnimation::In(Interpolation::Polar(
+            PolarSpace::Oklch,
+            HueMethod::Shorter,
+        )),
+        ..FilterAnimation::default()
+    };
+    let from = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.0, 0.0))]);
+    let to = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.0, 0.0, 1.0))]);
+    let _ = animate_with(&m, k, linear(500), &from, options);
+    let (handle, _) = animate_with(&m, k, linear(500), &to, options);
+    let _ = clock.run(15);
+    let Filter::DropShadow(mid) = handle.get().filters()[0] else {
+        panic!()
+    };
+    let c = mid.color();
+    assert!(
+        [c.r, c.g, c.b].iter().all(|v| (0.0..=1.0).contains(v)),
+        "{c:?}"
+    );
+    // Through Oklch red → blue passes magenta, not grey.
+    assert!(c.r > 0.3 && c.b > 0.3, "{c:?}");
+    let _ = clock.run_until_settled();
+    let _ = animate_with(&m, k, linear(500), &to, options);
+    assert_eq!(handle.get(), to);
+}
+
+/// R4's "removal is exact" under churn: 200 random retargets, mixing
+/// corresponding and mismatched lists, never grow the state; once settled
+/// it holds exactly the last target's leaves and shows it exactly.
+#[test]
+fn random_retargets_never_grow_the_state() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let mut rng = Rng::new(42);
+    let curve = spring(0.3, 250);
+    let pick = |rng: &mut Rng| -> FilterList {
+        let n = rng.below(4) as usize;
+        FilterList::new((0..n).map(|_| match rng.below(4) {
+            0 => blur((rng.unit() * 8.0) as f32),
+            1 => Filter::Grayscale(rng.unit() as f32),
+            2 => Filter::HueRotate(Degrees((rng.unit() * 720.0) as f32)),
+            _ => shadow(
+                (rng.unit() * 10.0) as f32,
+                2.0,
+                (rng.unit() * 3.0) as f32,
+                Color::from_rgba(rng.unit() as f32, 0.2, 0.4, rng.unit() as f32),
+            ),
+        }))
+    };
+    let mut target = pick(&mut rng);
+    let (handle, shared) = animate(&m, k, curve, &target);
+    let mut most = 0;
+    for _ in 0..200 {
+        target = pick(&mut rng);
+        let _ = animate(&m, k, curve, &target);
+        let _ = clock.run(rng.below(12) as usize);
+        most = most.max(shared.leaf_count());
+    }
+    let _ = clock.run_until_settled();
+    let _ = animate(&m, k, curve, &target);
+    let leaves: usize = target
+        .filters()
+        .iter()
+        .map(|f| {
+            if matches!(f, Filter::DropShadow(_)) {
+                7
+            } else {
+                1
+            }
+        })
+        .sum();
+    assert_eq!(shared.leaf_count(), leaves, "{target:?}");
+    assert_eq!(handle.get(), target);
+    // At most 3 functions (a corresponding retarget keeps the longer
+    // list's length; a switch holds its next list and a timeline), each
+    // at most a shadow's 7 leaves.
+    assert!(most <= 3 * 7 + 1, "{most}");
+}

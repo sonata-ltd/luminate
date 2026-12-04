@@ -4,9 +4,11 @@
 //! The arithmetic is backend-free (`iced_animate::gradient`): the
 //! footprint-filtered colour of each destination pixel, the painted shape's
 //! coverage, dithering and quantisation. The software backend runs it per
-//! pixel into a retained image; the GPU runs the same code as a shader
+//! pixel into a retained image. The GPU runs its fast path (a pixel the
+//! shape covers wholly, every term by its affine footprint) as a shader
 //! (`shader/gradient.wgsl`), with the gradient's segments in a storage
-//! buffer. See `docs/design/gradient.md`.
+//! buffer, and every other pixel is computed here and handed to it as
+//! stored bytes (`edges.rs`). See `docs/design/gradient.md`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,11 +23,15 @@ use iced_core::{
 };
 
 #[cfg(feature = "wgpu")]
+pub(crate) mod edges;
+#[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 pub(crate) mod mix;
 pub(crate) use mix::{PaintTerm, SnapshotRaster};
 #[cfg(feature = "tiny-skia")]
 pub(crate) mod software;
+pub(crate) mod wake;
+pub use wake::{pipeline_wakes, wake_on_pipelines};
 
 /// Each corner's radii `(rx, ry)` in logical pixels: CSS `border-radius`
 /// with elliptical corners. Radii that overlap are scaled down together
@@ -294,6 +300,7 @@ impl GradientPaint {
             }),
             opacity: self.opacity.min(1.0),
             dither: self.dither,
+            storage: paint::Storage::AsComputed,
         })
     }
 }
@@ -328,6 +335,10 @@ pub(crate) struct Device {
     pub(crate) squares: [i32; 2],
     pub(crate) opacity: f32,
     pub(crate) dither: bool,
+    /// How the target stores the values (D68: dithered and quantised in
+    /// that encoding): as computed, unless a `wgpu` draw into an sRGB
+    /// target says otherwise.
+    pub(crate) storage: paint::Storage,
 }
 
 impl Device {
@@ -429,7 +440,8 @@ impl Device {
         })
     }
 
-    // The software path's; the GPU computes the same in its shader.
+    // The CPU's (the software path, and the GPU draw's share in `edges.rs`;
+    // the shader draws only pixels this covers wholly).
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
     /// The share of the square of side `size` centred at `centre` that
     /// the painted area covers (shape ∩ box, with the shape's corners).
@@ -453,8 +465,21 @@ impl Device {
     /// (4×4, finer for a fine repeating pattern; see
     /// [`edge_subdivisions`]), each its own colour times its own coverage:
     /// the colour of the covered part, not of the whole pixel, where the
-    /// colour varies across an edge. The shader sums in the same order:
-    /// terms outside, sub-pixels inside.
+    /// colour varies across an edge. On `wgpu` such a pixel is computed
+    /// here too (the draw's share, `edges.rs`): the shader draws only
+    /// wholly covered pixels' fast path.
+    ///
+    /// D89: a sub-pixel is first cut to the painted area's straight edges
+    /// (its colour then the cut rectangle's, so a straight edge splits no
+    /// colour from its coverage), and weighted by the exact area the shape
+    /// covers of it. Where the shape's corner still covers a part only
+    /// (`0 < k < 1`) and the colour jumps over it, its colour (the whole
+    /// part's) times `k` is off from the covered part's by at most its
+    /// area times `min(k, 1 − k)` times the jumps
+    /// ([`Resolved::jump_bound`]): such sub-pixels are halved, level by
+    /// level, until those bounds no longer straddle a rounding of the
+    /// stored byte ([`REFINE_LEVELS`] at most; past that the computed
+    /// value is rounded, the one tie rule, `paint::quantise`'s).
     #[allow(clippy::many_single_char_names)] // pixel coordinates, the CSS-style geometry
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
     pub(crate) fn shade_local(&self, local: &Local, x: i32, y: i32) -> [u8; 4] {
@@ -470,64 +495,6 @@ impl Device {
             [(c[0] - origin[0]) * inverse, (c[1] - origin[1]) * inverse]
         };
         let jacobian = [[inverse, 0.0], [0.0, inverse]];
-        let n = if cover < 1.0 {
-            terms
-                .iter()
-                .zip(&local.origins)
-                .map(|((_, term), origin)| match term {
-                    PaintTerm::Gradient(resolved) => {
-                        edge_subdivisions(resolved, field_point(centre, *origin), inverse)
-                    }
-                    PaintTerm::Snapshot(_) => 4,
-                })
-                .max()
-                .unwrap_or(4)
-        } else {
-            1
-        };
-        let sub = 1.0 / n as f32;
-        let sub_jacobian = [[inverse * sub, 0.0], [0.0, inverse * sub]];
-        let mut color = [0.0_f32; 4];
-        for ((weight, term), origin) in terms.iter().zip(&local.origins) {
-            let (grid, origin) = match term {
-                PaintTerm::Snapshot(raster) => (Some(raster.grid(self.scale)), [0.0; 2]),
-                PaintTerm::Gradient(_) => (None, *origin),
-            };
-            let mut sum = [0.0_f32; 4];
-            for j in 0..n {
-                for i in 0..n {
-                    let c = if n == 1 {
-                        centre
-                    } else {
-                        [
-                            x as f32 + (i as f32 + 0.5) * sub,
-                            y as f32 + (j as f32 + 0.5) * sub,
-                        ]
-                    };
-                    let k = if n == 1 { 1.0 } else { self.cover(c, sub) };
-                    if k <= 0.0 {
-                        continue;
-                    }
-                    let value = match (term, &grid) {
-                        (_, Some(grid)) => {
-                            grid.sample_device(c, self.box_origin(), self.scale, self.box_size)
-                        }
-                        (PaintTerm::Gradient(resolved), None) => {
-                            resolved.pixel_local(field_point(c, origin), sub_jacobian)
-                        }
-                        (PaintTerm::Snapshot(_), None) => unreachable!("a snapshot has a grid"),
-                    };
-                    let w = k * sub * sub;
-                    for ch in 0..4 {
-                        sum[ch] += value[ch] * w;
-                    }
-                }
-            }
-            for ch in 0..4 {
-                color[ch] += sum[ch] * weight;
-            }
-        }
-        let color = color.map(|c| c * self.opacity);
         let flat = terms
             .iter()
             .zip(&local.origins)
@@ -544,7 +511,183 @@ impl Device {
             );
             [0, 1, 2, 3].map(|c| paint::noise(u, v, c))
         });
-        paint::quantise(color, noise)
+        if cover >= 1.0 {
+            // Wholly covered: the pixel's own footprint, once.
+            let mut color = [0.0_f32; 4];
+            for ((weight, term), origin) in terms.iter().zip(&local.origins) {
+                let value = match term {
+                    PaintTerm::Snapshot(raster) => raster.grid(self.scale).sample_device(
+                        centre,
+                        self.box_origin(),
+                        self.scale,
+                        self.box_size,
+                    ),
+                    PaintTerm::Gradient(resolved) => {
+                        resolved.pixel_local(field_point(centre, *origin), jacobian)
+                    }
+                };
+                for ch in 0..4 {
+                    color[ch] += value[ch] * weight;
+                }
+            }
+            return paint::quantise(color.map(|c| c * self.opacity), noise, self.storage);
+        }
+        let n = terms
+            .iter()
+            .zip(&local.origins)
+            .map(|((_, term), origin)| match term {
+                PaintTerm::Gradient(resolved) => {
+                    edge_subdivisions(resolved, field_point(centre, *origin), inverse)
+                }
+                PaintTerm::Snapshot(_) => 4,
+            })
+            .max()
+            .unwrap_or(4);
+        let mut depth = 0;
+        loop {
+            let (color, bound) = self.cells(local, x, y, n, depth);
+            let color = color.map(|c| c * self.opacity);
+            let bound = bound * self.opacity;
+            if bound > 0.0 && depth < REFINE_LEVELS {
+                let low = paint::quantise(color.map(|c| c - bound), noise, self.storage);
+                let high = paint::quantise(color.map(|c| c + bound), noise, self.storage);
+                if low != high {
+                    depth += 1;
+                    count_refinement(|r| {
+                        if depth == 1 {
+                            r.pixels += 1;
+                        }
+                        r.levels += 1;
+                        r.deepest = r.deepest.max(depth);
+                    });
+                    continue;
+                }
+            }
+            if bound > 0.0 {
+                count_refinement(|r| {
+                    r.bounded += 1;
+                    if depth == REFINE_LEVELS {
+                        r.undecided += 1;
+                    }
+                });
+            }
+            return paint::quantise(color, noise, self.storage);
+        }
+    }
+
+    /// The colour (premultiplied, the terms weighted, before opacity) and
+    /// error bound of the pixel `(x, y)` the painted area covers in part:
+    /// `n × n` sub-pixels, each cut to the straight edges and weighted by
+    /// the area the shape covers of it ([`cell_once`](Self::cell_once)),
+    /// those with a bound halved `depth` levels deep, depth first (top
+    /// left, top right, bottom left, bottom right). (CPU only: the shader
+    /// takes no cells, `edges.rs`.)
+    #[allow(clippy::many_single_char_names)] // pixel coordinates, as `shade_local`
+    fn cells(&self, local: &Local, x: i32, y: i32, n: i32, depth: u32) -> ([f32; 4], f32) {
+        let sub = 1.0 / n as f32;
+        let mut color = [0.0_f32; 4];
+        let mut bound = 0.0_f32;
+        let mut stack: Vec<([f32; 4], u32)> = Vec::with_capacity(4 + 3 * depth as usize);
+        for ((weight, term), origin) in local.terms.iter().zip(&local.origins) {
+            let grid = match term {
+                PaintTerm::Snapshot(raster) => Some(raster.grid(self.scale)),
+                PaintTerm::Gradient(_) => None,
+            };
+            let mut sum = [0.0_f32; 4];
+            let mut b = 0.0_f32;
+            for j in 0..n {
+                for i in 0..n {
+                    let cell = [
+                        x as f32 + i as f32 * sub,
+                        y as f32 + j as f32 * sub,
+                        x as f32 + (i + 1) as f32 * sub,
+                        y as f32 + (j + 1) as f32 * sub,
+                    ];
+                    stack.push((cell, 0));
+                    while let Some((cell, level)) = stack.pop() {
+                        let (value, w, e) = self.cell_once(term, grid.as_deref(), *origin, cell);
+                        if e > 0.0 && level < depth {
+                            count_refinement(|r| r.cells += 4);
+                            let mx = 0.5 * cell[0] + 0.5 * cell[2];
+                            let my = 0.5 * cell[1] + 0.5 * cell[3];
+                            stack.push(([mx, my, cell[2], cell[3]], level + 1));
+                            stack.push(([cell[0], my, mx, cell[3]], level + 1));
+                            stack.push(([mx, cell[1], cell[2], my], level + 1));
+                            stack.push(([cell[0], cell[1], mx, my], level + 1));
+                            continue;
+                        }
+                        if w > 0.0 {
+                            for ch in 0..4 {
+                                sum[ch] += value[ch] * w;
+                            }
+                        }
+                        b += e;
+                    }
+                }
+            }
+            for ch in 0..4 {
+                color[ch] += sum[ch] * weight;
+            }
+            b *= weight;
+            bound += b;
+        }
+        (color, bound)
+    }
+
+    /// One sub-pixel `cell` (`[left, top, right, bottom]`, device pixels)
+    /// of `term`: its colour over the cell cut to the painted area's
+    /// straight edges, the area (in pixels) the shape covers of it, and the
+    /// bound on how far that colour times that area is from the covered
+    /// part's integral (see [`shade_local`](Self::shade_local); 0 unless
+    /// the shape's corner covers the cut part in part and the colour jumps
+    /// over it).
+    fn cell_once(
+        &self,
+        term: &PaintTerm,
+        grid: Option<&mix::Grid>,
+        origin: [f32; 2],
+        cell: [f32; 4],
+    ) -> ([f32; 4], f32, f32) {
+        let rect = self.shape.rect;
+        let cut = [
+            cell[0].max(rect[0]),
+            cell[1].max(rect[1]),
+            cell[2].min(rect[2]),
+            cell[3].min(rect[3]),
+        ];
+        if !(cut[2] > cut[0] && cut[3] > cut[1]) {
+            return ([0.0; 4], 0.0, 0.0);
+        }
+        let (w, h) = (cut[2] - cut[0], cut[3] - cut[1]);
+        let c = [0.5 * cut[0] + 0.5 * cut[2], 0.5 * cut[1] + 0.5 * cut[3]];
+        let corners = DeviceShape {
+            rect: self.corners_rect,
+            radii: self.shape.radii,
+        };
+        let k = paint::coverage_box(&corners, c, [0.5 * w, 0.5 * h]);
+        if k <= 0.0 {
+            return ([0.0; 4], 0.0, 0.0);
+        }
+        let area = w * h;
+        let inverse = 1.0 / self.scale;
+        let (value, jumps) = match (term, grid) {
+            (_, Some(grid)) => (
+                grid.sample_device(c, self.box_origin(), self.scale, self.box_size),
+                0.0,
+            ),
+            (PaintTerm::Gradient(resolved), None) => {
+                let rel = [(c[0] - origin[0]) * inverse, (c[1] - origin[1]) * inverse];
+                let jacobian = [[inverse * w, 0.0], [0.0, inverse * h]];
+                let jumps = if k < 1.0 {
+                    resolved.jump_bound(rel, jacobian)
+                } else {
+                    0.0
+                };
+                (resolved.pixel_local(rel, jacobian), jumps)
+            }
+            (PaintTerm::Snapshot(_), None) => unreachable!("a snapshot has a grid"),
+        };
+        (value, k * area, area * k.min(1.0 - k) * jumps)
     }
 
     /// [`shade_local`](Self::shade_local) of pixel `(x, y)`, measured from
@@ -566,28 +709,89 @@ impl Device {
         let height = usize::try_from(i64::from(rect[3]) - i64::from(rect[1])).unwrap_or(0);
         let mut out = vec![[0_u8; 4]; width * height];
         let (right, bottom) = (i64::from(rect[2]), i64::from(rect[3]));
+        // Each square's measuring, then its rows' runs: (square, y, x0, x1).
+        let mut locals = Vec::new();
+        let mut runs: Vec<(usize, i64, i64, i64)> = Vec::new();
         let mut top = i64::from(rect[1]);
         while top < bottom {
             let mut left = i64::from(rect[0]);
             let rows = self.square(left, top);
             while left < right {
                 let square = self.square(left, top);
-                let local = self.localise_square(terms, square);
+                locals.push(self.localise_square(terms, square));
                 for y in top..square[3].min(bottom) {
-                    for x in left..square[2].min(right) {
-                        // Within `rect`: `i32`, and an index of `out`.
-                        let (xi, yi) = (x as i32, y as i32);
-                        let at = (y - i64::from(rect[1])) as usize * width
-                            + (x - i64::from(rect[0])) as usize;
-                        out[at] = self.shade_local(&local, xi, yi);
-                    }
+                    runs.push((locals.len() - 1, y, left, square[2].min(right)));
                 }
                 left = square[2];
             }
             top = rows[3];
         }
+        // A run's bytes: within `rect`, so `i32` and indices of `out`.
+        let shade_run = |&(k, y, x0, x1): &(usize, i64, i64, i64)| -> Vec<[u8; 4]> {
+            (x0..x1)
+                .map(|x| self.shade_local(&locals[k], x as i32, y as i32))
+                .collect()
+        };
+        let place = |out: &mut Vec<[u8; 4]>,
+                     &(_, y, x0, _): &(usize, i64, i64, i64),
+                     bytes: Vec<[u8; 4]>| {
+            let at = (y - i64::from(rect[1])) as usize * width + (x0 - i64::from(rect[0])) as usize;
+            out[at..at + bytes.len()].copy_from_slice(&bytes);
+        };
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        if width * height < 4096 || threads < 2 || runs.len() < 2 {
+            for run in &runs {
+                let bytes = shade_run(run);
+                place(&mut out, run, bytes);
+            }
+            return out;
+        }
+        // Many pixels (a CPU raster drawn while a pipeline builds, a
+        // software paint): the runs on threads of their own, interleaved
+        // (the costly exact pixels cluster). The refinement counts are the
+        // calling thread's, as when it computes alone.
+        let threads = threads.min(runs.len());
+        let done: Vec<WorkerRuns> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|share| {
+                    let (runs, shade_run) = (&runs, &shade_run);
+                    scope.spawn(move || {
+                        let bytes = (share..runs.len())
+                            .step_by(threads)
+                            .map(|i| (i, shade_run(&runs[i])))
+                            .collect();
+                        (bytes, refinement())
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        for (bytes, counted) in done {
+            for (i, run_bytes) in bytes {
+                place(&mut out, &runs[i], run_bytes);
+            }
+            add_refinement(counted);
+        }
         out
     }
+}
+
+/// Adds a worker thread's refinement counts to this thread's.
+fn add_refinement(counted: Refinement) {
+    count_refinement(|r| {
+        r.bounded += counted.bounded;
+        r.pixels += counted.pixels;
+        r.levels += counted.levels;
+        r.deepest = r.deepest.max(counted.deepest);
+        r.undecided += counted.undecided;
+        r.cells += counted.cells;
+    });
 }
 
 /// A paint's terms measured for drawing near a point (see
@@ -599,6 +803,74 @@ pub(crate) struct Local {
     /// Per term: the device position of the point a gradient is measured
     /// from (a snapshot's is unused).
     pub(crate) origins: Vec<[f32; 2]>,
+}
+
+/// One `shade_rect` worker's result: its runs' bytes (by run index) and
+/// the refinement it counted.
+type WorkerRuns = (Vec<(usize, Vec<[u8; 4]>)>, Refinement);
+
+/// How many levels [`Device::shade_local`] halves a sub-pixel whose bound
+/// straddles a rounding of the stored byte (D89): from a quarter pixel
+/// to `2^-14` of one, where a bound of a jump across the shape's corner
+/// (its area times at most ½) is under `10^-9`, below `f32`'s resolution
+/// of the colour. (The shader no longer refines: such pixels are the
+/// CPU's share, `edges.rs`.)
+pub(crate) const REFINE_LEVELS: u32 = 12;
+
+/// What [`Device::shade_local`]'s refinement did on this thread since
+/// [`reset_refinement`]: the CPU rasters' and the `wgpu` draws' shares
+/// (`edges.rs`), a worker thread's added to the calling thread's (the
+/// shader does not refine).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Refinement {
+    /// Pixels with a bound (a corner covering part of a sub-pixel the
+    /// colour jumps over).
+    pub bounded: u64,
+    /// Of those, pixels refined at all: their bound straddled a rounding.
+    pub pixels: u64,
+    /// Levels refined, summed over the pixels.
+    pub levels: u64,
+    /// The deepest level any pixel was refined to.
+    pub deepest: u32,
+    /// Pixels still straddling at [`REFINE_LEVELS`]: rounded as computed.
+    pub undecided: u64,
+    /// Sub-pixels evaluated in refining (children, every pass).
+    pub cells: u64,
+}
+
+thread_local! {
+    static REFINEMENT: std::cell::Cell<Refinement> = const {
+        std::cell::Cell::new(Refinement {
+            bounded: 0,
+            pixels: 0,
+            levels: 0,
+            deepest: 0,
+            undecided: 0,
+            cells: 0,
+        })
+    };
+}
+
+fn count_refinement(f: impl FnOnce(&mut Refinement)) {
+    REFINEMENT.with(|cell| {
+        let mut r = cell.get();
+        f(&mut r);
+        cell.set(r);
+    });
+}
+
+/// The refinement counts on this thread (see [`Refinement`]).
+#[doc(hidden)]
+#[must_use]
+pub fn refinement() -> Refinement {
+    REFINEMENT.with(std::cell::Cell::get)
+}
+
+/// Resets this thread's [`refinement`] counts.
+#[doc(hidden)]
+pub fn reset_refinement() {
+    REFINEMENT.with(|cell| cell.set(Refinement::default()));
 }
 
 /// The side, in device pixels, of the squares the CPU rasters measure
@@ -678,8 +950,8 @@ pub(crate) fn device_rect(clip: Rectangle, scale: f32, offset: [f32; 2]) -> [i32
 /// while one sub-pixel would still span more than a quarter of the
 /// period of a repeating gradient, so the colour of
 /// the covered part is resolved where a fine pattern meets an edge. `rel`
-/// is the pixel's centre relative to the field's origin. The shader
-/// computes the same.
+/// is the pixel's centre relative to the field's origin. (CPU only: a
+/// partly covered pixel is the share's, `edges.rs`.)
 pub(crate) fn edge_subdivisions(resolved: &Resolved, rel: [f32; 2], inverse: f32) -> i32 {
     let mut n = 4;
     let Some(period) = resolved.period() else {
@@ -694,20 +966,16 @@ pub(crate) fn edge_subdivisions(resolved: &Resolved, rel: [f32; 2], inverse: f32
     n
 }
 
-/// The storage encoding of the active iced build.
-#[must_use]
-pub(crate) fn encoding() -> Encoding {
-    if iced_graphics::color::GAMMA_CORRECTION {
-        Encoding::Linear
-    } else {
-        Encoding::Srgb
-    }
-}
-
 /// Backend operations required by [`GradientLayer`]. Separate from
 /// [`crate::TextureRenderer`], so third-party renderer wrappers delegate
 /// only what they support.
 pub trait GradientRenderer: renderer::Renderer {
+    /// How the backend stores and blends colour (D62): `wgpu` in linear
+    /// light (`Encoding::Linear`), stock `iced_tiny_skia` as sRGB-encoded
+    /// bytes (`Encoding::Srgb`). A gradient is resolved for it, so each
+    /// backend is exact within its own storage.
+    fn gradient_encoding(&self) -> Encoding;
+
     /// Draws `paint`, under the renderer's current clip and transformation.
     /// `cache` belongs to the drawing widget (or the display list that
     /// captured it) and may retain a software raster.
@@ -729,6 +997,30 @@ pub trait GradientRenderer: renderer::Renderer {
 pub struct GradientCache {
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
     pub(crate) raster: Rc<RefCell<Option<RasterSlot>>>,
+    /// On `wgpu`: the pipeline build the last draw waited for, drawing the
+    /// CPU's raster meanwhile (`gpu.rs`); the fill draws again when it is
+    /// done (`GradientLayer::update`).
+    #[cfg(feature = "wgpu")]
+    pub(crate) waiting: Arc<std::sync::Mutex<Option<Arc<dyn gpu::Waited>>>>,
+    /// Weak-record leases for canonical fallbacks displayed by retained sources.
+    #[cfg(feature = "wgpu")]
+    pub(crate) retained_rasters: Arc<std::sync::Mutex<gpu::RetainedRasters>>,
+}
+
+impl GradientCache {
+    /// Whether the last draw waited for a pipeline that is built now: the
+    /// fill must draw again (once; the wait is forgotten).
+    #[cfg_attr(not(feature = "wgpu"), allow(clippy::unused_self))] // no pipelines
+    fn pipeline_arrived(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if let Ok(mut waiting) = self.waiting.lock()
+            && waiting.as_ref().is_some_and(|build| build.done())
+        {
+            *waiting = None;
+            return true;
+        }
+        false
+    }
 }
 
 /// A retained software raster.
@@ -845,7 +1137,7 @@ impl GradientLayer {
         self
     }
 
-    fn paint(&self, state: &State, bounds: Rectangle) -> Option<GradientPaint> {
+    fn paint(&self, state: &State, bounds: Rectangle, encoding: Encoding) -> Option<GradientPaint> {
         let gradient = self.gradient.get();
         let local = self
             .gradient_box
@@ -855,7 +1147,7 @@ impl GradientLayer {
             y: bounds.y + local.y,
             ..local
         };
-        let terms = state.resolve(&gradient, gradient_box.size())?;
+        let terms = state.resolve(&gradient, gradient_box.size(), encoding)?;
         let opacity = self.opacity.get();
         if !opacity.is_finite() || opacity <= 0.0 {
             return None;
@@ -888,6 +1180,8 @@ struct State {
     resolved: RefCell<Vec<(Gradient, Size, Arc<Resolved>)>>,
     /// The snapshots of the cross-fade last drawn, rasterised once each.
     snapshots: RefCell<Vec<Arc<SnapshotRaster>>>,
+    /// The storage encoding `resolved` and `snapshots` were made for.
+    encoding: std::cell::Cell<Option<Encoding>>,
     /// `None` before the first update; then the paint, or `None` when
     /// nothing is painted.
     #[allow(clippy::option_option)]
@@ -914,9 +1208,19 @@ impl Drop for State {
 impl State {
     /// `mix`'s terms, resolved for a gradient box of `size`; `None` when
     /// nothing in it resolves.
-    fn resolve(&self, mix: &GradientMix, size: Size) -> Option<Arc<[(f32, PaintTerm)]>> {
+    fn resolve(
+        &self,
+        mix: &GradientMix,
+        size: Size,
+        encoding: Encoding,
+    ) -> Option<Arc<[(f32, PaintTerm)]>> {
         let mut resolved = self.resolved.borrow_mut();
         let mut snapshots = self.snapshots.borrow_mut();
+        // Resolved for another backend's storage: nothing kept applies.
+        if self.encoding.replace(Some(encoding)) != Some(encoding) {
+            resolved.clear();
+            snapshots.clear();
+        }
         let mut kept_resolved = Vec::with_capacity(mix.terms().len());
         let mut kept_snapshots = Vec::new();
         let mut terms = Vec::with_capacity(mix.terms().len());
@@ -927,7 +1231,7 @@ impl State {
                         .iter()
                         .find(|(g, s, _)| *s == size && g == gradient)
                         .map(|(_, _, r)| Arc::clone(r));
-                    let made = known.or_else(|| match gradient.resolve_for(size, encoding()) {
+                    let made = known.or_else(|| match gradient.resolve_for(size, encoding) {
                         Ok(r) => Some(Arc::new(r)),
                         Err(error) => {
                             debug_assert!(false, "an invalid gradient: {error}");
@@ -946,7 +1250,7 @@ impl State {
                         .find(|raster| raster.id == snapshot.id())
                         .cloned();
                     let made = known
-                        .or_else(|| SnapshotRaster::new(snapshot, size, encoding()).map(Arc::new));
+                        .or_else(|| SnapshotRaster::new(snapshot, size, encoding).map(Arc::new));
                     if let Some(raster) = made {
                         kept_snapshots.push(Arc::clone(&raster));
                         terms.push((*weight, PaintTerm::Snapshot(raster)));
@@ -990,15 +1294,19 @@ impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer
         _: &Event,
         layout: layout::Layout<'_>,
         _: mouse::Cursor,
-        _: &Renderer,
+        renderer: &Renderer,
         _: &mut dyn iced_core::Clipboard,
         shell: &mut Shell<'_, Message>,
         _: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
-        let paint = self.paint(state, bounds);
-        if state.paint.as_ref() != Some(&paint) {
+        let paint = self.paint(state, bounds, renderer.gradient_encoding());
+        // Drawn from the CPU's raster while its pipeline was built in the
+        // background, now built: drawn again through it (decision 4), as a
+        // change of paint is.
+        let arrived = state.cache.pipeline_arrived();
+        if arrived || state.paint.as_ref() != Some(&paint) {
             // Only what this fill covers is stale, before and after, in
             // the enclosing layer's own space: where it was painted at the
             // last draw, and where it will be under the same map. With no
@@ -1039,7 +1347,7 @@ impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer
             return;
         }
         let state = tree.state.downcast_ref::<State>();
-        if let Some(paint) = self.paint(state, bounds) {
+        if let Some(paint) = self.paint(state, bounds, renderer.gradient_encoding()) {
             renderer.draw_gradient(&paint.with_visible(*viewport), &state.cache);
             state
                 .drawn

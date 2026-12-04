@@ -8,6 +8,7 @@ use crate::geometry::composite_geometry;
 fn picture(bounds: Rectangle, scale: f32) -> Picture {
     let geometry = composite_geometry(0, bounds, scale, 1.0, None);
     Picture {
+        layout_origin: bounds.position(),
         geometry,
         content: geometry.content_bounds,
         crop: None,
@@ -19,6 +20,8 @@ fn picture(bounds: Rectangle, scale: f32) -> Picture {
         backface: BackfaceVisibility::Visible,
         hidden: false,
         grown_from: None,
+        filter: iced_animate::filter::FilterList::none(),
+        backdrop: None,
     }
 }
 
@@ -107,6 +110,64 @@ fn finding_the_tiles_of_a_huge_layer_is_bounded() {
     }
 }
 
+/// Partitioning the same source into smaller physical allocations must
+/// not exhaust the ordinary byte budget at its old tile count. Identity
+/// views keep their native detail; authored minification still chooses
+/// the corresponding reduced level.
+#[test]
+fn small_physical_tiles_keep_the_demanded_source_detail() {
+    struct Restore(crate::diagnostics::Settings);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::diagnostics::configure(|settings| *settings = self.0);
+        }
+    }
+    let _restore = Restore(crate::diagnostics::settings());
+    crate::diagnostics::configure(|settings| {
+        settings.max_texture_size = None;
+        settings.surface_tiles = None;
+    });
+    let ordinary = picture(rect(0.0, 0.0, 256.0, 128.0), 1.0);
+    assert_eq!(tile_budget(&ordinary), MAX_TILES);
+    for (cap, forced) in [(Some(16), None), (Some(24), None), (None, Some(8))] {
+        crate::diagnostics::configure(|settings| {
+            settings.max_texture_size = cap;
+            settings.surface_tiles = forced;
+        });
+        let mut source = ordinary.clone();
+        if forced.is_some() {
+            source.grown_from = Some(source.geometry.cache_bounds);
+        }
+        let (columns, rows) = grid(&source);
+        let native_count = usize::try_from(columns * rows).expect("small fixture grid");
+        assert!(native_count > MAX_TILES);
+        let full = visible_tiles(
+            &source,
+            &Composite::new(FilterQuality::Bilinear),
+            source.geometry.cache_bounds,
+            1.0,
+        );
+        assert_eq!(full.len(), native_count, "cap {cap:?}, forced {forced:?}");
+        assert!(full.iter().all(|tile| tile.key.0 == 0));
+        for view in [rect(0.0, 0.0, 64.0, 64.0), rect(190.0, 62.0, 66.0, 66.0)] {
+            for (device_scale, level) in [(1.0, 0), (0.5, 1)] {
+                let tiles = visible_tiles(
+                    &source,
+                    &Composite::new(FilterQuality::Bilinear),
+                    view,
+                    device_scale,
+                );
+                assert_ne!(tiles.len(), 0);
+                assert!(
+                    tiles.iter().all(|tile| tile.key.0 == level),
+                    "cap {cap:?}, forced {forced:?}, view {view:?}, scale {device_scale}"
+                );
+                assert!(tiles.len() <= tile_budget(&source));
+            }
+        }
+    }
+}
+
 /// F2: a grid wider than `i32::MAX` cells (a group surface grown to a far
 /// member, before it was bounded) is handled without overflow.
 #[test]
@@ -122,26 +183,39 @@ fn a_grid_past_i32_cells_does_not_overflow() {
     );
 }
 
-/// F6: the glass cells a pane's preimage meets are only those of the
-/// layer's extent, however far or large the preimage.
+/// F6: the glass cells a pane's preimage meets are only those of where the
+/// chain draws (the layer's extent grown by its reach, D13), however far or
+/// large the preimage; cells are anchored at the extent's corner, so the
+/// spill's cells before it have negative indices.
 #[test]
 fn glass_cells_are_bounded_by_the_extent() {
     let extent = rect(0.0, 0.0, 4096.0, 4096.0);
+    let limit = rect(-40.0, -40.0, 4176.0, 4176.0);
     // Far: no overflow, nothing to read.
     assert_eq!(
-        cells_over(rect(1e30, 0.0, 10.0, 10.0), extent, 64.0).count(),
+        cells_over(rect(1e30, 0.0, 10.0, 10.0), extent, limit, 64.0).count(),
         0
     );
     assert_eq!(
-        cells_over(rect(-1e30, -1e30, 10.0, 10.0), extent, 64.0).count(),
+        cells_over(rect(-1e30, -1e30, 10.0, 10.0), extent, limit, 64.0).count(),
         0
     );
-    // Huge: at most the extent's cells.
+    // Huge: at most the limit's cells, 66 a side (-1 to 64).
     let huge = rect(-1e9, -1e9, 2e9, 2e9);
-    assert!(cells_over(huge, extent, 64.0).nth(64 * 64).is_none());
+    assert_eq!(cells_over(huge, extent, limit, 64.0).count(), 66 * 66);
+    // In the spill before the corner: the cell before it.
+    assert_eq!(
+        cells_over(rect(-30.0, -30.0, 10.0, 10.0), extent, limit, 64.0).collect::<Vec<_>>(),
+        vec![(-1, -1)]
+    );
+    // Past the spill: nothing.
+    assert_eq!(
+        cells_over(rect(-60.0, -60.0, 10.0, 10.0), extent, limit, 64.0).count(),
+        0
+    );
     // Not finite: nothing.
     assert_eq!(
-        cells_over(rect(f32::NAN, 0.0, 10.0, 10.0), extent, 64.0).count(),
+        cells_over(rect(f32::NAN, 0.0, 10.0, 10.0), extent, limit, 64.0).count(),
         0
     );
 }

@@ -297,7 +297,9 @@ impl ClipPolygon {
             .product()
     }
 
-    /// Whether `point` lies inside, edges included.
+    /// Whether `point` lies inside, edges included. (Tests only since D71
+    /// phase 3: hit testing uses the context's own footprints.)
+    #[cfg(test)]
     pub(crate) fn contains(&self, point: Point) -> bool {
         self.half_planes()
             .iter()

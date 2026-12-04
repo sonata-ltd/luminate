@@ -56,6 +56,7 @@
 
           # CI tooling
           cargo-deny
+          cargo-nextest
         ];
 
         LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath (with pkgs; [

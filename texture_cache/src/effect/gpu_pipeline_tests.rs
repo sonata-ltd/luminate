@@ -1,0 +1,423 @@
+//! Resource construction and exact selected/general filter controls.
+use super::*;
+use iced_core::{Font, Pixels, renderer::Headless};
+
+#[test]
+fn mirrored_matrix_plans_one_full_bounded_input_per_output_window() {
+    use iced_animate::filter::{Filter, FilterList};
+
+    let mirror = TexelRect::new(0, 0, 152, 24);
+    let target = TexelRect::new(58, 0, 122, 24);
+    let job = |filter| {
+        let plan = Arc::new(FilterList::new([filter]).plan(1.));
+        FilterJob::new(plan, (-2, 0), Size::new(156, 24), 1., None)
+            .with_anchor((14, 13))
+            .with_mirror(mirror)
+    };
+    let matrix = job(Filter::Brightness(0.5));
+    assert!(
+        matches!(matrix.plan().passes(), [Pass::Matrix(_)]),
+        "the bounded control reaches an authored pointwise Matrix pass"
+    );
+    let bounded = matrix.output_window(target).expect("bounded output window");
+    let needed = FilterPipelines::required_input(mirror, &bounded);
+    assert_eq!(needed, matrix.in_lattice(target));
+    assert_eq!(width(needed), 64, "the complete width-64 input fits");
+    let outside = matrix
+        .output_window(TexelRect::new(-2, 0, 62, 24))
+        .expect("window crossing the mirror's left edge");
+    assert_eq!(
+        FilterPipelines::required_input(mirror, &outside),
+        matrix.in_lattice(mirror),
+    );
+    let blur = job(Filter::Blur(iced_animate::values::Length::px(2.5)));
+    let bounded_blur = blur.output_window(target).expect("bounded blur output");
+    assert_eq!(
+        FilterPipelines::required_input(mirror, &bounded_blur),
+        blur.in_lattice(mirror),
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn unused_filter_passes_are_not_constructed() {
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    assert_eq!(
+        pipelines.constructed(),
+        0,
+        "creating a store must not compile unused filter passes"
+    );
+    let first = pipelines.pipeline(&gpu.device, 0);
+    assert_eq!(pipelines.constructed(), 1);
+    assert!(std::ptr::eq(first, pipelines.pipeline(&gpu.device, 0)));
+    pipelines.pipeline(&gpu.device, 7);
+    assert_eq!(pipelines.constructed(), 2);
+    assert!(
+        pipelines.passes[1..]
+            .iter()
+            .all(|pass| pass.get().is_none())
+    );
+    pipelines.pipeline(&gpu.device, 1);
+    assert_eq!(pipelines.constructed(), 3);
+    assert!(pipelines.native_load.get().is_none());
+    let native = pipelines.pipeline(&gpu.device, 8);
+    assert_eq!(pipelines.constructed(), 4);
+    assert!(std::ptr::eq(native, pipelines.pipeline(&gpu.device, 8)));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "selected, general and independent CPU paths share a single filter fixture"
+)]
+fn selected_filter_passes_match_general_and_executor_exactly() {
+    use iced_animate::filter::{DropShadow, Filter, FilterList, Image};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Degrees, Vector};
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let blur = |sigma| Filter::Blur(Length::px(sigma));
+    let cases = [
+        (vec![], false),
+        (
+            vec![Filter::HueRotate(Degrees(90.)), Filter::Saturate(3.)],
+            false,
+        ),
+        (vec![blur(2.5)], false),
+        (vec![blur(13.), Filter::Brightness(30.)], false),
+        (vec![blur(40.)], false),
+        (vec![Filter::Brightness(0.5), Filter::Contrast(1.5)], true),
+        (
+            vec![Filter::DropShadow(
+                DropShadow::new(Vector::new(3.3, -2.1), Color::from_rgba(0., 0., 1., 0.6))
+                    .with_blur(Length::px(4.)),
+            )],
+            false,
+        ),
+        (vec![blur(4.)], true),
+        (vec![blur(25.)], true),
+        (vec![blur(300.)], true),
+    ];
+    let source_size = Size::new(24, 20);
+    let mut input = Image::new(TexelRect::new(0, 0, 24, 20));
+    let mut bytes = Vec::new();
+    for y in 0..20 {
+        for x in 0..24 {
+            let alpha = [0u8, 1, 3, 64, 128, 255][(x + y) % 6];
+            let pixel = [
+                ((x * 17 + y * 31) % 256) as u8,
+                ((x * 11 + y * 7) % 256) as u8,
+                ((x * 13 + y * 19) % 256) as u8,
+                alpha,
+            ];
+            // These stored bytes are valid for both sRGB storage and UNORM.
+            bytes.extend_from_slice(&[
+                pixel[0].min(alpha),
+                pixel[1].min(alpha),
+                pixel[2].min(alpha),
+                alpha,
+            ]);
+            let a = f32::from(alpha) / 255.;
+            input.set(
+                i64::try_from(x).unwrap(),
+                i64::try_from(y).unwrap(),
+                [
+                    f32::from(pixel[0]) / 255. * a,
+                    f32::from(pixel[1]) / 255. * a,
+                    f32::from(pixel[2]) / 255. * a,
+                    a,
+                ],
+            );
+        }
+    }
+    for (format_index, format) in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = FilterPipelines::new(&gpu.device, &gpu.queue, format);
+        let mut general = FilterPipelines::new(&gpu.device, &gpu.queue, format);
+        general.general = true;
+        let source = crate::stored_view::StoredView::create(
+            &gpu.device,
+            &wgpu::TextureDescriptor {
+                label: Some("filter selected/general source"),
+                size: wgpu::Extent3d {
+                    width: source_size.width,
+                    height: source_size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        gpu.queue.write_texture(
+            source.render().texture().as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(source_size.width * 4),
+                rows_per_image: None,
+            },
+            source.render().texture().size(),
+        );
+        let view = source.render();
+        for (case, (filters, mirrored)) in cases.iter().enumerate() {
+            let plan = FilterList::new(filters.clone()).plan(1.);
+            let mirror = mirrored.then_some(TexelRect::new(2, 1, 21, 17));
+            let output = if matches!(
+                filters.as_slice(),
+                [Filter::Brightness(_), Filter::Contrast(_)]
+            ) {
+                TexelRect::new(3, 2, 19, 16)
+            } else {
+                mirror.unwrap_or(TexelRect::new(-3, -2, 27, 22))
+            };
+            if format_index == 0 {
+                let expected = if let Some(mirror) = mirror {
+                    plan.run_mirrored(&input, mirror)
+                } else {
+                    plan.run(&input, output)
+                };
+                let a = selected.run_f32(&gpu.device, &gpu.queue, &plan, &input, output, mirror);
+                let b = general.run_f32(&gpu.device, &gpu.queue, &plan, &input, output, mirror);
+                for y in output.y0..output.y1 {
+                    for x in output.x0..output.x1 {
+                        assert_eq!(
+                            a.at(x, y).map(f32::to_bits),
+                            b.at(x, y).map(f32::to_bits),
+                            "general f32 case={case} pixel={x},{y}"
+                        );
+                        assert_eq!(
+                            a.at(x, y).map(f32::to_bits),
+                            expected.at(x, y).map(f32::to_bits),
+                            "executor f32 case={case} pixel={x},{y}"
+                        );
+                    }
+                }
+            }
+            let size = Size::new(
+                (output.x1 - output.x0) as u32,
+                (output.y1 - output.y0) as u32,
+            );
+            let mut job = FilterJob::new(
+                Arc::new(plan),
+                (output.x0, output.y0),
+                size,
+                1.,
+                Some(super::super::CornerMask::new(
+                    [0.25, 0.75, 23.75, 19.5],
+                    [2., 3., 1., 4.],
+                )),
+            );
+            if let Some(mirror) = mirror {
+                job = job.with_mirror(mirror);
+            }
+            let a = selected.run(&gpu.device, &gpu.queue, view, source_size, &job, None);
+            let b = general.run(&gpu.device, &gpu.queue, view, source_size, &job, None);
+            let native = selected.run_stored_read(
+                &gpu.device,
+                &gpu.queue,
+                source.read(),
+                source_size,
+                &job,
+                None,
+            );
+            let native = crate::renderer::read_back(gpu, native.render(), size);
+            let a = crate::renderer::read_back(gpu, &a, size);
+            let b = crate::renderer::read_back(gpu, &b, size);
+            assert!(
+                a == b,
+                "stored bytes format={format:?} case={case}, first={:?}",
+                a.iter().zip(&b).position(|(a, b)| a != b)
+            );
+            assert_eq!(native, b, "native/general format={format:?} case={case}");
+        }
+        assert_eq!(
+            selected.constructed(),
+            if format.is_srgb() { 9 } else { 8 },
+            "all pass kinds must have been exercised"
+        );
+        assert_eq!(general.constructed(), 8);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "format and alpha cases share the native, legacy and bounded fallback comparison"
+)]
+fn native_filter_load_matches_every_byte_alpha_and_bounded_fallback() {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::values::Length;
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    for format in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let selected = FilterPipelines::new(&gpu.device, &gpu.queue, format);
+        let mut general = FilterPipelines::new(&gpu.device, &gpu.queue, format);
+        general.general = true;
+        let source = crate::stored_view::StoredView::create(
+            &gpu.device,
+            &wgpu::TextureDescriptor {
+                label: Some("exhaustive native filter load"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        );
+        let bgra = format == wgpu::TextureFormat::Bgra8UnormSrgb;
+        let pixel = |b: u8, a: u8| [b, 255 - b, b.wrapping_mul(37), a];
+        let mut bytes = Vec::with_capacity(256 * 256 * 4);
+        let mut expected = Vec::with_capacity(256 * 256 * 4);
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let mut p = pixel(b, a);
+                let mut stored = super::super::boundary::store(super::super::boundary::load(p));
+                if bgra {
+                    p.swap(0, 2);
+                    stored.swap(0, 2);
+                }
+                bytes.extend_from_slice(&p);
+                expected.extend_from_slice(&stored);
+            }
+        }
+        gpu.queue.write_texture(
+            source.render().texture().as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1024),
+                rows_per_image: None,
+            },
+            source.render().texture().size(),
+        );
+        let job = FilterJob::new(
+            Arc::new(FilterList::new(vec![]).plan(1.)),
+            (0, 0),
+            Size::new(256, 256),
+            1.,
+            None,
+        );
+        let rect = TexelRect::new(0, 0, 256, 256);
+        let mut reference = Run::new(
+            &general,
+            &gpu.device,
+            &gpu.queue,
+            "legacy exhaustive filter load",
+        );
+        let loaded = reference.load(source.render(), false, &job, rect, rect);
+        let (reference, stride) = reference.read_back(&loaded);
+        for encoded in [false, true] {
+            let (view, _) = if encoded {
+                source.read()
+            } else {
+                crate::stored_view::ReadView::decoded(source.render().clone())
+            }
+            .into_parts();
+            let mut run = Run::new(
+                &selected,
+                &gpu.device,
+                &gpu.queue,
+                "selected exhaustive filter load",
+            );
+            let loaded = run.load(&view, encoded, &job, rect, rect);
+            let (actual, row) = run.read_back(&loaded);
+            for a in 0..=255u8 {
+                for b in 0..=255u8 {
+                    let actual = actual[usize::from(a) * row + usize::from(b)].map(f32::to_bits);
+                    assert_eq!(
+                        actual,
+                        reference[usize::from(a) * stride + usize::from(b)].map(f32::to_bits),
+                        "legacy {format:?} native={encoded} b={b} a={a}"
+                    );
+                    assert_eq!(
+                        actual,
+                        super::super::boundary::load(pixel(b, a)).map(f32::to_bits),
+                        "CPU {format:?} native={encoded} b={b} a={a}"
+                    );
+                }
+            }
+        }
+        let out = selected.run_stored_read(
+            &gpu.device,
+            &gpu.queue,
+            source.read(),
+            Size::new(256, 256),
+            &job,
+            None,
+        );
+        assert_eq!(
+            crate::renderer::read_back(gpu, out.render(), job.size()),
+            expected,
+            "all stored codes {format:?}"
+        );
+
+        // The same read capability must survive a rejected GPU intermediate
+        // and every bounded load used by the exact executor fallback.
+        let job = FilterJob::new(
+            Arc::new(FilterList::new(vec![Filter::Blur(Length::px(13.))]).plan(1.)),
+            (0, 0),
+            Size::new(8, 8),
+            1.,
+            Some(super::super::CornerMask::new(
+                [0.25, 0.5, 7.75, 7.5],
+                [2., 1., 3., 2.],
+            )),
+        );
+        crate::testing::simulate_max_texture_size(Some(16));
+        let native = selected.run_stored_read(
+            &gpu.device,
+            &gpu.queue,
+            source.read(),
+            Size::new(8, 8),
+            &job,
+            None,
+        );
+        let legacy = general.run(
+            &gpu.device,
+            &gpu.queue,
+            source.render(),
+            Size::new(8, 8),
+            &job,
+            None,
+        );
+        crate::testing::simulate_max_texture_size(None);
+        assert_eq!(
+            crate::renderer::read_back(gpu, native.render(), job.size()),
+            crate::renderer::read_back(gpu, &legacy, job.size()),
+            "bounded fallback {format:?}"
+        );
+    }
+}

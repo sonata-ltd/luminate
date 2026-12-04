@@ -494,9 +494,9 @@ coverage on both backends (M4) are implemented.
        (not a group) adds nothing; a group's surface, resampled when it is
        composited, adds its own `3 · 2^L / s` at the next step.
     5. *Glass* is not reached through regions: an input's stamp covers
-       its whole footprint, cell plus slack plus the blur's gutter
-       (`Blur::gutter`: the halvings and the larger of the GPU's 3σ and the
-       CPU's three box passes), which is the blur's whole reach.
+       its whole footprint, cell plus slack plus the filter's gutter (since
+       item 4, `FrostPlan::reach` of the shared kernel, plus a texel),
+       which is the filter's whole reach.
     So `Node::reach` is `3 · 2^L / s` per resampling step. Tested
     (`tests/footprint.rs`, both backends): a member's patch in a tiled
     group under an outer layer drawn in place — the group at an eighth
@@ -596,11 +596,15 @@ coverage on both backends (M4) are implemented.
     tile built again re-reduces from what is left or draws again. The cost
     of a level-L tile built from nothing is still about `4^L` area draws;
     the pyramid makes that a one-time cost per region and content.
-  - *Linear light, premultiplied, the same bytes on both backends.* Both
-    backends store iced's sRGB-encoded "web colours" premultiplied after
-    encoding (`encode(c)·a`; `iced_tiny_skia::engine::into_color` hands
-    iced's colours to tiny-skia unconverted, and `iced_wgpu` with
-    `web-colors` packs them unconverted into `Rgba8Unorm`). A halving
+  - *Linear light, premultiplied.* (Written when the default build had
+    `web-colors`, which D60 removed: wgpu caches are now `Rgba8UnormSrgb`
+    holding `encode(c·a)`, decoded and encoded by the hardware, and the
+    GPU halving averages decoded values; see `reduce.rs`. The byte path
+    below is the software backend's, and the shader's on a plain unorm
+    texture.) The software backend stores iced's sRGB-encoded colours
+    premultiplied after encoding (`encode(c)·a`;
+    `iced_tiny_skia::engine::into_color` hands iced's colours to tiny-skia
+    unconverted). A halving
     un-premultiplies (rounded integer division), decodes through a table
     of 16-bit linear values, averages, and encodes by searching the table
     for the byte whose linear value, premultiplied by the average alpha, is
@@ -860,30 +864,22 @@ coverage on both backends (M4) are implemented.
     composite and context shaders now read texels with `textureLoad` and
     weigh them in `f32`, as `resample.rs` does. With both, every seam,
     warp, morph and group test is exact on wgpu.
-  - *Fast reads, and their contract.* `textureLoad` with `f32` weights is
-    the reference (16 reads for a Catmull-Rom pixel in general, 4 for a
-    slide, 1 at rest). The hardware's bilinear filtering (9 filtered
-    fetches for the same kernel, the central pair of each axis folded into
-    one) is used only where it is equivalent by the sampling semantics
-    (`composite.rs::fast_sampling`): the points read, the kernel's weights,
-    the clamping at the texture's edge and the premultiplied colour are the
-    same both ways, except that the hardware rounds each weight to its
-    sub-texel precision at a coordinate it normalises by the texture's
-    size. That rounding is bounded, and it becomes a seam only where two
-    textures of one layer meet and round apart — so the rule is that the
-    texture is all of its layer (no window: not a tile, not a surface of
-    part of a layer), and nothing asked for exact reads
-    (`testing::exact_sampling`). Rotation, scaling, perspective, edges and
-    transparency are inside it. *Match*, defined: every channel of every
-    pixel within 2/255 of the reference. Measured by `tests/sampling.rs`
-    (35 maps: 25 fractional translations, 5 scales from 0.37 to 2.3, 4
-    turns, a perspective; one-pixel checks, a hard edge, a translucent
-    ramp, a transparent hole, the texture's edges in view; both kernels):
-    NVIDIA RTX 3050 max 2 (13 246 pixels differ over the suite, Bilinear;
-    16 172 Catmull-Rom), Intel Iris Xe max 2 (6 764 / 6 350), llvmpipe max
-    2 (10 862 / 13 297). A tiled layer is byte-identical either way
-    (`tiles_never_take_the_fast_path`; with tiles let onto the fast path it
-    differs by 204 at 2 734 pixels).
+  - *One sampler, no fast path (D65).* `textureLoad` with `f32` weights
+    is THE sampler on wgpu (16 reads for a Catmull-Rom pixel in general, 4
+    for a slide, 1 at rest; each column and row found once), for every
+    composite: a texture that is all of its layer and glass over a whole
+    derivative included. Until takeover 36 such a texture was read through
+    the hardware's bilinear filtering under a 2/255 contract; with D60's
+    sRGB textures the hardware filters decoded values and its quantised
+    weights (1/256 a texel) were amplified near black by the encode's slope
+    (4 levels on Intel), so that path was removed rather than its bound
+    raised. A fast path may come back only with a predicate that PROVES
+    equality with this sampler. The only shortcut kept is the exact
+    whole-texel copy (D52.3). Checked by `tests/sampling.rs`: every read is
+    a store of an independent `f64` model of the sampler on the stored
+    texels, and a layer in one texture equals the same layer in tiles byte
+    for byte (dark ramps, near-black contrast, translucent edges,
+    fractional placements, scaling, rotation, perspective; both kernels).
   - *The software editor corner.* A tiled text editor differed by 4/255
     at its border's rounded corner: `iced_tiny_skia` draws a quad that is
     not within its clip through a clip mask (`engine.rs`:
@@ -931,10 +927,11 @@ coverage on both backends (M4) are implemented.
     parts of whole device pixels whose inputs fit 1024 texels; each part's
     input is the layer's flattened picture — its tiles copied texel for
     texel, its members over them — over the part's footprint in the layer
-    and a gutter as wide as the whole blur chain reads (`Blur::gutter`: the
-    halving passes and the larger of the GPU's 3σ Gaussian and the CPU's
-    three box passes, rounded up to the downscale so a part halves on the
-    layer's grid), placed as the layer is (`TextureRenderer::note_placed`),
+    and a gutter as wide as the whole filter reads (since item 4,
+    `FrostPlan::reach` of the shared kernel; a part's input starts on a
+    multiple of the chain's coarsest reduction block, `FrostPlan::block`, so
+    its reductions fall on the layer's — see `docs/design/filter.md`),
+    placed as the layer is (`TextureRenderer::note_placed`),
     blurred as any source and composited clipped to its part. No texture
     holds more than a part; there is no lag. *Cells, levels, reuse:* the
     inputs are cells of a grid anchored at the layer's corner, in its own
@@ -1748,13 +1745,50 @@ frames each (`DIFFERENTIAL_LONG=1`) and seeds 33 to 128
   its parent's perspective, as in CSS, and a context member through the
   accumulated matrix.
 - `transform_style(Preserve3d)` with no grouping property (opacity < 1,
-  corners, live warp, morph — CSS §7.1) makes the layer extend a context;
+  corners, live warp, morph — CSS §7.1), no backdrop filter but `none`
+  (D16) and no `filter` but `none`, identities included (D18; both in
+  `docs/design/filter.md`) makes the layer extend a context;
   the outermost such layer establishes it. Its planes are collected from
   the retained nodes, with no traversal of the widget tree
   (`node::render_context`, `collect`): each participant's plane under the
   accumulated `M · P` of the layers between, its attachment translations
   included; a preserving member recurses, a flat one adds its surface
   (own plane plus members flattened into it).
+- **A flat layer flattens its members (D29).** CSS flattens what a
+  `transform-style: flat` layer holds into its plane before its own
+  transform carries it. So a member's depth moves nothing once the layer is
+  turned in 3D. The map a non-preserving layer gives its members
+  (`Picture::children`, in `cached.rs`) goes through `node::flattening`:
+  `map · Z`, with `Z = Matrix3d::IDENTITY.flattened()`, so composed with a
+  member's map `B` it is `map · B.flattened()`.
+  - It is exact: the input-depth column is set to zero, nothing is
+    computed. A map whose rows x, y and w ignore depth (every 2D map) is
+    returned as it is.
+  - Every consumer of the children map inherits it: members drawn, the
+    prefix and a backdrop's source, footprints, damage, hit testing and
+    glass placement.
+  - Before, `translateZ(40px)` under `perspective(200px) rotateY(50deg)`
+    moved a member about 31 px out of the plane, where a `Stack`'s layer
+    clip cut it away whole.
+  - Row z is kept (`map · Z`, not a reset row): an outer perspective still
+    reads the flat plane's own depth (`propagation`
+    `a_region_reaches_every_ancestor` was red with row z reset).
+- **A context root in a flat parent orders, then flattens (D29).** A
+  context is ordered in its own space and then flattened into its flat
+  parent's plane. A turned flat parent leaves row z without the planes'
+  depth, which would order them all as coplanar. So `render` gives a
+  context root whose parent is flat `node::own_depth`: row z of its map set
+  to (0, 0, 1, 0). Rows x, y and w, which decide what is drawn, are
+  untouched. Points of one view ray still order as their depths in the
+  context do, since row z is taken after the parent's perspective. A
+  context root drawn through a preserving parent path (`render_prefix`)
+  keeps the outer depth, deliberately.
+  - Tests (`transform3d`, CPU and `gpu::`):
+    `a_flat_parent_flattens_its_members_depth` (three turns, depths ±40,
+    luminate's `stack`) and
+    `a_context_in_a_flat_parent_is_ordered_then_flattened`. Both were red
+    without the flattening; the second also without `own_depth`, on CPU,
+    AMD and llvmpipe.
 - `TextureRenderer::draw_context(planes, clip)` orders the planes with
   `scene::order` at the device scale (so only drawing planes enter the BSP,
   and split pieces are kept, however thin) and rasterises the pieces in

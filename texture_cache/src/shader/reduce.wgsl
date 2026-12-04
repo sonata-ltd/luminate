@@ -1,16 +1,23 @@
 // One halving step of `reduce.rs`: every target texel the 2×2 area average,
 // in linear light and premultiplied, of the four source texels under it.
-// Integer arithmetic, step for step as `reduce::average`, so that both
-// backends produce the same bytes.
+// Integer arithmetic. On a unorm texture (the byte path) step for step as
+// `reduce::average`; on an sRGB cache (`gamma`) the exact average of the
+// stored texels under D85 (`blend.wgsl`'s `blend_resolve`). Appended with
+// `blend.wgsl` (`reduce_gpu.rs`).
 
 struct Params {
     // Where the step writes in its target, in texels: the viewport's origin.
     origin: vec2<i32>,
     // The source's size in texels; a texel past it is transparent.
     source: vec2<u32>,
-    // 1 when the textures are sRGB-typed (a gamma-corrected build): the
-    // hardware then decodes premultiplied linear values on read and encodes
-    // on write, and the average is of those, in 16-bit fixed point.
+    // 1 when the textures are sRGB-typed (`CACHE_FORMAT`, every wgpu
+    // cache since D60), holding `encode(c·a)` and linear alpha: each texel's
+    // stored bytes are recovered from the hardware's decode
+    // (`blend_stored_bytes`, exact), averaged as `blend_resolve` averages
+    // four samples (alpha half up; each colour its linear mean, the nearest
+    // byte VALID at that alpha, D85/D101) and written through the target's
+    // encode as the exact decode of those bytes (`blend_store_srgb`), which
+    // stores them back unchanged.
     gamma: u32,
     // 1 when the pass writes only if `gate`'s changed flag is set: an area
     // whose new hash equals its kept one keeps its old reduction.
@@ -24,6 +31,8 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 // A hash slot (`shader/hash.wgsl`): word 8 is its changed flag.
 @group(0) @binding(3) var<storage, read> gate: array<u32>;
+// `blend.wgsl`'s tables (the exact decode, encode and D85's cap).
+@group(0) @binding(4) var<uniform> blend_tables: BlendTables;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -84,11 +93,13 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     );
 
     if (params.gamma == 1u) {
-        var sum = vec4<u32>(0u);
-        for (var i = 0; i < 4; i++) {
-            sum = sum + vec4<u32>(round(clamp(texels[i], vec4<f32>(0.0), vec4<f32>(1.0)) * 65535.0));
-        }
-        return vec4<f32>((sum + vec4<u32>(2u)) / 4u) / 65535.0;
+        // A texel past the source's edge reads as zero: stored bytes 0.
+        return blend_store_srgb(blend_resolve(
+            blend_stored_bytes(texels[0]),
+            blend_stored_bytes(texels[1]),
+            blend_stored_bytes(texels[2]),
+            blend_stored_bytes(texels[3]),
+        ));
     }
 
     var alpha_sum = 0u;

@@ -5,6 +5,8 @@
 //! thread's (see `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
+#[path = "space/mod.rs"]
+mod blending;
 mod digest;
 
 use std::cell::{Cell, RefCell};
@@ -18,7 +20,7 @@ use iced::widget::{canvas, space};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::{
@@ -33,7 +35,6 @@ const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
 const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
 
 fn set_up() {
-    exact_sampling(true);
     force_tiles(false);
 }
 
@@ -102,6 +103,21 @@ fn pixel(shot: &[u8], size: Size, x: usize, y: usize) -> [u8; 3] {
 
 fn is(colour: [u8; 3], want: [u8; 3]) -> bool {
     colour.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
+}
+
+/// Blue at half opacity over green, exactly, in `renderer`'s own blending
+/// space (D62), each channel stored either way: the overflow tests'
+/// reference. Takeover 35: was `is(.., [0, 102, 128])`, the encoded-space
+/// mix within 40, which wgpu's linear-light mix `[0, 149, 187]` is not.
+fn half_blue_over_green(renderer: fn() -> Renderer, shown: [u8; 3]) -> Result<(), String> {
+    let space = blending::Space::of(&renderer());
+    let (blue, green) = ([0, 0, 255], [0, 204, 0]);
+    let want: [f64; 3] = std::array::from_fn(|c| space.over(blue[c], 0.5, green[c]));
+    if (0..3).all(|c| blending::holds(shown[c], want[c])) {
+        Ok(())
+    } else {
+        Err(format!("{shown:?}, want {want:?} ({space:?})"))
+    }
 }
 
 fn headless_wgpu() -> Renderer {
@@ -318,9 +334,9 @@ fn assert_a_morph_outside_its_scrollport_shows_nothing(renderer: fn() -> Rendere
     assert_eq!(outside, 0, "red pixels outside the 40 × 40 scrollport");
 }
 
-// 5. Glass over a source with a member, on its first frame.
+// 5. Glass over a source with a member, at the first completed boundary.
 
-fn assert_glass_reads_a_sources_members_on_the_first_frame(renderer: fn() -> Renderer) {
+fn assert_glass_reads_a_sources_members_after_publication(renderer: fn() -> Renderer) {
     set_up();
     let size = Size::new(100.0, 100.0);
     let source = TextureCache::new();
@@ -343,7 +359,9 @@ fn assert_glass_reads_a_sources_members_on_the_first_frame(renderer: fn() -> Ren
     };
     let mut window = Window::new(renderer(), size);
     let first = window.frame(scene(&source));
-    let shown = pixel(&first, size, 50, 50);
+    assert_eq!(pixel(&first, size, 50, 50), [255; 3]);
+    let published = window.frame(scene(&source));
+    let shown = pixel(&published, size, 50, 50);
     assert!(
         is(shown, [255, 0, 0]),
         "glass over the red member shows {shown:?}"
@@ -675,12 +693,11 @@ fn assert_groups_in_tiles_keep_their_overflow(renderer: fn() -> Renderer) {
         );
         let shown = pixel(&shot, size, overflow.0, overflow.1);
         // Blue over red, the group at half opacity over green: the blue at
-        // half, (0, 102, 128) — the red beneath does not show, as it would
-        // if each member were faded on its own; green alone is (0, 204, 0).
-        assert!(
-            is(shown, [0, 102, 128]),
-            "{name}: the overflow at {overflow:?} shows {shown:?}"
-        );
+        // half — the red beneath does not show, as it would if each member
+        // were faded on its own; green alone is (0, 204, 0).
+        if let Err(got) = half_blue_over_green(renderer, shown) {
+            panic!("{name}: the overflow at {overflow:?} shows {got}");
+        }
         assert_eq!(shot, fresh, "{name}: differs from a fresh window");
     }
     force_tiles(false);
@@ -1189,10 +1206,9 @@ fn assert_a_3d_member_overflowing_a_group_shows(renderer: fn() -> Renderer) {
         }
         // Past the parent's box (20..120): blue at half over green.
         let past = pixel(&shot, size, 140, 140);
-        assert!(
-            is(past, [0, 102, 128]),
-            "preserve-3d {preserve}: the overflow shows {past:?}"
-        );
+        if let Err(got) = half_blue_over_green(renderer, past) {
+            panic!("preserve-3d {preserve}: the overflow shows {got}");
+        }
         assert_eq!(
             shot,
             Window::new(renderer(), size).frame(scene()),
@@ -1644,8 +1660,8 @@ both! {
         assert_a_flattened_live_layer_keeps_its_own_content;
     a_morph_outside_its_scrollport_shows_nothing =>
         assert_a_morph_outside_its_scrollport_shows_nothing;
-    glass_reads_a_sources_members_on_the_first_frame =>
-        assert_glass_reads_a_sources_members_on_the_first_frame;
+    glass_reads_a_sources_members_after_publication =>
+        assert_glass_reads_a_sources_members_after_publication;
     overflow_survives_opacity_and_live_drawing =>
         assert_overflow_survives_opacity_and_live_drawing;
     glass_follows_a_source_that_leaves_tiles => assert_glass_follows_a_source_that_leaves_tiles;
@@ -1726,20 +1742,73 @@ fn snapped_in_a_context(renderer: Renderer) -> Vec<u8> {
     window.frame(scene())
 }
 
+/// The independent reference for [`snapped_in_a_context`] on a backend
+/// blending in `space` (D62): the plane covers `[2.25, 42.25) × [0, 20)`;
+/// each of a pixel's four samples (the standard 4× positions) it covers
+/// shows the stripe texel nearest the pixel's centre (`Snap`: one texel, no
+/// blend; black at even texels, transparent past the texture), the others
+/// the white page; the resolve averages the four in the backend's space,
+/// stored either way. Every pixel, exactly.
+fn assert_snapped_in_a_context(renderer: fn() -> Renderer) {
+    const SAMPLES: [(f64, f64); 4] = [
+        (0.375, 0.125),
+        (0.875, 0.375),
+        (0.125, 0.625),
+        (0.625, 0.875),
+    ];
+    set_up();
+    let space = blending::Space::of(&renderer());
+    let shot = snapped_in_a_context(renderer());
+    let mut bad = Vec::new();
+    for y in 0..40_u32 {
+        for x in 0..80_u32 {
+            let (fx, fy) = (f64::from(x), f64::from(y));
+            let texel = (fx + 0.5 - 2.25).floor();
+            let shown = if (0.0..40.0).contains(&texel) && texel.rem_euclid(2.0) < 1.0 {
+                0
+            } else {
+                255
+            };
+            let samples: Vec<u8> = SAMPLES
+                .iter()
+                .map(|(sx, sy)| {
+                    let (px, py) = (fx + sx, fy + sy);
+                    if (2.25..42.25).contains(&px) && (0.0..20.0).contains(&py) {
+                        shown
+                    } else {
+                        255
+                    }
+                })
+                .collect();
+            let want = space.average(&samples);
+            let at = ((y * 80 + x) * 4) as usize;
+            for c in 0..3 {
+                if !blending::holds(shot[at + c], want) {
+                    bad.push(format!("({x}, {y}) c{c}: {} want {want:.2}", shot[at + c]));
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{space:?}: {} values off the reference, first: {}",
+        bad.len(),
+        bad[..bad.len().min(6)].join("; ")
+    );
+}
+
+// Takeover 35: was `snap_in_a_context_reads_alike_on_both_backends`, CPU vs
+// GPU within 8; the edge pixel's resolve differs by 73 between the spaces
+// (D62), so each backend is checked against its own reference.
+#[test]
+fn snap_in_a_context_matches_the_reference() {
+    assert_snapped_in_a_context(headless_tiny_skia);
+}
+
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn snap_in_a_context_reads_alike_on_both_backends() {
-    set_up();
-    let cpu = snapped_in_a_context(headless_tiny_skia());
-    let gpu = snapped_in_a_context(headless_wgpu());
-    let worst = cpu
-        .iter()
-        .zip(&gpu)
-        .map(|(a, b)| a.abs_diff(*b))
-        .max()
-        .unwrap_or(0);
-    // The parity the context tests hold (`tests/transform3d.rs`).
-    assert!(worst <= 8, "CPU and GPU differ by {worst}");
+fn snap_in_a_context_matches_the_reference_on_the_gpu() {
+    assert_snapped_in_a_context(headless_wgpu);
 }
 
 // A minified tiled layer shows on its first frame what it shows after.

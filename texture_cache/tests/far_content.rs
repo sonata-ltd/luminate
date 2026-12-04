@@ -24,9 +24,7 @@ use iced_texture_cache::iced_animate::gradient::{
     CircleSize, Gradient, GradientMix, LineOffset, Position, RadialShape, Side,
 };
 use iced_texture_cache::iced_animate::values::LengthPercentage;
-use iced_texture_cache::testing::{
-    exact_sampling, force_tiles, headless_tiny_skia, surface_tile_records,
-};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia, surface_tile_records};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{Renderer, gradient, layer, scrollable};
 
@@ -42,6 +40,7 @@ struct Window {
 
 impl Window {
     fn new(renderer: Renderer) -> Self {
+        iced_texture_cache::testing::composition_runs(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
@@ -240,8 +239,7 @@ fn shot(renderer: fn() -> Renderer, scene: impl Fn() -> El<'static>) -> Vec<u8> 
 /// A pixel where two images differ: where, and what each shows.
 type Differing = (usize, usize, [u8; 3], [u8; 3]);
 
-/// The pixels where two images differ by more than two levels in a
-/// channel, and the first of them.
+/// Exact path equality: every changed stored pixel, and the first of them.
 fn differences(a: &[u8], b: &[u8]) -> (usize, Option<Differing>) {
     let mut count = 0;
     let mut first = None;
@@ -249,7 +247,7 @@ fn differences(a: &[u8], b: &[u8]) -> (usize, Option<Differing>) {
         for x in 0..WINDOW.width as usize {
             let at = (y * WINDOW.width as usize + x) * 4;
             let (p, q) = ([a[at], a[at + 1], a[at + 2]], [b[at], b[at + 1], b[at + 2]]);
-            if p.iter().zip(q).any(|(p, q)| p.abs_diff(q) > 2) {
+            if a[at..at + 4] != b[at..at + 4] {
                 count += 1;
                 first.get_or_insert((x, y, p, q));
             }
@@ -263,7 +261,6 @@ fn differences(a: &[u8], b: &[u8]) -> (usize, Option<Differing>) {
 /// is ample. The checkerboard shows as it does alone, every pixel black or
 /// white as it should be.
 fn assert_a_far_spacer_leaves_the_view_alone(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let far = Far {
         reach: (1e10, 0.0),
         end: End::Empty,
@@ -293,7 +290,6 @@ fn assert_a_far_spacer_leaves_the_view_alone(renderer: fn() -> Renderer) {
 /// the member overflowing downwards instead: the surface's coarse texels
 /// pair the same units of what is in view wherever its overflow starts.
 fn assert_overflow_on_the_left_keeps_coarse_texels_in_phase(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     force_tiles(true);
     let grouped = |x: f32, y: f32| {
         let member = layer(red_square())
@@ -351,7 +347,6 @@ impl Cases {
 /// times, with a member off screen to the left or up by any amount, the
 /// same as with it just off screen there ([`minified_failures`]).
 fn assert_far_content_never_changes_the_view(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     // Tiles past 1 024 texels on both backends alike, so the reference
     // with a short spacer is tiled as the far ones are.
     force_tiles(true);
@@ -563,11 +558,9 @@ fn assert_one_texture_or_tiles_never_changes_the_view(renderer: fn() -> Renderer
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The cases of [`assert_one_texture_or_tiles_never_changes_the_view`] that
-/// differ on `wgpu` (`docs/known-issues.md`, "a minified group's corner
-/// on two tile partitions"): both up and left, at a scale of 0.25, `unit`
-/// 8 and 4.
-const KNOWN_ON_WGPU: [usize; 2] = [13, 20];
+/// Former GPU corner regressions: both up and left, scale 0.25, units 8 and 4.
+/// Also included in the complete property; retained as a focused control.
+const CORNER_CASES: [usize; 2] = [13, 20];
 
 /// The failures of the property's cases `run` keeps (the generator still
 /// draws every case, so each keeps its numbers).
@@ -575,7 +568,6 @@ fn one_texture_or_tiles_failures(
     renderer: fn() -> Renderer,
     run: impl Fn(usize) -> bool,
 ) -> Vec<String> {
-    exact_sampling(true);
     force_tiles(true);
     let mut cases = Cases(0x0ce7_11e5);
     let mut failures = Vec::new();
@@ -814,7 +806,6 @@ fn placed(content: El<'static>, lead: f32, scale: f32) -> El<'static> {
 /// coarser than a device pixel by design): its texels are placed and
 /// sampled in `f64`, and uploaded to the GPU relative to the first one.
 fn assert_far_gradient_boxes_keep_their_near_detail(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let mut cases = Cases(0x0f1e_1d5e);
     let mut failures = Vec::new();
     for gradient_case in far_gradients() {
@@ -893,7 +884,6 @@ fn offset_stops_scene(stops: &[(Color, Option<f32>)], offset: f32, scale: f32) -
 /// placed exactly where `f32` holds their positions (whole units to 1e7)
 /// and, past that, evenly in `f64` between two it holds (`unit_ramps`).
 fn assert_stops_far_along_the_line_keep_their_colours(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let grey = Color::from_rgb(0.5, 0.5, 0.5);
     let greys: Vec<(Color, Option<f32>)> = [0.0, 19.0, 22.0, 25.0, 31.0]
         .iter()
@@ -1028,7 +1018,6 @@ fn distant_scene(fill: iced_texture_cache::GradientLayer, scale: f32) -> El<'sta
 /// the first stop, as in round 7, blue at 0 and green at 100 were 1e9 from
 /// it and rounded to multiples of 64.
 fn assert_a_distant_stop_keeps_nearby_stops_exact(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let mut failures = Vec::new();
     let directions: [(&str, iced_texture_cache::iced_animate::gradient::Direction); 3] = [
         ("to right", Side::Right.into()),
@@ -1083,7 +1072,6 @@ fn assert_a_distant_stop_keeps_nearby_stops_exact(renderer: fn() -> Renderer) {
 /// flickers.
 fn assert_a_moving_distant_stop_never_moves_the_view(renderer: fn() -> Renderer) {
     use iced_texture_cache::iced_animate::{Motion, curves, key};
-    exact_sampling(true);
     for (lead, detailed) in [(0.0, false), (20.0, true)] {
         let reference = shot(renderer, || {
             distant_scene(
@@ -1204,7 +1192,6 @@ fn shifted_differences(a: &[u8], b: &[u8], dx: usize) -> (usize, u8) {
 /// path localises over) draws the pixels it shared with the view before
 /// alike, whatever point each draw measures its positions from.
 fn assert_scrolling_keeps_the_pixels_it_shows(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let mut failures = Vec::new();
     let mut worst = 0;
     for (name, g) in independence_gradients() {
@@ -1260,7 +1247,6 @@ fn clipped(renderer: &mut Renderer, g: &Gradient, scroll: f32, visible: Rectangl
 /// each draw measures from a point near what it shows, so a clip moves
 /// that point — draws the pixels each shows alike.
 fn assert_clip_changes_keep_the_pixels_they_show(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let r =
         |x: f32, y: f32, w: f32, h: f32| Rectangle::new(iced::Point::new(x, y), Size::new(w, h));
     let clips = [
@@ -1311,7 +1297,6 @@ fn assert_clip_changes_keep_the_pixels_they_show(renderer: fn() -> Renderer) {
 /// recorded whole or in tiles (each tile its own draw, from its own
 /// point): no seam at the boundaries.
 fn assert_tile_splits_keep_the_pixels_they_show(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let mut failures = Vec::new();
     for (name, g) in independence_gradients() {
         for lead in [980.0, 2030.0, 3070.0] {
@@ -1369,7 +1354,6 @@ macro_rules! on_both {
             #[test]
             #[ignore = "needs a GPU adapter"]
             fn both_backends_show_the_far_spacer_case_alike() {
-                exact_sampling(true);
                 let far = Far {
                     reach: (1e10, 0.0),
                     end: End::Empty,
@@ -1387,7 +1371,6 @@ macro_rules! on_both {
             #[test]
             #[ignore = "needs a GPU adapter"]
             fn both_backends_draw_distant_stops_alike() {
-                exact_sampling(true);
                 let mut failures = Vec::new();
                 for distant in [-1e9_f32, -3e9, 1e9, -1e18] {
                     for detailed in [false, true] {
@@ -1445,8 +1428,7 @@ on_both! {
 }
 
 /// [`assert_one_texture_or_tiles_never_changes_the_view`]: every case on
-/// the software backend; on `wgpu` every case but [`KNOWN_ON_WGPU`], which
-/// have a test of their own.
+/// both backends, including the formerly excluded GPU corner cases.
 mod one_texture_or_tiles {
     use super::*;
 
@@ -1467,20 +1449,15 @@ mod one_texture_or_tiles {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn never_changes_the_view_on_wgpu() {
-        let failures =
-            one_texture_or_tiles_failures(headless_wgpu, |case| !KNOWN_ON_WGPU.contains(&case));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert_one_texture_or_tiles_never_changes_the_view(headless_wgpu);
     }
 
-    /// Cases 13 and 20 differ on `wgpu` only, by 89 and 42 pixels around
-    /// (9, 9): see `docs/known-issues.md`.
+    /// Cases 13 and 20 previously differed around (9, 9).
     #[test]
-    #[ignore = "known issue: wgpu only, cases 13 and 20 (up and left, scale 0.25, unit 8 and 4) \
-                differ by 89 and 42 px around (9, 9), suspected tile-partition dependence at a \
-                tile corner, not investigated (docs/known-issues.md)"]
-    fn known_issue_corner_on_two_tile_partitions_on_wgpu() {
+    #[ignore = "needs a GPU adapter"]
+    fn corner_on_two_tile_partitions_on_wgpu() {
         let failures =
-            one_texture_or_tiles_failures(headless_wgpu, |case| KNOWN_ON_WGPU.contains(&case));
+            one_texture_or_tiles_failures(headless_wgpu, |case| CORNER_CASES.contains(&case));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

@@ -10,9 +10,16 @@
 #![allow(
     clippy::match_same_arms,
     clippy::too_many_lines,
-    clippy::cast_possible_wrap
+    clippy::cast_possible_wrap,
+    // Pixel geometry: x, y, s(cale), r(adius), w(idth), h(eight).
+    clippy::many_single_char_names,
+    // A renderer handed to a drawing closure: `&mut dyn FnMut(&mut dyn
+    // FnMut(&mut Renderer))`.
+    clippy::type_complexity
 )]
 
+#[path = "space/mod.rs"]
+mod blending;
 mod digest;
 
 use std::time::Duration;
@@ -123,6 +130,15 @@ fn cases() -> Vec<Case> {
     let blue = Color::from_rgb(0.0, 0.0, 1.0);
     let white = Color::WHITE;
     let clear = Color::TRANSPARENT;
+    // Near black: a level or a few of encoded storage, where one linear
+    // step is up to 13 of them.
+    let near_red = Color::from_rgb(0.02, 0.01, 0.0);
+    let near_blue = Color::from_rgb(0.0, 0.004, 0.03);
+    let near_grey = Color::from_rgb(0.008, 0.008, 0.008);
+    let faint_red = Color::from_rgba(1.0, 0.0, 0.0, 0.3);
+    let half_blue = Color::from_rgba(0.0, 0.0, 1.0, 0.6);
+    let dark_green = Color::from_rgba(0.0, 0.02, 0.0, 0.5);
+    let pale_yellow = Color::from_rgba(0.9, 0.9, 0.2, 0.25);
     let stop = |c: Color| I::Stop(ref_rgb(c), None);
     let stop_at = |c: Color, px: f64, f: f64| I::Stop(ref_rgb(c), Some((px, f)));
     let (green_ok, green_ref) = oklch(0.65, 0.2, 140.0);
@@ -349,7 +365,188 @@ fn cases() -> Vec<Case> {
             class: Class::Discontinuous,
             centre: Some((48.0, 32.0)),
         },
+        // D89: hard edges near black (where linear storage magnifies a
+        // footprint's error most), translucent ones, and the conic seam
+        // near black and translucent.
+        Case {
+            name: "near-black hard stops at 15deg",
+            gradient: Gradient::linear(Degrees(15.0))
+                .stop_at(near_red, LineOffset::fraction(0.33))
+                .stop_at(near_blue, LineOffset::fraction(0.33))
+                .stop_at(near_blue, LineOffset::fraction(0.6))
+                .stop_at(near_grey, LineOffset::fraction(0.6)),
+            spec: reference::Spec {
+                shape: S::Linear(15.0),
+                items: vec![
+                    stop_at(near_red, 0.0, 0.33),
+                    stop_at(near_blue, 0.0, 0.33),
+                    stop_at(near_blue, 0.0, 0.6),
+                    stop_at(near_grey, 0.0, 0.6),
+                ],
+                space: None,
+                repeating: false,
+            },
+            class: Class::Discontinuous,
+            centre: None,
+        },
+        Case {
+            name: "near-black repeating conic checker from 10deg at 40% 55%",
+            gradient: Gradient::conic(
+                Degrees(10.0),
+                Position::new(
+                    LengthPercentage::fraction(0.4),
+                    LengthPercentage::fraction(0.55),
+                ),
+            )
+            .stop_at(Color::BLACK, LineOffset::amount(0.0))
+            .stop_at(Color::BLACK, LineOffset::amount(20.0))
+            .stop_at(near_grey, LineOffset::amount(20.0))
+            .stop_at(near_grey, LineOffset::amount(40.0))
+            .with_repeating(true),
+            spec: reference::Spec {
+                shape: S::Conic {
+                    from: 10.0,
+                    x: (0.0, 0.4),
+                    y: (0.0, 0.55),
+                },
+                items: vec![
+                    stop_at(Color::BLACK, 0.0, 0.0),
+                    stop_at(Color::BLACK, 20.0, 0.0),
+                    stop_at(near_grey, 20.0, 0.0),
+                    stop_at(near_grey, 40.0, 0.0),
+                ],
+                space: None,
+                repeating: true,
+            },
+            class: Class::Discontinuous,
+            centre: Some((0.4 * 96.0, 0.55 * 64.0)),
+        },
+        Case {
+            name: "near-black radial hard stops, circle at 35% 45%",
+            gradient: Gradient::radial(
+                RadialShape::circle(CircleSize::Extent(Extent::FarthestCorner)).with_center(
+                    Position::new(
+                        LengthPercentage::fraction(0.35),
+                        LengthPercentage::fraction(0.45),
+                    ),
+                ),
+            )
+            .stop_at(near_red, LineOffset::amount(0.0))
+            .stop_at(near_red, LineOffset::amount(9.3))
+            .stop_at(near_blue, LineOffset::amount(9.3))
+            .stop_at(near_blue, LineOffset::amount(23.7))
+            .stop_at(near_grey, LineOffset::amount(23.7)),
+            spec: reference::Spec {
+                shape: S::Radial {
+                    circle: true,
+                    size: reference::Size::FarthestCorner,
+                    x: (0.0, 0.35),
+                    y: (0.0, 0.45),
+                },
+                items: vec![
+                    stop_at(near_red, 0.0, 0.0),
+                    stop_at(near_red, 9.3, 0.0),
+                    stop_at(near_blue, 9.3, 0.0),
+                    stop_at(near_blue, 23.7, 0.0),
+                    stop_at(near_grey, 23.7, 0.0),
+                ],
+                space: None,
+                repeating: false,
+            },
+            class: Class::Discontinuous,
+            centre: Some((0.35 * 96.0, 0.45 * 64.0)),
+        },
+        Case {
+            name: "translucent hard stops at 75deg",
+            gradient: Gradient::linear(Degrees(75.0))
+                .stop_at(faint_red, LineOffset::fraction(0.4))
+                .stop_at(half_blue, LineOffset::fraction(0.4))
+                .stop_at(half_blue, LineOffset::fraction(0.7))
+                .stop_at(clear, LineOffset::fraction(0.7)),
+            spec: reference::Spec {
+                shape: S::Linear(75.0),
+                items: vec![
+                    stop_at(faint_red, 0.0, 0.4),
+                    stop_at(half_blue, 0.0, 0.4),
+                    stop_at(half_blue, 0.0, 0.7),
+                    stop_at(clear, 0.0, 0.7),
+                ],
+                space: None,
+                repeating: false,
+            },
+            class: Class::Discontinuous,
+            centre: None,
+        },
+        Case {
+            name: "translucent near-black conic seam from 45deg at 30% 60%",
+            gradient: Gradient::conic(
+                Degrees(45.0),
+                Position::new(
+                    LengthPercentage::fraction(0.3),
+                    LengthPercentage::fraction(0.6),
+                ),
+            )
+            .stop(dark_green)
+            .stop(pale_yellow),
+            spec: reference::Spec {
+                shape: S::Conic {
+                    from: 45.0,
+                    x: (0.0, 0.3),
+                    y: (0.0, 0.6),
+                },
+                items: vec![stop(dark_green), stop(pale_yellow)],
+                space: None,
+                repeating: false,
+            },
+            class: Class::Discontinuous,
+            centre: Some((0.3 * 96.0, 0.6 * 64.0)),
+        },
     ]
+}
+
+/// D89: cases drawn elsewhere than at the window's corner, at their own
+/// scales: the element's top-left at a fractional DEVICE position (its
+/// edges and corners and the gradient box there), and a case at 3× whose 288 device pixels
+/// cross the CPU raster's 256-pixel squares (`Device::shade_rect`: each
+/// square measured from its own centre), with the box's corner off the
+/// squares' grid.
+fn placed_cases() -> Vec<(Case, (f32, f32), Vec<f32>)> {
+    let mut all = cases();
+    let mut take = |name: &str| {
+        let at = all
+            .iter()
+            .position(|c| c.name == name)
+            .expect("a case of that name");
+        all.remove(at)
+    };
+    let near_black = take("near-black hard stops at 15deg");
+    let checker = take("repeating conic checker");
+    let translucent = take("translucent hard stops at 75deg");
+    // Whole logical offsets (iced's layout snaps a fractional padding,
+    // takeover 38 GLASS) at fractional scales: device corners at 1.25 and
+    // 3.75, 4.5 and 1.5, 3.75 and 1.25.
+    vec![
+        (near_black, (1.0, 3.0), vec![1.25, 1.5]),
+        (translucent, (3.0, 1.0), vec![1.25]),
+        (checker, (5.0, 3.0), vec![3.0]),
+    ]
+}
+
+/// Every case with its placement (the element's top-left, logical) and
+/// scales: [`cases`] at the corner at 1× and 1.5×, then
+/// [`placed_cases`].
+fn all_cases() -> Vec<(Case, (f32, f32), Vec<f32>)> {
+    cases()
+        .into_iter()
+        .map(|c| (c, (0.0, 0.0), vec![1.0, 1.5]))
+        .chain(placed_cases())
+        .collect()
+}
+
+/// The window an element placed at `offset` is drawn in: the element and
+/// whole logical pixels around it.
+fn window(offset: (f32, f32)) -> Size {
+    Size::new(SIZE.width + offset.0.ceil(), SIZE.height + offset.1.ceil())
 }
 
 fn element(g: Gradient) -> El<'static> {
@@ -361,9 +558,35 @@ fn element(g: Gradient) -> El<'static> {
         .into()
 }
 
+/// [`element`] with its top-left at `offset` (logical) in its
+/// [`window`].
+fn placed(g: Gradient, offset: (f32, f32)) -> El<'static> {
+    if offset == (0.0, 0.0) {
+        return element(g);
+    }
+    iced::widget::container(element(g))
+        .padding(iced::Padding {
+            top: offset.1,
+            left: offset.0,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .into()
+}
+
 fn shot(renderer: &mut Renderer, root: El<'_>, scale: f32, background: Color) -> Vec<u8> {
+    shot_in(renderer, root, SIZE, scale, background)
+}
+
+fn shot_in(
+    renderer: &mut Renderer,
+    root: El<'_>,
+    size: Size,
+    scale: f32,
+    background: Color,
+) -> Vec<u8> {
     let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
-        UserInterface::build(root, SIZE, user_interface::Cache::default(), renderer);
+        UserInterface::build(root, size, user_interface::Cache::default(), renderer);
     let now = Instant::now() + Duration::from_millis(16);
     let _ = ui.update(
         &[Event::Window(window::Event::RedrawRequested(now))],
@@ -375,7 +598,7 @@ fn shot(renderer: &mut Renderer, root: El<'_>, scale: f32, background: Color) ->
     // Twice: a screenshot sets the scale factor the next frame draws at,
     // as a window's present does.
     for pass in 0..2 {
-        renderer.reset(Rectangle::with_size(SIZE));
+        renderer.reset(Rectangle::with_size(size));
         ui.draw(
             renderer,
             &iced::Theme::Light,
@@ -385,8 +608,8 @@ fn shot(renderer: &mut Renderer, root: El<'_>, scale: f32, background: Color) ->
             mouse::Cursor::Unavailable,
         );
         let physical = Size::new(
-            (SIZE.width * scale).round() as u32,
-            (SIZE.height * scale).round() as u32,
+            (size.width * scale).round() as u32,
+            (size.height * scale).round() as u32,
         );
         let shot = crate::digest::note(renderer.screenshot(physical, scale, background));
         if pass == 1 {
@@ -396,21 +619,68 @@ fn shot(renderer: &mut Renderer, root: El<'_>, scale: f32, background: Color) ->
     unreachable!()
 }
 
-/// The reference frame: each pixel's premultiplied value, and its class.
-fn reference_frame(case: &Case, scale: f64) -> (usize, Vec<([f64; 4], Class)>) {
+/// The reference integrator's tolerance per pixel (its summed `|K − G|`
+/// estimate, absolute, premultiplied units), and the error BOUND the
+/// stored reference is computed with: every reference pixel's store is
+/// taken over `value ± BOUND`. The bound is demonstrated, not assumed:
+/// `the_reference_converges_within_its_bound` recomputes every pixel at a
+/// tenth of the tolerance and finds every difference at most a tenth of
+/// the bound (a hundredth of the tolerance, 1e-14, is at `f64`'s own
+/// rounding of the sums and did not finish in 20 minutes); `gradient_reference`'s own tests hold the integrated
+/// coverage to its closed form within `1e-10` at every pixel.
+///
+/// The estimate alone is NOT a bound (measured, takeover 37): at a
+/// tolerance of 1e-10 a repeating-radial pixel's blue moved 3.9e-9 when
+/// recomputed at 1e-12 (the sRGB decode's piecewise join inside the pixel:
+/// a kink no breakpoint marks, which G7 and K15 under-resolve alike);
+/// 1e-12 agrees with 1e-14 and with a 4000² midpoint sum. Over every
+/// evidence pixel, 1e-12 against 1e-13 differs by at most 5.5e-10 (an HSL
+/// pixel: its hue's piecewise max/min, again unmarked kinks), hence the
+/// bound: 1e-8, eighteen times that.
+const TOL: f64 = 1e-12;
+const BOUND: f64 = 1e-8;
+
+/// The reference frame: each pixel's premultiplied value (in what the
+/// target is given: encoded for tiny-skia, linear for wgpu, D62), its
+/// integrator's estimate, and its class.
+fn reference_frame(
+    case: &Case,
+    scale: f64,
+    encoded: bool,
+    tol: f64,
+) -> Vec<([f64; 4], f64, Class)> {
+    reference_frame_at(case, (0.0, 0.0), scale, encoded, tol)
+}
+
+/// [`reference_frame`] of the case placed at `offset` (logical) in its
+/// [`window`]: every pixel of the window.
+fn reference_frame_at(
+    case: &Case,
+    offset: (f32, f32),
+    scale: f64,
+    encoded: bool,
+    tol: f64,
+) -> Vec<([f64; 4], f64, Class)> {
     let (w, h) = (f64::from(SIZE.width), f64::from(SIZE.height));
-    let line = reference::resolve(&case.spec, w, h, true);
+    let line = reference::resolve(&case.spec, w, h, encoded);
     let r = f64::from(RADIUS) * scale;
+    // The element's corner on the device, as iced places it: its logical
+    // position times the scale.
+    let (ox, oy) = (f64::from(offset.0) * scale, f64::from(offset.1) * scale);
     let place = reference::Placement {
-        rect: [0.0, 0.0, w * scale, h * scale],
+        rect: [ox, oy, ox + w * scale, oy + h * scale],
         radii: [[r, r]; 4],
-        origin: [0.0, 0.0],
+        origin: [ox, oy],
         scale,
         opacity: 1.0,
     };
-    let (pw, ph) = ((w * scale).round() as usize, (h * scale).round() as usize);
+    let size = window(offset);
+    let (pw, ph) = (
+        (f64::from(size.width) * scale).round() as usize,
+        (f64::from(size.height) * scale).round() as usize,
+    );
     let classify = |x: usize, y: usize| {
-        let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+        let (cx, cy) = (x as f64 + 0.5 - ox, y as f64 + 0.5 - oy);
         let in_corner = [
             (r, r),
             (w * scale - r, r),
@@ -437,8 +707,8 @@ fn reference_frame(case: &Case, scale: f64) -> (usize, Vec<([f64; 4], Class)>) {
             case.class
         }
     };
-    // Rows in parallel: the cubature is the slow part.
-    let rows: Vec<Vec<([f64; 4], Class)>> = std::thread::scope(|scope| {
+    // Rows in parallel: the integration is the slow part.
+    let rows: Vec<Vec<([f64; 4], f64, Class)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..ph)
             .collect::<Vec<_>>()
             .chunks(ph.div_ceil(16))
@@ -451,14 +721,10 @@ fn reference_frame(case: &Case, scale: f64) -> (usize, Vec<([f64; 4], Class)>) {
                         .map(|y| {
                             (0..pw)
                                 .map(|x| {
-                                    let value = if case.class == Class::Minified {
-                                        reference::minified_pixel(
-                                            line, place, x as i64, y as i64, 2e-5,
-                                        )
-                                    } else {
-                                        reference::pixel(line, place, x as i64, y as i64, 2e-5)
-                                    };
-                                    (value, classify(x, y))
+                                    let e = reference::exact::pixel_exact(
+                                        line, place, x as i64, y as i64, tol,
+                                    );
+                                    (e.value, e.estimate, classify(x, y))
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -471,100 +737,793 @@ fn reference_frame(case: &Case, scale: f64) -> (usize, Vec<([f64; 4], Class)>) {
             .flat_map(|h| h.join().expect("a reference row"))
             .collect()
     });
-    let out: Vec<([f64; 4], Class)> = rows.into_iter().flatten().collect();
-    (pw, out)
+    rows.into_iter().flatten().collect()
 }
 
+/// One class's measurements on one backend.
 #[derive(Debug, Default, Clone)]
 struct Tally {
+    /// IMPLEMENTATION error: stored levels (colour and alpha, read over a
+    /// transparent target) against the reference as stored, in levels.
     most: u8,
     bytes: u64,
     exact: u64,
-    /// Where the worst byte was: case, scale, background, pixel, channel,
-    /// expected, drawn.
+    /// Reference stores that are not one level (the reference within
+    /// `BOUND` of a rounding tie): either counts as exact.
+    ambiguous: u64,
     worst: String,
+    /// STORAGE error (the format's, not the implementation's): the
+    /// reference as stored, composited over black and white, against the
+    /// continuous reference composited, in displayed steps (real numbers).
+    storage: f64,
+    storage_at: String,
+    /// The displayed bytes against the reference as stored composited and
+    /// rounded (D73 (a) as first written), and against the continuous
+    /// reference composited and rounded (the metric before D73), in steps.
+    display_vs_stored: u8,
+    display_vs_ideal: u8,
 }
 
+type Tallies = std::collections::BTreeMap<Class, Tally>;
+
+/// Each backend's stored pixels against the reference AS STORED (D73):
+/// the `f64` reference quantised by `gradient_reference::storage` (typed
+/// from the declared storage contract, D68, not from the library), for the
+/// backend's target: `Srgb` on wgpu (linear values into `Rgba8UnormSrgb`:
+/// colour stored encoded, alpha linear, the premultiplied cap in linear
+/// light), `Encoded` on tiny-skia. Dithering off.
+///
+/// The drawn store is read over a TRANSPARENT target (source-over onto 0 is
+/// the identity, D57). The same draw over black and over white is then
+/// checked to be exactly that store composited in the backend's blending
+/// space (`storage::over`, either neighbour of the exact value: the
+/// composite's own store), so the displayed bytes follow from the stored
+/// levels alone, and the implementation's error is the stored levels'.
+/// Reported apart: what storing costs against the continuous ideal.
 fn measure(
-    name: &str,
-    renderer: fn() -> Renderer,
-    backend: &str,
-) -> std::collections::BTreeMap<Class, Tally> {
-    let mut tallies: std::collections::BTreeMap<Class, Tally> = std::collections::BTreeMap::new();
+    renderers: &mut [(&str, &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)))],
+    encoded: bool,
+) -> Vec<(String, Tallies)> {
+    let target = if encoded {
+        reference::storage::Target::Encoded
+    } else {
+        reference::storage::Target::Srgb
+    };
+    let mut out: Vec<(String, Tallies)> = renderers
+        .iter()
+        .map(|(name, _)| ((*name).to_owned(), Tallies::new()))
+        .collect();
     let mut lines = Vec::new();
-    for case in cases() {
-        for scale in [1.0_f32, 1.5] {
-            let (_, frame) = reference_frame(&case, f64::from(scale));
-            let mut gpu = renderer();
-            for background in [0.0_f64, 1.0] {
-                let colour = if background == 0.0 {
-                    Color::BLACK
-                } else {
-                    Color::WHITE
-                };
-                let drawn = shot(&mut gpu, element(case.gradient.clone()), scale, colour);
+    let mut composite_failures = Vec::new();
+    let mut unconverged = 0_u64;
+    for (case, offset, scales) in all_cases() {
+        let label = if offset == (0.0, 0.0) {
+            case.name.to_owned()
+        } else {
+            format!("{} at {offset:?}", case.name)
+        };
+        for scale in scales {
+            let frame = reference_frame_at(&case, offset, f64::from(scale), encoded, TOL);
+            for (i, p) in frame.iter().enumerate() {
+                if p.1 > TOL {
+                    unconverged += 1;
+                    eprintln!(
+                        "unconverged: {label} @{scale} pixel {i}: estimate {:e}",
+                        p.1
+                    );
+                }
+            }
+            for ((name, with), (_, tallies)) in renderers.iter_mut().zip(out.iter_mut()) {
+                let mut drawn: Vec<Vec<u8>> = Vec::new();
+                with(&mut |renderer: &mut Renderer| {
+                    for background in [Color::TRANSPARENT, Color::BLACK, Color::WHITE] {
+                        drawn.push(shot_in(
+                            renderer,
+                            placed(case.gradient.clone(), offset),
+                            window(offset),
+                            scale,
+                            background,
+                        ));
+                    }
+                });
+                let (stored, black, white) = (&drawn[0], &drawn[1], &drawn[2]);
                 let mut case_most = 0;
-                for (i, (value, class)) in frame.iter().enumerate() {
-                    for c in 0..3 {
-                        // Source-over the opaque background.
-                        let expected = value[c] + background * (1.0 - value[3]);
-                        let expected = (expected.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        let got = drawn[i * 4 + c];
-                        let d = got.abs_diff(expected);
-                        let tally = tallies.entry(*class).or_default();
+                for (i, (value, _, class)) in frame.iter().enumerate() {
+                    let tally = tallies.entry(*class).or_default();
+                    let levels: [u8; 4] = stored[i * 4..i * 4 + 4].try_into().unwrap();
+                    let range = reference::storage::store_range(target, *value, [0.0; 4], BOUND);
+                    let centre = reference::storage::store(target, *value, [0.0; 4]);
+                    for c in 0..4 {
+                        let (lo, hi) = range[c];
+                        let d = if levels[c] < lo {
+                            lo - levels[c]
+                        } else {
+                            levels[c].saturating_sub(hi)
+                        };
                         if d > tally.most {
                             tally.worst = format!(
-                                "{} @{scale} bg {background} pixel {} channel {c}: expected {expected}, drew {got} (reference {:?})",
-                                case.name, i, value
+                                "{label} @{scale} pixel {i} channel {c}: stored {levels:?}, \
+                                 reference stores {lo}..={hi} (reference {value:?})"
                             );
                         }
                         tally.most = tally.most.max(d);
                         tally.bytes += 1;
                         tally.exact += u64::from(d == 0);
+                        tally.ambiguous += u64::from(lo != hi);
                         case_most = case_most.max(d);
+                    }
+                    for (under, shown) in [(0_u8, black), (255, white)] {
+                        let exact = reference::storage::over(target, levels, under);
+                        let from_reference = reference::storage::over(target, centre, under);
+                        let ideal = reference::storage::over_ideal(target, *value, under);
+                        for c in 0..3 {
+                            let got = shown[i * 4 + c];
+                            if !blending::holds(got, exact[c]) {
+                                composite_failures.push(format!(
+                                    "{name} {label} @{scale} over {under} pixel {i} channel {c}: \
+                                     stored {levels:?} composites to {:.3}, drew {got}",
+                                    exact[c]
+                                ));
+                            }
+                            let storage = (from_reference[c] - ideal[c]).abs();
+                            if storage > tally.storage {
+                                tally.storage = storage;
+                                tally.storage_at = format!(
+                                    "{label} @{scale} over {under} pixel {i} channel {c}: stored \
+                                     {centre:?} shows {:.3}, the ideal {:.3}",
+                                    from_reference[c], ideal[c]
+                                );
+                            }
+                            tally.display_vs_stored = tally
+                                .display_vs_stored
+                                .max(got.abs_diff(from_reference[c].round() as u8));
+                            tally.display_vs_ideal = tally
+                                .display_vs_ideal
+                                .max(got.abs_diff(ideal[c].round() as u8));
+                        }
                     }
                 }
                 lines.push(format!(
-                    "{backend} {name}: {} @{scale} over {}: max {case_most}",
-                    case.name,
-                    if background == 0.0 { "black" } else { "white" }
+                    "{name}: {label} @{scale}: stored levels max {case_most} from the stored \
+                     reference"
                 ));
             }
         }
     }
     if std::env::var_os("GRADIENT_EVIDENCE").is_some() {
         eprintln!("{}", lines.join("\n"));
-        for (class, tally) in &tallies {
-            eprintln!(
-                "{backend}: {class:?}: max {} LSB, {:.4} exact ({} bytes); worst: {}",
-                tally.most,
-                tally.exact as f64 / tally.bytes as f64,
-                tally.bytes,
-                tally.worst
-            );
+        for (name, tallies) in &out {
+            for (class, t) in tallies {
+                eprintln!(
+                    "{name}: {class:?}: implementation max {} levels, {:.4} exact ({} bytes, {} \
+                     ambiguous); worst: {}\n  storage vs ideal max {:.3} steps ({}); displayed vs \
+                     stored reference max {}, vs the ideal max {}",
+                    t.most,
+                    t.exact as f64 / t.bytes as f64,
+                    t.bytes,
+                    t.ambiguous,
+                    t.worst,
+                    t.storage,
+                    t.storage_at,
+                    t.display_vs_stored,
+                    t.display_vs_ideal
+                );
+            }
         }
     }
-    tallies
+    assert_eq!(
+        unconverged, 0,
+        "reference pixels whose estimate exceeds {TOL}"
+    );
+    assert!(
+        composite_failures.is_empty(),
+        "{} displayed bytes are not their store composited:\n{}",
+        composite_failures.len(),
+        composite_failures[..composite_failures.len().min(20)].join("\n")
+    );
+    out
 }
 
-fn assert_targets(tallies: &std::collections::BTreeMap<Class, Tally>, backend: &str) {
+fn assert_targets(tallies: &Tallies, backend: &str) {
     for (class, tally) in tallies {
         let (most, share) = class.target();
         let exact = tally.exact as f64 / tally.bytes as f64;
         assert!(
             tally.most <= most && exact >= share,
-            "{backend} {class:?}: max {} (target {most}), exact {exact:.4} (target {share})",
-            tally.most
+            "{backend} {class:?}: max {} (target {most}), exact {exact:.4} (target {share}); \
+             worst: {}",
+            tally.most,
+            tally.worst
         );
     }
 }
 
+/// A cross-fade (§7.1) against the reference AS STORED: the reference's
+/// cross-fade (`gradient_reference::mix`, the declared rendering: the
+/// normalised weighted sum of the terms' premultiplied values before the
+/// one store) of the cases named, stored, against the drawn store; and the
+/// displayed bytes the store composited. Returns the worst stored-level
+/// distance and the share exact. (Round 36 follow-up: `gradients.rs`'s
+/// cross-fade parity held to `gradient_reference`.)
+fn check_cross_fade(
+    with: &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)),
+    encoded: bool,
+    name: &str,
+    terms: &[(f32, &str)],
+) -> (u8, f64) {
+    use iced_texture_cache::iced_animate::gradient::GradientMix;
+    let target = if encoded {
+        reference::storage::Target::Encoded
+    } else {
+        reference::storage::Target::Srgb
+    };
+    let all = cases();
+    let picked: Vec<(f32, &Case)> = terms
+        .iter()
+        .map(|(w, n)| (*w, all.iter().find(|c| c.name == *n).expect("a case")))
+        .collect();
+    let mix = GradientMix::new(picked.iter().map(|(w, c)| (*w, c.gradient.clone())));
+    let (mut most, mut bytes, mut exact) = (0_u8, 0_u64, 0_u64);
+    let mut failures = Vec::new();
+    for scale in [1.0_f32, 1.5] {
+        let frames: Vec<_> = picked
+            .iter()
+            .map(|(w, c)| {
+                (
+                    f64::from(*w),
+                    reference_frame(c, f64::from(scale), encoded, TOL),
+                )
+            })
+            .collect();
+        let mut drawn: Vec<Vec<u8>> = Vec::new();
+        with(&mut |renderer: &mut Renderer| {
+            for background in [Color::TRANSPARENT, Color::BLACK, Color::WHITE] {
+                let root: El<'static> = gradient(mix.clone())
+                    .border_radius(RADIUS)
+                    .dither(false)
+                    .width(SIZE.width)
+                    .height(SIZE.height)
+                    .into();
+                drawn.push(shot(renderer, root, scale, background));
+            }
+        });
+        for i in 0..frames[0].1.len() {
+            let terms: Vec<(f64, [f64; 4])> = frames.iter().map(|(w, f)| (*w, f[i].0)).collect();
+            let value = reference::mix::cross_fade(&terms);
+            let levels: [u8; 4] = drawn[0][i * 4..i * 4 + 4].try_into().unwrap();
+            let range = reference::storage::store_range(target, value, [0.0; 4], BOUND);
+            for c in 0..4 {
+                let (lo, hi) = range[c];
+                let d = if levels[c] < lo {
+                    lo - levels[c]
+                } else {
+                    levels[c].saturating_sub(hi)
+                };
+                if d > most {
+                    failures.push(format!(
+                        "{name} @{scale} pixel {i} channel {c}: stored {levels:?}, reference \
+                         stores {lo}..={hi} ({value:?})"
+                    ));
+                }
+                most = most.max(d);
+                bytes += 1;
+                exact += u64::from(d == 0);
+            }
+            for (under, shown) in [(0_u8, &drawn[1]), (255, &drawn[2])] {
+                let composite = reference::storage::over(target, levels, under);
+                for c in 0..3 {
+                    assert!(
+                        blending::holds(shown[i * 4 + c], composite[c]),
+                        "{name} @{scale} over {under} pixel {i}: stored {levels:?} composites to \
+                         {:.3}, drew {}",
+                        composite[c],
+                        shown[i * 4 + c]
+                    );
+                }
+            }
+        }
+    }
+    let share = exact as f64 / bytes as f64;
+    eprintln!(
+        "{name}: cross-fade max {most} levels from the stored reference, {share:.4} exact; worst: {}",
+        failures.last().map_or("-", String::as_str)
+    );
+    (most, share)
+}
+
+/// The cross-fades held to the reference: a smooth linear and the conic
+/// (whose seam is a hard edge), 1:3, and the conic with the repeating
+/// radial, equal weights; the worst class among their terms' sets the
+/// target (Discontinuous and the corners: 2 levels).
+fn check_cross_fades(
+    with: &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)),
+    encoded: bool,
+    backend: &str,
+) {
+    for (name, terms) in [
+        (
+            "linear + conic",
+            vec![
+                (0.25, "linear 30deg srgb"),
+                (0.75, "conic from 20deg at 40% 55%"),
+            ],
+        ),
+        (
+            "conic + repeating radial",
+            vec![
+                (0.5, "conic from 20deg at 40% 55%"),
+                (0.5, "repeating radial, circle farthest-corner at 30% 40%"),
+            ],
+        ),
+    ] {
+        let (most, _) = check_cross_fade(with, encoded, &format!("{backend} {name}"), &terms);
+        assert!(
+            most <= 2,
+            "{backend} {name}: {most} levels from the stored reference"
+        );
+    }
+}
+
+/// Round 37 task 2 (round 36 follow-up), build round: SNAPSHOTS against the
+/// reference as stored (`gradient_reference::snapshot`, typed from the
+/// declared contract): a frozen cross-fade of two cases, alone and mixed
+/// with a live third, drawn with its first draw at each scale (one texel
+/// per device pixel, so a wholly covered pixel samples one texel at its
+/// centre): its texel is the frozen terms' reference cross-fade within
+/// half a binary16 step, and the stored pixel that, cross-faded with the
+/// live term, stored. Wholly covered pixels (off the corners' boxes): a
+/// pixel the shape covers in part samples the texels at its sub-pixels'
+/// centres, which this reference does not model. Returns the worst
+/// stored-level distance.
+fn check_snapshots(
+    with: &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)),
+    encoded: bool,
+    backend: &str,
+) -> u8 {
+    use iced_texture_cache::iced_animate::gradient::{GradientMix, MixTerm};
+    let target = if encoded {
+        reference::storage::Target::Encoded
+    } else {
+        reference::storage::Target::Srgb
+    };
+    let all = cases();
+    let case = |n: &str| all.iter().find(|c| c.name == n).expect("a case");
+    let frozen_terms = [
+        (0.25_f32, case("linear 30deg srgb")),
+        (0.75, case("conic from 20deg at 40% 55%")),
+    ];
+    let live = (
+        0.6_f32,
+        case("repeating radial, circle farthest-corner at 30% 40%"),
+    );
+    let mut most = 0_u8;
+    for mixed in [false, true] {
+        for scale in [1.0_f32, 1.5] {
+            let frozen =
+                GradientMix::frozen(frozen_terms.iter().map(|(w, c)| (*w, c.gradient.clone())));
+            let mix = if mixed {
+                let snapshot = frozen.terms()[0].1.clone();
+                GradientMix::with_terms([
+                    (1.0 - live.0, snapshot),
+                    (live.0, MixTerm::Gradient(live.1.gradient.clone())),
+                ])
+            } else {
+                frozen
+            };
+            let s = f64::from(scale);
+            let frames: Vec<_> = frozen_terms
+                .iter()
+                .map(|(w, c)| (f64::from(*w), reference_frame(c, s, encoded, TOL)))
+                .collect();
+            let live_frame = mixed.then(|| reference_frame(live.1, s, encoded, TOL));
+            let mut drawn = Vec::new();
+            with(&mut |renderer: &mut Renderer| {
+                let root: El<'static> = gradient(mix.clone())
+                    .border_radius(RADIUS)
+                    .dither(false)
+                    .width(SIZE.width)
+                    .height(SIZE.height)
+                    .into();
+                drawn = shot(renderer, root, scale, Color::TRANSPARENT);
+            });
+            let (pw, ph) = (
+                (f64::from(SIZE.width) * s).round() as usize,
+                (f64::from(SIZE.height) * s).round() as usize,
+            );
+            let r = f64::from(RADIUS) * s;
+            let mut failures = Vec::new();
+            for y in 0..ph {
+                for x in 0..pw {
+                    let (fx, fy) = (x as f64, y as f64);
+                    let side_x = fx < r || fx + 1.0 > pw as f64 - r;
+                    let side_y = fy < r || fy + 1.0 > ph as f64 - r;
+                    if side_x && side_y {
+                        continue;
+                    }
+                    let i = y * pw + x;
+                    let terms: Vec<(f64, [f64; 4])> =
+                        frames.iter().map(|(w, f)| (*w, f[i].0)).collect();
+                    let texel = reference::mix::cross_fade(&terms);
+                    let texel_error = reference::snapshot::texel_error(texel, BOUND);
+                    let (value, error) = match &live_frame {
+                        Some(f) => {
+                            let w = f64::from(live.0);
+                            (
+                                reference::mix::cross_fade(&[(1.0 - w, texel), (w, f[i].0)]),
+                                (1.0 - w) * texel_error + BOUND,
+                            )
+                        }
+                        None => (texel, texel_error),
+                    };
+                    let levels: [u8; 4] = drawn[i * 4..i * 4 + 4].try_into().unwrap();
+                    let range = reference::storage::store_range(target, value, [0.0; 4], error);
+                    for c in 0..4 {
+                        let (lo, hi) = range[c];
+                        let d = if levels[c] < lo {
+                            lo - levels[c]
+                        } else {
+                            levels[c].saturating_sub(hi)
+                        };
+                        if d > 0 && failures.len() < 4 {
+                            failures.push(format!(
+                                "({x}, {y}) channel {c}: stored {levels:?}, reference stores \
+                                 {lo}..={hi} ({value:?})"
+                            ));
+                        }
+                        most = most.max(d);
+                    }
+                }
+            }
+            eprintln!(
+                "{backend} snapshot{} @{scale}: worst so far {most}; {}",
+                if mixed { " + live radial" } else { "" },
+                failures.join("; ")
+            );
+        }
+    }
+    most
+}
+
+/// Round 37 task 2 (the far inputs), build round: a repeating linear
+/// gradient (hard stops every 7 px) whose gradient box starts 1e9 and 1e12
+/// logical pixels left of the shape, so its line is that far along where
+/// the shape shows it, against the reference AS STORED. The reference takes
+/// the very `f32` box the library is given (its corner and width rounded
+/// to `f32`) and evaluates in `f64`, where a pixel's place in the box is
+/// exact. Wholly covered pixels and the straight edges alike (every pixel
+/// of the window). Returns the worst stored-level distance. Past 1e12 an
+/// `f64` reference no longer places a 7 px period to a pixel's footprint
+/// (1e30: open, the handback).
+fn check_far_boxes(
+    with: &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)),
+    encoded: bool,
+    backend: &str,
+) -> u8 {
+    use reference::{Item as I, Shape as S};
+    let target = if encoded {
+        reference::storage::Target::Encoded
+    } else {
+        reference::storage::Target::Srgb
+    };
+    let (red, blue, green) = (
+        Color::from_rgb(1.0, 0.0, 0.0),
+        Color::from_rgb(0.0, 0.0, 1.0),
+        Color::from_rgb(0.0, 0.6, 0.1),
+    );
+    let g = Gradient::linear(Side::Right)
+        .stop_at(red, LineOffset::amount(0.0))
+        .stop_at(blue, LineOffset::amount(7.0))
+        .stop_at(green, LineOffset::amount(7.0))
+        .stop_at(red, LineOffset::amount(14.0))
+        .with_repeating(true);
+    let at = |c: Color, px: f64| I::Stop(ref_rgb(c), Some((px, 0.0)));
+    let spec = reference::Spec {
+        shape: S::Linear(90.0),
+        items: vec![at(red, 0.0), at(blue, 7.0), at(green, 7.0), at(red, 14.0)],
+        space: None,
+        repeating: true,
+    };
+    let mut most = 0_u8;
+    for far in [1e9_f32, 1e12] {
+        for scale in [1.0_f32, 1.5] {
+            // Twice as wide as `far`: `far + 96` rounds to `far` in `f32`
+            // past 2^30, and the box would end where the shape starts.
+            let boxed = Rectangle {
+                x: -far,
+                y: 0.0,
+                width: 2.0 * far,
+                height: SIZE.height,
+            };
+            let mut drawn = Vec::new();
+            with(&mut |renderer: &mut Renderer| {
+                let root: El<'static> = gradient(g.clone())
+                    .gradient_box(boxed)
+                    .dither(false)
+                    .width(SIZE.width)
+                    .height(SIZE.height)
+                    .into();
+                drawn = shot(renderer, root, scale, Color::TRANSPARENT);
+            });
+            let s = f64::from(scale);
+            let (bw, bh) = (f64::from(boxed.width), f64::from(boxed.height));
+            let line = reference::resolve(&spec, bw, bh, encoded);
+            let (w, h) = (f64::from(SIZE.width) * s, f64::from(SIZE.height) * s);
+            // The box's corner moved by whole periods (14 px; `f32`'s
+            // corner is a whole number, the product exact in `f64`): the
+            // same repeating line (CSS repeats it exactly), measured near
+            // the pixels, where the adaptive integration converges (at
+            // 1e9 px of `t` in linear light it did not finish in 20 min).
+            let corner = f64::from(boxed.x);
+            let corner = corner + 14.0 * (-corner / 14.0).round();
+            let place = reference::Placement {
+                rect: [0.0, 0.0, w, h],
+                radii: [[0.0; 2]; 4],
+                origin: [corner * s, 0.0],
+                scale: s,
+                opacity: 1.0,
+            };
+            let (pw, ph) = (w.round() as usize, h.round() as usize);
+            let mut first = None;
+            for y in 0..ph {
+                for x in 0..pw {
+                    // Every pixel is wholly covered and `t` is x: the
+                    // reference's 1D integral along the line over the
+                    // pixel's span (`minified_pixel`, split at every stop),
+                    // not the 2D cubature (which, in linear light at 1.5×,
+                    // did not finish in 20 minutes).
+                    let value = reference::minified_pixel(&line, &place, x as i64, y as i64, TOL);
+                    let i = y * pw + x;
+                    let levels: [u8; 4] = drawn[i * 4..i * 4 + 4].try_into().unwrap();
+                    let range = reference::storage::store_range(target, value, [0.0; 4], BOUND);
+                    for c in 0..4 {
+                        let (lo, hi) = range[c];
+                        let d = if levels[c] < lo {
+                            lo - levels[c]
+                        } else {
+                            levels[c].saturating_sub(hi)
+                        };
+                        if d > 0 && first.is_none() {
+                            first = Some(format!(
+                                "({x}, {y}) channel {c}: stored {levels:?}, reference stores \
+                                 {lo}..={hi} ({value:?})"
+                            ));
+                        }
+                        most = most.max(d);
+                    }
+                }
+            }
+            eprintln!(
+                "{backend} far box {far:e} @{scale}: worst so far {most}; {}",
+                first.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    most
+}
+
+#[test]
+fn far_gradient_boxes_meet_the_stored_reference() {
+    let mut renderer = headless_tiny_skia();
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    let most = check_far_boxes(&mut with, true, "cpu");
+    // A hard stop's pixels: the Discontinuous class's target.
+    assert!(
+        most <= 2,
+        "cpu far boxes: {most} levels from the stored reference"
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn far_gradient_boxes_meet_the_stored_reference_on_the_gpu() {
+    let mut renderer = iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+    })
+    .expect("a GPU adapter is available");
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    let most = check_far_boxes(&mut with, false, "gpu");
+    assert!(
+        most <= 2,
+        "gpu far boxes: {most} levels from the stored reference"
+    );
+}
+
+/// The far-input contract past the exact range (review round, 2026-12-02;
+/// docs/design/gradient.md "Far inputs"): a gradient whose line
+/// coordinates at the shown pixels are past 2^40 device pixels (here the
+/// box starts 1e20, 1e30 and 1e38 logical pixels away, at scales 1 and
+/// 1.5) is measured from an `f64` point whose position on the line is
+/// rounded, so a repeating gradient's phase there is unspecified. What
+/// holds, on each backend: drawing does not panic; every pixel the shape
+/// covers is opaque and each channel within the stop colours' stored
+/// range (a colour of the gradient, never garbage); and the same draw
+/// gives the same bytes again.
+fn check_past_the_exact_range(with: &mut dyn FnMut(&mut dyn FnMut(&mut Renderer)), backend: &str) {
+    let stops = [
+        Color::from_rgb(1.0, 0.0, 0.0),
+        Color::from_rgb(0.0, 0.0, 1.0),
+        Color::from_rgb(0.0, 0.6, 0.1),
+    ];
+    let g = Gradient::linear(Side::Right)
+        .stop_at(stops[0], LineOffset::amount(0.0))
+        .stop_at(stops[1], LineOffset::amount(7.0))
+        .stop_at(stops[2], LineOffset::amount(7.0))
+        .stop_at(stops[0], LineOffset::amount(14.0))
+        .with_repeating(true);
+    let level = |v: f32| (v * 255.0).round() as u8;
+    let range = |c: usize| {
+        let values = stops.map(|s| level([s.r, s.g, s.b][c]));
+        (*values.iter().min().unwrap(), *values.iter().max().unwrap())
+    };
+    for far in [1e20_f32, 1e30, 1e38] {
+        for scale in [1.0_f32, 1.5] {
+            let boxed = Rectangle {
+                x: -far,
+                y: 0.0,
+                width: 2.0 * far,
+                height: SIZE.height,
+            };
+            let mut drawn = [Vec::new(), Vec::new()];
+            for again in &mut drawn {
+                with(&mut |renderer: &mut Renderer| {
+                    let root: El<'static> = gradient(g.clone())
+                        .gradient_box(boxed)
+                        .dither(false)
+                        .width(SIZE.width)
+                        .height(SIZE.height)
+                        .into();
+                    *again = shot(renderer, root, scale, Color::TRANSPARENT);
+                });
+            }
+            assert_eq!(
+                drawn[0], drawn[1],
+                "{backend} {far:e} @{scale}: the same draw twice"
+            );
+            let pixels = drawn[0].chunks(4).count();
+            assert!(pixels > 0, "{backend} {far:e} @{scale}: drawn");
+            for (i, p) in drawn[0].chunks(4).enumerate() {
+                assert_eq!(
+                    p[3], 255,
+                    "{backend} {far:e} @{scale}: pixel {i} {p:?} opaque"
+                );
+                for c in 0..3 {
+                    let (lo, hi) = range(c);
+                    assert!(
+                        (lo..=hi).contains(&p[c]),
+                        "{backend} {far:e} @{scale}: pixel {i} {p:?} channel {c} outside \
+                         {lo}..={hi}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn far_past_the_exact_range_keeps_the_contract() {
+    let mut renderer = headless_tiny_skia();
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    check_past_the_exact_range(&mut with, "cpu");
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn far_past_the_exact_range_keeps_the_contract_on_the_gpu() {
+    let mut renderer = iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+    })
+    .expect("a GPU adapter is available");
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    check_past_the_exact_range(&mut with, "gpu");
+}
+
+#[test]
+fn snapshots_meet_the_stored_reference() {
+    let mut renderer = headless_tiny_skia();
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    let most = check_snapshots(&mut with, true, "cpu");
+    assert!(
+        most <= 2,
+        "cpu snapshots: {most} levels from the stored reference"
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn snapshots_meet_the_stored_reference_on_the_gpu() {
+    let mut renderer = iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+    })
+    .expect("a GPU adapter is available");
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    let most = check_snapshots(&mut with, false, "gpu");
+    assert!(
+        most <= 2,
+        "gpu snapshots: {most} levels from the stored reference"
+    );
+}
+
+#[test]
+fn cross_fades_meet_the_stored_reference() {
+    let mut renderer = headless_tiny_skia();
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    check_cross_fades(&mut with, true, "cpu");
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn cross_fades_meet_the_stored_reference_on_the_gpu() {
+    let mut renderer = iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+    })
+    .expect("a GPU adapter is available");
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    check_cross_fades(&mut with, false, "gpu");
+}
+
 /// The reference is built optimised in every profile (the workspace's
-/// `profile.dev.package.gradient_reference`): about a minute on 16 threads.
+/// `profile.dev.package.gradient_reference`).
 #[test]
 fn the_software_backend_meets_the_targets() {
-    let tallies = measure("tiny-skia", headless_tiny_skia, "cpu");
-    assert_targets(&tallies, "cpu");
+    let mut renderer = headless_tiny_skia();
+    let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
+    let out = measure(&mut [("cpu", &mut with)], true);
+    assert_targets(&out[0].1, "cpu");
+}
+
+/// D73's demonstrated bound: every reference pixel of every case at both
+/// scales, in both storages' values, recomputed at a tenth of the
+/// tolerance, moves by at most a tenth of the `BOUND` the stored
+/// reference is taken over. (An integrator's estimate alone proves
+/// nothing; this shows what tightening it changes, pixel by pixel.)
+#[test]
+fn the_reference_converges_within_its_bound() {
+    let mut worst = (0.0_f64, String::new());
+    for (case, offset, scales) in all_cases() {
+        for scale in scales.into_iter().map(f64::from) {
+            for encoded in [false, true] {
+                let a = reference_frame_at(&case, offset, scale, encoded, TOL);
+                let b = reference_frame_at(&case, offset, scale, encoded, TOL / 10.0);
+                for (i, (p, q)) in a.iter().zip(&b).enumerate() {
+                    for c in 0..4 {
+                        let d = (p.0[c] - q.0[c]).abs();
+                        if d > worst.0 {
+                            worst = (
+                                d,
+                                format!(
+                                    "{} at {offset:?} @{scale} encoded {encoded} pixel {i} \
+                                     channel {c}",
+                                    case.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("reference convergence: worst {:e} at {}", worst.0, worst.1);
+    assert!(worst.0 <= BOUND / 10.0, "{:e} at {}", worst.0, worst.1);
 }
 
 #[cfg(feature = "wgpu")]
@@ -581,8 +1540,33 @@ fn the_gpu_backend_meets_the_targets() {
         })
         .expect("a GPU adapter is available")
     }
-    let tallies = measure("wgpu", headless_wgpu, "gpu");
-    assert_targets(&tallies, "gpu");
+    // The shader, and the CPU's raster in the same storage (a gradient
+    // store of no vectors: every draw the fallback, the bytes shown while a
+    // pipeline builds): both held to the same stored reference.
+    let mut shader = headless_wgpu();
+    let mut raster = headless_wgpu();
+    let mut with_shader = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut shader);
+    let mut with_raster = |draw: &mut dyn FnMut(&mut Renderer)| {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                iced_texture_cache::testing::simulate_gradient_store_limit(None);
+            }
+        }
+        let _reset = Reset;
+        iced_texture_cache::testing::simulate_gradient_store_limit(Some(0));
+        draw(&mut raster);
+    };
+    let out = measure(
+        &mut [
+            ("gpu", &mut with_shader),
+            ("gpu, the CPU's raster", &mut with_raster),
+        ],
+        false,
+    );
+    for (name, tallies) in &out {
+        assert_targets(tallies, name);
+    }
 }
 
 /// Review finding 7's class: random transition hints, extreme ones
@@ -602,53 +1586,87 @@ fn hints_filter_within_half_a_step_of_the_reference() {
     let hints = [
         0.001, 0.01, 0.03, 0.05, 0.2, 0.5, 0.8, 0.95, 0.97, 0.99, 0.999, 0.9999,
     ];
+    // Every case's inputs are drawn first, serially and in the order the
+    // cases have always drawn them, so the seeds and cases stay the same.
+    let inputs: Vec<_> = (0..400)
+        .map(|case| {
+            let hint = if case % 2 == 0 {
+                hints[case / 2 % hints.len()]
+            } else {
+                0.0005 + 0.999 * next()
+            };
+            let (a, b) = (
+                Color::from_rgb(next() as f32, next() as f32, next() as f32),
+                Color::from_rgb(next() as f32, next() as f32, next() as f32),
+            );
+            let width = 1.0 + (next() * 6.0).floor() as f32;
+            // Whole pixels, and a footprint offset by a fraction (partial
+            // segments at both ends).
+            let offsets = [0.0, next() as f32 - 0.5];
+            (hint, a, b, width, offsets)
+        })
+        .collect();
+    // The cases in parallel: the fine reference sums are the slow part.
+    // Each returns its pixels' values, checked below in case order.
+    let values: Vec<Vec<_>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = inputs
+            .chunks(inputs.len().div_ceil(16))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&(hint, a, b, width, offsets)| {
+                            let g = Gradient::linear(Side::Right)
+                                .stop(a)
+                                .hint(LineOffset::fraction(hint as f32))
+                                .stop(b);
+                            let spec = reference::Spec {
+                                shape: reference::Shape::Linear(90.0),
+                                items: vec![
+                                    reference::Item::Stop(ref_rgb(a), None),
+                                    reference::Item::Hint((0.0, hint)),
+                                    reference::Item::Stop(ref_rgb(b), None),
+                                ],
+                                space: None,
+                                repeating: false,
+                            };
+                            let resolved = g.resolve(Size::new(width, 1.0)).unwrap();
+                            let line = reference::resolve(&spec, f64::from(width), 1.0, true);
+                            let mut pixels = Vec::new();
+                            for offset in offsets {
+                                for x in 0..width as i32 {
+                                    let centre = x as f32 + 0.5 + offset;
+                                    let drawn =
+                                        resolved.pixel([centre, 0.5], [[1.0, 0.0], [0.0, 1.0]]);
+                                    let t0 = f64::from(centre) - 0.5;
+                                    let exact = line.average_fine(t0, t0 + 1.0, 200_000);
+                                    pixels.push((offset, x, drawn, exact));
+                                }
+                            }
+                            pixels
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a hint case"))
+            .collect()
+    });
     let mut worst = 0.0_f64;
-    for case in 0..400 {
-        let hint = if case % 2 == 0 {
-            hints[case / 2 % hints.len()]
-        } else {
-            0.0005 + 0.999 * next()
-        };
-        let (a, b) = (
-            Color::from_rgb(next() as f32, next() as f32, next() as f32),
-            Color::from_rgb(next() as f32, next() as f32, next() as f32),
-        );
-        let width = 1.0 + (next() * 6.0).floor() as f32;
-        let g = Gradient::linear(Side::Right)
-            .stop(a)
-            .hint(LineOffset::fraction(hint as f32))
-            .stop(b);
-        let spec = reference::Spec {
-            shape: reference::Shape::Linear(90.0),
-            items: vec![
-                reference::Item::Stop(ref_rgb(a), None),
-                reference::Item::Hint((0.0, hint)),
-                reference::Item::Stop(ref_rgb(b), None),
-            ],
-            space: None,
-            repeating: false,
-        };
-        let resolved = g.resolve(Size::new(width, 1.0)).unwrap();
-        let line = reference::resolve(&spec, f64::from(width), 1.0, true);
-        // Whole pixels, and a footprint offset by a fraction (partial
-        // segments at both ends).
-        for offset in [0.0, next() as f32 - 0.5] {
-            for x in 0..width as i32 {
-                let centre = x as f32 + 0.5 + offset;
-                let drawn = resolved.pixel([centre, 0.5], [[1.0, 0.0], [0.0, 1.0]]);
-                let t0 = f64::from(centre) - 0.5;
-                let exact = line.average_fine(t0, t0 + 1.0, 200_000);
-                for c in 0..4 {
-                    let error = (f64::from(drawn[c]) - exact[c]).abs() * 255.0;
-                    worst = worst.max(error);
-                    assert!(
-                        error <= 0.5,
-                        "hint {hint}, width {width}, pixel {x} offset {offset}: channel {c} \
-                         {} vs {} ({error:.3} steps)",
-                        drawn[c],
-                        exact[c]
-                    );
-                }
+    for (&(hint, _, _, width, _), pixels) in inputs.iter().zip(&values) {
+        for &(offset, x, drawn, exact) in pixels {
+            for c in 0..4 {
+                let error = (f64::from(drawn[c]) - exact[c]).abs() * 255.0;
+                worst = worst.max(error);
+                assert!(
+                    error <= 0.5,
+                    "hint {hint}, width {width}, pixel {x} offset {offset}: channel {c} \
+                     {} vs {} ({error:.3} steps)",
+                    drawn[c],
+                    exact[c]
+                );
             }
         }
     }

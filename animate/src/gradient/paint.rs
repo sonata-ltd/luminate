@@ -112,10 +112,20 @@ const GAUSS: [(f32, f32); 3] = [
 /// smaller radius is under [`SQUARE_CORNER`] of `size` is left square.
 #[must_use]
 pub fn coverage(shape: &DeviceShape, p: [f32; 2], size: f32) -> f32 {
-    let [l, t, r, b] = shape.rect;
     let h = 0.5 * size;
-    let cx = (((p[0] + h).min(r) - (p[0] - h).max(l)) / size).clamp(0.0, 1.0);
-    let cy = (((p[1] + h).min(b) - (p[1] - h).max(t)) / size).clamp(0.0, 1.0);
+    coverage_box(shape, p, [h, h])
+}
+
+/// [`coverage`] of the rectangle `p ± half` (device pixels; `half` its
+/// half width and height): the share of it that `shape` covers. For a
+/// square of side `size` (`half` both `size / 2`), exactly [`coverage`].
+#[must_use]
+pub fn coverage_box(shape: &DeviceShape, p: [f32; 2], half: [f32; 2]) -> f32 {
+    let [l, t, r, b] = shape.rect;
+    let [hx, hy] = half;
+    let (width, height) = (2.0 * hx, 2.0 * hy);
+    let cx = (((p[0] + hx).min(r) - (p[0] - hx).max(l)) / width).clamp(0.0, 1.0);
+    let cy = (((p[1] + hy).min(b) - (p[1] - hy).max(t)) / height).clamp(0.0, 1.0);
     let mut cover = cx * cy;
     if cover <= 0.0 {
         return 0.0;
@@ -125,7 +135,7 @@ pub fn coverage(shape: &DeviceShape, p: [f32; 2], size: f32) -> f32 {
         // A non-finite radius only comes of a shape past `f32` in device
         // pixels: its corner is past the viewport. (NaN is caught too.)
         let finite = radius[0].is_finite() && radius[1].is_finite();
-        if !finite || m <= SQUARE_CORNER * size {
+        if !finite || m <= SQUARE_CORNER * width.min(height) {
             continue;
         }
         let left = i == 0 || i == 3;
@@ -133,21 +143,21 @@ pub fn coverage(shape: &DeviceShape, p: [f32; 2], size: f32) -> f32 {
         // Mirrored (exactly: negation) so that the corner is a top-left
         // one: its edges at `edge`, its centre down and right of them.
         let x = if left {
-            [p[0] - h, p[0] + h]
+            [p[0] - hx, p[0] + hx]
         } else {
-            [-(p[0] + h), -(p[0] - h)]
+            [-(p[0] + hx), -(p[0] - hx)]
         };
         let y = if top {
-            [p[1] - h, p[1] + h]
+            [p[1] - hy, p[1] + hy]
         } else {
-            [-(p[1] + h), -(p[1] - h)]
+            [-(p[1] + hy), -(p[1] - hy)]
         };
         let edge = [if left { l } else { -r }, if top { t } else { -b }];
         let centre = [edge[0] + radius[0], edge[1] + radius[1]];
         if x[1] <= edge[0] || x[0] >= centre[0] || y[1] <= edge[1] || y[0] >= centre[1] {
             continue;
         }
-        cover -= cut_away(x, y, edge, centre, radius) / (size * size);
+        cover -= cut_away(x, y, edge, centre, radius) / (width * height);
     }
     cover.clamp(0.0, 1.0)
 }
@@ -467,12 +477,65 @@ pub fn noise(x: i32, y: i32, channel: i32) -> f32 {
 /// alpha on average. The shader takes the same.
 pub const OPAQUE: f32 = 1.0 - 1.0 / 4_096.0;
 
-/// A premultiplied colour in `0..=1` to stored bytes: with `dither`, the
-/// triangular noise of [`noise`] added before rounding, alpha's exact 0
-/// and its 1 (from [`OPAQUE`]) kept, and every colour channel kept at or
-/// below alpha.
+/// How the target stores the colour [`quantise`] is given (D68: dithering
+/// and quantisation happen in the STORED encoding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Storage {
+    /// Stored as computed: sRGB-encoded values on an encoded target
+    /// (tiny-skia), or linear values on a linear one.
+    #[default]
+    AsComputed,
+    /// Linear-light values on a target that stores each colour channel
+    /// sRGB-encoded and alpha linearly (an `*Srgb` texture: `wgpu`'s caches
+    /// and windows). A colour's level is `255·encode(c)`; the value written
+    /// is that level decoded ([`srgb_decoded`]).
+    Srgb,
+}
+
+/// The `f32` nearest `decode(k/255)` (the IEC 61966-2-1 transfer, in
+/// `f64`) for every level `k`: what is written for level `k` of an
+/// [`Storage::Srgb`] target, which stores it back as `k` (a level's
+/// centre). The shader and the `wgpu` fallback's blit hold the same bits.
 #[must_use]
-pub fn quantise(color: [f32; 4], dither: Option<[f32; 4]>) -> [u8; 4] {
+pub fn srgb_decoded() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|k| srgb_decode_f64(level(k)) as f32))
+}
+
+/// The largest colour level `k` of an [`Storage::Srgb`] target whose
+/// linear value `decode(k/255)` is at most alpha level `qa`'s `qa/255`, for
+/// every `qa`: a premultiplied colour never exceeds its alpha in the space
+/// the target blends in. D85's one definition,
+/// [`premultiplied::srgb_cap`](crate::premultiplied::srgb_cap), shared by
+/// every arithmetic store.
+#[must_use]
+pub fn srgb_cap() -> &'static [u8; 256] {
+    crate::premultiplied::srgb_cap()
+}
+
+/// Level `k` (`0..=255`) as a value in `0..=1`.
+fn level(k: usize) -> f64 {
+    u8::try_from(k).map_or(1.0, |k| f64::from(k) / 255.0)
+}
+
+/// The sRGB decode in `f64` (encoded `0..=1` to linear).
+fn srgb_decode_f64(e: f64) -> f64 {
+    if e <= 0.040_45 {
+        e / 12.92
+    } else {
+        ((e + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A premultiplied colour in `0..=1` to stored levels, in the encoding the
+/// target stores (`storage`): with `dither`, the triangular noise of
+/// [`noise`] added in stored levels before the one rounding (to nearest,
+/// an exact half away from zero), alpha's exact 0 and its 1 (from
+/// [`OPAQUE`]) kept, and every colour channel kept at or below alpha (in
+/// the target's blending space). See docs/design/gradient.md, "Dithering
+/// and quantisation".
+#[must_use]
+pub fn quantise(color: [f32; 4], dither: Option<[f32; 4]>, storage: Storage) -> [u8; 4] {
     // A NaN (which no path should produce) quantises as 0, never panics.
     let color = color.map(|c| if c.is_nan() { 0.0 } else { c });
     let n = dither.unwrap_or([0.0; 4]);
@@ -485,7 +548,18 @@ pub fn quantise(color: [f32; 4], dither: Option<[f32; 4]>) -> [u8; 4] {
     } else {
         (a * 255.0 + n[3]).round().clamp(0.0, 255.0)
     };
-    let q = |c: f32, n: f32| (c.clamp(0.0, 1.0) * 255.0 + n).round().clamp(0.0, qa);
+    let (cap, stored): (f32, fn(f32) -> f32) = match storage {
+        Storage::AsComputed => (qa, |c| c),
+        Storage::Srgb => (
+            f32::from(srgb_cap()[usize::from(qa as u8)]),
+            super::color::encode_srgb,
+        ),
+    };
+    let q = |c: f32, n: f32| {
+        (stored(c.clamp(0.0, 1.0)) * 255.0 + n)
+            .round()
+            .clamp(0.0, cap)
+    };
     [
         q(color[0], n[0]) as u8,
         q(color[1], n[1]) as u8,
@@ -667,10 +741,105 @@ mod tests {
 
     #[test]
     fn quantisation_keeps_premultiplied_validity_and_alpha_ends() {
-        assert_eq!(quantise([0.0, 0.0, 0.0, 0.0], Some([0.9; 4])), [0; 4]);
-        assert_eq!(quantise([1.0, 1.0, 1.0, 1.0], Some([0.9; 4]))[3], 255);
-        let q = quantise([0.5, 0.5, 0.5, 0.5], Some([0.9, 0.9, 0.9, -0.9]));
+        for storage in [Storage::AsComputed, Storage::Srgb] {
+            assert_eq!(
+                quantise([0.0, 0.0, 0.0, 0.0], Some([0.9; 4]), storage),
+                [0; 4]
+            );
+            assert_eq!(
+                quantise([1.0, 1.0, 1.0, 1.0], Some([0.9; 4]), storage)[3],
+                255
+            );
+            assert_eq!(
+                quantise([1.0, 1.0, 1.0, 1.0], Some([0.9; 4]), storage),
+                [255; 4]
+            );
+        }
+        let q = quantise(
+            [0.5, 0.5, 0.5, 0.5],
+            Some([0.9, 0.9, 0.9, -0.9]),
+            Storage::AsComputed,
+        );
         assert!(q[0] <= q[3]);
-        assert_eq!(quantise([0.5, 0.25, 0.0, 1.0], None), [128, 64, 0, 255]);
+        assert_eq!(
+            quantise([0.5, 0.25, 0.0, 1.0], None, Storage::AsComputed),
+            [128, 64, 0, 255]
+        );
+        // sRGB storage: the level of the ENCODED value (encode(0.5) is
+        // 187.5 levels, encode(0.25) 137.0), alpha linear.
+        assert_eq!(
+            quantise([0.5, 0.25, 0.0, 1.0], None, Storage::Srgb),
+            [188, 137, 0, 255]
+        );
+        // D68: a linear value of half a linear step, 0.00196, is level 6.4
+        // encoded: stored 6 (as computed it would be 0 or 1, i.e. 0 or
+        // 13 once a target encodes it).
+        assert_eq!(
+            quantise([0.00196, 0.0, 0.0, 1.0], None, Storage::Srgb)[0],
+            6
+        );
+        // The colour's cap is its alpha in linear light: at alpha 1/255,
+        // level 12 (decode(13/255) = 0.0040 > 1/255 = 0.0039).
+        // Unclamped the red would be level 12.7: 13.
+        let q = quantise([1.0 / 255.0, 0.0, 0.0, 1.0 / 255.0], None, Storage::Srgb);
+        assert_eq!(q, [12, 0, 0, 1]);
+    }
+
+    /// The sRGB storage tables: every level's decoded value encodes back to
+    /// that level (to `f64` noise), increasing; each cap is the last level
+    /// at or under its alpha, the next one over it, by a margin far past
+    /// `f64`'s noise (no near tie decided by rounding).
+    #[test]
+    fn the_srgb_storage_tables_are_exact() {
+        let decoded = srgb_decoded();
+        for k in 0..256 {
+            let e = 1.055 * f64::from(decoded[k]).powf(1.0 / 2.4) - 0.055;
+            let e = if f64::from(decoded[k]) <= 0.003_130_8 {
+                f64::from(decoded[k]) * 12.92
+            } else {
+                e
+            };
+            assert!((e * 255.0 - k as f64).abs() < 1e-4, "{k}: {}", e * 255.0);
+            if k > 0 {
+                assert!(decoded[k] > decoded[k - 1], "{k}");
+            }
+        }
+        let cap = srgb_cap();
+        assert_eq!((cap[0], cap[1], cap[255]), (0, 12, 255));
+        for (qa, &level) in cap.iter().enumerate() {
+            let alpha = qa as f64 / 255.0;
+            let k = usize::from(level);
+            assert!(
+                srgb_decode_f64(k as f64 / 255.0) <= alpha - 1e-9 || k == qa,
+                "{qa}"
+            );
+            if k < 255 {
+                assert!(
+                    srgb_decode_f64((k + 1) as f64 / 255.0) > alpha + 1e-9,
+                    "{qa}"
+                );
+            }
+        }
+    }
+
+    /// Dithered, an sRGB-stored value stays within the noise's level of
+    /// its encoded level (never a linear step: up to 13 near black).
+    #[test]
+    fn srgb_storage_dithers_by_stored_levels() {
+        for y in 0..64 {
+            for x in 0..64 {
+                let n = [0, 1, 2, 3].map(|c| noise(x, y, c));
+                for v in [0.0005_f32, 0.002, 0.01, 0.2, 0.9] {
+                    let level = f64::from(super::super::color::encode_srgb(v)) * 255.0;
+                    let q = quantise([v, v, v, 1.0], Some(n), Storage::Srgb);
+                    for c in 0..3 {
+                        assert!(
+                            (f64::from(q[c]) - level).abs() < 1.5,
+                            "{v} at {x},{y}: {q:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

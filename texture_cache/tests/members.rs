@@ -21,7 +21,7 @@ use iced::widget::{canvas, space};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::{Renderer, TextureCache, cached};
 use iced_texture_cache::{container, scrollable};
 
@@ -242,7 +242,6 @@ const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
 /// after it propagated) while `y` reports a small region. The frame shows
 /// both changes, and so does the next, each equal to a full redraw.
 fn assert_an_untold_change_is_accounted_beside_a_told_region(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     force_tiles(true);
     let caches = Caches::new();
     let (x, y) = (caches.x.clone(), caches.y.clone());
@@ -279,7 +278,6 @@ fn assert_an_untold_change_is_accounted_beside_a_told_region(renderer: fn() -> R
 /// frames (a texture record), and after the parent is invalidated and
 /// recorded again while the member re-records too (a reach).
 fn assert_overflow_is_visible(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let (parent, member) = (TextureCache::new(), TextureCache::new());
     let scene = |colour: Color| -> El<'static> {
         at(

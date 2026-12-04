@@ -32,6 +32,7 @@
 #![allow(clippy::many_single_char_names, clippy::cast_possible_truncation)]
 
 mod digest;
+mod space;
 
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
@@ -649,6 +650,79 @@ fn draw(renderer: &mut Renderer, case: &Case) -> Vec<u8> {
     shot
 }
 
+/// The alpha bytes a coverage within `tolerance` of `want`, rounded to
+/// nearest, may store.
+#[cfg(feature = "wgpu")]
+fn alpha_bytes(want: f64, tolerance: f64) -> std::ops::RangeInclusive<u8> {
+    let lo = (255.0 * (want - tolerance) - 0.5).ceil().clamp(0.0, 255.0);
+    let hi = (255.0 * (want + tolerance) + 0.5).floor().clamp(0.0, 255.0);
+    lo as u8..=hi as u8
+}
+
+/// The encoded bytes a coverage within `tolerance` of `want` may store as
+/// white's premultiplied colour on wgpu: `encode(c)`, rounded to nearest
+/// (as the software check takes its byte).
+#[cfg(feature = "wgpu")]
+fn colour_bytes(want: f64, tolerance: f64) -> std::ops::RangeInclusive<u8> {
+    let at = |c: f64| space::encode(c.clamp(0.0, 1.0)) * 255.0;
+    let lo = (at(want - tolerance) - 0.5).ceil().clamp(0.0, 255.0);
+    let hi = (at(want + tolerance) + 0.5).floor().clamp(0.0, 255.0);
+    lo as u8..=hi as u8
+}
+
+/// Whether the wgpu red byte `got` of white over black is a store of a
+/// coverage `c` within `tolerance` of `want`, as stored (D73 (a), D62): the
+/// gradient's texel is the pair (alpha level, colour's encoded level capped
+/// by it) — the alpha an 8-bit LINEAR byte `A` (`255·c` to nearest), the
+/// colour `encode(c)` to nearest ([`colour_bytes`]), or that capped at
+/// [`space::linear_limit`] of `A` (D85, decoded colour ≤ alpha) — composited
+/// exactly over black in linear light, which stores the colour byte again.
+#[cfg(feature = "wgpu")]
+fn linear_holds(got: u8, want: f64, tolerance: f64) -> bool {
+    let colours = colour_bytes(want, tolerance);
+    colours.contains(&got)
+        || alpha_bytes(want, tolerance).any(|a| {
+            colours
+                .clone()
+                .any(|k| k.min(space::linear_limit(a)) == got)
+        })
+}
+
+/// Each wgpu pixel's red byte against [`linear_holds`]; how many the
+/// reference covers in part (as [`check_pixels`]); the misses, the first
+/// few described, counted in `misses`.
+#[cfg(feature = "wgpu")]
+fn check_linear_pixels(case: &Case, pixels: &[u8], misses: &mut (usize, Vec<String>)) -> usize {
+    let exact = reference(case);
+    let mut partial = 0;
+    for j in 0..VIEW {
+        for i in 0..VIEW {
+            let square = [
+                f64::from(i),
+                f64::from(j),
+                f64::from(i + 1),
+                f64::from(j + 1),
+            ];
+            let got = pixels[((j * VIEW + i) * 4) as usize];
+            let want = exact.coverage(square);
+            let (tolerance, _) = exact.classify(square);
+            partial += usize::from(want > 0.01 && want < 0.99 && tolerance < 0.5);
+            if !linear_holds(got, want, tolerance) {
+                misses.0 += 1;
+                if misses.1.len() < 6 {
+                    let (alphas, colours) =
+                        (alpha_bytes(want, tolerance), colour_bytes(want, tolerance));
+                    misses.1.push(format!(
+                        "{case:?} at pixel ({i}, {j}): {got} for coverage {want} (±{tolerance}, \
+                         alpha bytes {alphas:?}, colour bytes {colours:?})"
+                    ));
+                }
+            }
+        }
+    }
+    partial
+}
+
 /// Each pixel's red byte of `pixels` (white over black: its coverage)
 /// against the reference; how many the reference covers in part, within
 /// [`BASE`]'s tolerance (so that the cases are seen to test edges and
@@ -788,33 +862,24 @@ mod gpu {
         assert_an_infinite_composite_radius_is_a_circle(&mut headless_wgpu());
     }
 
-    /// The GPU's pixels against the reference, and against the software
-    /// backend's (within one level).
+    /// The GPU's pixels against the reference, as stored in its own space
+    /// ([`linear_holds`], D62 and D73 (a)). Until takeover 38 they were
+    /// read as encoded coverage (`byte / 255`, the software backend's
+    /// space) and compared with the software backend's pixels within one
+    /// level: wgpu stores white over black at coverage `c` as
+    /// `encode(c)`, up to 73 levels from `255 · c`.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn the_gpu_renderer_matches_the_f64_reference_and_the_cpu() {
-        let mut cpu_renderer = headless_tiny_skia();
+    fn the_gpu_renderer_matches_the_f64_reference_as_stored() {
         let mut gpu_renderer = headless_wgpu();
-        let mut worst = Worst::default();
-        let mut parity = (0_u8, String::new());
+        let mut misses = (0, Vec::new());
         let mut partial = 0;
         for case in cases(0x5eed_c0de_0002, count(300)) {
-            let cpu = draw(&mut cpu_renderer, &case);
             let gpu = draw(&mut gpu_renderer, &case);
-            partial += check_pixels(&case, &gpu, &mut worst, "gpu");
-            for (k, (a, b)) in cpu.iter().zip(&gpu).enumerate() {
-                let d = a.abs_diff(*b);
-                if d > parity.0 {
-                    parity = (d, format!("{case:?} byte {k}: cpu {a}, gpu {b}"));
-                }
-            }
+            partial += check_linear_pixels(&case, &gpu, &mut misses);
         }
-        eprintln!(
-            "worst error {}; {partial} partial pixels; {worst:?}; parity {parity:?}",
-            worst.error
-        );
-        assert!(worst.excess <= 0.0, "{worst:?}");
+        eprintln!("{partial} partial pixels; {} misses", misses.0);
+        assert!(misses.0 == 0, "{} pixels, first {:?}", misses.0, misses.1);
         assert!(partial > 1000, "{partial} partial pixels");
-        assert!(parity.0 <= 1, "{parity:?}");
     }
 }

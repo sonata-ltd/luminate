@@ -26,8 +26,8 @@ use iced::{
 };
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{
-    cull_members, discovery_counts, exact_sampling, force_tiles, headless_tiny_skia,
-    reset_discovery_counts, simulate_max_texture_size,
+    cull_members, discovery_counts, force_tiles, headless_tiny_skia, reset_discovery_counts,
+    simulate_max_texture_size,
 };
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
@@ -41,7 +41,6 @@ const GREEN: Color = Color::from_rgb(0.0, 0.8, 0.0);
 const ORANGE: Color = Color::from_rgb(1.0, 0.6, 0.0);
 
 fn set_up() {
-    exact_sampling(true);
     force_tiles(false);
     simulate_max_texture_size(None);
     cull_members(true);

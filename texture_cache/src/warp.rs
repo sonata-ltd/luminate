@@ -15,9 +15,7 @@
 //! position along that travel path rather than within the content, so rows
 //! enter the neck one after another instead of narrowing all together.
 
-#[cfg(any(feature = "tiny-skia", test))]
-use iced_core::Transformation;
-use iced_core::{Point, Rectangle, mouse};
+use iced_core::{Point, Rectangle, Transformation, mouse};
 
 /// Collapse at which the stretch is complete.
 const STRETCH_END: f32 = 0.4;
@@ -427,6 +425,46 @@ pub enum Warp {
     Genie(Genie),
 }
 
+/// A composite-tier warp of an already recorded picture. Its content frame
+/// is the authored border box, independently of overflow/filter storage
+/// and texture windows. It changes sampling, never creates a colour store.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SampleWarp {
+    pub(crate) warp: Warp,
+    pub(crate) content: Rectangle,
+    pub(crate) corners: iced_core::border::Radius,
+    pub(crate) reader: Option<SampleReader>,
+}
+
+/// The authored Reader domain before the same outer warp. It is never a
+/// second warp or a proxy inferred from the picture's alpha.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SampleReader {
+    pub(crate) bounds: Rectangle,
+    pub(crate) corners: iced_core::border::Radius,
+}
+
+#[cfg(feature = "wgpu")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ReaderUniform {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) rows: [f32; 4],
+    pub(crate) radius: [f32; 4],
+}
+
+/// Shared layout of the legacy composite and run Stage-S warp inputs.
+#[cfg(feature = "wgpu")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct SampleUniform {
+    pub(crate) phases: [f32; 4],
+    pub(crate) curve: [f32; 4],
+    pub(crate) extent: [f32; 4],
+    pub(crate) inset_span: [f32; 4],
+    pub(crate) radius: [f32; 4],
+}
+
 impl Warp {
     /// Whether the warp is doing anything this frame. A warp that is not
     /// live composites exactly as `None` does.
@@ -445,7 +483,6 @@ impl Warp {
     /// of zero cannot express (its inverse is not finite) and which draws
     /// nothing anyway.
     #[must_use]
-    #[cfg(any(feature = "tiny-skia", test))]
     pub(crate) fn affine_transform(self, content: Rectangle) -> Option<Transformation> {
         let Some((progress, anchor)) = self.affine_fallback() else {
             return Some(Transformation::IDENTITY);

@@ -20,7 +20,7 @@ use iced::advanced::text::Renderer as TextRenderer;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Color, Element, Font, Length, Padding};
 use iced_animate::widget::{shape, sized};
-use iced_animate::{Anim, MotionKey, key};
+use iced_animate::{Anim, DeviceGrid, MotionKey, key};
 
 pub use autoplay::{Autoplay, ENV as AUTOPLAY_ENV};
 pub use rebuilds::RebuildCounter;
@@ -84,7 +84,7 @@ pub fn marker<'a, Message, Theme, Renderer>(
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: iced::advanced::Renderer + 'a,
+    Renderer: iced::advanced::Renderer + DeviceGrid + 'a,
 {
     row![
         sized(Space::new().height(1)).width(offset),

@@ -15,7 +15,11 @@
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
+// `tests/space` (D62's references), named apart from iced's `space` widget.
+#[path = "space/mod.rs"]
+mod model;
 
+use model::{Space, opaque_over};
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -25,9 +29,7 @@ use iced::time::Instant;
 use iced::widget::{container, row, space};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::testing::{
-    content_draws, exact_sampling, force_tiles, headless_tiny_skia, tile_work,
-};
+use iced_texture_cache::testing::{content_draws, force_tiles, headless_tiny_skia, tile_work};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{Renderer, layer, scrollable, stack};
 
@@ -53,10 +55,6 @@ const MAX_AREAS_PER_FRAME: u64 = 64 * 256;
 const COLOURS: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
-
-fn set_up() {
-    exact_sampling(true);
-}
 
 struct Window {
     renderer: Renderer,
@@ -381,7 +379,6 @@ fn view_of(renderer: fn() -> Renderer, side: f32, view: View) -> (Vec<u8>, (u64,
 /// Every view of a layer `side` long, on `renderer`: no panic, the picture
 /// it should be, and a bounded amount of work each frame.
 fn assert_extreme_layer_shows_what_it_should(renderer: fn() -> Renderer, side: f32) {
-    set_up();
     let mut failures = Vec::new();
     for view in VIEWS {
         let (shot, worst) = view_of(renderer, side, view);
@@ -425,7 +422,6 @@ fn assert_extreme_layer_shows_what_it_should(renderer: fn() -> Renderer, side: f
 /// crisp, where it is. (The member is scaled to fifty million units: one
 /// shorter than `f32`'s spacing there, 262 144, has no extent at all.)
 fn assert_a_group_with_a_far_member_shows_its_content(renderer: fn() -> Renderer) {
-    set_up();
     let scene = || -> El<'static> {
         let member = layer(solid([0, 0, 255], 50.0, 50.0))
             .transform(TransformList::new().translate(3e12, 0.0).scale(1e6, 1e6))
@@ -439,12 +435,16 @@ fn assert_a_group_with_a_far_member_shows_its_content(renderer: fn() -> Renderer
         let at = (y * WINDOW.width as usize + x) * 4;
         [shot[at], shot[at + 1], shot[at + 2]]
     };
-    // Red at half opacity over white, to its edge; white past it.
+    // Red at half opacity over white, to its edge, as the backend blends
+    // (D62: linear light on wgpu, encoded bytes on tiny-skia; the surface's
+    // opaque red is stored exactly, its composite once); white past it.
+    let space = Space::of(&window.renderer);
+    let (lo, hi) = opaque_over(space, 0, 0.5, 255);
     for (x, y) in [(1, 1), (50, 40), (98, 78)] {
         let got = pixel(x, y);
         assert!(
-            got[0] == 255 && got[1].abs_diff(128) <= 2 && got[2].abs_diff(128) <= 2,
-            "({x}, {y}) is {got:?}"
+            got[0] == 255 && (lo..=hi).contains(&got[1]) && (lo..=hi).contains(&got[2]),
+            "({x}, {y}) is {got:?}, want [255, {lo}..={hi}, {lo}..={hi}] ({space:?})"
         );
     }
     assert_eq!(pixel(110, 40), [255, 255, 255]);
@@ -453,12 +453,10 @@ fn assert_a_group_with_a_far_member_shows_its_content(renderer: fn() -> Renderer
 
 /// Every view of a layer `side` long is the same picture on both
 /// backends wherever `f32` places the content exactly: within two levels
-/// per channel (the composite's own measured bound between them; see
-/// `testing::exact_sampling`). At an edge `f32` cannot place, each backend
-/// shows what its own rasteriser drew there, magnified when the layer is
-/// recorded coarser than its view.
+/// per channel (the composite's own measured bound between them). At an
+/// edge `f32` cannot place, each backend shows what its own rasteriser drew
+/// there, magnified when the layer is recorded coarser than its view.
 fn backends_disagree(side: f32, wgpu: fn() -> Renderer) -> Vec<String> {
-    set_up();
     force_tiles(true);
     let mut failures = Vec::new();
     for view in VIEWS {
@@ -529,7 +527,6 @@ impl<Message> iced::widget::canvas::Program<Message, iced::Theme, Renderer> for 
 /// tile was composited in the layer's own coordinates (see
 /// `node::draw_tile`).
 fn assert_the_far_end_of_a_long_layer_is_crisp(renderer: fn() -> Renderer) {
-    set_up();
     force_tiles(true);
     let scene = |away: f32| -> El<'static> {
         unbounded(
@@ -634,7 +631,6 @@ macro_rules! on_both {
             #[test]
             #[ignore = "needs a GPU adapter"]
             fn iced_draws_quads_meeting_at_a_fraction_differently() {
-                set_up();
                 let scene = || -> El<'static> {
                     row![solid([0, 255, 0], 10.3, 20.0), solid([0, 0, 255], 10.0, 20.0)].into()
                 };

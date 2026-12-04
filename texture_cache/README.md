@@ -328,17 +328,16 @@ stack![
 ]
 ```
 
-`radius` is the sigma of the equivalent Gaussian in logical pixels. It is
-stated that way, rather than as a number of passes, because the two
-backends run different kernels — a separable Gaussian over a downscaled copy
-on wgpu, three box passes on `tiny_skia` — and both calibrate to it.
-
-The blur is computed **once per rasterisation of the source**, at a reduced
-resolution (`downscale`, a power of two in `1..=8`, derived from the radius
-by default). Moving the pane, resizing it, clipping it and fading it cost
-no blur, only the composite (on `tiny_skia`, a resample of the pixels the
-pane covers, kept while it rests); only changing content underneath, the
-radius or the downscale re-blurs. Reconstruction is always bilinear, whatever
+`radius` is the standard deviation of a true Gaussian in logical pixels —
+CSS's `blur()` — on the kernel both backends share (`iced_animate::filter`),
+and `filter(list)` runs a CSS filter chain after it (`backdrop-filter`'s
+functions, over the named source). The source's picture is filtered
+**once per rasterisation of the source**, whole, at its own resolution
+(wide blurs are reduced inside the kernel within a measured bound).
+Moving the pane, resizing it, clipping it and fading it cost no filtering,
+only the composite (on `tiny_skia`, a resample of the pixels the pane
+covers, kept while it rests); only changing content underneath, the radius
+or the chain re-filters. Reconstruction is always bilinear, whatever
 `set_filter_quality` says: sharpening what was deliberately blurred would
 ring on flat gradients and cost nine taps instead of one.
 
@@ -353,28 +352,77 @@ never re-blurs.
 
 `frosted` only *reads*: it never records, so pointing any number of panes at
 one handle does not break the one-handle-per-widget rule, which is about two
-writers.
+writers. It reads the source's immutable frame-boundary snapshot, as
+`Backdrop::of(source)` does; draw order within the reader's frame does not
+select a mutable current-frame texture. Before that renderer has completed a
+publishable source frame, the pane's backdrop is defined transparent and its
+content still draws. A changed source version is adopted at the next frame
+boundary.
 
-The source must be drawn **before** the pane — the natural order for glass
-over content. Drawn the other way round the pane shows the previous frame's
-texture and catches up on the next; that is documented behaviour, not a bug.
+Snapshots belong to the renderer/store that drew them. A cache drawn by two
+windows has one version per renderer. To read a source drawn by another
+window, wrap that window's root in `publishing(publisher, content)` and give
+the pane the same identity with `.with_publisher(publisher)` plus an explicit
+`.with_mapping(..)`. Windows of one luminate compositor share its publication
+domain. Independently constructed compositors share a `PublicationScope` and
+must include `scope.wakes()` (or its long-lived `wake_task`) in the
+application so completed transfers redraw idle readers. Until a publisher is
+available, or before its first complete version, the backdrop is transparent;
+an ambiguous/unclaimed publisher never binds by draw order.
 There is no backdrop blur of arbitrary screen content: iced gives a widget
 no access to the framebuffer, so what is blurred is always a texture this
 crate recorded.
 
-The two backends' kernels only agree in colour space with `web-colors` on
-(the crate default). With it off (gamma-correct linear colour) the
-compositing surface is sRGB-typed, so the GPU's separable Gaussian sums
-linearised light while the software backend keeps averaging the stored
-sRGB bytes — the same colour-space split the Surface format section below
-describes for ordinary compositing, here affecting the blur's own
-arithmetic rather than just resampling. The two chains then compute
-genuinely different pictures from the same `radius`: measured across a
-black/white edge, the peak channel divergence is up to 73/255 and the
-blurred profile's own second moment (its *effective* sigma) comes out 3.55
-against a requested-and-delivered 3.00 in software — 18 % wider. Nothing
-here converts between the two spaces; see `blur::gpu`'s "Colour space"
-section for why and what would be needed to close the gap.
+Both backends filter the stored, encoded values (Filter Effects 1's sRGB),
+in either build, so they draw the same picture from the same radius.
+
+### Filters and backdrop filters
+
+`Layer::filter` is CSS `filter`: a chain of `blur`, `brightness`,
+`contrast`, `grayscale`, `hue-rotate`, `invert`, `opacity`, `saturate`,
+`sepia` and `drop-shadow` (`iced_animate::filter`), applied to the layer and
+its members as one group, in the layer's own space, after its rounded
+corners and before its opacity and transform:
+
+```rust,ignore
+use iced_animate::filter::{DropShadow, Filter, FilterList};
+use iced_animate::values::Length;
+
+layer(card())
+    .border_radius(12.0)
+    .filter(FilterList::new([
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(0.0, 6.0), Color::from_rgba(0.0, 0.0, 0.0, 0.4))
+                .with_blur(Length::px(8.0)),
+        ),
+        Filter::Saturate(1.4),
+    ]))
+```
+
+`Layer::backdrop_filter` is CSS `backdrop-filter`: what is painted behind
+the layer, from its nearest backdrop root (a layer with opacity below one,
+a filter, a backdrop filter, a warp or a morph; otherwise the outermost
+layer), filtered with mirrored edges at its border box, cut by its corners
+and drawn under its content. `Layer::backdrop(Backdrop::root().with_edge(
+BackdropEdge::Surrounding))` reads past the box instead, and
+`Backdrop::of(source)` reads a named source as `frosted` does. In a 3D
+rendering context each piece of the plane reads what is painted before that
+piece in the context's depth order.
+
+Both are animatable (`Motion::filter`): lists interpolate function by
+function where they correspond, and switch on the discrete timeline where
+they do not.
+
+Both backends run the same arithmetic: one Gaussian kernel computed in
+`f64` (a true Gaussian, reduced for wide blurs within a measured bound,
+any σ), `f32` intermediates (`Rgba32Float` on wgpu), one rounding at the
+end. A filtered picture is filtered at full resolution and reduced for a
+minified composite; past one texture it is filtered in chunks with no
+seam. See `docs/design/filter.md`.
+
+A third-party `TextureRenderer` implements `filter_texture` (the job is
+`iced_texture_cache::effect::FilterJob`; `Plan::run` is the reference
+executor) and honours `ContextPlane::piece` in `draw_context`.
 
 ### Z-order
 
@@ -420,16 +468,41 @@ follows iced (`ICED_BACKEND=wgpu|tiny-skia` forces one);
 the open trait a custom renderer implements to be cacheable: `record` returns
 `Record::{Fresh, Reused, Uncacheable}`; `fits` tells a widget beforehand
 whether a texture of a size is allowed, and a layer records content too
-large for one in tiles.
+large for one in tiles. A renderer used with `iced_animate::widget::Sized`
+also implements `iced_animate::DeviceGrid`; returning `None` keeps the stock
+`set_scale_factor` fallback, while this crate's renderers report their own
+window's adopted scale. For exact bounded filters, `fits` must accept at
+least 5×5 pixels: one output texel plus the mandatory two-texel
+reconstruction gutter on each side.
 
-### Surface format
+### Colour and formats
 
-With iced's `web-colors` on, the compositor never picks a float swapchain
-format: it prefers `Bgra8Unorm`/`Rgba8Unorm`, then any integer non-sRGB
-format. Stock iced can land in `Rgba16Float` on NVIDIA + Wayland and encode
-sRGB twice ("washed-out" greys). `RUST_LOG=info` prints the adapter's format
-list and the choice once the application installs a `log` backend (the
-examples use `env_logger`).
+Colour is gamma-correct: iced hands linear colours to wgpu, which blends
+them in linear light. iced's own `tiny_skia` backend (stock iced 0.14) hands
+the same colours to tiny-skia sRGB-encoded, which blends the encoded
+values. Each backend keeps ONE blending space for everything it draws,
+flat and 3D alike (D62): linear light on wgpu, encoded sRGB on tiny-skia.
+Exactness is within each backend; the two differ for translucent colour by
+design. Equal opacity does not make them equal either: rasterisation,
+sampling and colour conversion are each backend's own.
+
+This crate has no `web-colors` feature, and **the application must turn
+iced's `web-colors` off in its own `iced` dependency line** (it is one of
+iced's default features; see "Feature flags" below). With `web-colors` on,
+iced writes sRGB-encoded values that the cache textures would encode a
+second time; such a build fails to compile, with a message naming the fix.
+
+The compositor takes the adapter's first sRGB surface format (`Bgra8UnormSrgb`
+on most), else its first usable one with a warning. Cache textures never
+take the surface's format: every cache on wgpu is `CACHE_FORMAT`
+(`Rgba8UnormSrgb`), recorded through an engine and pipelines of that
+format, so a window presenting to `Bgra8UnormSrgb`, `Rgb10a2Unorm` or a
+float format holds the same cache bytes; the format changes only the last
+composite onto the window. When the surface is not `Rgba8UnormSrgb`, the
+store builds a second `iced_wgpu` engine for recordings (its own glyph
+atlas and pipelines). `RUST_LOG=info` prints the adapter's format list and
+the choice once the application installs a `log` backend (the examples use
+`env_logger`).
 
 ### Headless GPU renderers in tests
 
@@ -476,7 +549,6 @@ dropped.
 | `wgpu` | yes | The GPU backend (`iced_wgpu`); textures are GPU textures. |
 | `tiny-skia` | yes | The software backend; caches are pixmaps, resampled on the CPU and composited through the image pipeline, so it enables `iced_tiny_skia/image` (the `image` decoder) even without `image`. |
 | `crisp` | yes | iced's text crispness (`iced_core/crisp`). |
-| `web-colors` | yes | iced's sRGB-in-non-sRGB colour handling; off = gamma-correct linear colour (disable it in your `iced` line too). |
 | `x11`, `wayland` | yes | Linux window platforms for the software path; no effect elsewhere. |
 | `image` | no | The `image` widget. |
 | `svg` | no | The `svg` widget. |
@@ -487,9 +559,10 @@ At least one of `wgpu`, `tiny-skia` must be on (`compile_error!` otherwise).
 Disabling a backend really removes it from the build. `thread-pool` and
 `linux-theme-detection` belong to your own `iced` dependency line.
 
-To turn `web-colors` off (gamma-correct linear colour), disable the defaults
-on **both** lines and re-list what you need; the two lines must agree, since
-`iced` and this crate share one `iced_renderer`:
+There is no `web-colors` feature: colour is gamma-correct (see "Colour and
+formats"). iced enables `web-colors` by default, so an
+application's own `iced` line must disable iced's defaults and re-list what
+it needs; `iced` and this crate share one `iced_renderer`:
 
 ```toml
 [dependencies]
@@ -626,10 +699,11 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
 * A member drawn from one texture into a coarse tile of a group surface is
   prefiltered from its own texture; a member composited minified anywhere
   else is resampled with the composite's kernel, as before.
-* On wgpu a texture that is all of its layer is read through the
-  hardware's bilinear filtering, within 2/255 per channel of the exact
-  texel-by-texel read (measured on NVIDIA, Intel and llvmpipe; see
-  `testing::exact_sampling`); tiles are always read texel by texel.
+* On wgpu every texture is read texel by texel by one exact sampler, never
+  through the hardware's filtering (D65): a layer in one texture reads as
+  the same layer in tiles, byte for byte. This costs more than the
+  hardware's filtering did, most on software adapters (llvmpipe); see
+  `docs/known-issues.md` "D65 cost".
 * Glass over a tiled layer blurs it in parts of the pane, each with a
   gutter as wide as the blur reads: within 1/255 of the same pane over the
   layer in one texture.
@@ -666,9 +740,11 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   drawn at another scale, a window screenshot taken before the redraw —
   is never an image of the wrong frame: an error, or an empty image
   (counted by `testing::frame_mismatches`).
-* A software composite, pane of glass or 3D context whose visible part
+* A generic software composite or 3D context raster whose visible part
   exceeds the software texture limit (below) is not drawn, reported by
-  `log::error!` and counted (`testing::oversized_rasters`).
+  `log::error!` and counted (`testing::oversized_rasters`). Filter and glass
+  inputs use their bounded window/stream paths instead of allocating one
+  hidden whole-source raster.
 * Order follows draw order and layers; there is no explicit z-index.
 * Textures are bounded by the device limit (GPU) or 16 384 px and 256 MiB
   (software); larger content is tiled (above), over a window of at most
@@ -681,11 +757,17 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
 * Native only; wasm is not supported.
 * `frosted` blurs a texture this crate recorded, never the screen: there is
   no `backdrop-filter` over arbitrary content without forking the renderer.
-* A pane drawn before its source shows the source's previous frame.
-* With `web-colors` off, `frosted`'s two backends blur the same `radius` in
-  different colour spaces (linear on wgpu, stored sRGB bytes on
-  `tiny_skia`) and can diverge by up to 73/255 at a high-contrast edge; see
-  "Frosted glass" above.
+* A pane whose source has no completed frame reads a transparent backdrop;
+  later reads adopt completed source versions only at frame boundaries.
+* Filters on both backends operate on the same premultiplied, encoded
+  working bytes. The wgpu boundary converts its native sRGB cache bytes to
+  that representation exactly once on load and back once on store. More
+  generally the two backends still blend translucent colour in different spaces
+  (wgpu in linear light, iced's `tiny_skia` in sRGB-encoded bytes, D62);
+  each is exact within itself, and no cross-backend byte equality is
+  claimed.
+* iced's `web-colors` must be off in the application's `iced` line; a
+  build with it on fails to compile, with a message naming the fix.
 
 ## Related crates
 

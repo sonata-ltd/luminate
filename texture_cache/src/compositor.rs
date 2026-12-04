@@ -67,28 +67,13 @@ mod gpu {
     use crate::record::{GpuContext, WgpuCacheStore};
     use crate::renderer::WgpuRenderer;
 
-    /// Integer surface formats that store iced's sRGB-encoded "web colours"
-    /// unchanged, in order of preference: 8-bit first, so the bytes are
-    /// exactly the bytes iced computed. Float formats (`Rgba16Float`) hold
-    /// linear values and would double-encode every mid-tone; see the README's
-    /// "Surface format" section.
-    const WEB_COLOR_FORMATS: [wgpu::TextureFormat; 3] = [
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgb10a2Unorm,
-    ];
-
-    /// Picks the swapchain format for iced's colour convention.
-    ///
-    /// With gamma correction iced writes linear colours and needs an sRGB
-    /// format. Without it (iced's default `web-colors`) it writes
-    /// sRGB-encoded values that must land in one of [`WEB_COLOR_FORMATS`];
-    /// only if the adapter offers none is its first usable format taken,
-    /// with a warning.
-    pub(crate) fn choose_format(
-        formats: &[wgpu::TextureFormat],
-        gamma_correction: bool,
-    ) -> Option<wgpu::TextureFormat> {
+    /// Picks the swapchain format for gamma-correct linear colour, the
+    /// crate's only colour contract (D60): iced writes linear colours, so
+    /// the first usable sRGB format, else the first usable one with a
+    /// warning. Caches never take it: they are
+    /// [`CACHE_FORMAT`](crate::CACHE_FORMAT), converted to this format only
+    /// by the composite onto the window.
+    pub(crate) fn choose_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
         let usable = || {
             formats
                 .iter()
@@ -96,21 +81,10 @@ mod gpu {
                 .filter(|format| format.required_features() == wgpu::Features::empty())
         };
 
-        if gamma_correction {
-            return usable()
-                .find(wgpu::TextureFormat::is_srgb)
-                .or_else(|| {
-                    log::warn!("no sRGB surface format; colours may be off");
-                    usable().next()
-                })
-                .or_else(|| formats.first().copied());
-        }
-
-        WEB_COLOR_FORMATS
-            .into_iter()
-            .find(|wanted| usable().any(|format| format == *wanted))
+        usable()
+            .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| {
-                log::warn!("no 8-bit or 10-bit unorm surface format; colours may be off");
+                log::warn!("no sRGB surface format; colours may be off");
                 usable().next()
             })
             .or_else(|| formats.first().copied())
@@ -160,8 +134,43 @@ mod gpu {
         .or(Some(requested))
     }
 
+    /// The format a frame presented in `presented` is drawn in (D70),
+    /// logged when it differs. No downlevel flag is required of the adapter:
+    /// since D71 phase 3 the 3D context needs no multisampling and no
+    /// per-sample shading (its stages are plain render passes over
+    /// `Rgba32Uint` data textures), so a GL adapter without
+    /// [`wgpu::DownlevelFlags::MULTISAMPLED_SHADING`] draws it too.
+    fn frame_for(
+        presented: wgpu::TextureFormat,
+        legacy: bool,
+        canonical_supports_samples: bool,
+    ) -> wgpu::TextureFormat {
+        // The existing D70 presentation boundary writes the same stored
+        // bytes to the swapchain. Share the cache engine/primitive storage
+        // when doing so preserves the window's exact sample count.
+        let format = if !legacy && canonical_supports_samples {
+            crate::CACHE_FORMAT
+        } else {
+            crate::blend::frame_format(presented)
+        };
+        if format != presented {
+            log::info!(
+                "the window presents {presented:?}; its frame is drawn in {format:?} and \
+                 converted at presentation (D70)"
+            );
+        }
+        format
+    }
+
     /// Requests a device from `adapter` (default limits first, then
-    /// downlevel) and builds the shared GPU state around it.
+    /// downlevel) and builds the shared GPU state around it. `format` is the
+    /// presentation format. The window keeps its legacy sample-count
+    /// policy; its frame uses the cache format when that exact count is
+    /// supported, then D70 converts at presentation.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep device retry and shared engine selection in one path"
+    )]
     pub(crate) async fn request_gpu(
         adapter: &wgpu::Adapter,
         format: wgpu::TextureFormat,
@@ -170,28 +179,58 @@ mod gpu {
         label: &'static str,
     ) -> Result<GpuContext, Vec<String>> {
         let mut errors = Vec::new();
+        let presented = format;
+        let legacy_format = crate::blend::frame_format(presented);
 
         // Sample counts above 4 are adapter-specific: the device has to be
         // asked for them, and only offers them per format.
         let adapter_specific = adapter
             .features()
             .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
-        let required_features = if adapter_specific {
+        let mut required_features = if adapter_specific {
             wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         } else {
             wgpu::Features::empty()
         };
-        let format_flags = adapter.get_texture_format_features(format).flags;
-        let antialiasing = finest_antialiasing(antialiasing, |samples| {
-            (samples <= 4 || adapter_specific) && format_flags.sample_count_supported(samples)
-        });
+        // D46: timestamps only for a device requested under
+        // `testing::gpu_timestamps` (`timing.rs`), and only where the adapter
+        // has them; every timed pass checks the device's features.
+        if crate::diagnostics::settings().gpu.timestamps
+            && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        // Keep the window's original target-based sample count. Choosing
+        // a common storage format must neither raise nor lower AA. Cache
+        // samples remain selected independently from the cache format.
+        let requested = antialiasing;
+        let antialiasing_for = |format: wgpu::TextureFormat| {
+            let format_flags = adapter.get_texture_format_features(format).flags;
+            finest_antialiasing(requested, |samples| {
+                (samples <= 4 || adapter_specific) && format_flags.sample_count_supported(samples)
+            })
+        };
+        let antialiasing = antialiasing_for(legacy_format);
+        let cache_antialiasing = antialiasing_for(crate::CACHE_FORMAT);
+        let samples = antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count);
+        let format = frame_for(
+            presented,
+            crate::diagnostics::settings().legacy_frame_format,
+            adapter
+                .get_texture_format_features(crate::CACHE_FORMAT)
+                .flags
+                .sample_count_supported(samples),
+        );
         if let Some(antialiasing) = antialiasing {
             log::info!("antialiasing: {}x MSAA", antialiasing.sample_count());
         }
 
         for limits in [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()] {
             let required_limits = wgpu::Limits {
-                max_bind_groups: 2,
+                // iced needs 2; the exact composite (D67) reads its
+                // destination through a third, and its source's stored
+                // bytes (D76) through a fourth: WebGPU's minimum.
+                max_bind_groups: 4,
                 max_non_sampler_bindings: 2048,
                 ..limits
             };
@@ -221,20 +260,55 @@ mod gpu {
                         ),
                     }
 
+                    let engine_span = crate::timing::cpu_span("window Engine new");
+                    crate::diagnostics::add(|local| &local.gpu_engine_builds, 1);
                     let engine = Engine::new(
                         adapter,
                         device.clone(),
                         queue.clone(),
                         format,
                         antialiasing,
-                        shell,
+                        shell.clone(),
                     );
+                    drop(engine_span);
+                    // Caches are recorded in `CACHE_FORMAT` whatever the
+                    // window presents to (D58, D60): one engine when the
+                    // two agree, else a second one for recordings.
+                    let shared_engine =
+                        format == crate::CACHE_FORMAT && antialiasing == cache_antialiasing;
+                    let cache_engine = if shared_engine {
+                        engine.clone()
+                    } else {
+                        log::info!(
+                            "caches recorded in {:?} by an engine of their own (the window presents {format:?})",
+                            crate::CACHE_FORMAT
+                        );
+                        let _span = crate::timing::cpu_span("cache Engine new");
+                        crate::diagnostics::add(|local| &local.gpu_engine_builds, 1);
+                        Engine::new(
+                            adapter,
+                            device.clone(),
+                            queue.clone(),
+                            crate::CACHE_FORMAT,
+                            cache_antialiasing,
+                            shell,
+                        )
+                    };
+                    if std::env::var_os("LUMINATE_BENCH_PIPELINES").is_some() {
+                        eprintln!(
+                            "overview Engine configuration: presented={presented:?} frame={format:?} window_samples={} cache_samples={} shared={shared_engine}",
+                            antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
+                            cache_antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
+                        );
+                    }
 
                     return Ok(GpuContext {
                         engine,
+                        cache_engine,
                         device,
                         queue,
-                        format,
+                        format: presented,
+                        frame_format: format,
                         max_texture_dimension,
                         filter_quality,
                     });
@@ -246,13 +320,26 @@ mod gpu {
         Err(errors)
     }
 
-    /// The format iced's own headless renderer uses.
+    thread_local! {
+        /// See [`force_target_format`].
+        static FORCED_TARGET: std::cell::Cell<Option<wgpu::TextureFormat>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// `testing::force_target_format`: the target of the headless
+    /// renderers this thread builds next.
+    pub(crate) fn force_target_format(format: Option<wgpu::TextureFormat>) {
+        FORCED_TARGET.with(|forced| forced.set(format));
+    }
+
+    /// The format a headless renderer presents to: `Rgba8UnormSrgb`, the
+    /// format iced's own headless renderer uses with gamma correction (the
+    /// cache format, so one engine serves both), unless a test forced
+    /// another.
     pub(crate) fn headless_format() -> wgpu::TextureFormat {
-        if iced_graphics::color::GAMMA_CORRECTION {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        }
+        FORCED_TARGET
+            .with(std::cell::Cell::get)
+            .unwrap_or(crate::CACHE_FORMAT)
     }
 
     /// Serialises the creation of wgpu instances and adapters in this
@@ -349,14 +436,72 @@ mod gpu {
         }
     }
 
+    /// A window's wgpu surface, and what presents a frame onto it (D70: an
+    /// offscreen frame when the surface cannot be drawn into exactly).
+    ///
+    /// Not constructible by user code.
+    pub struct WgpuSurface {
+        surface: wgpu::Surface<'static>,
+        presenter: crate::blend::Presenter,
+    }
+
+    impl std::fmt::Debug for WgpuSurface {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WgpuSurface")
+                .field("presenter", &self.presenter)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// D70: presents the frame `renderer` holds onto `target` (a window's
+    /// surface texture, or a test's): drawn straight into it when it IS a
+    /// frame the exact blend can draw into (the frame format, `COPY_SRC`),
+    /// else drawn into `presenter`'s offscreen frame and converted onto it
+    /// (one more pass, no hardware blending). Each part is submitted.
+    pub(crate) fn present_frame(
+        renderer: &mut WgpuRenderer,
+        gpu: &GpuContext,
+        presenter: &mut crate::blend::Presenter,
+        target: &wgpu::Texture,
+        viewport: &Viewport,
+        background_color: Color,
+    ) {
+        let _span = crate::timing::cpu_span("window present_frame");
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        if crate::blend::Presenter::direct(target, gpu.frame_format) {
+            renderer.present_segments(&view, viewport, background_color);
+            return;
+        }
+        let frame = presenter.offscreen(&gpu.device, gpu.frame_format, target.size());
+        renderer.present_segments(&frame, viewport, background_color);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("iced_texture_cache presentation conversion"),
+            });
+        presenter.convert(&gpu.device, &mut encoder, &view, target.format());
+        let _ = gpu.queue.submit([encoder.finish()]);
+    }
+
     impl WgpuCompositor {
         fn configure(&self, surface: &mut wgpu::Surface<'static>, size: Size<u32>) {
             let gpu = self.store.gpu();
+            // D67: composites onto the frame read it through a copy
+            // (`blend::Destination`); a surface without COPY_SRC (or not in
+            // the frame format) gets an offscreen frame (D70).
+            let copyable = surface
+                .get_capabilities(&self.adapter)
+                .usages
+                .contains(wgpu::TextureUsages::COPY_SRC);
 
             surface.configure(
                 &gpu.device,
                 &wgpu::SurfaceConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: if copyable {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::RENDER_ATTACHMENT
+                    },
                     format: gpu.format,
                     present_mode: self.settings.present_mode,
                     width: size.width,
@@ -371,7 +516,7 @@ mod gpu {
 
     impl iced_graphics::Compositor for WgpuCompositor {
         type Renderer = WgpuRenderer;
-        type Surface = wgpu::Surface<'static>;
+        type Surface = WgpuSurface;
 
         async fn with_backend(
             settings: iced_graphics::Settings,
@@ -420,11 +565,8 @@ mod gpu {
                 capabilities.alpha_modes
             );
 
-            let format = choose_format(
-                &capabilities.formats,
-                iced_graphics::color::GAMMA_CORRECTION,
-            )
-            .ok_or_else(|| request_failed("no compatible surface format"))?;
+            let format = choose_format(&capabilities.formats)
+                .ok_or_else(|| request_failed("no compatible surface format"))?;
 
             // `PostMultiplied` first, mirroring `iced_wgpu`, although every
             // iced pipeline (and the composite pipeline) blends premultiplied.
@@ -474,7 +616,8 @@ mod gpu {
         }
 
         fn create_renderer(&self) -> Self::Renderer {
-            WgpuRenderer::new(self.store.new_renderer(), Arc::clone(&self.store), 1.0)
+            let store = Arc::new(self.store.fork_window());
+            WgpuRenderer::new(store.new_window_renderer(), store, 1.0)
         }
 
         /// # Panics
@@ -496,11 +639,14 @@ mod gpu {
                 self.configure(&mut surface, Size::new(width, height));
             }
 
-            surface
+            WgpuSurface {
+                surface,
+                presenter: crate::blend::Presenter::new(),
+            }
         }
 
         fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-            self.configure(surface, Size::new(width, height));
+            self.configure(&mut surface.surface, Size::new(width, height));
         }
 
         fn information(&self) -> Information {
@@ -520,18 +666,59 @@ mod gpu {
             background_color: Color,
             on_pre_present: impl FnOnce(),
         ) -> Result<(), SurfaceError> {
+            let _present_span = crate::timing::cpu_span("window compositor present total");
+            let before = crate::context_gpu::segment_metrics();
+            let undecided = crate::diagnostics::read(&crate::diagnostics::gpu().context_undecided);
+            let finish_span = crate::timing::cpu_span("window finish_frame");
             // Adopts the viewport's scale factor too, before replaying.
             let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            self.store.begin_frame();
+            drop(finish_span);
             super::skip_mismatch(finished)?;
 
-            iced_wgpu::window::compositor::present(
-                renderer.inner_mut(),
-                surface,
+            // `iced_wgpu::window::compositor::present`, through the
+            // presenter (D70).
+            let acquire_span = crate::timing::cpu_span("surface acquire");
+            let frame = surface
+                .surface
+                .get_current_texture()
+                .map_err(|error| match error {
+                    wgpu::SurfaceError::Timeout => SurfaceError::Timeout,
+                    wgpu::SurfaceError::Outdated => SurfaceError::Outdated,
+                    wgpu::SurfaceError::Lost => SurfaceError::Lost,
+                    wgpu::SurfaceError::OutOfMemory => SurfaceError::OutOfMemory,
+                    wgpu::SurfaceError::Other => SurfaceError::Other,
+                })?;
+            drop(acquire_span);
+            present_frame(
+                renderer,
+                self.store.gpu(),
+                &mut surface.presenter,
+                &frame.texture,
                 viewport,
                 background_color,
-                on_pre_present,
-            )
+            );
+            let boundary_span = crate::timing::cpu_span("publication frame boundary");
+            renderer.store_frame_boundary();
+            drop(boundary_span);
+            on_pre_present();
+            {
+                let _span = crate::timing::cpu_span("surface present call");
+                frame.present();
+            }
+            if crate::timing::cpu_enabled() {
+                let after = crate::context_gpu::segment_metrics();
+                eprintln!(
+                    "overview present counters: segments={} presents={} submissions={} readbacks={} read_wait_us={} undecided={}",
+                    after.segments - before.segments,
+                    after.presents - before.presents,
+                    after.submissions - before.submissions,
+                    after.readbacks - before.readbacks,
+                    (after.wait_ns - before.wait_ns) / 1000,
+                    crate::diagnostics::read(&crate::diagnostics::gpu().context_undecided)
+                        - undecided,
+                );
+            }
+            Ok(())
         }
 
         fn screenshot(
@@ -542,14 +729,17 @@ mod gpu {
         ) -> Vec<u8> {
             // Adopts the viewport's scale factor too, before replaying.
             let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            self.store.begin_frame();
             if super::skip_mismatch(finished).is_err() {
                 // Never an image of a frame drawn for another scale: iced
                 // takes this one from the last frame drawn, without a
                 // redraw.
                 return Vec::new();
             }
-            renderer.inner_mut().screenshot(viewport, background_color)
+            renderer.capture_backend(
+                viewport.physical_size(),
+                viewport.scale_factor(),
+                background_color,
+            )
         }
     }
 
@@ -558,6 +748,26 @@ mod gpu {
         use super::*;
         use iced_graphics::Antialiasing as Aa;
         use wgpu::TextureFormat as F;
+
+        #[test]
+        fn canonical_frame_requires_the_same_supported_sample_count() {
+            assert_eq!(
+                super::frame_for(F::Bgra8UnormSrgb, false, true),
+                crate::CACHE_FORMAT
+            );
+            assert_eq!(
+                super::frame_for(F::Bgra8UnormSrgb, false, false),
+                F::Bgra8UnormSrgb
+            );
+            assert_eq!(
+                super::frame_for(F::Bgra8UnormSrgb, true, true),
+                F::Bgra8UnormSrgb
+            );
+            assert_eq!(
+                super::frame_for(F::Rgba16Float, true, true),
+                crate::CACHE_FORMAT
+            );
+        }
 
         #[test]
         fn antialiasing_takes_the_finest_supported_samples_up_to_eight() {
@@ -611,47 +821,26 @@ mod gpu {
         ];
 
         #[test]
-        fn web_colours_never_land_in_a_float_format() {
-            assert_eq!(choose_format(&NVIDIA, false), Some(F::Bgra8Unorm));
-            assert_eq!(choose_format(&INTEL, false), Some(F::Bgra8Unorm));
-        }
-
-        #[test]
-        fn gamma_correction_takes_an_srgb_format() {
-            assert_eq!(choose_format(&NVIDIA, true), Some(F::Bgra8UnormSrgb));
-        }
-
-        #[test]
-        fn ten_bit_unorm_is_the_third_choice() {
-            let only_ten_bit = [F::Bgra8UnormSrgb, F::Rgba16Float, F::Rgb10a2Unorm];
-            assert_eq!(choose_format(&only_ten_bit, false), Some(F::Rgb10a2Unorm));
-        }
-
-        #[test]
-        fn unlisted_integer_formats_are_not_picked_over_the_first_usable_one() {
-            // `Rgb10a2Uint` is integer and non-sRGB, but not a web-colour
-            // format: the allow-list falls through to the first usable format.
-            let odd = [F::Bgra8UnormSrgb, F::Rgb10a2Uint];
-            assert_eq!(choose_format(&odd, false), Some(F::Bgra8UnormSrgb));
+        fn an_srgb_format_is_taken_first() {
+            assert_eq!(choose_format(&NVIDIA), Some(F::Bgra8UnormSrgb));
+            assert_eq!(choose_format(&INTEL), Some(F::Bgra8UnormSrgb));
         }
 
         #[test]
         fn feature_gated_formats_are_skipped_even_as_a_last_resort() {
             let gated_first = [F::Rgba16Unorm, F::Bgra8UnormSrgb];
-            assert_eq!(choose_format(&gated_first, false), Some(F::Bgra8UnormSrgb));
-            assert_eq!(choose_format(&gated_first, true), Some(F::Bgra8UnormSrgb));
+            assert_eq!(choose_format(&gated_first), Some(F::Bgra8UnormSrgb));
+            let gated_only_before = [F::Rgba16Unorm, F::Rgba16Float];
+            assert_eq!(choose_format(&gated_only_before), Some(F::Rgba16Float));
         }
 
         #[test]
         fn last_resort_is_the_adapters_first_usable_format() {
-            let only_float_and_srgb = [F::Bgra8UnormSrgb, F::Rgba16Float];
-            assert_eq!(
-                choose_format(&only_float_and_srgb, false),
-                Some(F::Bgra8UnormSrgb)
-            );
+            let float_first = [F::Rgba16Float, F::Rgb10a2Unorm];
+            assert_eq!(choose_format(&float_first), Some(F::Rgba16Float));
             let no_srgb = [F::Bgra8Unorm];
-            assert_eq!(choose_format(&no_srgb, true), Some(F::Bgra8Unorm));
-            assert_eq!(choose_format(&[], false), None);
+            assert_eq!(choose_format(&no_srgb), Some(F::Bgra8Unorm));
+            assert_eq!(choose_format(&[]), None);
         }
     }
 }
@@ -659,23 +848,46 @@ mod gpu {
 #[cfg(feature = "wgpu")]
 pub use gpu::WgpuCompositor;
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::{ProbeLock, headless_format, instance_flags, request_gpu};
+pub(crate) use gpu::{
+    ProbeLock, force_target_format, headless_format, instance_flags, present_frame, request_gpu,
+};
 
 #[cfg(feature = "tiny-skia")]
 mod cpu {
     use super::{Arc, Color, Information, Shell, SurfaceError, Viewport, compositor};
 
+    use std::num::NonZeroU32;
+
     use crate::FilterQuality;
     use crate::record::TinySkiaCacheStore;
     use crate::renderer::TinySkiaRenderer;
+    use crate::soft_present::History;
 
     /// The software compositor: iced's `tiny_skia` compositor plus a
-    /// `TinySkiaCacheStore`.
+    /// `TinySkiaCacheStore`, presenting through luminate's own present
+    /// (`soft_present`).
     ///
     /// Not constructible by user code; see [`Compositor`](super::Compositor).
     pub struct TinySkiaCompositor {
         inner: iced_tiny_skia::window::Compositor,
+        context: softbuffer::Context<Box<dyn compositor::Display>>,
         store: Arc<TinySkiaCacheStore>,
+    }
+
+    /// A window's software surface: `iced_tiny_skia`'s, with luminate's
+    /// present history (`soft_present`).
+    ///
+    /// Not constructible by user code.
+    pub struct TinySkiaSurface {
+        window: softbuffer::Surface<Box<dyn compositor::Display>, Box<dyn compositor::Window>>,
+        clip_mask: tiny_skia::Mask,
+        history: History,
+    }
+
+    impl std::fmt::Debug for TinySkiaSurface {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TinySkiaSurface").finish_non_exhaustive()
+        }
     }
 
     impl std::fmt::Debug for TinySkiaCompositor {
@@ -686,7 +898,7 @@ mod cpu {
 
     impl iced_graphics::Compositor for TinySkiaCompositor {
         type Renderer = TinySkiaRenderer;
-        type Surface = iced_tiny_skia::window::Surface;
+        type Surface = TinySkiaSurface;
 
         async fn with_backend(
             settings: iced_graphics::Settings,
@@ -698,12 +910,15 @@ mod cpu {
             let inner =
                 <iced_tiny_skia::window::Compositor as iced_graphics::Compositor>::with_backend(
                     settings,
-                    display,
+                    display.clone(),
                     compatible_window,
                     shell,
                     backend,
                 )
                 .await?;
+            // As `iced_tiny_skia::window::compositor::new` builds its own.
+            let context = softbuffer::Context::new(Box::new(display) as _)
+                .expect("Create softbuffer context");
 
             log::info!("using the tiny_skia software backend");
 
@@ -717,6 +932,7 @@ mod cpu {
 
             Ok(Self {
                 inner,
+                context,
                 store: Arc::new(TinySkiaCacheStore::new(
                     settings.default_font,
                     settings.default_text_size,
@@ -725,20 +941,44 @@ mod cpu {
         }
 
         fn create_renderer(&self) -> Self::Renderer {
-            TinySkiaRenderer::new(self.inner.create_renderer(), Arc::clone(&self.store), 1.0)
+            TinySkiaRenderer::new(
+                self.inner.create_renderer(),
+                Arc::new(self.store.fork_window()),
+                1.0,
+            )
         }
 
+        // As `iced_tiny_skia::window::Compositor`'s.
         fn create_surface<W: compositor::Window + Clone>(
             &mut self,
             window: W,
             width: u32,
             height: u32,
         ) -> Self::Surface {
-            self.inner.create_surface(window, width, height)
+            let window = softbuffer::Surface::new(&self.context, Box::new(window) as _)
+                .expect("Create softbuffer surface for window");
+            let mut surface = TinySkiaSurface {
+                window,
+                clip_mask: tiny_skia::Mask::new(1, 1).expect("Create clip mask"),
+                history: History::default(),
+            };
+            if width > 0 && height > 0 {
+                self.configure_surface(&mut surface, width, height);
+            }
+            surface
         }
 
+        // As `iced_tiny_skia::window::Compositor`'s.
         fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-            self.inner.configure_surface(surface, width, height);
+            surface
+                .window
+                .resize(
+                    NonZeroU32::new(width).expect("Non-zero width"),
+                    NonZeroU32::new(height).expect("Non-zero height"),
+                )
+                .expect("Resize surface");
+            surface.clip_mask = tiny_skia::Mask::new(width, height).expect("Create clip mask");
+            surface.history.clear();
         }
 
         fn information(&self) -> Information {
@@ -755,16 +995,39 @@ mod cpu {
         ) -> Result<(), SurfaceError> {
             // Adopts the viewport's scale factor too, before replaying.
             let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            self.store.begin_frame();
+            renderer.store_frame_boundary();
             super::skip_mismatch(finished)?;
 
-            self.inner.present(
-                renderer.inner_mut(),
-                surface,
+            renderer.finish_soft_segments(
+                viewport.physical_size(),
+                viewport.scale_factor(),
+                background_color,
+            );
+            renderer.store_frame_boundary();
+
+            // `iced_tiny_skia::window::compositor::present`, with luminate's
+            // damage (`soft_present`).
+            let mut buffer = surface
+                .window
+                .buffer_mut()
+                .map_err(|_| SurfaceError::Lost)?;
+            let age = buffer.age();
+            let start = std::time::Instant::now();
+            let drawn = surface.history.draw(
+                renderer.inner_mut().real(),
+                &mut buffer,
+                &mut surface.clip_mask,
+                age,
                 viewport,
                 background_color,
-                on_pre_present,
-            )
+            );
+            log::trace!(
+                "software present: drawn={} us={}",
+                u8::from(drawn),
+                start.elapsed().as_micros()
+            );
+            on_pre_present();
+            buffer.present().map_err(|_| SurfaceError::Lost)
         }
 
         fn screenshot(
@@ -775,15 +1038,20 @@ mod cpu {
         ) -> Vec<u8> {
             // Adopts the viewport's scale factor too, before replaying.
             let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            self.store.begin_frame();
+            renderer.store_frame_boundary();
             if super::skip_mismatch(finished).is_err() {
                 // Never an image of a frame drawn for another scale: iced
                 // takes this one from the last frame drawn, without a
                 // redraw.
                 return Vec::new();
             }
+            renderer.finish_soft_segments(
+                viewport.physical_size(),
+                viewport.scale_factor(),
+                background_color,
+            );
             self.inner
-                .screenshot(renderer.inner_mut(), viewport, background_color)
+                .screenshot(renderer.inner_mut().real(), viewport, background_color)
         }
     }
 }
@@ -795,19 +1063,22 @@ pub use cpu::TinySkiaCompositor;
 mod tests {
     use std::sync::Arc;
 
-    use iced_core::{Font, Pixels, Rectangle, Size};
+    use iced_core::renderer::Quad;
+    use iced_core::{Background, Color, Font, Pixels, Rectangle, Size};
     use iced_graphics::compositor::SurfaceError;
 
     use crate::record::TinySkiaCacheStore;
     use crate::renderer::TinySkiaRenderer;
+    use crate::{TextureCache, TextureRenderer};
 
-    /// Two windows of one compositor: two renderers on one store.
+    /// Two windows of one compositor: private content stores in one
+    /// publication domain.
     fn windows() -> (TinySkiaRenderer, TinySkiaRenderer) {
         let store = Arc::new(TinySkiaCacheStore::new(Font::DEFAULT, Pixels(16.0)));
         let window = || {
             TinySkiaRenderer::new(
                 iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0)),
-                Arc::clone(&store),
+                Arc::new(store.fork_window()),
                 1.0,
             )
         };
@@ -842,5 +1113,91 @@ mod tests {
             assert_eq!(present(&mut high, 2.0), Ok(()));
             assert_eq!(present(&mut low, 1.0), Ok(()));
         }
+    }
+
+    /// D27: a public cache identity is a source identity, not a compositor
+    /// entry key shared by its windows. Each top-level renderer owns its
+    /// content slot and immutable snapshot clock, whichever window draws
+    /// first. Nested recorders still share their owning window's slot.
+    #[test]
+    fn compositor_windows_isolate_the_same_cache_handle_in_both_draw_orders() {
+        fn check(reverse: bool) {
+            let (mut red, mut blue) = windows();
+            let source = TextureCache::new();
+            let record = |renderer: &mut TinySkiaRenderer, size, colour| {
+                assert_eq!(
+                    TextureRenderer::record(renderer, &source, size, 1.0, |nested| {
+                        iced_core::Renderer::fill_quad(
+                            nested,
+                            Quad {
+                                bounds: Rectangle::with_size(Size::new(
+                                    size.width as f32,
+                                    size.height as f32,
+                                )),
+                                ..Quad::default()
+                            },
+                            Background::Color(colour),
+                        );
+                    }),
+                    crate::Record::Fresh
+                );
+            };
+            let red_size = Size::new(2, 1);
+            let blue_size = Size::new(1, 2);
+            if reverse {
+                record(&mut blue, blue_size, Color::from_rgb8(0, 0, 255));
+                record(&mut red, red_size, Color::from_rgb8(255, 0, 0));
+            } else {
+                record(&mut red, red_size, Color::from_rgb8(255, 0, 0));
+                record(&mut blue, blue_size, Color::from_rgb8(0, 0, 255));
+            }
+
+            assert_eq!(
+                red.stored_texture_bytes(source.id()),
+                Some((red_size, [255, 0, 0, 255].repeat(2)))
+            );
+            assert_eq!(
+                blue.stored_texture_bytes(source.id()),
+                Some((blue_size, [0, 0, 255, 255].repeat(2)))
+            );
+            assert_ne!(red.snapshots().id(), blue.snapshots().id());
+        }
+
+        check(false);
+        check(true);
+    }
+
+    #[test]
+    fn cpu_transfer_preserves_premultiplied_bytes_dimensions_and_scale() {
+        let (mut publisher, reader) = windows();
+        let source = TextureCache::new();
+        let size = Size::new(3, 2);
+        let scale = 1.25;
+        assert_eq!(
+            TextureRenderer::record(&mut publisher, &source, size, scale, |nested| {
+                iced_core::Renderer::fill_quad(
+                    nested,
+                    Quad {
+                        bounds: Rectangle::with_size(Size::new(2.4, 1.6)),
+                        ..Quad::default()
+                    },
+                    Background::Color(Color::from_rgba8(37, 149, 233, 0.37)),
+                );
+            }),
+            crate::Record::Fresh
+        );
+        let original = publisher.stored_texture_bytes(source.id()).unwrap();
+        let image = publisher.export_transfer_image(&source).unwrap();
+        assert_eq!(image.size, size);
+        assert_eq!(image.scale, scale);
+        assert_eq!(
+            image.encoding,
+            crate::TransferEncoding::EncodedSrgbPremultipliedRgba8
+        );
+        assert_eq!(&*image.bytes, original.1.as_slice());
+
+        let imported = reader.import_transfer_image(&image).unwrap();
+        assert_eq!(reader.stored_texture_bytes(imported.id()), Some(original));
+        assert_eq!(reader.recorded_of(&imported), Some((size, scale)));
     }
 }

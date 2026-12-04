@@ -8,6 +8,7 @@
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
+mod space;
 
 use std::time::Duration;
 
@@ -20,9 +21,10 @@ use iced::{Color, Degrees, Event, Point, Rectangle, Size, Vector, mouse, window}
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::container;
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia, texture_count};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia, texture_count};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{FilterQuality, Renderer, layer};
+use space::Space;
 
 /// Video memory a GPU renderer of a test here is expected to use, in MiB,
 /// where it is more than the file's default (`headless_wgpu`); measured
@@ -165,8 +167,6 @@ fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
 /// gap or overlap differs by far more: without the gutter, 157; without the
 /// partition, 68.
 fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
-    // Compared reconstruction for reconstruction: see `tests/lod.rs`.
-    exact_sampling(true);
     for (turn, opacity, member) in [
         (0.0, 1.0, false),
         (9.0, 1.0, false),
@@ -204,8 +204,7 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
 /// A genie and a morph shape the layer as a whole: the same tiled as not,
 /// exactly.
 fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
-    // Compared reconstruction for reconstruction: see `tests/lod.rs`.
-    exact_sampling(true);
+    iced_texture_cache::testing::composition_runs(true);
     let warped = |kind: u8, resolution: f32| -> El<'static> {
         // Shrunk twenty times over: the four tiles meet in the window.
         let content = layer(canvas(Grid).width(2000.0).height(2000.0))
@@ -267,8 +266,7 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
 fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
     use iced_texture_cache::scrollable;
     use iced_texture_cache::transform::scene::TransformStyle;
-    // Compared reconstruction for reconstruction: see `tests/lod.rs`.
-    exact_sampling(true);
+    let space = Space::of(&renderer());
     let group = |context: bool| -> El<'static> {
         let square = layer(
             container(iced::widget::space())
@@ -319,10 +317,17 @@ fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
             .max()
             .unwrap_or(0);
         assert!(worst == 0, "context {context}: differs by {worst}");
-        // Green over the checks at half opacity, once: never a darker green.
+        // The member, opaque green in the group, the group at half opacity
+        // over the white page, once: exactly that mix in the backend's own
+        // blending space (D62), rounded either way when stored — never a
+        // darker green (blended twice). Takeover 35: was `g > 150 && r < 150`,
+        // an encoded-space threshold no linear-light mix meets (r = 188).
+        let want: [f64; 3] = std::array::from_fn(|c| space.over([0, 204, 0][c], 0.5, 255));
         assert!(
-            tiles.chunks(4).any(|p| p[1] > 150 && p[0] < 150),
-            "context {context}: no member"
+            tiles
+                .chunks(4)
+                .any(|p| (0..3).all(|c| space::holds(p[c], want[c]))),
+            "context {context}: no member (want {want:?})"
         );
     }
 }

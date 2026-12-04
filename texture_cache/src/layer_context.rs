@@ -115,6 +115,32 @@ pub(crate) enum Role {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    static READER_OWNERS: RefCell<Vec<Rc<Node>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Every Cached layout is an ownership boundary, including nested caches.
+/// A fresh layout replaces declarations; it never accumulates stale readers.
+pub(crate) fn with_reader_owner<R>(node: Rc<Node>, f: impl FnOnce() -> R) -> R {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            READER_OWNERS.with(|owners| {
+                let _ = owners.borrow_mut().pop();
+            });
+        }
+    }
+    node.reader_declarations.borrow_mut().clear();
+    READER_OWNERS.with(|owners| owners.borrow_mut().push(node));
+    let _guard = Pop;
+    f()
+}
+
+pub(crate) fn declare_reader(declaration: crate::node::ReaderDeclaration) {
+    READER_OWNERS.with(|owners| {
+        if let Some(owner) = owners.borrow().last() {
+            owner.reader_declarations.borrow_mut().push(declaration);
+        }
+    });
 }
 
 /// Runs `f` inside `frame`.

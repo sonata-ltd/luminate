@@ -703,14 +703,14 @@ fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
 /// The space a stop's colour leaves are in, and its hue method when it is
 /// polar (opt-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct LeafSpace {
-    space: ColorSpace,
+pub(crate) struct LeafSpace {
+    pub(crate) space: ColorSpace,
     hue: Option<HueMethod>,
     /// Read back as a legacy colour (both ends legacy, sRGB).
     legacy: bool,
 }
 
-fn leaf_space(stops: StopAnimation, a_legacy: bool, b_legacy: bool) -> LeafSpace {
+pub(crate) fn leaf_space(stops: StopAnimation, a_legacy: bool, b_legacy: bool) -> LeafSpace {
     match stops {
         StopAnimation::Default | StopAnimation::In(Interpolation::Default) => {
             if a_legacy && b_legacy {
@@ -752,14 +752,14 @@ fn powerless(space: ColorSpace, c: [f64; 3]) -> bool {
 }
 
 /// `color` in `space`, components and alpha, missing as `None`.
-fn components(color: &StopColor, space: ColorSpace) -> ([Option<f64>; 3], Option<f64>) {
+pub(crate) fn components(color: &StopColor, space: ColorSpace) -> ([Option<f64>; 3], Option<f64>) {
     let converted = color::convert(color, space);
     (converted.components, converted.alpha)
 }
 
 /// Premultiplied leaves from plain components (the hue, if any, is not
 /// premultiplied).
-fn premultiply(space: ColorSpace, c: [f64; 3], alpha: f64) -> [f32; 4] {
+pub(crate) fn premultiply(space: ColorSpace, c: [f64; 3], alpha: f64) -> [f32; 4] {
     let hue = color::hue_index(space);
     let mut out = [0.0_f32; 4];
     for i in 0..3 {
@@ -769,7 +769,7 @@ fn premultiply(space: ColorSpace, c: [f64; 3], alpha: f64) -> [f32; 4] {
     out
 }
 
-fn unpremultiply(space: ColorSpace, leaves: [f32; 4]) -> ([f64; 3], f64) {
+pub(crate) fn unpremultiply(space: ColorSpace, leaves: [f32; 4]) -> ([f64; 3], f64) {
     let hue = color::hue_index(space);
     let alpha = f64::from(leaves[3]);
     let mut c = [0.0; 3];
@@ -906,7 +906,7 @@ struct Live {
 /// The timeline of a discrete switch and the progress it switches at.
 /// The timeline of a discrete switch, the progress it switches at, and,
 /// for a monotonic timeline, how long after its start it switches.
-fn timeline(curve: Curve, discrete: Discrete) -> (Curve, f32, Option<Duration>) {
+pub(crate) fn timeline(curve: Curve, discrete: Discrete) -> (Curve, f32, Option<Duration>) {
     match (discrete, curve.kind()) {
         (Discrete::SpringThreshold, _) | (Discrete::Default, CurveKind::Ease { .. }) => {
             (curve.once(), 0.5, None)
@@ -927,7 +927,7 @@ fn timeline(curve: Curve, discrete: Discrete) -> (Curve, f32, Option<Duration>) 
     }
 }
 
-fn instant(clock: u64, after: Option<Duration>) -> Option<u64> {
+pub(crate) fn instant(clock: u64, after: Option<Duration>) -> Option<u64> {
     after.map(|after| clock.saturating_add(u64::try_from(after.as_nanos()).unwrap_or(u64::MAX)))
 }
 
@@ -1298,7 +1298,14 @@ impl Live {
         // its source's leaves, moving as they do.
         let mut plans = Vec::with_capacity(stops.len());
         for (k, (_, color)) in stops.iter().enumerate().take(count) {
-            match plan_color(&self.stops[k % n], color, self.options.stops, leaves) {
+            let source = &self.stops[k % n];
+            match plan_color(
+                &source.color,
+                source.space,
+                color,
+                self.options.stops,
+                leaves,
+            ) {
                 Some(plan) => plans.push(plan),
                 None => return false,
             }
@@ -1358,7 +1365,7 @@ impl Live {
         }
         for ((stop, (at, _)), plan) in self.stops.iter_mut().zip(&stops).zip(plans) {
             at.retarget(&mut stop.at, leaves);
-            apply_color(stop, plan, leaves);
+            apply_color(&stop.color, &mut stop.space, plan, leaves);
         }
         for (hint, to) in self.hints.iter_mut().zip(&hints) {
             to.retarget(hint, leaves);
@@ -1558,7 +1565,7 @@ impl Reader for Live_Now<'_, '_> {
 
 /// A stop colour's retarget (R4.7), formed before any leaf changes.
 #[derive(Debug, Clone, Copy)]
-struct ColorPlan {
+pub(crate) struct ColorPlan {
     space: LeafSpace,
     /// The leaves converted into the new space: (position, velocity).
     converted: Option<[(f32, f32); 4]>,
@@ -1576,21 +1583,22 @@ struct ColorPlan {
 ///
 /// `None` when a converted position or velocity, or the goal, is past
 /// `f32`: the pair is then not representable leaf by leaf.
-fn plan_color(
-    stop: &StopState,
+pub(crate) fn plan_color(
+    stop_color: &[Leaf; 4],
+    stop_space: LeafSpace,
     color: &StopColor,
     stops: StopAnimation,
     leaves: &Leaves<'_>,
 ) -> Option<ColorPlan> {
-    let space = leaf_space(stops, stop.space.legacy, color.is_legacy());
-    let mut now = stop.color.map(|leaf| leaves.value(leaf));
+    let space = leaf_space(stops, stop_space.legacy, color.is_legacy());
+    let mut now = stop_color.map(|leaf| leaves.value(leaf));
     let mut converted = None;
-    if space.space != stop.space.space {
-        let velocity = stop.color.map(|leaf| leaves.velocity(leaf));
-        let to = convert_leaves(stop.space.space, space.space, now);
+    if space.space != stop_space.space {
+        let velocity = stop_color.map(|leaf| leaves.velocity(leaf));
+        let to = convert_leaves(stop_space.space, space.space, now);
         let h = 1e-3_f32;
         let ahead: [f32; 4] = std::array::from_fn(|i| now[i] + velocity[i] * h);
-        let ahead = convert_leaves(stop.space.space, space.space, ahead);
+        let ahead = convert_leaves(stop_space.space, space.space, ahead);
         let pairs: [(f32, f32); 4] = std::array::from_fn(|i| (to[i], (ahead[i] - to[i]) / h));
         if !pairs.iter().all(|(p, v)| p.is_finite() && v.is_finite()) {
             return None;
@@ -1640,22 +1648,27 @@ fn plan_color(
 }
 
 /// Carries out [`plan_color`]'s plan.
-fn apply_color(stop: &mut StopState, plan: ColorPlan, leaves: &mut Leaves<'_>) {
+pub(crate) fn apply_color(
+    stop_color: &[Leaf; 4],
+    stop_space: &mut LeafSpace,
+    plan: ColorPlan,
+    leaves: &mut Leaves<'_>,
+) {
     if let Some(pairs) = plan.converted {
-        for (leaf, (position, velocity)) in stop.color.iter().zip(pairs) {
+        for (leaf, (position, velocity)) in stop_color.iter().zip(pairs) {
             leaves.reseat(*leaf, position, velocity, position);
         }
     }
-    stop.space = plan.space;
+    *stop_space = plan.space;
     if let Some((h, to)) = plan.jump {
-        leaves.reseat(stop.color[h], to, 0.0, to);
+        leaves.reseat(stop_color[h], to, 0.0, to);
     }
     if let Some((h, delta)) = plan.shift
         && delta != 0.0
     {
-        leaves.shift(stop.color[h], delta);
+        leaves.shift(stop_color[h], delta);
     }
-    for (leaf, value) in stop.color.iter().zip(plan.goal) {
+    for (leaf, value) in stop_color.iter().zip(plan.goal) {
         leaves.retarget(*leaf, value);
     }
 }

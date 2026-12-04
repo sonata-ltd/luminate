@@ -1,37 +1,55 @@
-//! Drawing a 3D rendering context: its planes in the exact order
-//! [`scene::order`] gives, intersections and all, with four coverage samples
-//! per pixel on both backends.
+//! Drawing a 3D rendering context (D71 phase 3): its planes as one
+//! depth-ordered block, each device pixel partitioned by visibility and
+//! valued once, on both backends.
 //!
-//! Every edge inside a context — the planes' own outlines, the lines where
-//! two planes cut each other and the seams of a split — is resolved by
-//! sample coverage, not by an analytic ramp: two pieces of one plane meet
-//! along a shared edge, and each sample belongs to exactly one of them, so
-//! nothing cracks, haloes or blends twice. Each piece is shaded once per
-//! pixel, at the pixel's centre, through its plane's own inverse map, so
-//! pieces of one plane shade alike and a split is invisible. Translucent
-//! planes blend back to front per sample.
+//! Every plane covers the exact area of its footprint in each pixel (its
+//! box, rounded shape, clip and the near cut; see `context/visibility.rs`),
+//! and where two planes overlap, the one nearer the eye at each point is in
+//! front (D78): post-projective depth from the plane's exact supporting
+//! plane (D110), planes of one supporting plane tied by painting order. A
+//! pixel is the area-weighted `over` of its visibility regions, quantised
+//! once at the store (D77, D93). Each plane is shaded once per pixel, at the
+//! pixel's centre through its own original map, clamped to its own picture
+//! when the centre falls outside it (D83, D96).
 //!
-//! The samples sit at the four standard positions WebGPU guarantees for 4×
-//! multisampling, and a sample on an edge belongs to the piece the edge is a
-//! top or left edge of, as a GPU's rasteriser decides it; the software
-//! rasteriser here follows both, so the two backends draw alike.
-//!
-//! [`scene::order`]: iced_animate::transform::scene::order
+//! The MSAA ping-pong, the per-sample shading and the resolve of the
+//! earlier context are gone: the GPU evaluates the same partition per pixel
+//! (`context_gpu.rs`, `shader/context.wgsl`), from a stage that stores each
+//! plane's sample and a stage that composites every pixel once (D80).
 
-use iced_animate::transform::scene::{self, BackfaceVisibility, Fragment};
-use iced_animate::transform::{Affine, Homography, Matrix3d};
+pub(crate) mod certified;
+pub(crate) mod gpu_plan;
+#[cfg(test)]
+mod gpu_tests;
+pub(crate) mod visibility;
+
+#[cfg(test)]
+mod tests;
+
+use iced_animate::transform::scene::{self, BackfaceVisibility};
+use iced_animate::transform::{Affine, Matrix3d};
 use iced_core::{Point, Rectangle, Size, border};
 
 use crate::texture_cache::TextureCache;
 
-#[cfg(any(feature = "tiny-skia", test))]
-/// The four sample positions of 4× multisampling, within a pixel.
-pub(crate) const SAMPLES: [(f32, f32); 4] = [
-    (0.375, 0.125),
-    (0.875, 0.375),
-    (0.125, 0.625),
-    (0.625, 0.875),
-];
+/// Exact identity of the authored/storage source selected for a plane before
+/// a backend freezes it into a fresh allocation. Tile/chunk selection updates
+/// this evidence; deferred alias replacement deliberately does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ContextSourceEvidence {
+    pub(crate) id: crate::TextureCacheId,
+    pub(crate) generation: u64,
+}
+
+/// One device-lattice raster containing only R2-F footprint results. The
+/// original plane remains bound for D43 point pixels; the sample shader
+/// selects this cache only where the canonical `ReadMap` is minifying.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SnapshotArea {
+    pub(crate) cache: TextureCache,
+    pub(crate) origin: (i32, i32),
+    pub(crate) size: iced_core::Size<u32>,
+}
 
 /// One plane of a 3D rendering context, as a
 /// [`TextureRenderer::draw_context`](crate::TextureRenderer::draw_context)
@@ -41,6 +59,8 @@ pub(crate) const SAMPLES: [(f32, f32); 4] = [
 pub struct ContextPlane {
     /// The texture the plane shows.
     pub cache: TextureCache,
+    /// The semantic storage source accepted before deferred backend freezing.
+    pub(crate) source_evidence: ContextSourceEvidence,
     /// Where the texture lies in the plane's own layout space, padding
     /// included.
     pub bounds: Rectangle,
@@ -57,8 +77,7 @@ pub struct ContextPlane {
     /// How the texture is reconstructed, as a composite of it would be.
     pub filter: crate::FilterQuality,
     /// The clips of the layers around the plane, in the space the context
-    /// is drawn into: its pieces are cut to it before they are covered, so
-    /// the samples resolve the clip's edges too.
+    /// is drawn into: its footprint is cut to it.
     pub(crate) clip: Option<crate::clip::ClipPolygon>,
     /// The box whose corners are rounded, when it is more than `content`:
     /// for one tile of a layer, the whole layer's.
@@ -67,9 +86,85 @@ pub struct ContextPlane {
     /// rectangle and texels per unit. Its texture is read as a window of the
     /// layer's texel grid, with the arithmetic the whole layer is read with.
     pub(crate) window: Option<(Rectangle, f32)>,
+    /// D83: storage pieces share one centre-selected source, independently
+    /// of their clipped footprints and their paint order.
+    pub(crate) sample_family: u64,
+    pub(crate) sample_grid: Option<crate::sampling::SourceGrid>,
+    pub(crate) sample_owned: Option<[f32; 4]>,
+    /// D44: immutable native snapshot bytes sampled by this deferred plane.
+    /// Run boundaries prepare the sparse mip windows before any accepted
+    /// source handle can be rerecorded. Software evaluates them directly;
+    /// wgpu replaces them with one exact device-raster read while retaining
+    /// this plane's independent coverage and ordering geometry.
+    pub(crate) snapshot: Option<crate::snapshot_mip::Sampling>,
+    /// Software's immutable sparse mip windows for [`Self::snapshot`].
+    /// Filled exactly once at the deferred run boundary.
+    #[cfg(feature = "tiny-skia")]
+    pub(crate) snapshot_prepared: Option<std::sync::Arc<crate::snapshot_mip::Prepared>>,
+    /// Wgpu's R2-F-only device raster. Point pixels continue through the
+    /// original cache and reconstruction kernel bit for bit.
+    pub(crate) snapshot_area: Option<SnapshotArea>,
+    /// A sampling map independent of this plane's coverage transform. Wgpu
+    /// uses it after integrating a snapshot footprint into a device raster.
+    pub(crate) sample_read: Option<crate::read::ReadMap>,
+    /// Source data retained for D83 although its authored cut has no
+    /// surviving geometry. Never ordered, covered, hit or clipped as a draw.
+    pub(crate) sample_only: bool,
+    /// The GPU's approved inverse warp and corner mask, evaluated as one
+    /// canonical sample before the run's exact fold. CPU's affine fallback
+    /// is carried in `transform` and leaves this field empty.
+    pub(crate) warp: Option<crate::warp::SampleWarp>,
+    /// One piece of the plane, already ordered: its outline in the space
+    /// the context is drawn into (see [`piece`](Self::piece)).
+    pub(crate) piece: Option<Vec<Point>>,
+    /// The box a pointer hits, when narrower than `content`: a filtered
+    /// plane shows its filter's extent (a shadow, say), hit as its box.
+    pub(crate) hit: Option<Rectangle>,
+    /// D110: the complete effective matrix of the plane's plane-defining
+    /// ancestor, whose `z = 0` image is the plane it is ordered by; `None`
+    /// when that is the plane itself (`transform`).
+    pub(crate) support: Option<Matrix3d>,
+    /// Nested contexts below flat boundaries, outermost first. Two planes
+    /// use the deepest context they share for depth; other planes see only
+    /// their flattened ancestor's support. This changes ordering, never stores.
+    pub(crate) nested_order: Vec<(u64, Matrix3d)>,
+    /// D93 / A4: its painting-order block in a composition run (a flat
+    /// composite one of its own, a 3D context one for all its planes). A
+    /// later block is in front of an earlier one wherever both cover; depth
+    /// orders planes only within a block. `0` outside runs.
+    pub(crate) block: u32,
+    /// How this plane combines in a composition run. Outside a run it is
+    /// ordinary source-over.
+    pub(crate) op: crate::runs::RunOp,
+    /// D94/D108/D109 glass carried into composition runs. The exclusion
+    /// graph resolves it before the ordinary context evaluator sees it.
+    pub(crate) glass: Option<crate::runs::GlassPlane>,
 }
 
 impl ContextPlane {
+    /// Selects a different authored/storage source (a tile, chunk or exact
+    /// retained picture). Backend freezing must replace `cache` directly so
+    /// this evidence continues to name the accepted source version.
+    pub(crate) fn set_source(&mut self, cache: TextureCache) {
+        self.source_evidence = ContextSourceEvidence {
+            id: cache.id(),
+            generation: cache.generation(),
+        };
+        self.cache = cache;
+    }
+
+    /// Carries the drawing and every level of its ordering geometry.
+    pub(crate) fn carry(&mut self, map: Matrix3d) {
+        self.transform = map * self.transform;
+        if let Some(grid) = &mut self.sample_grid {
+            grid.carry(map);
+        }
+        self.support = self.support.map(|support| map * support);
+        for (_, support) in &mut self.nested_order {
+            *support = map * *support;
+        }
+    }
+
     /// The rectangle the texture is read through: its own, or its layer's.
     pub(crate) fn layer(&self) -> Rectangle {
         self.window.map_or(self.bounds, |(layer, _)| layer)
@@ -89,8 +184,13 @@ impl ContextPlane {
         content: Rectangle,
         transform: Matrix3d,
     ) -> Self {
+        let source_evidence = ContextSourceEvidence {
+            id: cache.id(),
+            generation: cache.generation(),
+        };
         Self {
             cache,
+            source_evidence,
             bounds,
             content,
             transform,
@@ -101,7 +201,37 @@ impl ContextPlane {
             clip: None,
             shape: None,
             window: None,
+            sample_family: 0,
+            sample_grid: None,
+            sample_owned: None,
+            snapshot: None,
+            #[cfg(feature = "tiny-skia")]
+            snapshot_prepared: None,
+            snapshot_area: None,
+            sample_read: None,
+            sample_only: false,
+            warp: None,
+            piece: None,
+            hit: None,
+            support: None,
+            nested_order: Vec::new(),
+            block: 0,
+            op: crate::runs::RunOp::Over,
+            glass: None,
         }
+    }
+
+    /// One piece of the plane, already ordered: its convex outline in the
+    /// space the context is drawn into. When every plane given to
+    /// [`TextureRenderer::draw_context`](crate::TextureRenderer::draw_context)
+    /// has one, the planes are its pieces **in drawing order** (back to
+    /// front, a plane possibly several times): a renderer draws each cut to
+    /// its piece (and its clip), in the order given, without ordering them
+    /// again. A context with a backdrop filter in it is drawn so, each
+    /// piece of the filtered plane with its own backdrop.
+    #[must_use]
+    pub fn piece(&self) -> Option<&[Point]> {
+        self.piece.as_deref()
     }
 
     /// The plane as the scene geometry orders and hit-tests it.
@@ -109,402 +239,1200 @@ impl ContextPlane {
     pub fn as_scene_plane(&self) -> scene::Plane {
         scene::Plane {
             transform: self.transform,
-            bounds: self.content,
+            bounds: if self.sample_only {
+                Rectangle::new(self.content.position(), Size::ZERO)
+            } else {
+                self.content
+            },
             backface: self.backface,
         }
     }
 }
 
-/// A context ready to rasterise: its pieces in drawing order, in device
-/// pixels, and what each plane needs to shade them.
+#[cfg(feature = "tiny-skia")]
+type SampleRead = (Size<u32>, Option<crate::sampling::WindowRead>);
+
+/// A context ready to draw on the CPU: its planes' exact footprints (the
+/// certified tier's elements) over the device pixels they may touch, and
+/// what each plane needs to shade them. (Finish pass RUNSON: no chord
+/// polygon is built any more — a huge radius made `visibility::elements`
+/// lay out astronomically many chords before a pixel was drawn.)
+#[cfg(any(feature = "tiny-skia", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct Prepared {
     /// The device pixels the context covers, whole pixels, within the clip.
+    #[cfg(feature = "tiny-skia")]
     pub(crate) device: Rectangle,
-    /// Back to front: each piece's plane and its outline in device pixels,
-    /// wound clockwise on screen (with `y` down).
-    pub(crate) pieces: Vec<(usize, Vec<Point>)>,
-    /// For each plane: from device pixels to its layout space.
-    pub(crate) to_local: Vec<Homography>,
+    /// The planes' exact footprints and depth, ready to value pixels.
+    pub(crate) context: certified::Context,
+    /// From the space the context is drawn into to device pixels (the
+    /// cached plan's key, `rasterise`).
+    #[cfg(feature = "tiny-skia")]
+    pub(crate) to_device: Affine,
+    #[cfg(feature = "tiny-skia")]
+    reads: std::cell::RefCell<Vec<Option<SampleRead>>>,
 }
 
-/// Orders `planes`, drawn into a space that `to_device` maps to device
-/// pixels at `scale` device pixels per unit, and lays the pieces out in
-/// device pixels within `clip` (device pixels). `None` when nothing
-/// finite is visible.
+/// Whether `planes` are pieces already in drawing order.
+fn forced(planes: &[ContextPlane]) -> bool {
+    planes.iter().any(|plane| !plane.sample_only)
+        && planes
+            .iter()
+            .filter(|plane| !plane.sample_only)
+            .all(|plane| plane.piece.is_some())
+}
+
+/// Lays out `planes`, drawn into a space that `to_device` maps to device
+/// pixels, over the device pixels they cover within `clip` (device pixels).
+/// `None` when nothing is visible. (`_scale`, the device pixels per unit,
+/// is kept for the callers: no plane is judged by its thickness any more;
+/// a thin plane covers its area.)
+#[cfg(any(feature = "tiny-skia", test))]
 pub(crate) fn prepare(
     planes: &[ContextPlane],
     to_device: Affine,
-    scale: f32,
+    _scale: f32,
     clip: Rectangle,
 ) -> Option<Prepared> {
-    let scene: Vec<scene::Plane> = planes.iter().map(ContextPlane::as_scene_plane).collect();
-    let fragments = scene::order(&scene, scale);
-    let to_device_h = Homography::from(to_device);
-
-    let mut to_local = Vec::with_capacity(planes.len());
-    for plane in planes {
-        // A plane that cannot be inverted draws nothing: `order` leaves out
-        // what does not draw, so this only guards the inverse.
-        to_local.push(
-            (to_device_h * plane.transform.flatten())
-                .inverse()
-                .unwrap_or(Homography::new([0.0; 9])),
-        );
-    }
-
-    let mut pieces = Vec::with_capacity(fragments.len());
-    let (mut min, mut max) = (
-        Point::new(f32::MAX, f32::MAX),
-        Point::new(f32::MIN, f32::MIN),
-    );
-    for Fragment { plane, polygon, .. } in fragments {
-        let mut outline: Vec<Point> = polygon.iter().map(|p| to_device.map_point(*p)).collect();
-        if !outline.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-            continue;
-        }
-        // Cut to the plane's clip, in device pixels.
-        if let Some(clip) = &planes[plane].clip {
-            let Some(clip) = clip.map_affine(to_device) else {
-                continue;
-            };
-            outline = clip.cut(&outline);
-            outline.dedup();
-            if outline.len() > 1 && outline.first() == outline.last() {
-                let _ = outline.pop();
-            }
-            if outline.len() < 3 {
-                continue;
-            }
-            if twice_area(&outline) < 0.0 {
-                outline.reverse();
-            }
-        }
-        if twice_area(&outline) < 0.0 {
-            outline.reverse();
-        }
-        for p in &outline {
-            min = Point::new(min.x.min(p.x), min.y.min(p.y));
-            max = Point::new(max.x.max(p.x), max.y.max(p.y));
-        }
-        pieces.push((plane, outline));
-    }
-    if pieces.is_empty() {
+    let elements = exact_elements(planes, to_device);
+    if elements.is_empty() {
         return None;
     }
-    let covered = Rectangle::new(min, Size::new(max.x - min.x, max.y - min.y));
+    // The exact footprints' pixel ranges (whole pixels, `[x0, x1)`).
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for e in &elements {
+        let [a, b, c, d] = e.footprint.bbox;
+        x0 = x0.min(a);
+        y0 = y0.min(b);
+        x1 = x1.max(c);
+        y1 = y1.max(d);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)] // pixel ranges within ±2^29
+    let covered = Rectangle::new(
+        Point::new(x0 as f32, y0 as f32),
+        Size::new((x1 - x0) as f32, (y1 - y0) as f32),
+    );
     let device = whole_pixels(covered.intersection(&clip)?);
-    (device.width >= 1.0 && device.height >= 1.0 && crate::geometry::is_finite(device)).then_some(
-        Prepared {
-            device,
-            pieces,
-            to_local,
-        },
-    )
+    let drawable = device.width >= 1.0 && device.height >= 1.0;
+    if !drawable || !crate::geometry::is_finite(device) {
+        return None;
+    }
+    Some(Prepared {
+        #[cfg(feature = "tiny-skia")]
+        device,
+        context: certified::Context::new(elements),
+        #[cfg(feature = "tiny-skia")]
+        to_device,
+        #[cfg(feature = "tiny-skia")]
+        reads: std::cell::RefCell::new(vec![None; planes.len()]),
+    })
 }
 
-/// Twice the signed area of `polygon`: positive when it winds clockwise on
-/// screen (with `y` down).
-fn twice_area(polygon: &[Point]) -> f32 {
-    let n = polygon.len();
-    (0..n)
-        .map(|i| {
-            let (a, b) = (polygon[i], polygon[(i + 1) % n]);
-            a.x * b.y - b.x * a.y
-        })
-        .sum()
+/// Finish pass GPUK: a context ready for the GPU's certified evaluation
+/// (`gpu_plan.rs`, `context.wgsl`).
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedGpu {
+    /// The device pixels the plan covers, whole pixels, within the clip.
+    #[cfg(feature = "wgpu")]
+    pub(crate) device: Rectangle,
+    pub(crate) plan: std::sync::Arc<gpu_plan::GpuPlan>,
+    /// Authored operations are runtime inputs, independent of geometry caching.
+    #[cfg(feature = "wgpu")]
+    pub(crate) ops: Vec<crate::runs::RunOp>,
+    /// Index in plan.context.elements of the partition-only backdrop marker.
+    #[cfg(feature = "wgpu")]
+    pub(crate) marker: Option<usize>,
+}
+
+/// Lays out `planes` for the GPU over the device pixels they may touch
+/// within `shown` (device pixels): only the planes `textured` (one without
+/// a texture shows nothing and hides nothing). The plan depends on the
+/// geometry alone and is kept at rest (`gpu_plan::cached`).
+pub(crate) fn prepare_gpu(
+    planes: &[ContextPlane],
+    textured: &[bool],
+    to_device: Affine,
+    shown: Rectangle,
+) -> Option<PreparedGpu> {
+    #[cfg(feature = "wgpu")]
+    let _span = crate::timing::cpu_span("context prepare geometry key cached plan");
+    if !crate::geometry::is_finite(shown) {
+        return None;
+    }
+    let key = gpu_plan::key(planes, textured, to_device, shown);
+    let plan = gpu_plan::cached(key, || {
+        let elements: Vec<certified::Element> = exact_elements(planes, to_device)
+            .into_iter()
+            .filter(|e| textured.get(e.plane).copied().unwrap_or(false))
+            .collect();
+        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for e in &elements {
+            let [a, b, c, d] = e.footprint.bbox.map(i64::from);
+            if c <= a || d <= b {
+                continue;
+            }
+            x0 = x0.min(a);
+            y0 = y0.min(b);
+            x1 = x1.max(c);
+            y1 = y1.max(d);
+        }
+        let floor = |v: f32| f64::from(v).floor() as i64;
+        let ceil = |v: f32| f64::from(v).ceil() as i64;
+        let (x0, y0) = (x0.max(floor(shown.x)), y0.max(floor(shown.y)));
+        let (x1, y1) = (
+            x1.min(ceil(shown.x + shown.width)),
+            y1.min(ceil(shown.y + shown.height)),
+        );
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let origin = [i32::try_from(x0).ok()?, i32::try_from(y0).ok()?];
+        let size = [u32::try_from(x1 - x0).ok()?, u32::try_from(y1 - y0).ok()?];
+        let context = certified::Context::new(elements);
+        Some(gpu_plan::build(&context, origin, size))
+    })?;
+    #[cfg(feature = "wgpu")]
+    let device = Rectangle::new(
+        Point::new(plan.origin[0] as f32, plan.origin[1] as f32),
+        Size::new(plan.size[0] as f32, plan.size[1] as f32),
+    );
+    Some(PreparedGpu {
+        #[cfg(feature = "wgpu")]
+        device,
+        plan,
+        #[cfg(feature = "wgpu")]
+        ops: planes.iter().map(|p| p.op).collect(),
+        #[cfg(feature = "wgpu")]
+        marker: None,
+    })
 }
 
 /// `rect` grown outwards to whole pixels.
+#[cfg(any(feature = "tiny-skia", test))]
 fn whole_pixels(rect: Rectangle) -> Rectangle {
     let (left, top) = (rect.x.floor(), rect.y.floor());
     let (right, bottom) = ((rect.x + rect.width).ceil(), (rect.y + rect.height).ceil());
     Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
 }
 
-#[cfg(any(feature = "tiny-skia", test))]
-/// Whether the sample at `p` belongs to the convex `polygon`, wound
-/// clockwise on screen: strictly inside every edge, or on an edge that is a
-/// top edge (horizontal, running right) or a left edge (running up) — the
-/// rule a GPU rasteriser applies, so that a sample on an edge two pieces
-/// share belongs to exactly one of them.
-pub(crate) fn covers(polygon: &[Point], p: Point) -> bool {
-    let n = polygon.len();
-    if n < 3 {
-        return false;
-    }
-    (0..n).all(|i| {
-        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
-        let (dx, dy) = (
-            f64::from(b.x) - f64::from(a.x),
-            f64::from(b.y) - f64::from(a.y),
-        );
-        // A repeated vertex is no edge at all.
-        if dx == 0.0 && dy == 0.0 {
-            return true;
-        }
-        let edge = edge_function(a, b, p);
-        if edge > 0.0 {
-            true
-        } else if edge < 0.0 {
-            false
-        } else {
-            (dy == 0.0 && dx > 0.0) || dy < 0.0
-        }
-    })
-}
-
-#[cfg(any(feature = "tiny-skia", test))]
-/// Which side of the edge from `a` to `b` the point `p` lies on: positive on
-/// the inside of a clockwise polygon. Evaluated from the endpoints in a fixed
-/// order whichever way the edge runs, so that the two pieces sharing an edge
-/// see exactly opposite values and never both claim, or both refuse, a
-/// point on it.
-fn edge_function(a: Point, b: Point, p: Point) -> f64 {
-    let (first, second, sign) = if (a.x, a.y) <= (b.x, b.y) {
-        (a, b, 1.0)
-    } else {
-        (b, a, -1.0)
-    };
-    let (dx, dy) = (
-        f64::from(second.x) - f64::from(first.x),
-        f64::from(second.y) - f64::from(first.y),
-    );
-    let (px, py) = (
-        f64::from(p.x) - f64::from(first.x),
-        f64::from(p.y) - f64::from(first.y),
-    );
-    sign * (dx * py - dy * px)
-}
-
 /// Rasterises `prepared` on the CPU: straight RGBA8 over `prepared.device`,
-/// every piece shaded at the pixel centre and covered per sample, blended
-/// back to front per sample, then resolved by averaging. `textures[i]` is
-/// plane `i`'s texture, `None` if it has none.
+/// every pixel valued once over transparent (tiny-skia then blends it, as
+/// it blends any image), in the texture's encoded space (D62), quantised
+/// once. The byte is decided by the certified tier (`certified.rs`: exact
+/// conic corners, depth cells) or, where its enclosure straddles a
+/// threshold, by the exact evaluator (`coverage::run::evaluate_pixel`,
+/// D82/D111). `textures[i]` is plane `i`'s texture, `None` if it has none.
 #[cfg(feature = "tiny-skia")]
-#[allow(clippy::too_many_lines)] // one rasteriser, read top to bottom
+#[allow(clippy::cast_possible_wrap)] // pixel counts far below i32::MAX
 pub(crate) fn rasterise(
     prepared: &Prepared,
     planes: &[ContextPlane],
     textures: &[Option<crate::resample::Texels<'_>>],
 ) -> Vec<u8> {
-    use crate::resample::Kernel;
-
-    let (width, height) = (
-        prepared.device.width as usize,
-        prepared.device.height as usize,
-    );
-    // Premultiplied, in the texture's channel order, four samples a pixel.
-    let mut samples = vec![[0.0_f32; 4]; width * height * 4];
-    let origin = prepared.device.position();
-
-    for (plane, outline) in &prepared.pieces {
-        let (Some(texels), Some(info)) = (&textures[*plane], planes.get(*plane)) else {
-            continue;
-        };
-        let to_local = prepared.to_local[*plane];
-        // Addressed in the layer's texel grid, then moved by the texture's
-        // whole-texel offset in it: `Resample::run`'s arithmetic.
-        let layer = info.layer();
-        let [offset_x, offset_y, layer_w, layer_h] = info.window.map_or(
-            [
-                0.0,
-                0.0,
-                texels.size.width as f32,
-                texels.size.height as f32,
-            ],
-            |(whole, scale)| crate::geometry::tile_window(info.bounds, whole, scale),
-        );
-        let per_unit = (layer_w / layer.width, layer_h / layer.height);
-        let radii = <[f32; 4]>::from(info.corners);
-        let shape = info.shape();
-        // As the GPU picks its kernel (see `Kernel::for_filter`).
-        let kernel = Kernel::for_filter(info.filter);
-        let (mut min, mut max) = (
-            Point::new(f32::MAX, f32::MAX),
-            Point::new(f32::MIN, f32::MIN),
-        );
-        for p in outline {
-            min = Point::new(min.x.min(p.x), min.y.min(p.y));
-            max = Point::new(max.x.max(p.x), max.y.max(p.y));
-        }
-        let x0 = ((min.x - origin.x).floor().max(0.0)) as usize;
-        let y0 = ((min.y - origin.y).floor().max(0.0)) as usize;
-        let x1 = ((max.x - origin.x).ceil().max(0.0) as usize).min(width);
-        let y1 = ((max.y - origin.y).ceil().max(0.0) as usize).min(height);
-        for row in y0..y1 {
-            for column in x0..x1 {
-                let corner = Point::new(origin.x + column as f32, origin.y + row as f32);
-                let covered: Vec<usize> = SAMPLES
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (sx, sy))| {
-                        covers(outline, Point::new(corner.x + sx, corner.y + sy))
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                if covered.is_empty() {
-                    continue;
-                }
-                let centre = Point::new(corner.x + 0.5, corner.y + 0.5);
-                let Some(local) = to_local.map_point(centre) else {
-                    continue;
-                };
-                let jacobian = crate::geometry::jacobian(to_local, centre);
-                let corners = crate::geometry::corner_coverage(
-                    Point::new(local.x - shape.x, local.y - shape.y),
-                    shape.size(),
-                    radii,
-                    jacobian,
-                );
-                let weight = info.opacity * corners;
-                if weight <= 0.0 {
-                    continue;
-                }
-                let colour = texels
-                    .sample_window(
-                        kernel,
-                        (local.x - layer.x) * per_unit.0,
-                        (local.y - layer.y) * per_unit.1,
-                        (offset_x as i64, offset_y as i64),
-                        (layer_w, layer_h),
-                    )
-                    .map(|channel| channel / 255.0 * weight);
-                let at = (row * width + column) * 4;
-                for index in covered {
-                    let sample = &mut samples[at + index];
-                    let keep = 1.0 - colour[3];
-                    for channel in 0..4 {
-                        sample[channel] = colour[channel] + sample[channel] * keep;
-                    }
-                }
-            }
-        }
-    }
-
+    let exact = &prepared.context;
+    let device = prepared.device;
+    let (width, height) = (device.width as usize, device.height as usize);
+    let origin = [device.x as i32, device.y as i32];
     let mut out = vec![0_u8; width * height * 4];
-    for (pixel, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let mut sum = [0.0_f32; 4];
-        for sample in &samples[pixel * 4..pixel * 4 + 4] {
-            for channel in 0..4 {
-                sum[channel] += sample[channel];
+    // Finish pass GPUK: the plan the GPU reads, kept at rest, says which
+    // elements cover a pixel and how (whole or cut into regions); its
+    // certified fold decides most pixels without the per-pixel walk below.
+    let textured: Vec<bool> = textures.iter().map(Option::is_some).collect();
+    let plan = prepare_gpu(planes, &textured, prepared.to_device, device).map(|p| p.plan);
+    for row in 0..height {
+        for column in 0..width {
+            let (px, py) = (origin[0] + column as i32, origin[1] + row as i32);
+            let held = |index: usize| sample_at(prepared, planes, textures, index, px, py);
+            if let Some(plan) = &plan {
+                match planned(plan, px, py, &held) {
+                    Planned::Nothing => continue,
+                    Planned::Decided(bytes) => {
+                        let at = (row * width + column) * 4;
+                        crate::resample::write_straight(
+                            &mut out[at..at + 4],
+                            bytes.map(f32::from),
+                            1.0,
+                        );
+                        continue;
+                    }
+                    Planned::Undecided => {}
+                }
             }
+            if exact
+                .elements
+                .iter()
+                .all(|e| e.footprint.classify(px, py) == crate::coverage::geometry::Class::Outside)
+            {
+                continue;
+            }
+            let memo = std::cell::RefCell::new(vec![None; exact.elements.len()]);
+            let sample = |element: usize| -> [f64; 4] {
+                if let Some(v) = memo.borrow()[element] {
+                    return v;
+                }
+                let v = held(exact.elements[element].plane);
+                memo.borrow_mut()[element] = Some(v);
+                v
+            };
+            let enclosed =
+                |element: usize| sample(element).map(|v| crate::coverage::fast::F::ratio(v, 255.0));
+            let decided = certified::TOLERANCES
+                .iter()
+                .find_map(|&tol| exact.pixel(px, py, &enclosed, tol));
+            let bytes = match decided {
+                Some(bytes) => bytes,
+                None => match exactly(exact, px, py, &sample) {
+                    Ok(bytes) => bytes,
+                    Err(error) => crate::coverage::undecided(error),
+                },
+            };
+            let at = (row * width + column) * 4;
+            crate::resample::write_straight(&mut out[at..at + 4], bytes.map(f32::from), 1.0);
         }
-        let resolved = sum.map(|channel| channel * 255.0 / 4.0);
-        crate::resample::write_straight(chunk, resolved, 1.0);
     }
     out
 }
 
-#[cfg(test)]
-#[allow(clippy::many_single_char_names)] // points and their coordinates
-mod tests {
-    use super::*;
+/// What the plan decided of a pixel on the CPU.
+#[cfg(feature = "tiny-skia")]
+pub(crate) enum Planned {
+    /// No element touches it.
+    Nothing,
+    Decided([u8; 4]),
+    /// Left to the per-pixel tiers.
+    Undecided,
+}
 
-    fn square(x: f32, y: f32, side: f32) -> Vec<Point> {
-        vec![
-            Point::new(x, y),
-            Point::new(x + side, y),
-            Point::new(x + side, y + side),
-            Point::new(x, y + side),
-        ]
+/// Pixel `(px, py)` by `plan` on the CPU's encoded store over transparent:
+/// the elements' samples (`held(plane)`, in steps) folded in `fast::F`
+/// over each region (a whole pixel is one region of area 1), decided by
+/// `fast::decide` (finish pass GPUK).
+#[cfg(feature = "tiny-skia")]
+fn planned(
+    plan: &gpu_plan::GpuPlan,
+    px: i32,
+    py: i32,
+    held: &dyn Fn(usize) -> [f64; 4],
+) -> Planned {
+    planned_with_destination(plan, px, py, held, None)
+}
+
+/// [`planned`] over the actual encoded destination. The plan's `f64`
+/// enclosures either certify the same once-quantised byte as the exact tier
+/// or return [`Planned::Undecided`]; they never introduce an intermediate
+/// store or blend.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn planned_over(
+    plan: &gpu_plan::GpuPlan,
+    px: i32,
+    py: i32,
+    held: &dyn Fn(usize) -> [f64; 4],
+    dst: [u8; 4],
+) -> Planned {
+    planned_with_destination(plan, px, py, held, Some(dst))
+}
+
+#[cfg(feature = "tiny-skia")]
+fn planned_with_destination(
+    plan: &gpu_plan::GpuPlan,
+    px: i32,
+    py: i32,
+    held: &dyn Fn(usize) -> [f64; 4],
+    dst: Option<[u8; 4]>,
+) -> Planned {
+    use crate::coverage::fast::{self, F};
+    use gpu_plan::PlanPixel;
+    let (x, y) = (px - plan.origin[0], py - plan.origin[1]);
+    if x < 0
+        || y < 0
+        || i64::from(x) >= i64::from(plan.size[0])
+        || i64::from(y) >= i64::from(plan.size[1])
+    {
+        return Planned::Nothing;
     }
+    let pixel = plan.at(x, y);
+    if dst.is_none()
+        && let PlanPixel::Whole(members) = &pixel
+        && let [only] = members.as_slice()
+    {
+        // One element over the whole pixel: its sample (in steps, exact in
+        // `f64`) is the value; D85's nearest byte of each step, colour at
+        // most alpha, exactly as `fast::decide` stores an exact value.
+        let s = held(plan.elements[*only as usize].0);
+        if s.iter().all(|v| v.is_finite() && (0.0..=255.0).contains(v)) {
+            let byte = |v: f64| (v + 0.5).floor() as u8;
+            let a = byte(s[3]);
+            return Planned::Decided([byte(s[0]).min(a), byte(s[1]).min(a), byte(s[2]).min(a), a]);
+        }
+        return Planned::Undecided;
+    }
+    let memo = std::cell::RefCell::new(vec![None; plan.elements.len()]);
+    let sample = |e: u32| -> [F; 4] {
+        if let Some(v) = memo.borrow()[e as usize] {
+            return v;
+        }
+        let v = held(plan.elements[e as usize].0).map(|v| F::ratio(v, 255.0));
+        memo.borrow_mut()[e as usize] = Some(v);
+        v
+    };
+    let destination = dst.map_or([F::ZERO; 4], |dst| {
+        dst.map(|channel| F::ratio(f64::from(channel), 255.0))
+    });
+    let fold = |members: &[u32]| {
+        let mut s = destination;
+        for &e in members.iter().rev() {
+            let x = sample(e);
+            let keep = F::ONE.sub(x[3]);
+            s = std::array::from_fn(|c| x[c].add(keep.mul(s[c])));
+        }
+        s
+    };
+    // `v` (2^-62 units, `v ≤ 2^62`) as an `f64` below or above it.
+    let fixed = |v: u64, up: bool| {
+        let f = v as f64;
+        let back = f as u64;
+        let f = if up && back < v {
+            f.next_up()
+        } else if !up && back > v {
+            f.next_down()
+        } else {
+            f
+        };
+        f / 4_611_686_018_427_387_904.0
+    };
+    let total = match pixel {
+        PlanPixel::Unsupported => return Planned::Undecided,
+        PlanPixel::Whole(members) if members.is_empty() => return Planned::Nothing,
+        PlanPixel::Whole(members) => fold(&members),
+        PlanPixel::Cut(regions, slack) => {
+            let mut total = [F {
+                lo: 0.0,
+                hi: f64::from(slack) / 2_147_483_648.0,
+            }; 4];
+            for ([lo, hi], members) in &regions {
+                let area = F {
+                    lo: fixed(*lo, false),
+                    hi: fixed(*hi, true),
+                };
+                let s = fold(members);
+                for c in 0..4 {
+                    total[c] = total[c].add(area.mul(s[c]));
+                }
+            }
+            total
+        }
+    };
+    if !total.iter().all(|v| v.is_finite()) {
+        return Planned::Undecided;
+    }
+    fast::decide(crate::coverage::run::Space::Encoded, &total)
+        .map_or(Planned::Undecided, Planned::Decided)
+}
 
-    /// Two pieces sharing an edge: every sample on it belongs to exactly
-    /// one of them.
-    #[test]
-    fn a_shared_edge_gives_each_sample_to_one_piece() {
-        let left = square(0.0, 0.0, 2.0);
-        let right = square(2.0, 0.0, 2.0);
-        let top = square(0.0, -2.0, 2.0);
-        for y in [0.0_f32, 0.5, 1.0, 1.5] {
-            let on_edge = Point::new(2.0, y + 0.25);
-            assert!(
-                covers(&left, on_edge) != covers(&right, on_edge),
-                "{on_edge:?}"
+#[cfg(feature = "tiny-skia")]
+fn trace_cpu_area_pixel(px: i32, py: i32) -> bool {
+    static PIXEL: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    static RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    *PIXEL.get_or_init(|| {
+        let value = std::env::var("LUMINATE_TRACE_CPU_AREA_PIXEL").ok()?;
+        let (x, y) = value.split_once(',')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    }) == Some((px, py))
+        && RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64
+}
+
+/// Plane `index`'s sample at pixel `(px, py)` (D83/D96), in steps
+/// (`0..=255`, exact in `f64`: an `f32` times an `f32`), premultiplied,
+/// opacity applied once; transparent without a texture or behind the eye.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn sample_at(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    textures: &[Option<crate::resample::Texels<'_>>],
+    index: usize,
+    px: i32,
+    py: i32,
+) -> [f64; 4] {
+    sample_at_with_point_coverage(
+        prepared,
+        planes,
+        textures,
+        index,
+        px,
+        py,
+        PointCoverage::Sample,
+    )
+}
+
+#[cfg(feature = "tiny-skia")]
+#[derive(Clone, Copy)]
+enum PointCoverage {
+    Sample,
+    /// Named-source D43 pixels are folded through their source geometry,
+    /// which already owns the near cut and source-extent coverage.
+    SourceGeometry,
+}
+
+#[cfg(feature = "tiny-skia")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the canonical CPU sample stages together"
+)]
+fn sample_at_with_point_coverage(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    textures: &[Option<crate::resample::Texels<'_>>],
+    index: usize,
+    px: i32,
+    py: i32,
+    point_coverage: PointCoverage,
+) -> [f64; 4] {
+    use crate::resample::Kernel;
+    let mut reads = prepared.reads.borrow_mut();
+    for (i, texture) in textures.iter().enumerate() {
+        if let Some(texture) = texture
+            && reads[i]
+                .as_ref()
+                .is_none_or(|(size, _)| *size != texture.size)
+        {
+            reads[i] = Some((
+                texture.size,
+                crate::sampling::WindowRead::new(&planes[i], prepared.to_device, texture.size),
+            ));
+        }
+    }
+    let pixel = (i64::from(px), i64::from(py));
+    let owned = crate::sampling::owner(
+        index,
+        pixel,
+        |i| planes[i].sample_family,
+        |i| reads[i].and_then(|(_, read)| read),
+        planes.len(),
+    );
+    // Ownership chooses a physical D43 centre. A minified footprint can
+    // retain visible source area while that centre is behind the near cut;
+    // its immutable logical owner is shared by all storage witnesses.
+    let index = owned.or_else(|| {
+        let snapshot = planes[index].snapshot_prepared.as_deref()?;
+        let read = reads[index].as_ref()?.1?.read;
+        matches!(
+            snapshot.sample_read(read, pixel)?,
+            crate::snapshot_mip::ReadSample::Area(_)
+        )
+        .then_some(index)
+    });
+    let Some(index) = index else {
+        return [0.0; 4];
+    };
+    let (Some(texels), Some(plane)) = (&textures[index], planes.get(index)) else {
+        return [0.0; 4];
+    };
+    let Some(read) = reads[index].and_then(|(_, read)| read) else {
+        return [0.0; 4];
+    };
+    let point = || {
+        let (x, y) = read.point(pixel, plane.filter == crate::FilterQuality::Snap)?;
+        let value = texels.sample_domain(
+            Kernel::for_filter(plane.filter),
+            x,
+            y,
+            read.offset,
+            read.grid,
+            read.domain,
+        );
+        if trace_cpu_area_pixel(px, py) {
+            eprintln!(
+                "CPU D43 point pixel=({px},{py}) coordinate=({x},{y}) filter={:?} offset={:?} grid={:?} domain={:?} raw={value:?} read={:?} source_grid={:?} bounds={:?} content={:?} shape={:?} window={:?} transform={:?}",
+                plane.filter,
+                read.offset,
+                read.grid,
+                read.domain,
+                read.read,
+                plane.sample_grid,
+                plane.bounds,
+                plane.content,
+                plane.shape,
+                plane.window,
+                plane.transform
             );
         }
-        let on_top = Point::new(1.0, 0.0);
-        assert_ne!(covers(&left, on_top), covers(&top, on_top));
-    }
-
-    /// A clip's cut can repeat a vertex; the repeat is no edge, and the
-    /// piece still covers its inside (found by the flat-against-3D property
-    /// test, where a clipped, morphed plane vanished on the CPU alone).
-    #[test]
-    fn a_repeated_vertex_does_not_empty_a_piece() {
-        let mut piece = square(0.0, 0.0, 4.0);
-        piece.push(piece[0]);
-        assert!(covers(&piece, Point::new(2.0, 2.0)));
-    }
-
-    /// `polygon` cut by the line through `a` and `b`: the part on its left
-    /// and the part on its right, each convex.
-    fn split(polygon: &[Point], a: Point, b: Point) -> [Vec<Point>; 2] {
-        let side = |p: Point| {
-            f64::from(b.x - a.x) * f64::from(p.y - a.y)
-                - f64::from(b.y - a.y) * f64::from(p.x - a.x)
-        };
-        let mut halves = [Vec::new(), Vec::new()];
-        let n = polygon.len();
-        for i in 0..n {
-            let (p, q) = (polygon[i], polygon[(i + 1) % n]);
-            let (sp, sq) = (side(p), side(q));
-            if sp >= 0.0 {
-                halves[0].push(p);
+        Some(value)
+    };
+    let colour = match plane.snapshot_prepared.as_deref() {
+        Some(snapshot) => {
+            let footprint = read.read.area_footprint(pixel);
+            let sampled = snapshot.sample_read(read.read, pixel);
+            if trace_cpu_area_pixel(px, py) {
+                eprintln!(
+                    "CPU area sample pixel=({px},{py}) plane={index} read={:?} footprint={footprint:?} sampled={sampled:?} transform={:?} shape={:?} sample_read={:?}",
+                    read.read,
+                    plane.transform,
+                    plane.shape(),
+                    plane.sample_read
+                );
             }
-            if sp <= 0.0 {
-                halves[1].push(p);
-            }
-            if (sp > 0.0 && sq < 0.0) || (sp < 0.0 && sq > 0.0) {
-                let t = (sp / (sp - sq)) as f32;
-                let cut = Point::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t);
-                halves[0].push(cut);
-                halves[1].push(cut);
+            match sampled {
+                Some(crate::snapshot_mip::ReadSample::Area(area)) => {
+                    crate::diagnostics::add(|local| &local.snapshot_footprint_samples, 1);
+                    if plane
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|sampling| sampling.filtered)
+                    {
+                        crate::diagnostics::add(|local| &local.final_reader_footprint_samples, 1);
+                    }
+                    area
+                }
+                Some(crate::snapshot_mip::ReadSample::Point) => match point() {
+                    Some(point) => match point_coverage {
+                        PointCoverage::Sample => {
+                            let Some(footprint) = footprint else {
+                                return [0.; 4];
+                            };
+                            point.map(|channel| channel * footprint.visible_fraction)
+                        }
+                        PointCoverage::SourceGeometry => point,
+                    },
+                    None => return [0.0; 4],
+                },
+                None => panic!(
+                    "invalid prepared snapshot area: pixel={pixel:?} read={:?} footprint={footprint:?} {}",
+                    read.read,
+                    snapshot.diagnostic_windows()
+                ),
             }
         }
-        halves.map(|mut half| {
-            if half.len() >= 3 && twice_area(&half) < 0.0 {
-                half.reverse();
-            }
-            half
-        })
-    }
+        None => match point() {
+            Some(point) => point,
+            None => return [0.0; 4],
+        },
+    };
+    let opacity = match plane.op {
+        crate::runs::RunOp::Over => f64::from(plane.opacity.clamp(0.0, 1.0)),
+        crate::runs::RunOp::Replace { .. } => 1.0,
+    };
+    let a = colour[3].clamp(0.0, 255.0);
+    let held = |c: f32| f64::from(c.clamp(0.0, a)) * opacity;
+    [held(colour[0]), held(colour[1]), held(colour[2]), held(a)]
+}
 
-    /// A square cut in two by lines through sample positions, so that many
-    /// samples lie exactly on the cut: every sample inside the square
-    /// belongs to exactly one of the two pieces.
-    #[test]
-    fn every_sample_belongs_to_exactly_one_piece_of_a_split() {
-        let square = square(0.0, 0.0, 8.0);
-        let lattice: Vec<Point> = (0..8)
-            .flat_map(|y| (0..8).map(move |x| (x, y)))
-            .flat_map(|(x, y)| {
-                SAMPLES
-                    .iter()
-                    .map(move |(sx, sy)| Point::new(x as f32 + sx, y as f32 + sy))
+/// A normal CPU plane's canonical sample as exact encoded BGRA values.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn sample_at_exact(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    textures: &[Option<crate::resample::Texels<'_>>],
+    index: usize,
+    px: i32,
+    py: i32,
+) -> [crate::coverage::Q; 4] {
+    use crate::coverage::{Q, q64};
+    let unit = Q::from_integer(255.into());
+    sample_at(prepared, planes, textures, index, px, py)
+        .map(|v| q64(v).expect("finite canonical sample") / &unit)
+}
+
+/// Materialises one named-source backdrop pixel, before the final reader
+/// applies its own geometry. An R2 source sample already includes source
+/// bounds, source clip and near-cut visibility; source-plane coverage must
+/// not multiply that result again. D43 retains its original geometric fold.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn named_source_pixel(
+    prepared: &Prepared,
+    plane: &ContextPlane,
+    texture: Option<crate::resample::Texels<'_>>,
+    read: Option<crate::sampling::WindowRead>,
+    px: i32,
+    py: i32,
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    if let (Some(snapshot), Some(read)) = (&plane.snapshot_prepared, read) {
+        let footprint = read.read.area_footprint((i64::from(px), i64::from(py)));
+        match snapshot.sample_read(read.read, (i64::from(px), i64::from(py))) {
+            Some(crate::snapshot_mip::ReadSample::Area(area)) => {
+                // Named source storage excludes its picture's effects;
+                // opacity and final Reader/P/G coverage belong downstream.
+                debug_assert_eq!(plane.opacity, 1.0);
+                crate::diagnostics::add(|local| &local.snapshot_footprint_samples, 1);
+                if trace_cpu_area_pixel(px, py) {
+                    eprintln!(
+                        "CPU named source owns coverage pixel=({px},{py}) footprint={footprint:?} sampled={area:?}"
+                    );
+                }
+                let byte = |value: f32| (f64::from(value).clamp(0.0, 255.0) + 0.5).floor() as u8;
+                let alpha = byte(area[3]);
+                return Ok([
+                    byte(area[0]).min(alpha),
+                    byte(area[1]).min(alpha),
+                    byte(area[2]).min(alpha),
+                    alpha,
+                ]);
+            }
+            Some(crate::snapshot_mip::ReadSample::Point) => {} // Established D43 point reconstruction and coverage.
+            None => panic!(
+                "invalid prepared named snapshot area: pixel=({px},{py}) read={:?} footprint={footprint:?} {}",
+                read.read,
+                snapshot.diagnostic_windows()
+            ),
+        }
+    }
+    let planes = std::slice::from_ref(plane);
+    let textures = [texture];
+    let zero = std::array::from_fn(|_| crate::coverage::Q::from_integer(0.into()));
+    pixel_over(
+        prepared,
+        planes,
+        px,
+        py,
+        &|_| {
+            let unit = crate::coverage::Q::from_integer(255.into());
+            sample_at_with_point_coverage(
+                prepared,
+                planes,
+                &textures,
+                0,
+                px,
+                py,
+                PointCoverage::SourceGeometry,
+            )
+            .map(|value| {
+                crate::coverage::q64(value).expect("finite canonical point sample") / &unit
+            })
+        },
+        &zero,
+        crate::coverage::run::Space::Encoded,
+    )
+}
+
+/// One final run pixel over its actual destination. Samples are supplied
+/// separately from geometry so a resolved glass picture uses its own
+/// reader-lattice map. Channel order must match `dst` (CPU callers use
+/// encoded BGRA). No transparent intermediate store or Over substitution.
+#[cfg(any(feature = "tiny-skia", test))]
+pub(crate) fn pixel_over(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    px: i32,
+    py: i32,
+    sample: &dyn Fn(usize) -> [crate::coverage::Q; 4],
+    dst: &[crate::coverage::Q; 4],
+    space: crate::coverage::run::Space,
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    crate::coverage::run::resource_scope(px, py, || {
+        use crate::coverage::run::{ElementOp, RunElement, evaluate_pixel};
+        let elements: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|e| RunElement {
+                footprint: &e.footprint,
+                block: e.block,
+                op: match planes[e.plane].op {
+                    crate::runs::RunOp::Over => ElementOp::Over,
+                    crate::runs::RunOp::Replace { opacity } => ElementOp::Replace {
+                        opacity: crate::coverage::q32(opacity.clamp(0.0, 1.0))
+                            .expect("finite authored opacity"),
+                    },
+                },
             })
             .collect();
-        let mut seed = 0x9e37_79b9_u32;
-        let mut next = move |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as usize % n
-        };
-        for _ in 0..200 {
-            let (a, b) = (lattice[next(lattice.len())], lattice[next(lattice.len())]);
-            if a == b {
+        let samples: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|e| sample(e.plane))
+            .collect();
+        #[cfg(feature = "tiny-skia")]
+        if trace_cpu_area_pixel(px, py) {
+            let plan = prepare_gpu(
+                planes,
+                &vec![true; planes.len()],
+                prepared.to_device,
+                Rectangle::new(Point::new(px as f32, py as f32), Size::new(1.0, 1.0)),
+            );
+            eprintln!(
+                "CPU area source fold pixel=({px},{py}) samples={samples:?} geometry={:?}",
+                plan.as_ref()
+                    .map(|p| p.plan.at(px - p.plan.origin[0], py - p.plan.origin[1]))
+            );
+        }
+        evaluate_pixel(&elements, &samples, dst, space, px, py).map(|d| d.byte)
+    })
+}
+
+/// One final run pixel with logical glass Reader/P roles folded once at
+/// their shared painting rank. Geometry and samples remain independent:
+/// Reader supplies F, Picture supplies P, and the exact evaluator chooses
+/// reader-only, overlap, picture-only or neither from their footprints.
+#[cfg(feature = "tiny-skia")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirror the shared exact grouped evaluator"
+)]
+pub(crate) fn pixel_over_grouped(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    roles: &[crate::glass_graph::GroupPlane],
+    px: i32,
+    py: i32,
+    sample: &dyn Fn(usize) -> [crate::coverage::Q; 4],
+    dst: &[crate::coverage::Q; 4],
+    space: crate::coverage::run::Space,
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    pixel_over_grouped_masked(
+        prepared,
+        planes,
+        roles,
+        px,
+        py,
+        sample,
+        &|_| crate::coverage::Q::from_integer(1.into()),
+        dst,
+        space,
+    )
+}
+
+/// Builds the invariant exact program for the unmasked grouped CPU path.
+/// Plane samples and destination bytes remain per-pixel; D93's independent
+/// dynamic masks continue through [`pixel_over_grouped_masked`].
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn prepare_grouped_pixels<'a>(
+    prepared: &'a Prepared,
+    roles: &[crate::glass_graph::GroupPlane],
+    px: i32,
+    py: i32,
+) -> Result<crate::coverage::run::GroupedProgram<'a>, crate::coverage::run::DecisionError> {
+    use crate::coverage::run::{ElementOp, RunElement, prepare_grouped_program};
+    let elements: Vec<_> = prepared
+        .context
+        .elements
+        .iter()
+        .map(|element| RunElement {
+            footprint: &element.footprint,
+            block: element.block,
+            op: ElementOp::Over,
+        })
+        .collect();
+    let paintings: Vec<_> = prepared
+        .context
+        .elements
+        .iter()
+        .map(|element| roles[element.plane].painting)
+        .collect();
+    let groups: Vec<_> = prepared
+        .context
+        .elements
+        .iter()
+        .map(|element| roles[element.plane].group.clone())
+        .collect();
+    prepare_grouped_program(&elements, &paintings, &groups, px, py)
+}
+
+/// Evaluates one pixel with [`prepare_grouped_pixels`], reusing `samples`'s
+/// allocation. The sample callback is still invoked exactly once for every
+/// prepared element at every pixel.
+#[cfg(all(feature = "tiny-skia", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pixel_over_prepared_grouped(
+    program: &crate::coverage::run::GroupedProgram<'_>,
+    prepared: &Prepared,
+    px: i32,
+    py: i32,
+    sample: &dyn Fn(usize) -> [crate::coverage::Q; 4],
+    samples: &mut Vec<[crate::coverage::Q; 4]>,
+    dst: &[crate::coverage::Q; 4],
+    space: crate::coverage::run::Space,
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    crate::coverage::run::resource_scope(px, py, || {
+        samples.clear();
+        samples.extend(
+            prepared
+                .context
+                .elements
+                .iter()
+                .map(|element| sample(element.plane)),
+        );
+        crate::coverage::run::evaluate_grouped_program(program, samples, dst, space, px, py)
+            .map(|decided| decided.byte)
+    })
+}
+
+/// Grouped final store with independent unmasked colour operands and exact
+/// per-role coverage masks. Picture supplies outer mask `m`; Reader supplies
+/// inverse-warp membership `r`. Keeping these separate from operand alpha is
+/// required by Replace when a filter produces transparent output.
+#[cfg(feature = "tiny-skia")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pixel_over_grouped_masked(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    roles: &[crate::glass_graph::GroupPlane],
+    px: i32,
+    py: i32,
+    sample: &dyn Fn(usize) -> [crate::coverage::Q; 4],
+    mask: &dyn Fn(usize) -> crate::coverage::Q,
+    dst: &[crate::coverage::Q; 4],
+    space: crate::coverage::run::Space,
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    crate::coverage::run::resource_scope(px, py, || {
+        use crate::coverage::run::{ElementOp, RunElement, evaluate_pixel_grouped_masked};
+        let elements: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|element| RunElement {
+                footprint: &element.footprint,
+                block: element.block,
+                op: ElementOp::Over,
+            })
+            .collect();
+        let paintings: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|element| roles[element.plane].painting)
+            .collect();
+        let groups: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|element| roles[element.plane].group.clone())
+            .collect();
+        let samples: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|element| sample(element.plane))
+            .collect();
+        let masks: Vec<_> = prepared
+            .context
+            .elements
+            .iter()
+            .map(|element| mask(element.plane))
+            .collect();
+        debug_assert_eq!(planes.len(), roles.len());
+        evaluate_pixel_grouped_masked(
+            &elements, &paintings, &groups, None, &samples, &masks, dst, space, px, py,
+        )
+        .map(|decided| decided.byte)
+    })
+}
+
+/// D78: the plane of `planes` (the context's, as drawn at `scale` device
+/// pixels per unit of the space they are drawn into) front-most at `point`
+/// (in that space), by the drawing's own geometry and depth, and the point
+/// of its box there. `hits(plane, local)` filters candidates (a filtered
+/// plane is hit as its box only).
+pub(crate) fn front_most(
+    planes: &[ContextPlane],
+    scale: f32,
+    point: Point,
+    hits: impl Fn(usize, Point) -> bool,
+) -> Option<(usize, Point)> {
+    use crate::coverage::partition::{Visible, front_first};
+    let to_device = Affine::with_scale(scale, scale);
+    let elements = exact_elements(planes, to_device);
+    let device = to_device.map_point(point);
+    let (x, y) = (
+        crate::coverage::q32(device.x)?,
+        crate::coverage::q32(device.y)?,
+    );
+    let local = |index: usize| {
+        let inverse = planes[index].transform.flatten().inverse()?;
+        inverse.map_point(point)
+    };
+    let visible: Vec<Visible<'_>> = elements
+        .iter()
+        .map(|e| Visible {
+            footprint: &e.footprint,
+            block: e.block,
+            painting: None,
+        })
+        .collect();
+    // D78, one definition with the drawing: the exact footprints, the
+    // exact depth, ties by painting order.
+    let best = (0..elements.len())
+        .filter(|&i| {
+            elements[i].footprint.contains(&x, &y)
+                && local(elements[i].plane).is_some_and(|at| hits(elements[i].plane, at))
+        })
+        .min_by(|&i, &j| front_first(&visible, &x, &y, i, j))?;
+    let index = elements[best].plane;
+    Some((index, local(index)?))
+}
+
+/// The certified tier's elements of `planes`, drawn into a space that
+/// `to_device` maps to device pixels: each plane's exact footprint (D97,
+/// its corners the exact conics, D79) and its supporting plane carried into
+/// device pixels (D110), in painting order. A plane seen edge on, from
+/// behind when hidden so, or covering no area has none.
+#[allow(
+    clippy::too_many_lines,          // one plane's declared inputs, in order
+    clippy::many_single_char_names,  // matrix entries and lines
+    clippy::single_match_else
+)]
+pub(crate) fn exact_elements(
+    planes: &[ContextPlane],
+    to_device: Affine,
+) -> Vec<certified::Element> {
+    use crate::coverage::coplanar::{SupportPlane, same_plane, supporting_plane};
+    use crate::coverage::geometry::{self, DLine, Homography};
+    use crate::coverage::{Q, q32};
+    use num_traits::Zero;
+
+    let forced = forced(planes);
+    let device = to_device.to_array();
+    let Some([da, db, dc, dd, de, df]) = device
+        .map(q32)
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| <[Q; 6]>::try_from(v).ok())
+    else {
+        return Vec::new();
+    };
+    let det = &da * &dd - &db * &dc;
+    if det.is_zero() {
+        return Vec::new();
+    }
+    // Device to the drawn space: x = ia·X + ic·Y + ie, y = ib·X + id·Y + if.
+    let (ia, ib, ic, id) = (&dd / &det, -(&db / &det), -(&dc / &det), &da / &det);
+    let (ie, i_f) = (
+        (&dc * &df - &dd * &de) / &det,
+        (&db * &de - &da * &df) / &det,
+    );
+    let to_screen = |p: &Point| -> Option<(Q, Q)> {
+        let (x, y) = (q32(p.x)?, q32(p.y)?);
+        Some((&da * &x + &dc * &y + &de, &db * &x + &dd * &y + &df))
+    };
+    // The inward lines of a convex polygon in device pixels.
+    let lines_of = |points: &[Point]| -> Option<Vec<DLine>> {
+        let poly: Vec<(Q, Q)> = points.iter().map(to_screen).collect::<Option<_>>()?;
+        let n = poly.len();
+        let mut twice = Q::zero();
+        for i in 0..n {
+            let (p, q) = (&poly[i], &poly[(i + 1) % n]);
+            twice += &p.0 * &q.1 - &q.0 * &p.1;
+        }
+        if n < 3 || twice.is_zero() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for i in 0..n {
+            let (p, q) = (&poly[i], &poly[(i + 1) % n]);
+            let (a, b) = (-(&q.1 - &p.1), &q.0 - &p.0);
+            if a.is_zero() && b.is_zero() {
                 continue;
             }
-            let [left, right] = split(&square, a, b);
-            for p in &lattice {
-                let count = [&left, &right]
-                    .iter()
-                    .filter(|piece| covers(piece, *p))
-                    .count();
-                assert_eq!(count, 1, "{p:?} with the cut through {a:?} and {b:?}");
+            let c = -(&a * &p.0 + &b * &p.1);
+            let line = DLine { a, b, c };
+            out.push(if twice.is_positive() {
+                line
+            } else {
+                line.negated()
+            });
+        }
+        Some(out)
+    };
+
+    let mut supports: Vec<SupportPlane> = Vec::new();
+    let mut out = Vec::new();
+    for (index, plane) in planes.iter().enumerate() {
+        if plane.sample_only {
+            continue;
+        }
+        if !plane.as_scene_plane().is_shown() {
+            continue;
+        }
+        let m = plane.transform.to_array();
+        let shape = plane.shape();
+        let rect = [shape.x, shape.y, shape.width, shape.height];
+        let Some(near) = geometry::near_w(&m, rect) else {
+            continue;
+        };
+        let Some(e) = m.map(q32).into_iter().collect::<Option<Vec<Q>>>() else {
+            continue;
+        };
+        let row = |i: usize, j: usize, k: usize| [e[i].clone(), e[j].clone(), e[k].clone()];
+        let (rx, ry, rw) = (row(0, 4, 12), row(1, 5, 13), row(3, 7, 15));
+        let mix = |p: &Q, q: &Q, t: &Q| -> [Q; 3] {
+            std::array::from_fn(|k| p * &rx[k] + q * &ry[k] + t * &rw[k])
+        };
+        let rows = [mix(&da, &dc, &de), mix(&db, &dd, &df), rw.clone()];
+        let radii =
+            crate::geometry::clamp_radii(shape.size(), plane.corners.into()).map(|r| [r, r]);
+        let mut clips: Vec<Vec<DLine>> = Vec::new();
+        if plane.content != shape {
+            // A tile of a rounded layer: its own box cuts the layer's shape.
+            let h = Homography::from_rows(rows.clone());
+            let c = plane.content;
+            let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                (q32(c.x), q32(c.y), q32(c.x + c.width), q32(c.y + c.height))
+            else {
+                continue;
+            };
+            let (one, zero) = (Q::from_integer(1.into()), Q::zero());
+            clips.push(
+                [
+                    [one.clone(), zero.clone(), -x0],
+                    [-one.clone(), zero.clone(), x1],
+                    [zero.clone(), one.clone(), -y0],
+                    [zero, -one, y1],
+                ]
+                .into_iter()
+                .map(|l| h.device_line(l))
+                .collect(),
+            );
+        }
+        let mut empty = false;
+        for cut in plane
+            .clip
+            .iter()
+            .map(|clip| clip.points().to_vec())
+            .chain(plane.piece.iter().cloned())
+        {
+            match lines_of(&cut) {
+                Some(lines) => clips.push(lines),
+                None => empty = true,
             }
         }
+        if empty {
+            continue;
+        }
+        // D110 in device pixels: `n' = n · (device → drawn space)`.
+        let in_device = |matrix: Matrix3d| {
+            supporting_plane(&matrix.to_array()).map(|s| {
+                let [al, be, ga, de_] = s.n;
+                SupportPlane {
+                    n: [
+                        &al * &ia + &be * &ib,
+                        &al * &ic + &be * &id,
+                        ga,
+                        &al * &ie + &be * &i_f + de_,
+                    ],
+                }
+            })
+        };
+        let support = if forced {
+            None
+        } else {
+            in_device(plane.support.unwrap_or(plane.transform))
+        };
+        let class = match &support {
+            None if forced => 0,
+            None => usize::MAX - index,
+            Some(s) => match supports.iter().position(|p| same_plane(p, s)) {
+                Some(class) => class,
+                None => {
+                    supports.push(s.clone());
+                    supports.len() - 1
+                }
+            },
+        };
+        let mut key: Vec<u64> = m.iter().map(|v| u64::from(v.to_bits())).collect();
+        key.extend(
+            rect.iter()
+                .chain(&[
+                    plane.content.x,
+                    plane.content.y,
+                    plane.content.width,
+                    plane.content.height,
+                ])
+                .chain(radii.iter().flatten())
+                .chain(device.iter())
+                .map(|v| u64::from(v.to_bits())),
+        );
+        for cut in plane
+            .clip
+            .iter()
+            .map(crate::clip::ClipPolygon::points)
+            .chain(plane.piece.as_deref())
+        {
+            key.push(u64::MAX);
+            key.extend(
+                cut.iter()
+                    .flat_map(|p| [p.x, p.y])
+                    .map(|v| u64::from(v.to_bits())),
+            );
+        }
+        if let Some(s) = plane.support {
+            key.extend(s.to_array().iter().map(|v| u64::from(v.to_bits())));
+        }
+        key.push(plane.nested_order.len() as u64);
+        for (scope, matrix) in &plane.nested_order {
+            key.push(*scope);
+            key.extend(matrix.to_array().iter().map(|v| u64::from(v.to_bits())));
+        }
+        let Ok(Some(mut footprint)) =
+            geometry::footprint_device(rows, near, rect, radii, clips, support, key)
+        else {
+            continue;
+        };
+        if !forced {
+            // Every nested order map has the displayed map's X/Y/W rows:
+            // only its Z row is lifted to retain local context depth. A
+            // visible nondegenerate homography therefore gives a nonzero
+            // gamma minor of the supporting plane. Failure here is an
+            // internal provenance error, never an approximate fallback.
+            footprint.nested_order = plane
+                .nested_order
+                .iter()
+                .map(|(scope, matrix)| {
+                    (
+                        *scope,
+                        in_device(*matrix)
+                            .expect("a visible nested context has a supporting plane"),
+                    )
+                })
+                .collect();
+        }
+        if let Some(mut element) = certified::Element::new(index, footprint, class) {
+            element.block = plane.block;
+            out.push(element);
+        } else {
+            log::error!("a 3D context plane's exact geometry is not representable in f64");
+        }
     }
+    out
+}
+
+/// D111: the exact evaluator's byte for a pixel the certified tier did not
+/// decide (CPU encoded store, over transparent).
+#[cfg(feature = "tiny-skia")]
+fn exactly(
+    context: &certified::Context,
+    px: i32,
+    py: i32,
+    sample: &dyn Fn(usize) -> [f64; 4],
+) -> Result<[u8; 4], crate::coverage::run::DecisionError> {
+    crate::coverage::run::resource_scope(px, py, || {
+        use crate::coverage::run::{ElementOp, RunElement, Space, evaluate_pixel};
+        use crate::coverage::{Q, q64};
+        use num_traits::Zero;
+
+        let elements: Vec<RunElement<'_>> = context
+            .elements
+            .iter()
+            .map(|e| RunElement {
+                footprint: &e.footprint,
+                block: e.block,
+                op: ElementOp::Over,
+            })
+            .collect();
+        let steps = Q::from_integer(255.into());
+        let samples: Vec<[Q; 4]> = context
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                if e.footprint.classify(px, py) == crate::coverage::geometry::Class::Outside {
+                    return std::array::from_fn(|_| Q::zero());
+                }
+                sample(i).map(|v| q64(v).map_or_else(Q::zero, |q| q / &steps))
+            })
+            .collect();
+        let dst: [Q; 4] = std::array::from_fn(|_| Q::zero());
+        evaluate_pixel(&elements, &samples, &dst, Space::Encoded, px, py).map(|d| d.byte)
+    })
 }

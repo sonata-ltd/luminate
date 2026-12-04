@@ -4,8 +4,10 @@ pub mod descriptor;
 pub mod theme;
 pub mod widget;
 
+mod app;
 mod luminate;
 
+pub use app::{application, daemon};
 pub use iced;
 pub use iced_animate as animate;
 pub use iced_page_router as router;

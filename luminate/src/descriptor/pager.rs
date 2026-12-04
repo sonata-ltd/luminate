@@ -56,7 +56,10 @@ impl<'a, Message> Pager<'a, Message> {
 
     /// Holds the height after a slide: it interpolates to the next page's
     /// height, then stays there even if the page's own height changes later.
-    /// Measured again on the next switch or when the width changes.
+    /// Measured again when a switch comes to rest on another page or when
+    /// the width changes; cut, not measured again, when less height is
+    /// available. See `iced_texture_cache::Pager::lock_height` for exactly
+    /// what is kept, when it is taken and what resets it.
     #[must_use]
     pub fn lock_height(mut self, lock: bool) -> Self {
         self.lock_height = lock;

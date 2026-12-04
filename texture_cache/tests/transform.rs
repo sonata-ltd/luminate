@@ -9,6 +9,9 @@
 
 #![cfg(feature = "tiny-skia")]
 
+#[path = "space/mod.rs"]
+mod blending;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -239,8 +242,10 @@ fn turned_square(filter: FilterQuality) -> El<'static> {
 }
 
 /// The turned square's edges are anti-aliased: well over one partly covered
-/// pixel per step of its ~160 px perimeter's staircase, under every filter —
-/// `Snap` included, which must not fall back to nearest off the grid.
+/// pixel per step of its ~160 px perimeter's staircase, under every filter
+/// that reconstructs. An explicit `Snap` reads the nearest texel off the
+/// grid (D45, D54): the square's edge is its texture's own step from red to
+/// transparent, so no pixel is partly covered.
 fn assert_turned_edges_are_anti_aliased(renderer: Renderer) {
     let mut harness = Harness::new(renderer);
     for filter in [
@@ -250,10 +255,14 @@ fn assert_turned_edges_are_anti_aliased(renderer: Renderer) {
     ] {
         let shot = harness.frame(turned_square(filter));
         let partial = partly_covered(&shot);
-        assert!(
-            partial >= 100,
-            "{filter:?}: {partial} partly covered pixels"
-        );
+        if filter == FilterQuality::Snap {
+            assert_eq!(partial, 0, "Snap: {partial} partly covered pixels");
+        } else {
+            assert!(
+                partial >= 100,
+                "{filter:?}: {partial} partly covered pixels"
+            );
+        }
         // The middle is solid.
         assert!(is_red(pixel(&shot, 40, 40)), "{filter:?}");
     }
@@ -333,7 +342,86 @@ fn assert_the_origin_is_the_pivot(renderer: Renderer) {
     assert!(is_white(pixel(&shot, 30, 25)));
 }
 
+/// The same sub-pixel composite — red and blue halves, an 8 px radius,
+/// turned and merely shifted, Bilinear and Catmull-Rom — against an
+/// independent reference, every pixel, in the backend's own blending space
+/// (D62; takeover 36: replaces `gpu::the_backends_agree_on_sub_pixel_composites`,
+/// CPU vs GPU within 6, which the spaces broke by 74). The reference
+/// (`space::resample`): the `Cached`'s texture (44 × 44, its 2 px bleed
+/// transparent, the halves solid), read where each device pixel's centre
+/// maps through the inverse of `translate(0.3px, 0.6px) [rotate(17deg)]`
+/// about the content's centre (40, 40), with the composite's kernel, times
+/// its quad's edge ramp and its rounded mask, over white, each store either
+/// way.
+fn assert_sub_pixel_composites_match_the_reference(renderer: fn() -> Renderer) {
+    use blending::resample::{Composite, Kernel, Texture, around, invert, rotate, then, translate};
+    iced_texture_cache::testing::composition_runs(true);
+    let mut texture = Texture::new(44, 44);
+    texture.fill(2, 2, 22, 42, [255, 0, 0]);
+    texture.fill(22, 2, 42, 42, [0, 0, 255]);
+    let cases = [
+        (
+            TransformList::new()
+                .translate(0.3, 0.6)
+                .rotate(Degrees(17.0)),
+            then(translate(0.3, 0.6), rotate(17.0)),
+        ),
+        (
+            TransformList::new().translate(0.3, 0.6),
+            translate(0.3, 0.6),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (list, map) in cases {
+        for (filter, kernel) in [
+            (FilterQuality::Bilinear, Kernel::Bilinear),
+            (FilterQuality::CatmullRom, Kernel::CatmullRom),
+        ] {
+            let renderer = renderer();
+            let space = blending::Space::of(&renderer);
+            let shot = Harness::new(renderer).frame(at_20(
+                cached(TextureCache::new(), halves(40.0))
+                    .filter_quality(filter)
+                    .border_radius(8.0)
+                    .transform(list.clone()),
+            ));
+            let composite = Composite {
+                to_local: invert(around(map, 40.0, 40.0)),
+                bounds: [18.0, 18.0, 44.0, 44.0],
+                texture: texture.clone(),
+                kernel,
+                corners: Some(([20.0, 20.0, 40.0, 40.0], [8.0; 4])),
+            };
+            // Finish pass RUNSON (D77/D93, runs on): exact area of the
+            // rounded box under the map (`coverage_reference`) × D83's one
+            // centre sample; the model was the centre ramps (`at`), which
+            // left a pixel the turned box touches by a sliver white.
+            let (bad, first) = blending::resample::check_exact_area(
+                &shot,
+                WINDOW.width as u32,
+                space,
+                &composite,
+                around(map, 40.0, 40.0),
+                [20.0, 20.0, 40.0, 40.0],
+                8.0,
+            );
+            if bad > 0 {
+                failures.push(format!(
+                    "{space:?} {filter:?} {list:?}: {bad} px off, first: {}",
+                    first.join("; ")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // --- software -------------------------------------------------------------
+
+#[test]
+fn sub_pixel_composites_match_the_reference() {
+    assert_sub_pixel_composites_match_the_reference(headless_tiny_skia);
+}
 
 #[test]
 fn a_quarter_turn_stands_the_bar_up() {
@@ -476,43 +564,10 @@ mod gpu {
         assert_the_origin_is_the_pivot(headless_wgpu());
     }
 
-    /// The two backends resample with the same kernels, edge ramps and
-    /// corner masks; on the same sub-pixel composite — turned, and merely
-    /// shifted — they agree to within a few levels per channel (the GPU's
-    /// bilinear weights are quantised). Measured at 1/255 on an Intel Xe
-    /// adapter; the bound leaves room for other drivers.
+    /// The sub-pixel composites, exactly, in linear light (takeover 36).
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn the_backends_agree_on_sub_pixel_composites() {
-        let lists = [
-            TransformList::new()
-                .translate(0.3, 0.6)
-                .rotate(Degrees(17.0)),
-            TransformList::new().translate(0.3, 0.6),
-        ];
-        for list in lists {
-            for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
-                let view = || {
-                    at_20(
-                        cached(TextureCache::new(), halves(40.0))
-                            .filter_quality(filter)
-                            .border_radius(8.0)
-                            .transform(list.clone()),
-                    )
-                };
-                let software = Harness::new(headless_tiny_skia()).frame(view());
-                let hardware = Harness::new(headless_wgpu()).frame(view());
-                let worst = software
-                    .iter()
-                    .zip(&hardware)
-                    .map(|(a, b)| a.abs_diff(*b))
-                    .max()
-                    .unwrap_or(0);
-                assert!(
-                    worst <= 6,
-                    "{filter:?} {list:?}: channels differ by {worst}"
-                );
-            }
-        }
+    fn sub_pixel_composites_match_the_reference() {
+        assert_sub_pixel_composites_match_the_reference(headless_wgpu);
     }
 }

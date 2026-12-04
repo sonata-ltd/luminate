@@ -1,0 +1,38 @@
+# cargo-nextest configuration.
+#
+# nextest runs every test of every binary of one `cargo nextest run` in a
+# single pool, one process per test, so a slow binary no longer holds the
+# others back. It does not run doctests: ci.sh keeps a `cargo test --doc`
+# step next to each `cargo nextest run`.
+
+[profile.default]
+# Report every failure of a run, not just the first one.
+fail-fast = false
+# Flag a test as slow after 60 s, and keep flagging it every 60 s. No
+# `terminate-after`: nextest never kills a test for its run time, as
+# `cargo test` never does. (The simulator tests in iced_luminate arm their
+# own watchdog, `luminate/tests/watchdog`, 120 s by default.)
+slow-timeout = { period = "60s" }
+# Print the slowest tests' times and the failures again at the end.
+final-status-level = "slow"
+
+# The `#[ignore]`d tests are the GPU tests ("needs a GPU adapter", the
+# driver probes and the wgpu known issues). For now they stay on libtest
+# (`cargo test --workspace --all-features -- --ignored`). This profile is the
+# nextest candidate, to be measured against that at max-threads 1, 2 and 4
+# before it is adopted:
+#   cargo nextest run --profile gpu --workspace --all-features --run-ignored only
+# The `gpu` profile puts every test it runs in the `gpu` group, which runs
+# `max-threads` test processes at a time. The cross-process permits
+# (`texture_cache/README.md`, "Headless GPU renderers in tests") still apply
+# on top: they also hold back GPU processes of *other* runs (a second
+# nextest, a `cargo test` sweep), which a test group cannot see.
+[test-groups]
+gpu = { max-threads = 1 }
+
+[profile.gpu]
+fail-fast = false
+
+[[profile.gpu.overrides]]
+filter = "all()"
+test-group = "gpu"

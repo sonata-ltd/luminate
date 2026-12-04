@@ -9,6 +9,9 @@
 //! `cargo test -p iced_texture_cache --test transform3d -- --include-ignored`.
 #![cfg(feature = "tiny-skia")]
 
+#[path = "space/mod.rs"]
+mod blending;
+
 use std::time::Duration;
 
 use iced::advanced::Renderer as _;
@@ -40,14 +43,21 @@ struct Harness {
     renderer: Renderer,
     cache: Option<user_interface::Cache>,
     now: Instant,
+    size: Size,
 }
 
 impl Harness {
     fn new(renderer: Renderer) -> Self {
+        Self::sized(renderer, WINDOW)
+    }
+
+    fn sized(renderer: Renderer, size: Size) -> Self {
+        iced_texture_cache::testing::composition_runs(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
             now: Instant::now(),
+            size,
         }
     }
 
@@ -62,7 +72,7 @@ impl Harness {
         self.now += FRAME;
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, Message, iced::Theme, Renderer> =
-            UserInterface::build(root, WINDOW, cache, &mut self.renderer);
+            UserInterface::build(root, self.size, cache, &mut self.renderer);
         let mut messages = Vec::new();
         let mut all = vec![Event::Window(window::Event::RedrawRequested(self.now))];
         all.extend_from_slice(events);
@@ -73,7 +83,7 @@ impl Harness {
             &mut clipboard::Null,
             &mut messages,
         );
-        self.renderer.reset(Rectangle::with_size(WINDOW));
+        self.renderer.reset(Rectangle::with_size(self.size));
         ui.draw(
             &mut self.renderer,
             &iced::Theme::Light,
@@ -84,7 +94,7 @@ impl Harness {
         );
         self.cache = Some(ui.into_cache());
 
-        let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
+        let physical = Size::new(self.size.width as u32, self.size.height as u32);
         (
             self.renderer.screenshot(physical, 1.0, Color::WHITE),
             messages,
@@ -154,6 +164,661 @@ fn at_20<'a>(content: impl Into<El<'a>>) -> El<'a> {
 
 fn bar(width: f32, height: f32, colour: Color) -> El<'static> {
     shape().width(width).height(height).fill(colour).into()
+}
+
+/// D71 §3.5: a context is geometry, not an extra quantising surface.
+/// The identity outer layer has the same own recording in both cases;
+/// switching its transform style must introduce no subtree store.
+#[test]
+fn identity_context_preserves_flat_subtree_bytes_and_stores() {
+    assert_identity_context_preserves_flat_subtree_bytes_and_stores(headless_tiny_skia);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct IdentityContextCase {
+    grouped: bool,
+    nested: bool,
+    filtered: bool,
+    turn: bool,
+    rounded_clip: bool,
+    near: bool,
+}
+
+fn identity_context_tree(
+    caches: &[TextureCache; 5],
+    preserves: bool,
+    case: IdentityContextCase,
+) -> El<'static> {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::transform::TransformOrigin;
+    use iced_texture_cache::transform::scene::TransformStyle;
+    let IdentityContextCase {
+        grouped,
+        nested,
+        filtered,
+        turn,
+        rounded_clip,
+        near,
+    } = case;
+    let leaf = |index: usize, color: Color, x: f32| {
+        cached(caches[index].clone(), bar(17.5, 13.25, color))
+            .transform(
+                TransformList::new()
+                    .translate(x, 0.375)
+                    .rotate(Degrees(7.0))
+                    .translate_z(if index == 2 { 9.0 } else { -3.0 }),
+            )
+            .transform_origin(TransformOrigin::TOP_LEFT)
+    };
+    let children: El<'static> = iced_texture_cache::stack![
+        leaf(2, Color::from_rgba8(107, 53, 191, 0.37), 0.25),
+        leaf(3, Color::from_rgba8(19, 211, 73, 0.61), 4.625),
+    ]
+    .into();
+    let children = if nested {
+        cached(caches[4].clone(), children)
+            .transform_style(TransformStyle::Preserve3d)
+            .into()
+    } else {
+        children
+    };
+    let flat = cached(caches[1].clone(), children)
+        .opacity(if grouped { 0.625 } else { 1.0 })
+        .border_radius(if rounded_clip { 3.25 } else { 0.0 })
+        .filter(if filtered {
+            FilterList::new([Filter::Brightness(0.75)])
+        } else {
+            FilterList::none()
+        })
+        .transform(if near {
+            TransformList::new()
+                .translate(3.375, 2.625)
+                .perspective(4.0)
+                .rotate_y(Degrees(70.0))
+        } else {
+            TransformList::new()
+                .translate(3.375, 2.625)
+                .rotate_y(Degrees(if turn { 27.0 } else { 0.0 }))
+        });
+    let flat: El<'static> = if rounded_clip {
+        container(flat).width(13.25).height(11.5).clip(true).into()
+    } else {
+        flat.into()
+    };
+    cached(caches[0].clone(), flat)
+        .transform_style(if preserves {
+            TransformStyle::Preserve3d
+        } else {
+            TransformStyle::Flat
+        })
+        .into()
+}
+
+fn assert_identity_context_preserves_flat_subtree_bytes_and_stores(make: impl Fn() -> Renderer) {
+    iced_texture_cache::testing::composition_runs(true);
+    let stores = || {
+        [
+            iced_texture_cache::testing::group_surface_records(),
+            iced_texture_cache::testing::filter_runs(),
+            iced_texture_cache::testing::backdrop_filter_runs(),
+            iced_texture_cache::testing::surface_tile_records(),
+        ]
+    };
+    let draw = |preserves: bool, case: IdentityContextCase| {
+        let before = stores();
+        let mut h = Harness::new(make());
+        let caches: [TextureCache; 5] = std::array::from_fn(|_| TextureCache::new());
+        let tree = || identity_context_tree(&caches, preserves, case);
+        let _ = h.frame(tree());
+        let shot = h.frame(tree());
+        let after = stores();
+        (
+            shot,
+            std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+        )
+    };
+    for case in [
+        IdentityContextCase::default(),
+        IdentityContextCase {
+            grouped: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            nested: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            filtered: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            turn: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            nested: true,
+            turn: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            grouped: true,
+            nested: true,
+            rounded_clip: true,
+            ..IdentityContextCase::default()
+        },
+        IdentityContextCase {
+            near: true,
+            ..IdentityContextCase::default()
+        },
+    ] {
+        let bare = draw(false, case);
+        let wrapped = draw(true, case);
+        assert_eq!(bare.1, wrapped.1, "{case:?}: context added a store");
+        let differing = bare
+            .0
+            .iter()
+            .zip(&wrapped.0)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!(
+            "A5 {case:?}: {differing} differing bytes; first {:?}",
+            bare.0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(wrapped.0.as_chunks::<4>().0.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .take(8)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(differing, 0, "{case:?}: context changed bytes");
+    }
+}
+
+#[test]
+fn live_warp_keeps_one_run_and_the_same_context_stores() {
+    assert_live_warp_keeps_one_run_and_the_same_context_stores(headless_tiny_skia);
+}
+
+#[test]
+fn ordinary_warp_frame_is_independent_of_distant_overflow() {
+    assert_ordinary_warp_frame_is_independent_of_distant_overflow(headless_tiny_skia);
+}
+
+fn assert_ordinary_warp_frame_is_independent_of_distant_overflow(make: impl Fn() -> Renderer) {
+    use iced_texture_cache::transform::scene::TransformStyle;
+    use iced_texture_cache::{Corner, GenieShape, stack};
+
+    let mut reference = None;
+    for preserves in [false, true] {
+        for distance in [60.0, 160.0] {
+            let caches: [TextureCache; 3] = std::array::from_fn(|_| TextureCache::new());
+            let tree = || -> El<'static> {
+                // The border box and visible source stay 24x16. Only a
+                // transparent member changes P's distant storage extent.
+                let own = iced::widget::mouse_area(bar(24.0, 16.0, RED)).on_press(Message::Pressed);
+                let remote = cached(caches[2].clone(), bar(2.0, 2.0, Color::TRANSPARENT))
+                    .transform(TransformList::new().translate(distance, distance));
+                let warped = cached(caches[1].clone(), stack![own, remote])
+                    .genie(
+                        0.5,
+                        GenieShape {
+                            anchor: Corner::BottomRight,
+                            target_width: 1.0,
+                            stretch_power: 0.0,
+                            ..GenieShape::default()
+                        },
+                    )
+                    .transform(TransformList::new().translate(20.0, 20.0));
+                cached(
+                    caches[0].clone(),
+                    container(warped).width(24.0).height(16.0),
+                )
+                .transform_style(if preserves {
+                    TransformStyle::Preserve3d
+                } else {
+                    TransformStyle::Flat
+                })
+                .into()
+            };
+            let mut harness = Harness::new(make());
+            let _ = harness.frame(tree());
+            let shot = harness.frame(tree());
+            assert_eq!(
+                pixel(&shot, 38, 32),
+                [255, 0, 0, 255],
+                "authored bottom-right anchor moved: context={preserves} overflow={distance}"
+            );
+            assert_eq!(pixel(&shot, 21, 21), [255; 4]);
+            assert_eq!(
+                harness.click(tree, Point::new(38.5, 32.5)),
+                vec![Message::Pressed]
+            );
+            assert_eq!(harness.click(tree, Point::new(21.5, 21.5)), []);
+            if let Some(expected) = &reference {
+                assert_eq!(
+                    &shot, expected,
+                    "overflow/context changed the authored warp frame"
+                );
+            } else {
+                reference = Some(shot);
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_backdrop_live_warp_matches_its_affine_fallback() {
+    assert_grouped_backdrop_live_warp_matches_its_affine_fallback();
+}
+
+fn live_warp_tree(
+    caches: &[TextureCache; 5],
+    (members, filtered, preserves): (bool, bool, bool),
+    (progress, child_x, child_red): (f32, f32, u8),
+) -> El<'static> {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::transform::scene::TransformStyle;
+    use iced_texture_cache::{GenieShape, stack};
+    let own = bar(23.75, 19.25, Color::from_rgba8(171, 33, 89, 0.43));
+    let own: El<'static> = if members {
+        stack![
+            own,
+            cached(
+                caches[3].clone(),
+                bar(17.5, 13.25, Color::from_rgba8(child_red, 187, 67, 0.61))
+            )
+            .transform(TransformList::new().translate(child_x, 5.125))
+            // Fine-motion invalidation requires a genuinely
+            // fractional effective transform on every adapter.
+            .filter_quality(FilterQuality::Bilinear)
+        ]
+        .into()
+    } else {
+        own
+    };
+    let warped = cached(caches[2].clone(), own)
+        .genie(progress, GenieShape::default())
+        .opacity(0.625)
+        .border_radius(2.5)
+        .filter(if filtered {
+            FilterList::new([Filter::Brightness(0.75)])
+        } else {
+            FilterList::none()
+        })
+        .transform(TransformList::new().translate(4.25, 3.375));
+    cached(
+        caches[0].clone(),
+        stack![
+            cached(
+                caches[1].clone(),
+                bar(39.25, 31.5, Color::from_rgba8(13, 47, 201, 0.19))
+            ),
+            warped,
+            cached(
+                caches[4].clone(),
+                bar(35.5, 29.75, Color::from_rgba8(219, 101, 29, 0.07))
+            )
+            .transform(TransformList::new().translate(0.375, 0.625)),
+        ],
+    )
+    .transform_style(if preserves {
+        TransformStyle::Preserve3d
+    } else {
+        TransformStyle::Flat
+    })
+    .into()
+}
+
+fn assert_live_warp_keeps_one_run_and_the_same_context_stores(make: impl Fn() -> Renderer) {
+    for (members, filtered) in [(false, false), (true, false), (true, true)] {
+        let draw = |preserves| {
+            let caches: [TextureCache; 5] = std::array::from_fn(|_| TextureCache::new());
+            let mut harness = Harness::new(make());
+            let tree = |progress, child_x, child_red| {
+                live_warp_tree(
+                    &caches,
+                    (members, filtered, preserves),
+                    (progress, child_x, child_red),
+                )
+            };
+            let before = live_warp_store_counts();
+            let _ = harness.frame(tree(0.63, 9.5, 23));
+            let first = harness.frame(tree(0.63, 9.5, 23));
+            let recorded = caches.each_ref().map(TextureCache::record_count);
+            let warmed = live_warp_store_counts();
+            let moved = harness.frame(tree(0.57, 9.5, 23));
+            let after = live_warp_store_counts();
+            assert_eq!(
+                recorded,
+                caches.each_ref().map(TextureCache::record_count),
+                "members={members} filtered={filtered} context={preserves}: warp rerecorded content"
+            );
+            if members {
+                let _placed = harness.frame(tree(0.57, 9.75, 23));
+                let placement_stores = live_warp_store_counts();
+                assert_eq!(
+                    placement_stores[0] - after[0],
+                    1,
+                    "members={members} filtered={filtered} context={preserves}: child placement must rebuild P once"
+                );
+                // A quarter-pixel source movement must invalidate P, but
+                // the narrow warped footprint need not sample its changed
+                // edge on every adapter. Keep that fine-motion store check
+                // and use a larger movement for the visible-change control.
+                let placed = harness.frame(tree(0.57, 3.5, 23));
+                let visible_placement_stores = live_warp_store_counts();
+                assert_eq!(visible_placement_stores[0] - placement_stores[0], 1);
+                assert!(
+                    placed != moved,
+                    "the larger child movement must change pixels"
+                );
+                caches[3].invalidate();
+                let repainted = harness.frame(tree(0.57, 3.5, 201));
+                let content_stores = live_warp_store_counts();
+                assert_eq!(
+                    content_stores[0] - visible_placement_stores[0],
+                    1,
+                    "child content must rebuild P once"
+                );
+                assert_ne!(repainted, placed, "child content must change pixels");
+                let idle = harness.frame(tree(0.57, 3.5, 201));
+                assert_eq!(
+                    live_warp_store_counts(),
+                    content_stores,
+                    "unchanged P and G must remain retained"
+                );
+                assert_eq!(idle, repainted);
+            }
+            (
+                [first, moved],
+                std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+                std::array::from_fn::<_, 4, _>(|i| after[i] - warmed[i]),
+            )
+        };
+        let bare = draw(false);
+        let wrapped = draw(true);
+        let differences: Vec<_> = bare
+            .0
+            .iter()
+            .zip(&wrapped.0)
+            .map(|(a, b)| a.iter().zip(b).filter(|(x, y)| x != y).count())
+            .collect();
+        println!(
+            "warp members={members} filtered={filtered} stores bare={:?} context={:?} motion stores bare={:?} context={:?}, byte differences={differences:?}",
+            bare.1, wrapped.1, bare.2, wrapped.2
+        );
+        assert_eq!(
+            bare.1, wrapped.1,
+            "a context changed the live warp's defined stores"
+        );
+        assert_eq!(
+            bare.2, [0; 4],
+            "composite-tier warp rerecorded a semantic store"
+        );
+        assert_eq!(
+            wrapped.2, [0; 4],
+            "context warp rerecorded a semantic store"
+        );
+        assert!(
+            bare.0[0] != bare.0[1],
+            "the warp progress control must change pixels"
+        );
+        assert_eq!(
+            differences,
+            [0, 0],
+            "a context changed the live warp's run bytes"
+        );
+    }
+}
+
+/// A real grouped backdrop under a live composite-tier warp keeps the
+/// authored Reader separate from post-filter G. The warp is deliberately
+/// vertical (`target_width = 1`, no row lag), so the first destination row
+/// reads the middle of the source and has unit outer coverage. Its four
+/// columns therefore remain an independently calculable Reader-only,
+/// overlap, G-only spill, and neither sequence. The following row reaches
+/// the Reader's rounded bottom-left corner and proves that the Reader mask
+/// is not inferred from G alpha.
+fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> Renderer) {
+    use iced::Vector;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::effect::Backdrop;
+    use iced_texture_cache::{GenieShape, layer, stack};
+
+    let picture = TextureCache::new();
+    let tree = |picture: &TextureCache, radius: f32, spill_x: f32| -> El<'static> {
+        let own: El<'static> = row![bar(1.0, 8.0, Color::TRANSPARENT), bar(1.0, 8.0, RED),].into();
+        let spill: El<'static> = layer(bar(1.0, 8.0, RED))
+            .translate(Vector::new(spill_x, 0.0))
+            .into();
+        let shape = GenieShape {
+            target_width: 1.0,
+            stretch_power: 0.0,
+            ..GenieShape::default()
+        };
+        stack![
+            bar(4.0, 8.0, BLUE),
+            container(
+                cached(picture.clone(), stack![own, spill])
+                    .opacity(0.5)
+                    .border_radius(radius)
+                    .filter(FilterList::new([Filter::Opacity(1.0 / 3.0)]))
+                    .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+                    .backdrop(Backdrop::root())
+                    .genie(0.5, shape),
+            )
+            .width(2.0)
+            .height(8.0),
+        ]
+        .into()
+    };
+
+    let stores = || {
+        [
+            iced_texture_cache::testing::group_surface_records(),
+            iced_texture_cache::testing::filter_runs(),
+            iced_texture_cache::testing::backdrop_filter_runs(),
+        ]
+    };
+    let mut harness = Harness::new(make());
+    let before = stores();
+    let first = harness.frame(tree(&picture, 1.5, 2.0));
+    let after = stores();
+
+    // At y=1 the vertical warp's inverse reads source y ~= 0.599. That is
+    // farther than radius 1.5 from both Reader corners, so m=r=1 inside the
+    // Reader and m=1,r=0 in the spill. F is opaque black; post-filter G is
+    // stored as linear-premultiplied red/alpha [156,0,0,85]. Derive the
+    // native sRGB target stores independently from IEC 61966-2-1 rather
+    // than borrowing the software backend's encoded-space bytes.
+    let store_colour = |linear: f64| (blending::encode(linear) * 255.0 + 0.5).floor() as u8;
+    let store_alpha = |linear: f64| (linear * 255.0 + 0.5).floor() as u8;
+    let g_red = blending::decode(156.0 / 255.0);
+    let g_alpha = 85.0 / 255.0;
+    let expected = [
+        [0, 0, store_colour(0.5), store_alpha(0.5 * g_alpha + 0.5)],
+        [
+            store_colour(0.5 * g_red),
+            0,
+            store_colour(0.5),
+            store_alpha(0.5 * g_alpha + 0.5),
+        ],
+        [
+            store_colour(0.5 * g_red),
+            0,
+            store_colour(1.0 - 0.5 * g_alpha),
+            255,
+        ],
+        [0, 0, 255, 255],
+    ];
+    assert_eq!(
+        [
+            pixel(&first, 0, 1),
+            pixel(&first, 1, 1),
+            pixel(&first, 2, 1),
+            pixel(&first, 3, 1),
+        ],
+        expected,
+    );
+    assert_eq!(
+        after[0] - before[0],
+        1,
+        "P/C has exactly one intentional group store",
+    );
+    assert_eq!(
+        after[2] - before[2],
+        0,
+        "the live-warp group must not use the old backdrop derivative",
+    );
+
+    let settled = harness.frame(tree(&picture, 1.5, 2.0));
+    assert_eq!(settled, first, "a settled live warp is byte-stable");
+    assert_eq!(stores(), after, "a settled P and G remain retained");
+
+    // A separate square control differs only by the authored Reader
+    // corners. At least one pixel in the warped 4×8 footprint must differ;
+    // otherwise the public adapter lost the rounded Reader operand and the
+    // exact four-region row above happened to pass only because it lies in
+    // the Reader's interior.
+    let square_picture = TextureCache::new();
+    let square = Harness::new(make()).frame(tree(&square_picture, 0.0, 2.0));
+    assert!(
+        (0..8).any(|y| (0..4).any(|x| pixel(&first, x, y) != pixel(&square, x, y))),
+        "rounded and square Reader masks produced identical warped bytes",
+    );
+
+    // Moving only an overflowing member changes P/G allocation and spill,
+    // never the authored pane frame. A Reader-only pixel must therefore
+    // keep exactly the same warp mask and replacement byte.
+    let wider_picture = TextureCache::new();
+    let wider = Harness::new(make()).frame(tree(&wider_picture, 1.5, 3.0));
+    assert_eq!(
+        pixel(&wider, 0, 1),
+        pixel(&first, 0, 1),
+        "member overflow moved the pane's authored warp frame",
+    );
+}
+
+fn grouped_backdrop_store_counts() -> [u64; 3] {
+    [
+        iced_texture_cache::testing::group_surface_records(),
+        iced_texture_cache::testing::filter_runs(),
+        iced_texture_cache::testing::backdrop_filter_runs(),
+    ]
+}
+
+/// `TinySkia`'s documented live-warp fallback is an affine scale about the
+/// same anchor at the same progress. A grouped backdrop must apply that
+/// fallback only after it has formed pre-warp C = P over F and post-filtered
+/// it to G. Comparing the public live-warp path with the identical public
+/// group under the explicit affine transform catches both an accidentally
+/// warped Reader and a second P/F/G store.
+fn assert_grouped_backdrop_live_warp_matches_its_affine_fallback() {
+    use iced::Vector;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::effect::Backdrop;
+    use iced_texture_cache::transform::TransformOrigin;
+    use iced_texture_cache::{GenieShape, layer, stack};
+
+    let draw = |warped, css_opacity, large| {
+        // Keep the original 24×16 acceptance size beside the compact 8×4
+        // diagnostic. The member spill grows P/G storage past the authored
+        // pane in both; neither allocation is the warp's transform frame.
+        let (bar_width, height, spill_x, pane_width, frame_width, radius) = if large {
+            (6.0, 16.0, 12.0, 12.0, 24.0, 4.0)
+        } else {
+            (2.0, 4.0, 4.0, 4.0, 8.0, 1.0)
+        };
+        let picture = TextureCache::new();
+        let own: El<'static> = row![
+            bar(bar_width, height, Color::TRANSPARENT),
+            bar(bar_width, height, RED),
+        ]
+        .into();
+        let spill: El<'static> = layer(bar(bar_width, height, RED))
+            .translate(Vector::new(spill_x, 0.0))
+            .into();
+        let group = cached(picture, stack![own, spill])
+            .opacity(0.5)
+            .border_radius(radius)
+            .filter(FilterList::new([Filter::Opacity(css_opacity)]))
+            .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+            .backdrop(Backdrop::root());
+        let group: El<'static> = if warped {
+            group
+                .genie(
+                    0.9,
+                    GenieShape {
+                        target_width: 1.0,
+                        stretch_power: 0.0,
+                        ..GenieShape::default()
+                    },
+                )
+                .into()
+        } else {
+            group
+                .transform(TransformList::new().scale(0.9, 0.9))
+                .transform_origin(TransformOrigin::TOP_LEFT)
+                .into()
+        };
+        let tree: El<'static> = stack![
+            bar(frame_width, height, BLUE),
+            container(group).width(pane_width).height(height),
+        ]
+        .into();
+        let before = grouped_backdrop_store_counts();
+        let shot = Harness::sized(headless_tiny_skia(), Size::new(frame_width, height)).frame(tree);
+        let after = grouped_backdrop_store_counts();
+        (
+            shot,
+            std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]),
+        )
+    };
+
+    for large in [false, true] {
+        let without_post = (draw(false, 1.0, large), draw(true, 1.0, large));
+        let differing = without_post
+            .0
+            .0
+            .iter()
+            .zip(&without_post.1.0)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .take(8)
+            .collect::<Vec<_>>();
+        assert!(
+            differing.is_empty(),
+            "large={large}: the live/fallback divergence begins before post-C filtering: \
+             {differing:?}"
+        );
+
+        let fallback = draw(false, 1.0 / 3.0, large);
+        let live = draw(true, 1.0 / 3.0, large);
+        let differing = live
+            .0
+            .iter()
+            .zip(&fallback.0)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .take(8)
+            .collect::<Vec<_>>();
+        assert!(
+            differing.is_empty(),
+            "large={large}: grouped live warp differs from its approved software affine \
+             fallback: {differing:?}"
+        );
+        assert_eq!(
+            live.1, fallback.1,
+            "large={large}: the fallback changed semantic stores"
+        );
+        assert_eq!(live.1[0], 1, "large={large}: P/C is stored exactly once");
+        assert_eq!(
+            live.1[2], 0,
+            "large={large}: the old backdrop derivative was not used"
+        );
+    }
 }
 
 /// Red on the left, blue on the right.
@@ -298,6 +963,202 @@ fn assert_a_turn_without_perspective_is_affine(renderer: Renderer) {
         .max()
         .unwrap_or(0);
     assert!(worst <= 1, "differ by {worst}");
+}
+
+/// A parent turned in 3D by `turn`, under `style`, holding a member lifted
+/// by `translateZ(depth)`. The parent's content is luminate's `stack`, which
+/// opens no clip (iced's `Stack` opens a layer at the parent's bounds, a clip
+/// with no CSS counterpart, which cut a member whose depth moved it out of
+/// the parent's drawn plane).
+fn turned_parent(
+    turn: &TransformList,
+    depth: f32,
+    style: iced_animate::transform::scene::TransformStyle,
+) -> El<'static> {
+    let lifted = container(
+        cached(TextureCache::new(), bar(16.0, 16.0, RED))
+            .transform(TransformList::new().translate_z(depth))
+            .filter_quality(FilterQuality::Bilinear),
+    )
+    .padding(iced::Padding {
+        top: 12.0,
+        left: 22.0,
+        right: 0.0,
+        bottom: 0.0,
+    });
+    at_20(
+        cached(
+            TextureCache::new(),
+            iced_texture_cache::stack![bar(60.0, 40.0, BLUE), lifted],
+        )
+        .transform(turn.clone())
+        .transform_style(style)
+        .filter_quality(FilterQuality::Bilinear),
+    )
+}
+
+/// The `Matrix3d::flattened` investigation (D21 v2, a prerequisite for
+/// D15; D29): CSS flattens a flat layer's members into its plane before
+/// the layer's own transform applies (CSS Transforms 2, `transform-style:
+/// flat`), so a member's `translateZ` under a flat parent turned in 3D
+/// moves nothing: the picture is the one without it, byte for byte. Were
+/// the member's depth kept through the parent's turn, it would move — by
+/// about `40·sin 50°` ≈ 31 px under `rotateY(50deg)` — which is what the
+/// same parent with `preserve-3d` draws: checked here to draw the member
+/// and to differ, so the comparison tells the two apart.
+///
+/// Before the fix (takeover 16) the depth was kept through a flat parent's
+/// turn, and under iced's `Stack` the member, moved out of the parent's
+/// plane, was cut away whole (0 red texels against 152).
+fn assert_a_flat_parent_flattens_its_members_depth(renderer: fn() -> Renderer) {
+    use iced_animate::transform::scene::TransformStyle;
+    let turns = [
+        TransformList::new()
+            .perspective(200.0)
+            .rotate_y(Degrees(50.0)),
+        // A 3D turn without perspective: depth kept would shift the member
+        // sideways only.
+        TransformList::new().rotate_y(Degrees(50.0)),
+        TransformList::new()
+            .perspective(150.0)
+            .rotate_x(Degrees(-35.0))
+            .rotate_y(Degrees(20.0)),
+    ];
+    // Each scene in a fresh window, drawn twice (settled), the second read.
+    let shot = |turn: &TransformList, depth: f32, style: TransformStyle| {
+        let mut harness = Harness::new(renderer());
+        let _ = harness.frame(turned_parent(turn, depth, style));
+        harness.frame(turned_parent(turn, depth, style))
+    };
+    let red = |shot: &[u8]| {
+        shot.chunks(4)
+            .filter(|px| is_red([px[0], px[1], px[2], px[3]]))
+            .count()
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+    for turn in &turns {
+        let flat_level = shot(turn, 0.0, TransformStyle::Flat);
+        for depth in [40.0, -40.0] {
+            let flat_lifted = shot(turn, depth, TransformStyle::Flat);
+            let kept_lifted = shot(turn, depth, TransformStyle::Preserve3d);
+            println!(
+                "{turn:?} depth {depth}: red texels flat lifted {} level {} preserve-3d {}; flat \
+                 lifted vs level {} values; preserve-3d vs flat lifted {} values",
+                red(&flat_lifted),
+                red(&flat_level),
+                red(&kept_lifted),
+                differ(&flat_lifted, &flat_level),
+                differ(&kept_lifted, &flat_lifted)
+            );
+            assert!(red(&flat_level) > 100, "{turn:?}: the member is drawn");
+            assert!(
+                red(&kept_lifted) > 50 && differ(&kept_lifted, &flat_lifted) > 100,
+                "{turn:?} depth {depth}: depth kept (preserve-3d) must draw the member elsewhere, \
+                 or this cannot tell flattened from kept"
+            );
+            assert_eq!(
+                differ(&flat_lifted, &flat_level),
+                0,
+                "{turn:?} depth {depth}: a flat parent's member kept its depth through the \
+                 parent's turn"
+            );
+        }
+    }
+}
+
+/// A parent turned by `perspective(200px) rotateY(50deg)`, under
+/// `parent_style`, holding a 3D context (`preserve-3d`) of two overlapping
+/// 30×30 planes: red `A` lifted by `translateZ(a)`, painted first, and blue
+/// `B`, 10 px right of and below it, lifted by `translateZ(b)`.
+fn turned_context(
+    a: f32,
+    b: f32,
+    parent_style: iced_animate::transform::scene::TransformStyle,
+) -> El<'static> {
+    use iced_animate::transform::scene::TransformStyle;
+    let plane = |colour: Color, depth: f32| {
+        cached(TextureCache::new(), bar(30.0, 30.0, colour))
+            .transform(TransformList::new().translate_z(depth))
+            .filter_quality(FilterQuality::Bilinear)
+    };
+    let shifted = container(plane(BLUE, b)).padding(iced::Padding {
+        top: 10.0,
+        left: 10.0,
+        right: 0.0,
+        bottom: 0.0,
+    });
+    let context = cached(
+        TextureCache::new(),
+        iced_texture_cache::stack![container(plane(RED, a)), shifted]
+            .width(40.0)
+            .height(40.0),
+    )
+    .transform_style(TransformStyle::Preserve3d)
+    .filter_quality(FilterQuality::Bilinear);
+    at_20(
+        cached(
+            TextureCache::new(),
+            iced_texture_cache::stack![
+                bar(70.0, 50.0, Color::from_rgb(0.0, 1.0, 0.0)),
+                container(context).padding(5)
+            ],
+        )
+        .transform(
+            TransformList::new()
+                .perspective(200.0)
+                .rotate_y(Degrees(50.0)),
+        )
+        .transform_style(parent_style)
+        .filter_quality(FilterQuality::Bilinear),
+    )
+}
+
+/// A 3D context inside a flat parent turned in 3D (D29's class): CSS orders
+/// the context in its own space, then flattens it into the parent's plane.
+/// Without perspective of its own, the context's picture is its planes seen
+/// straight on, so lifting the front plane further moves nothing, byte for
+/// byte — while a parent keeping depth (`preserve-3d`, one context with
+/// the parent) moves it. And the plane nearer in the context covers the
+/// other wherever they overlap, whichever is painted first: red `A` painted
+/// first shows the overlap only when it is the nearer.
+fn assert_a_context_in_a_flat_parent_is_ordered_then_flattened(renderer: fn() -> Renderer) {
+    use iced_animate::transform::scene::TransformStyle;
+    let shot = |a: f32, b: f32, style: TransformStyle| {
+        let mut harness = Harness::new(renderer());
+        let _ = harness.frame(turned_context(a, b, style));
+        harness.frame(turned_context(a, b, style))
+    };
+    let count = |shot: &[u8], is: fn([u8; 4]) -> bool| {
+        shot.chunks(4)
+            .filter(|px| is([px[0], px[1], px[2], px[3]]))
+            .count()
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+    let near = shot(20.0, 0.0, TransformStyle::Flat);
+    let nearer = shot(40.0, 0.0, TransformStyle::Flat);
+    let behind = shot(-20.0, 0.0, TransformStyle::Flat);
+    let kept_near = shot(20.0, 0.0, TransformStyle::Preserve3d);
+    let kept_nearer = shot(40.0, 0.0, TransformStyle::Preserve3d);
+    println!(
+        "context in a turned flat parent: red near {} behind {}; blue near {} behind {}; near vs \
+         nearer {} values; kept near vs nearer {} values",
+        count(&near, is_red),
+        count(&behind, is_red),
+        count(&near, is_blue),
+        count(&behind, is_blue),
+        differ(&near, &nearer),
+        differ(&kept_near, &kept_nearer)
+    );
+    assert!(
+        differ(&kept_near, &kept_nearer) > 100,
+        "depth kept must move the plane, or this cannot tell flattened from kept"
+    );
+    assert_eq!(differ(&near, &nearer), 0, "the context kept its depth");
+    assert!(
+        count(&near, is_red) > count(&behind, is_red) + 100
+            && count(&behind, is_blue) > count(&near, is_blue) + 100,
+        "the nearer plane must cover the overlap, whichever is painted first"
+    );
 }
 
 /// Placements at the edges of what `f32` and the eye's plane allow — a
@@ -521,11 +1382,22 @@ fn assert_the_reviewed_diagonal_cut_is_drawn_as_hit(renderer: Renderer) {
         0.0, 0.0, 1.0, 0.0, //
         0.0, 0.0, 0.0, 1.0,
     ]);
-    let shot = Harness::new(renderer).frame(
+    let trace = std::env::var_os("LUMINATE_DIAGONAL_TRACE").is_some();
+    iced_texture_cache::testing::log_composites(trace);
+    let mut harness = Harness::new(renderer);
+    let shot = harness.frame(
         cached(TextureCache::new(), bar(2.0, 2.0, RED))
             .transform(TransformList::new().matrix_3d(h))
             .transform_origin(TransformOrigin::TOP_LEFT),
     );
+    if trace {
+        for composite in iced_texture_cache::testing::take_composites() {
+            eprintln!(
+                "diagonal composite {composite:?}, pixels {:?}",
+                iced_texture_cache::testing::texture_bytes(&harness.renderer, composite.texture)
+            );
+        }
+    }
     // The texture: the content and its two pixels of padding.
     let texture = Rectangle::new(Point::new(-2.0, -2.0), Size::new(6.0, 6.0));
     let placed = Transform::from(h);
@@ -557,7 +1429,83 @@ fn assert_the_reviewed_diagonal_cut_is_drawn_as_hit(renderer: Renderer) {
     assert!(drawn > 50 && empty > 50, "{drawn} drawn, {empty} empty");
 }
 
+/// A perspective card — red and blue halves, an 8 px radius,
+/// `perspective(120px) rotateY(35deg) rotateX(-20deg)` about its centre —
+/// against an independent reference, every pixel, in the backend's own
+/// blending space (D62; takeover 36: replaces
+/// `gpu::the_backends_agree_under_perspective`, CPU vs GPU within 8, which
+/// the spaces broke by 74). The reference (`space::resample`): the CSS
+/// matrices typed from CSS Transforms 2 and seen on the plane z = 0, each
+/// device pixel's centre mapped back through their inverse into the
+/// `Cached`'s 44 × 44 texture, the kernel, the quad's edge ramp and the
+/// rounded mask measured through that inverse's Jacobian at the pixel, over
+/// white, each store either way.
+fn assert_perspective_matches_the_reference(renderer: fn() -> Renderer) {
+    use blending::resample::{
+        Composite, Kernel, Texture, around, invert, mul4, perspective, plane, rotate_x, rotate_y,
+    };
+    iced_texture_cache::testing::composition_runs(true);
+    let mut texture = Texture::new(44, 44);
+    texture.fill(2, 2, 22, 42, [255, 0, 0]);
+    texture.fill(22, 2, 42, 42, [0, 0, 255]);
+    let map = plane(mul4(
+        perspective(120.0),
+        mul4(rotate_y(35.0), rotate_x(-20.0)),
+    ));
+    let mut failures = Vec::new();
+    for (filter, kernel) in [
+        (FilterQuality::Bilinear, Kernel::Bilinear),
+        (FilterQuality::CatmullRom, Kernel::CatmullRom),
+    ] {
+        let renderer = renderer();
+        let space = blending::Space::of(&renderer);
+        let shot = Harness::new(renderer).frame(at_20(
+            cached(TextureCache::new(), halves(40.0))
+                .filter_quality(filter)
+                .border_radius(8.0)
+                .transform(
+                    TransformList::new()
+                        .perspective(120.0)
+                        .rotate_y(Degrees(35.0))
+                        .rotate_x(Degrees(-20.0)),
+                ),
+        ));
+        let composite = Composite {
+            to_local: invert(around(map, 40.0, 40.0)),
+            bounds: [18.0, 18.0, 44.0, 44.0],
+            texture: texture.clone(),
+            kernel,
+            corners: Some(([20.0, 20.0, 40.0, 40.0], [8.0; 4])),
+        };
+        // Finish pass RUNSON (D77/D93, runs on): the coverage is the EXACT
+        // area of the card's rounded footprint (`coverage_reference`, its
+        // map the same homography rounded once to `f32`), the colour D83's
+        // one centre sample; the model was the centre ramps (`at`).
+        let (bad, first) = blending::resample::check_exact_area(
+            &shot,
+            WINDOW.width as u32,
+            space,
+            &composite,
+            around(map, 40.0, 40.0),
+            [20.0, 20.0, 40.0, 40.0],
+            8.0,
+        );
+        if bad > 0 {
+            failures.push(format!(
+                "{space:?} {filter:?}: {bad} px off, first: {}",
+                first.join("; ")
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // --- software -------------------------------------------------------------
+
+#[test]
+fn perspective_matches_the_reference() {
+    assert_perspective_matches_the_reference(headless_tiny_skia);
+}
 
 #[test]
 fn the_reviewed_diagonal_cut_is_drawn_as_hit() {
@@ -609,6 +1557,16 @@ fn a_turn_without_perspective_is_affine() {
     assert_a_turn_without_perspective_is_affine(headless_tiny_skia());
 }
 
+#[test]
+fn a_flat_parent_flattens_its_members_depth() {
+    assert_a_flat_parent_flattens_its_members_depth(headless_tiny_skia);
+}
+
+#[test]
+fn a_context_in_a_flat_parent_is_ordered_then_flattened() {
+    assert_a_context_in_a_flat_parent_is_ordered_then_flattened(headless_tiny_skia);
+}
+
 // --- wgpu (ignored without an adapter) -------------------------------------
 
 mod gpu {
@@ -622,6 +1580,98 @@ mod gpu {
             Some("wgpu"),
         ))
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn identity_context_preserves_flat_subtree_bytes_and_stores() {
+        assert_identity_context_preserves_flat_subtree_bytes_and_stores(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn live_warp_keeps_one_run_and_the_same_context_stores() {
+        assert_live_warp_keeps_one_run_and_the_same_context_stores(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn ordinary_warp_frame_is_independent_of_distant_overflow() {
+        assert_ordinary_warp_frame_is_independent_of_distant_overflow(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn grouped_backdrop_live_warp_keeps_reader_and_spill() {
+        assert_grouped_backdrop_live_warp_keeps_reader_and_spill(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn warped_context_retains_source_windows_outside_the_unwarped_view() {
+        use iced_texture_cache::transform::scene::TransformStyle;
+        use iced_texture_cache::{Corner, GenieShape};
+        let shot = |tiled| {
+            iced_texture_cache::testing::force_tiles(tiled);
+            let root = TextureCache::new();
+            let source = TextureCache::new();
+            let tree = || {
+                cached(
+                    root.clone(),
+                    cached(source.clone(), bar(90., 60., RED))
+                        .test_resolution(32.)
+                        .genie(
+                            0.2,
+                            GenieShape {
+                                anchor: Corner::TopLeft,
+                                target_width: 0.001,
+                                ..Default::default()
+                            },
+                        )
+                        .transform_origin(iced_texture_cache::transform::TransformOrigin::TOP_LEFT)
+                        .transform(TransformList::new().matrix(
+                            iced_animate::transform::Affine::new(32., 0., 0., 32., 80., 0.),
+                        )),
+                )
+                .transform_style(TransformStyle::Preserve3d)
+            };
+            let mut harness = Harness::new(headless_wgpu());
+            let before = iced_texture_cache::testing::tile_work();
+            let _ = iced_texture_cache::testing::recorded_tile_levels();
+            let _ = harness.frame(tree());
+            let pixels = harness.frame(tree());
+            let after = iced_texture_cache::testing::tile_work();
+            let records = source.record_count();
+            let levels = iced_texture_cache::testing::recorded_tile_levels();
+            iced_texture_cache::testing::force_tiles(false);
+            (pixels, records, after.1 - before.1, levels)
+        };
+        let whole = shot(false);
+        let tiled = shot(true);
+        assert!(
+            whole.1 > 0 && tiled.1 == 0 && tiled.2 > 1,
+            "fixture must use distinct whole/tile stores"
+        );
+        assert_eq!(
+            tiled.3, 1,
+            "the partition oracle must retain the full-resolution source lattice"
+        );
+        assert!(
+            whole.0.as_chunks::<4>().0.iter().any(|p| p[0] > p[1]),
+            "warped source must remain visible"
+        );
+        let first = whole
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(tiled.0.as_chunks::<4>().0.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a != b);
+        assert!(
+            first.is_none(),
+            "inverse warp needs windows outside its unwarped viewport; first mismatch {first:?}"
+        );
     }
 
     #[test]
@@ -656,6 +1706,18 @@ mod gpu {
 
     #[test]
     #[ignore = "needs a GPU adapter"]
+    fn a_flat_parent_flattens_its_members_depth() {
+        assert_a_flat_parent_flattens_its_members_depth(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_context_in_a_flat_parent_is_ordered_then_flattened() {
+        assert_a_context_in_a_flat_parent_is_ordered_then_flattened(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
     fn a_morph_is_judged_where_it_is_drawn() {
         assert_a_morph_is_judged_where_it_is_drawn(headless_wgpu());
     }
@@ -684,34 +1746,19 @@ mod gpu {
         assert_extreme_placements_are_survived(headless_wgpu());
     }
 
-    /// The two backends draw a perspective card with the same arithmetic:
-    /// within a few levels per channel, as item 1's 2D parity.
+    /// The perspective card, exactly, in linear light (takeover 36).
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn the_backends_agree_under_perspective() {
-        for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
-            let view = || {
-                at_20(
-                    cached(TextureCache::new(), halves(40.0))
-                        .filter_quality(filter)
-                        .border_radius(8.0)
-                        .transform(
-                            TransformList::new()
-                                .perspective(120.0)
-                                .rotate_y(Degrees(35.0))
-                                .rotate_x(Degrees(-20.0)),
-                        ),
-                )
-            };
-            let software = Harness::new(headless_tiny_skia()).frame(view());
-            let hardware = Harness::new(headless_wgpu()).frame(view());
-            let worst = software
-                .iter()
-                .zip(&hardware)
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0);
-            assert!(worst <= 8, "{filter:?}: channels differ by {worst}");
-        }
+    fn perspective_matches_the_reference() {
+        assert_perspective_matches_the_reference(headless_wgpu);
     }
+}
+
+fn live_warp_store_counts() -> [u64; 4] {
+    [
+        iced_texture_cache::testing::group_surface_records(),
+        iced_texture_cache::testing::filter_runs(),
+        iced_texture_cache::testing::backdrop_filter_runs(),
+        iced_texture_cache::testing::surface_tile_records(),
+    ]
 }

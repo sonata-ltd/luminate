@@ -244,8 +244,8 @@ pub use button::{Button, button};
 /// Luminate's own (iced keeps theirs' fields private), with iced's meaning.
 pub mod scrollable {
     pub use iced_texture_cache::scrollable::{
-        AbsoluteOffset, Anchor, AutoScroll, Catalog, Direction, Rail, RelativeOffset, Scrollbar,
-        Scroller, Status, Style, StyleFn, Viewport, default, scrollable,
+        AbsoluteOffset, Anchor, AutoScroll, Catalog, Direction, Gutter, Rail, RelativeOffset,
+        Scrollbar, Scroller, Status, Style, StyleFn, Viewport, default, scrollable,
     };
 
     /// A widget that can display an infinite amount of content with a
@@ -275,9 +275,13 @@ pub use stack::{Stack, stack};
 pub use crate::{__luminate_column as column, __luminate_row as row};
 
 /// Layers and compositing: what draws a subtree once and composites it every
-/// frame (transforms, 3D, opacity, glass), and the reporting contract its
-/// culled discovery rests on.
+/// frame (transforms, 3D, opacity, filters, glass), and the reporting
+/// contract its culled discovery rests on.
 pub mod compositing {
+    /// CSS filters for [`Layer::filter`] and [`Layer::backdrop_filter`].
+    pub use iced_animate::filter::{DropShadow, Filter, FilterList};
+    /// Where a [`Layer::backdrop_filter`] reads, and its edges.
+    pub use iced_texture_cache::effect::{Backdrop, BackdropEdge};
     pub use iced_texture_cache::{
         Cached, ContentStack, FilterQuality, Frosted, Layer, Morph, MorphFrame, MorphPath, Pager,
         PixelSnap, TextureCache, TextureCacheId, cached, content_stack, frosted, layer, pager,

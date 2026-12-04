@@ -10,14 +10,24 @@ use iced_core::widget::{Tree, tree};
 use iced_core::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced_core::{Element, Event, Length, Rectangle, Size, Vector, window};
 
-use crate::Motion;
 use crate::engine::HostId;
+use crate::{Motion, settle};
 
 /// Wraps the application root and advances the [`Motion`] engine each frame.
 ///
 /// Place this at the very top of your view. Everything that animates must live
 /// inside it, because a widget only sees fresh values if the tick has already
 /// run when its own `update` is called.
+///
+/// Wrapping the complete view, the host is also the window's settling root
+/// ([`settle`](crate::settle)): it keeps the window's record and serves the
+/// settling asks of everything in it, its overlays included, so an
+/// application started from `iced::application` gets settling frames with
+/// a host alone, within what iced lets a root observe (see `settle`).
+/// Under a root (`iced_luminate`'s entry points put one around every view,
+/// [`settle::root`]) it passes everything through to it, scheduling
+/// nothing itself. A host wrapping only part of a view serves only that
+/// part: it cannot settle the whole window.
 ///
 /// Use exactly one per view, and one [`Motion`] per window. A second host in
 /// the same view is ignored for timing (the engine advances once per
@@ -111,11 +121,11 @@ where
     Renderer: renderer::Renderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::stateless()
+        tree::Tag::of::<settle::Window>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::None
+        tree::State::new(settle::Window::new(None))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -123,6 +133,9 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
+        // At the top of the view, the host is its window's settling root
+        // (`settle`); under a root it passes through.
+        let _rooted = tree.state.downcast_ref::<settle::Window>().rebuilt(None);
         tree.diff_children(std::slice::from_ref(&self.content));
     }
 
@@ -156,33 +169,44 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let status = self.motion.tick_from(*now, Some(self.id));
+        // The window's settling root at the top of the view (`settle`): it
+        // sees every request the frame makes, its own included.
+        let Tree {
+            state, children, ..
+        } = tree;
+        let (motion, id, content) = (&self.motion, self.id, &mut self.content);
+        state
+            .downcast_ref::<settle::Window>()
+            .update(event, shell, |shell| {
+                if let Event::Window(window::Event::RedrawRequested(now)) = event {
+                    let status = motion.tick_from(*now, Some(id));
 
-            // A moving `Layout`-tier track invalidates the layout; a moving
-            // transform or opacity does not. Keeping these separate is what
-            // stops a pure fade from dragging a full relayout behind it.
-            if status.layout_invalid {
-                shell.invalidate_layout();
-            }
+                    // A moving `Layout`-tier track invalidates the layout; a
+                    // moving transform or opacity does not. Keeping these
+                    // separate is what stops a pure fade from dragging a full
+                    // relayout behind it.
+                    if status.layout_invalid {
+                        shell.invalidate_layout();
+                    }
 
-            if status.animating {
-                shell.request_redraw();
-            }
+                    if status.animating {
+                        shell.request_redraw();
+                    }
 
-            self.motion.gc_if_built();
-        }
+                    motion.gc_if_built();
+                }
 
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
+                content.as_widget_mut().update(
+                    &mut children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            });
     }
 
     fn draw(
@@ -195,15 +219,18 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        // The root, drawn once per frame: the frame is over (`settle`).
+        tree.state.downcast_ref::<settle::Window>().draw(|| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor,
+                viewport,
+            );
+        });
     }
 
     fn operate(
@@ -243,13 +270,22 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        // iced updates overlays apart from the root: the host relays them
+        // too, so it sees every request of the window (`settle`).
+        let Tree {
+            state, children, ..
+        } = tree;
+        let state: &'b tree::State = state;
+        let content = &mut self.content;
+        state.downcast_ref::<settle::Window>().overlay(|| {
+            content.as_widget_mut().overlay(
+                &mut children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            )
+        })
     }
 }
 

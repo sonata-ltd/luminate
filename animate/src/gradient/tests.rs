@@ -565,7 +565,9 @@ fn extreme_finite_inputs_stay_finite() {
                 value.iter().all(|v| v.is_finite()),
                 "case {case}: {g:?} at {p:?} scale {s}: {value:?}"
             );
-            let _ = paint::quantise(value, Some([0.5; 4]));
+            for storage in [paint::Storage::AsComputed, paint::Storage::Srgb] {
+                let _ = paint::quantise(value, Some([0.5; 4]), storage);
+            }
         }
     }
 }

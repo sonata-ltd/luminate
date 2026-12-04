@@ -46,6 +46,8 @@ fontdb = "0.23"
 # The example installs a logger so `RUST_LOG=info` shows the adapter and
 # surface-format choice.
 env_logger = "0.11"
+# Stock-only startup diagnostic; the wrapper changes only the requested MSAA.
+iced_wgpu.workspace = true
 # `benches/widget_cost.rs` drives `UserInterface` directly to time the diff,
 # layout and draw passes; `iced` does not re-export it.
 iced_runtime.workspace = true
@@ -56,7 +58,6 @@ default = [
     "wgpu",
     "tiny-skia",
     "crisp",
-    "web-colors",
     "thread-pool",
     "linux-theme-detection",
     "x11",
@@ -70,11 +71,11 @@ default = [
 bundled-font = []
 # Pass-throughs to `iced` and, where the feature exists there, to
 # `iced_texture_cache`, so `default-features = false` here keeps control of
-# every backend, platform and colour feature.
+# every backend and platform feature. iced's `web-colors` is never enabled:
+# colour is gamma-correct linear only.
 wgpu = ["iced/wgpu", "iced_texture_cache/wgpu"]
 tiny-skia = ["iced/tiny-skia", "iced_texture_cache/tiny-skia"]
 crisp = ["iced/crisp", "iced_texture_cache/crisp"]
-web-colors = ["iced/web-colors", "iced_texture_cache/web-colors"]
 thread-pool = ["iced/thread-pool"]
 linux-theme-detection = ["iced/linux-theme-detection"]
 x11 = ["iced/x11", "iced_texture_cache/x11"]
@@ -101,6 +102,13 @@ path = "examples/overview/main.rs"
 # unit tests inside it.
 required-features = ["wgpu", "bundled-font", "tokio"]
 test = true
+
+[[example]]
+name = "settling_probe"
+# D35: settling in iced's real run loop, two windows of a daemon, self
+# checking; run it under a display (`xvfb-run -a cargo run -p
+# iced_luminate --example settling_probe`). The tick is `iced::time::every`.
+required-features = ["tokio"]
 
 [[bench]]
 name = "widget_cost"

@@ -42,29 +42,49 @@ pub enum FilterQuality {
     /// Softens edges slightly *while moving*; sharp again at rest.
     #[default]
     Bilinear,
-    /// No reconstruction: the composite is snapped to whole device pixels, so
-    /// there is never a sub-pixel offset to filter.
+    /// No reconstruction: the composite is snapped to whole device pixels
+    /// where it can be, and every device pixel shows the one texel its
+    /// centre falls in, never a blend of neighbours.
     ///
     /// Always crisp, but motion steps by whole device pixels instead of
     /// gliding. This tier **overrides [`PixelSnap`]** — it snaps whatever that
-    /// policy says, because its crispness comes from the geometry, not from
-    /// the shader.
+    /// policy says. Where no snap lands the texture on the grid (a turn, a
+    /// skew, a scale, perspective, a 3D rendering context) each device
+    /// pixel's centre is mapped into the texture and the texel whose square
+    /// holds it is read (a point on a texel's edge belongs to the texel
+    /// after it); nothing is drawn where it falls outside the texture.
+    ///
+    /// Chosen explicitly ([`Cached::filter_quality`], [`set_filter_quality`],
+    /// or a [`Composite`](crate::Composite) built with it), that is what it
+    /// does. As the tier picked automatically for a software adapter it
+    /// snaps the geometry the same way but reads as
+    /// [`Bilinear`](Self::Bilinear) does.
     ///
     /// [`PixelSnap`]: crate::PixelSnap
+    /// [`Cached::filter_quality`]: crate::Cached::filter_quality
     Snap,
 }
 
 impl FilterQuality {
-    /// The kernel selector handed to the composite fragment shader.
-    ///
-    /// [`Snap`](Self::Snap) shares the single-tap value with
-    /// [`Bilinear`](Self::Bilinear): it differs in [`snaps`](Self::snaps), not
-    /// in the shader.
+    /// The kernel selector handed to the composite and context shaders: 0
+    /// Catmull-Rom, 1 one bilinear tap, 2 the nearest texel (D45, D54).
     #[cfg(feature = "wgpu")]
     pub(crate) fn shader_mode(self) -> f32 {
         match self {
             FilterQuality::CatmullRom => 0.0,
-            FilterQuality::Bilinear | FilterQuality::Snap => 1.0,
+            FilterQuality::Bilinear => 1.0,
+            FilterQuality::Snap => 2.0,
+        }
+    }
+
+    /// What a composite reads with when this tier was picked automatically
+    /// rather than asked for (D54): the automatic `Snap` snaps the geometry
+    /// but keeps its bilinear reads; every other tier reads as itself.
+    #[must_use]
+    pub(crate) fn automatic_reads(self) -> Self {
+        match self {
+            FilterQuality::Snap => FilterQuality::Bilinear,
+            other => other,
         }
     }
 
@@ -152,12 +172,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_catmull_rom_takes_the_bicubic_shader_path() {
+    fn each_tier_takes_its_own_shader_path() {
         #[cfg(feature = "wgpu")]
         {
             assert_eq!(FilterQuality::CatmullRom.shader_mode(), 0.0);
             assert_eq!(FilterQuality::Bilinear.shader_mode(), 1.0);
-            assert_eq!(FilterQuality::Snap.shader_mode(), 1.0);
+            assert_eq!(FilterQuality::Snap.shader_mode(), 2.0);
+        }
+    }
+
+    #[test]
+    fn only_an_automatic_snap_reads_as_another_tier() {
+        assert_eq!(
+            FilterQuality::Snap.automatic_reads(),
+            FilterQuality::Bilinear
+        );
+        for quality in [FilterQuality::CatmullRom, FilterQuality::Bilinear] {
+            assert_eq!(quality.automatic_reads(), quality);
         }
     }
 

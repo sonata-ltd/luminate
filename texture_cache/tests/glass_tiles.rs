@@ -21,7 +21,7 @@ use iced::widget::{canvas, space};
 use iced::{Color, Event, Point, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
 use iced_texture_cache::{container, scrollable};
 
@@ -156,24 +156,23 @@ fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
     (worst, pixels)
 }
 
-/// Every pixel of the pane, on the first frame and after, equals the pane
-/// over the layer in one texture exactly; nothing is left
-/// white (unread); and the differences are not on the parts' seams.
+/// The first frame has no completed publication. Once the snapshot is
+/// available, both storage layouts show it exactly, including at seams.
 fn assert_a_pane_larger_than_one_texture_reads_a_tiled_layer(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     force_tiles(false);
-    let reference = frames(renderer(), 3).pop().expect("frames");
+    let reference = frames(renderer(), 3);
     force_tiles(true);
     let tiled = frames(renderer(), 3);
     force_tiles(false);
     let w = WINDOW.width as usize;
-    let white = tiled[0]
+    assert!(tiled[0].iter().all(|&channel| channel == 255));
+    let unread = tiled[1]
         .chunks(4)
         .filter(|p| p[..3] == [255, 255, 255])
         .count();
-    assert_eq!(white, 0, "unread pixels on the first frame");
-    for (frame, shot) in tiled.iter().enumerate() {
-        let (difference, pixels) = worst(shot, &reference);
+    assert_eq!(unread, 0, "unread pixels after the source completes");
+    for (frame, (shot, expected)) in tiled.iter().zip(&reference).enumerate() {
+        let (difference, pixels) = worst(shot, expected);
         eprintln!("GLASS frame {frame}: max {difference}, {pixels} px differ");
         assert_eq!(
             (difference, pixels),
@@ -187,7 +186,7 @@ fn assert_a_pane_larger_than_one_texture_reads_a_tiled_layer(renderer: fn() -> R
             (0..WINDOW.height as usize)
                 .filter(|y| {
                     let at = (y * w + x) * 4;
-                    tiled[2][at..at + 4] != reference[at..at + 4]
+                    tiled[2][at..at + 4] != reference[2][at..at + 4]
                 })
                 .count()
         })

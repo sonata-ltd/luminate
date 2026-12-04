@@ -9,7 +9,13 @@
 //! conversion is offered from iced's `Scrollbar`, `Direction` or
 //! `Viewport`: their settings cannot be read, so one would lose them.
 //!
-//! The same widget and API as `iced::widget::Scrollable`. What it reports,
+//! The same widget and API as `iced::widget::Scrollable`, with one layout
+//! difference and one addition, both for an embedded scrollbar
+//! ([`Scrollbar::with_spacing`]). Its gutter is decided from each layout's
+//! content and limits alone ([`Gutter::Auto`]): iced's kept the previous
+//! layout's choice, so content that overflows only with the gutter settled
+//! by history, and content that overflows only without it alternated.
+//! [`Gutter::Always`] reserves the gutter whatever the content. What it reports,
 //! as it draws (`iced_widget` 0.14 `scrollable.rs:1152`, `1187`–`1190`):
 //! nothing where its bounds miss the viewport; while its content overflows,
 //! the content inside a clip over its bounds cut to the viewport — opened
@@ -321,6 +327,7 @@ pub struct Scrollbar {
     scroller_width: f32,
     alignment: Anchor,
     spacing: Option<f32>,
+    gutter: Gutter,
 }
 
 impl Default for Scrollbar {
@@ -331,8 +338,34 @@ impl Default for Scrollbar {
             scroller_width: 10.0,
             alignment: Anchor::Start,
             spacing: None,
+            gutter: Gutter::Auto,
         }
     }
+}
+
+/// When an embedded [`Scrollbar`] ([`Scrollbar::with_spacing`]) on a
+/// vertical or horizontal [`Scrollable`] reserves its gutter: the layout
+/// space across the scrolling axis it takes from the content. Decided at
+/// each layout from that layout's content and limits alone, never from an
+/// earlier layout.
+///
+/// A floating scrollbar (no spacing) takes no space and ignores this; so
+/// does [`Direction::Both`], which reserves no gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gutter {
+    /// Reserved only when the content needs it (the default): the content
+    /// is laid out without the gutter; if it fits, that is the layout; if
+    /// it overflows, the gutter is reserved and the content laid out again.
+    /// Content that overflows only with the gutter (it wraps taller when
+    /// narrower) therefore gets none, and content that overflows only
+    /// without it (shorter when narrower) keeps it, then fitting, with the
+    /// gutter empty.
+    #[default]
+    Auto,
+    /// Always reserved, whether the content overflows or not: the content
+    /// keeps one width (one height on a horizontal scrollable) as it grows
+    /// and shrinks, at the cost of an empty gutter while it fits.
+    Always,
 }
 
 impl Scrollbar {
@@ -382,6 +415,12 @@ impl Scrollbar {
         self.spacing
     }
 
+    /// When an embedded scrollbar reserves its gutter; see [`Gutter`].
+    #[must_use]
+    pub fn gutter(&self) -> Gutter {
+        self.gutter
+    }
+
     /// With a rail `width` wide (negative widths are taken as zero).
     #[must_use]
     pub fn with_width(mut self, width: impl Into<Pixels>) -> Self {
@@ -412,11 +451,33 @@ impl Scrollbar {
     }
 
     /// Embedded in the [`Scrollable`], `spacing` from the content: an
-    /// embedded scrollbar is always shown, takes layout space and does not
-    /// float over the content.
+    /// embedded scrollbar takes layout space (a gutter) and does not float
+    /// over the content. On a vertical or horizontal scrollable the gutter
+    /// is reserved when the content overflows without it ([`Gutter::Auto`],
+    /// the default); [`with_gutter`](Self::with_gutter)
+    /// ([`Gutter::Always`]) reserves it whether or not. With
+    /// [`Direction::Both`] no gutter is reserved.
     #[must_use]
     pub fn with_spacing(mut self, spacing: impl Into<Pixels>) -> Self {
         self.spacing = Some(spacing.into().0);
+        self
+    }
+
+    /// With the gutter reserved by `gutter`'s policy. Takes effect only on
+    /// an embedded scrollbar ([`with_spacing`](Self::with_spacing)):
+    /// setting spacing alone keeps [`Gutter::Auto`], and
+    /// [`Gutter::Always`] does not embed a floating scrollbar.
+    ///
+    /// ```
+    /// use iced_texture_cache::scrollable::{Gutter, Scrollbar};
+    ///
+    /// let stable = Scrollbar::new().with_spacing(4).with_gutter(Gutter::Always);
+    /// assert_eq!(stable.gutter(), Gutter::Always);
+    /// assert_eq!(Scrollbar::new().with_spacing(4).gutter(), Gutter::Auto);
+    /// ```
+    #[must_use]
+    pub fn with_gutter(mut self, gutter: Gutter) -> Self {
+        self.gutter = gutter;
         self
     }
 }
@@ -531,56 +592,67 @@ where
                 width,
                 margin,
                 spacing: Some(spacing),
+                gutter,
                 ..
             })
             | Direction::Horizontal(Scrollbar {
                 width,
                 margin,
                 spacing: Some(spacing),
+                gutter,
                 ..
             }) => {
+                // The embedded gutter (D36, D37), decided from this layout's
+                // content and limits alone; nothing is kept between layouts.
+                //
+                // `Gutter::Auto`: lay out without the gutter; if the content
+                // fits, that is the layout; if it overflows, reserve the
+                // gutter and lay out again (used whether or not the content
+                // then fits). Reserving the gutter narrows the content, which
+                // can re-wrap it. With `without` and `with` whether it
+                // overflows laid out without and with the gutter:
+                //
+                // 1. fits both ways: no gutter (the only self-consistent
+                //    state);
+                // 2. overflows both ways: the gutter (the only one);
+                // 3. overflows only with it (narrower content wraps taller):
+                //    both states are self-consistent; no gutter, since the
+                //    content can be shown whole without it (D37). iced 0.14
+                //    kept whichever state it had: history-dependent;
+                // 4. overflows only without it (narrower content is shorter,
+                //    e.g. a kept aspect ratio): neither is; the gutter, the
+                //    only state in which the bar does not cover the content
+                //    (it then fits, the bar is not drawn, the gutter is
+                //    empty). iced 0.14 alternated between the two.
+                //
+                // At most two content layouts, and the second layout's
+                // content state is the one the returned node belongs to.
+                //
+                // `Gutter::Always`: one layout with the gutter, whether the
+                // content overflows or not.
                 let is_vertical = matches!(self.direction, Direction::Vertical(_));
 
                 let padding = width + margin * 2.0 + spacing;
-                let state = tree.state.downcast_mut::<State>();
-
-                let status_quo = layout(
-                    if is_vertical && state.is_scrollbar_visible {
-                        padding
+                let mut lay_out = |reserve: bool| {
+                    let reserved = if reserve { padding } else { 0.0 };
+                    if is_vertical {
+                        layout(reserved, 0.0)
                     } else {
-                        0.0
-                    },
-                    if !is_vertical && state.is_scrollbar_visible {
-                        padding
-                    } else {
-                        0.0
-                    },
-                );
-
-                let is_scrollbar_visible = if is_vertical {
-                    status_quo.children()[0].size().height > status_quo.size().height
-                } else {
-                    status_quo.children()[0].size().width > status_quo.size().width
+                        layout(0.0, reserved)
+                    }
                 };
 
-                if state.is_scrollbar_visible == is_scrollbar_visible {
-                    status_quo
-                } else {
-                    log::trace!("Scrollbar status quo has changed");
-                    state.is_scrollbar_visible = is_scrollbar_visible;
-
-                    layout(
-                        if is_vertical && state.is_scrollbar_visible {
-                            padding
+                match gutter {
+                    Gutter::Always => lay_out(true),
+                    Gutter::Auto => {
+                        let without = lay_out(false);
+                        let overflows = if is_vertical {
+                            without.children()[0].size().height > without.size().height
                         } else {
-                            0.0
-                        },
-                        if !is_vertical && state.is_scrollbar_visible {
-                            padding
-                        } else {
-                            0.0
-                        },
-                    )
+                            without.children()[0].size().width > without.size().width
+                        };
+                        if overflows { lay_out(true) } else { without }
+                    }
                 }
             }
             _ => layout(0.0, 0.0),
@@ -1574,6 +1646,9 @@ fn notify_viewport<Message>(
     true
 }
 
+#[cfg(all(test, feature = "tiny-skia"))]
+mod gutter_tests;
+
 #[derive(Debug, Clone, Copy)]
 struct State {
     offset_y: Offset,
@@ -1582,7 +1657,6 @@ struct State {
     keyboard_modifiers: keyboard::Modifiers,
     last_notified: Option<Viewport>,
     last_scrolled: Option<Instant>,
-    is_scrollbar_visible: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1607,7 +1681,6 @@ impl Default for State {
             keyboard_modifiers: keyboard::Modifiers::default(),
             last_notified: None,
             last_scrolled: None,
-            is_scrollbar_visible: true,
         }
     }
 }

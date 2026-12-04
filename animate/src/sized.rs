@@ -10,6 +10,11 @@
 //! its own [`AnimLength`] values inside `layout`, so the child is re-measured
 //! against fresh numbers every frame:
 //!
+//! Its renderer must implement [`DeviceGrid`]. A renderer that knows its
+//! window's current scale returns it, keeping differently scaled windows on
+//! independent grids. Raw iced renderers use `None` and retain the legacy
+//! process-wide [`scale_factor`] fallback.
+//!
 //! ```
 //! use iced::widget::text;
 //! use iced::Padding;
@@ -43,7 +48,7 @@ use iced_core::widget::{Tree, tree};
 use iced_core::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced_core::{Element, Event, Length, Padding, Rectangle, Size, Vector};
 
-use crate::{Anim, AnimLength, Tier, scale_factor, snap_between};
+use crate::{Anim, AnimLength, DeviceGrid, Tier, scale_factor, snap_between};
 
 /// A bouncy spring may overshoot below zero; padding cannot.
 fn non_negative(padding: Padding) -> Padding {
@@ -380,7 +385,7 @@ where
     /// [`pixel_snap`](Self::pixel_snap) it is snapped to whole device pixels
     /// between where it rested (`rest`) and its target; at rest it is
     /// recorded there, as the start of the next motion.
-    fn resolve(&self, length: &AnimLength, rest: &mut Option<f32>) -> Length {
+    fn resolve(&self, length: &AnimLength, rest: &mut Option<f32>, scale: f32) -> Length {
         let AnimLength::Fixed(value) = length else {
             *rest = None;
             return length.resolve();
@@ -398,12 +403,12 @@ where
 
         let from = rest.unwrap_or(f32::NAN);
 
-        Length::Fixed(snap_between(value.get(), from, value.target(), scale_factor()).max(0.0))
+        Length::Fixed(snap_between(value.get(), from, value.target(), scale).max(0.0))
     }
 
     /// The padding for this frame, snapped and recorded like
     /// [`resolve`](Self::resolve).
-    fn padding_now(&self, rest: &mut Option<Padding>) -> Padding {
+    fn padding_now(&self, rest: &mut Option<Padding>, scale: f32) -> Padding {
         let padding = self.padding.get();
 
         if !self.padding.is_animating() {
@@ -415,7 +420,7 @@ where
             return padding;
         }
 
-        let (target, scale) = (self.padding.target(), scale_factor());
+        let target = self.padding.target();
         // Never rested: nothing to leave from, so every side snaps to its
         // target (see `snap_between`).
         let from = rest.unwrap_or(Padding::new(f32::NAN));
@@ -430,7 +435,7 @@ where
 
     /// The height a collapse at `factor` leaves of `height`, snapped and
     /// recorded like [`resolve`](Self::resolve).
-    fn collapsed(&self, height: f32, factor: f32, rest: &mut Option<f32>) -> f32 {
+    fn collapsed(&self, height: f32, factor: f32, rest: &mut Option<f32>, scale: f32) -> f32 {
         let collapsing = factor.is_finite() && factor < 1.0;
         let collapsed = if collapsing {
             height * factor.max(0.0)
@@ -450,7 +455,7 @@ where
         let target = height * self.collapse.target().clamp(0.0, 1.0);
         let from = rest.unwrap_or(f32::NAN);
 
-        snap_between(collapsed, from, target, scale_factor()).max(0.0)
+        snap_between(collapsed, from, target, scale).max(0.0)
     }
 
     /// Flags every animated value here as one the layout depends on.
@@ -486,7 +491,7 @@ where
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Sized<'_, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer,
+    Renderer: renderer::Renderer + DeviceGrid,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Rest>()
@@ -533,10 +538,14 @@ where
         self.mark_tiers();
 
         let mut rest = *tree.state.downcast_ref::<Rest>();
+        let scale = renderer
+            .device_scale()
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or_else(scale_factor);
 
-        let width = self.resolve(&self.width, &mut rest.width);
-        let height = self.resolve(&self.height, &mut rest.height);
-        let padding = non_negative(self.padding_now(&mut rest.padding));
+        let width = self.resolve(&self.width, &mut rest.width, scale);
+        let height = self.resolve(&self.height, &mut rest.height, scale);
+        let padding = non_negative(self.padding_now(&mut rest.padding, scale));
 
         // `layout::padded`, inlined: the collapsed box is then built in the
         // same pass instead of cloning the content's subtree out of a
@@ -560,7 +569,7 @@ where
         let factor = self.collapse.get();
         let size = Size::new(
             size.width,
-            self.collapsed(size.height, factor, &mut rest.collapsed),
+            self.collapsed(size.height, factor, &mut rest.collapsed, scale),
         );
 
         *tree.state.downcast_mut::<Rest>() = rest;
@@ -738,7 +747,7 @@ impl<'a, Message, Theme, Renderer> From<Sized<'a, Message, Theme, Renderer>>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + 'a,
+    Renderer: renderer::Renderer + DeviceGrid + 'a,
 {
     fn from(sized: Sized<'a, Message, Theme, Renderer>) -> Self {
         Element::new(sized)
@@ -748,28 +757,155 @@ where
 // `iced_core` implements `Renderer for ()` only in debug builds.
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    use iced_core::renderer::{self, Quad};
     use iced_core::widget::Tree;
-    use iced_core::{Length, Padding, Point, Rectangle, Size, Vector, Widget, layout};
+    use iced_core::{
+        Background, Length, Padding, Point, Rectangle, Size, Transformation, Vector, Widget, image,
+        layout,
+    };
 
     use super::{Sized, sized};
     use crate::testing::FrameClock;
     use crate::widget::shape;
-    use crate::{Anim, Motion, curves::QUICK, key};
+    use crate::{Anim, DeviceGrid, Motion, curves::QUICK, key, snap_between};
 
-    type Boxed<'a> = Sized<'a, (), (), ()>;
+    type Boxed<'a> = Sized<'a, (), (), GridRenderer>;
 
     fn layout_of(widget: &mut Boxed<'_>) -> layout::Node {
-        let mut tree = Tree::new(&*widget as &dyn Widget<(), (), ()>);
+        layout_at_scale(widget, 1.0)
+    }
+
+    fn layout_at_scale(widget: &mut Boxed<'_>, scale: f32) -> layout::Node {
+        let mut tree = Tree::new(&*widget as &dyn Widget<(), (), GridRenderer>);
+        let renderer = GridRenderer(scale);
         Widget::layout(
             widget,
             &mut tree,
-            &(),
+            &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
         )
     }
 
     fn content() -> Boxed<'static> {
         sized(shape().width(100.0).height(40.0)).padding(Padding::new(10.0))
+    }
+
+    /// A renderer whose only observable state in layout is its own window's
+    /// device grid. Drawing is irrelevant to these layout tests.
+    #[derive(Debug, Clone, Copy)]
+    struct GridRenderer(f32);
+
+    impl DeviceGrid for GridRenderer {
+        fn device_scale(&self) -> Option<f32> {
+            Some(self.0)
+        }
+    }
+
+    impl renderer::Renderer for GridRenderer {
+        fn start_layer(&mut self, _bounds: Rectangle) {}
+
+        fn end_layer(&mut self) {}
+
+        fn start_transformation(&mut self, _transformation: Transformation) {}
+
+        fn end_transformation(&mut self) {}
+
+        fn fill_quad(&mut self, _quad: Quad, _background: impl Into<Background>) {}
+
+        fn reset(&mut self, _new_bounds: Rectangle) {}
+
+        fn allocate_image(
+            &mut self,
+            _handle: &image::Handle,
+            _callback: impl FnOnce(Result<image::Allocation, image::Error>) + Send + 'static,
+        ) {
+        }
+    }
+
+    type GridBoxed<'a> = Sized<'a, (), (), GridRenderer>;
+
+    fn grid_box(height: Anim<f32>) -> GridBoxed<'static> {
+        sized(shape().width(10.0).height(4.0))
+            .height(height)
+            .pixel_snap(true)
+    }
+
+    fn layout_on_grid(
+        mut widget: GridBoxed<'static>,
+        tree: &mut Tree,
+        renderer: GridRenderer,
+    ) -> f32 {
+        Widget::diff(&widget, tree);
+        Widget::layout(
+            &mut widget,
+            tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        )
+        .size()
+        .height
+    }
+
+    #[test]
+    fn two_windows_snap_layout_to_their_own_device_grids_in_either_order() {
+        use crate::curves::SMOOTH;
+
+        let motion = Motion::new();
+        let key = key!();
+        let _ = motion.to(key, SMOOTH, 40.0_f32);
+        let height = motion.to(key, SMOOTH, 18.3_f32);
+        let mut clock = FrameClock::new(&motion);
+
+        let initial_one = grid_box(height.clone());
+        let initial_one_and_half = grid_box(height.clone());
+        let mut one_tree = Tree::new(&initial_one as &dyn Widget<(), (), GridRenderer>);
+        let mut one_and_half_tree =
+            Tree::new(&initial_one_and_half as &dyn Widget<(), (), GridRenderer>);
+        let one = GridRenderer(1.0);
+        let one_and_half = GridRenderer(1.5);
+        let mut grids_differed = false;
+        let mut frame = 0_u32;
+
+        while height.is_animating() {
+            let _ = clock.run(1);
+            frame += 1;
+            let current = height.get();
+            let expected_one = snap_between(current, f32::NAN, 18.3, 1.0).max(0.0);
+            let expected_one_and_half = snap_between(current, f32::NAN, 18.3, 1.5).max(0.0);
+
+            // Alternate the layout order every frame. A process-global grid
+            // would make one of these windows observe whichever ran last.
+            let (actual_one, actual_one_and_half) = if frame.is_multiple_of(2) {
+                (
+                    layout_on_grid(grid_box(height.clone()), &mut one_tree, one),
+                    layout_on_grid(
+                        grid_box(height.clone()),
+                        &mut one_and_half_tree,
+                        one_and_half,
+                    ),
+                )
+            } else {
+                let one_and_half_value = layout_on_grid(
+                    grid_box(height.clone()),
+                    &mut one_and_half_tree,
+                    one_and_half,
+                );
+                let one_value = layout_on_grid(grid_box(height.clone()), &mut one_tree, one);
+                (one_value, one_and_half_value)
+            };
+
+            assert_eq!(actual_one, expected_one, "the 1.0x window's grid");
+            assert_eq!(
+                actual_one_and_half, expected_one_and_half,
+                "the 1.5x window's grid"
+            );
+            grids_differed |= actual_one != actual_one_and_half;
+        }
+
+        assert!(
+            grids_differed,
+            "the fixture must distinguish the two renderer-owned grids"
+        );
     }
 
     #[test]
@@ -817,13 +953,13 @@ mod tests {
 
         let collapsing: Boxed<'_> = sized(shape()).height(40.0).collapse(live);
         assert_eq!(
-            Widget::<(), (), ()>::size_hint(&collapsing).height,
+            Widget::<(), (), GridRenderer>::size_hint(&collapsing).height,
             Length::Shrink
         );
 
         let steady: Boxed<'_> = sized(shape()).height(40.0).collapse(Anim::constant(0.5));
         assert_eq!(
-            Widget::<(), (), ()>::size_hint(&steady).height,
+            Widget::<(), (), GridRenderer>::size_hint(&steady).height,
             Length::Fixed(40.0)
         );
     }
@@ -832,7 +968,7 @@ mod tests {
     fn a_filling_content_makes_the_box_fill() {
         let mut bar = sized(shape().width(Length::Fill).height(5.0));
         assert_eq!(
-            Widget::<(), (), ()>::size(&bar),
+            Widget::<(), (), GridRenderer>::size(&bar),
             Size::new(Length::Fill, Length::Shrink),
             "a fixed height is not copied, only the fill is"
         );
@@ -847,14 +983,15 @@ mod tests {
     /// a progress bar wrapped in `sized` used to be zero pixels wide.
     #[test]
     fn a_filling_content_fills_its_column() {
-        let mut column: iced::widget::Column<'_, (), (), ()> =
+        let mut column: iced::widget::Column<'_, (), (), GridRenderer> =
             iced::widget::Column::new().push(sized(shape().width(Length::Fill).height(5.0)));
 
-        let mut tree = Tree::new(&column as &dyn Widget<(), (), ()>);
+        let mut tree = Tree::new(&column as &dyn Widget<(), (), GridRenderer>);
+        let renderer = GridRenderer(1.0);
         let node = Widget::layout(
             &mut column,
             &mut tree,
-            &(),
+            &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
         );
 
@@ -879,7 +1016,7 @@ mod tests {
     fn a_fixed_content_leaves_the_box_shrinking() {
         let fixed = content();
         assert_eq!(
-            Widget::<(), (), ()>::size(&fixed),
+            Widget::<(), (), GridRenderer>::size(&fixed),
             Size::new(Length::Shrink, Length::Shrink)
         );
     }
@@ -897,14 +1034,13 @@ mod tests {
     /// from where it is going, and it comes to rest exactly there; unsnapped,
     /// the same motion passes through fractions.
     ///
-    /// One test for every scale factor and every snapped value, each in
-    /// force on this thread alone (`testing::scale_factor_on_this_thread`):
-    /// tests running in parallel do not see it.
+    /// One test for every scale factor and every snapped value, with the
+    /// intended device grid supplied by the layout renderer.
     #[test]
     fn a_pixel_snapped_box_moves_in_whole_device_pixels_and_rests_on_its_target() {
         use crate::curves::SMOOTH;
 
-        let heights = |snap: bool| {
+        let heights = |snap: bool, scale: f32| {
             let m = Motion::new();
             let key = key!();
             let _ = m.to(key, SMOOTH, 40.0_f32);
@@ -917,15 +1053,13 @@ mod tests {
                 let mut widget = sized(shape().width(10.0).height(4.0))
                     .height(height.clone())
                     .pixel_snap(snap);
-                frames.push(layout_of(&mut widget).size().height);
+                frames.push(layout_at_scale(&mut widget, scale).size().height);
             }
             frames
         };
 
         for scale in [1.0_f32, 1.25, 2.0] {
-            let _scale = crate::testing::scale_factor_on_this_thread(scale);
-
-            let snapped = heights(true);
+            let snapped = heights(true, scale);
             let (moving, rest) = snapped.split_at(snapped.len() - 1);
             for height in moving {
                 let steps = (height - 18.3) * scale;
@@ -936,7 +1070,7 @@ mod tests {
             }
             assert_eq!(rest, [18.3], "{scale}x: it rests on its target");
 
-            let glided = heights(false);
+            let glided = heights(false, scale);
             padding_and_collapse_snap_at(scale);
             leaves_its_rest_on_its_grid_at(scale);
 
@@ -970,11 +1104,12 @@ mod tests {
         // One tree for every frame, as an application keeps it: the frame at
         // rest is what records where the motion starts.
         let first = snapped(&resting);
-        let mut tree = Tree::new(&first as &dyn Widget<(), (), ()>);
+        let mut tree = Tree::new(&first as &dyn Widget<(), (), GridRenderer>);
         let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0));
+        let renderer = GridRenderer(scale);
         let mut lay = |mut widget: Boxed<'static>| {
             Widget::diff(&widget, &mut tree);
-            Widget::layout(&mut widget, &mut tree, &(), &limits)
+            Widget::layout(&mut widget, &mut tree, &renderer, &limits)
                 .size()
                 .height
         };
@@ -1018,14 +1153,14 @@ mod tests {
         let portioned = sized(shape().width(Length::FillPortion(3)).height(5.0));
 
         assert_eq!(
-            Widget::<(), (), ()>::size(&portioned).width,
+            Widget::<(), (), GridRenderer>::size(&portioned).width,
             Length::FillPortion(3),
             "the portion survives the wrap"
         );
     }
 
     /// The padding and the collapse of a snapped box move in whole device
-    /// pixels at `scale`; run from the test that owns the scale factor.
+    /// pixels at the device `scale` supplied by the layout renderer.
     fn padding_and_collapse_snap_at(scale: f32) {
         use crate::curves::SMOOTH;
 
@@ -1043,7 +1178,7 @@ mod tests {
             let mut padded = sized(shape().width(10.0).height(10.0))
                 .padding(padding.clone())
                 .pixel_snap(true);
-            let node = layout_of(&mut padded);
+            let node = layout_at_scale(&mut padded, scale);
             let top = node.children()[0].bounds().y;
             let steps = (top - 3.7) * scale;
             assert!(
@@ -1054,7 +1189,7 @@ mod tests {
             let mut folding = sized(shape().width(10.0).height(40.0))
                 .collapse(factor.clone())
                 .pixel_snap(true);
-            let height = layout_of(&mut folding).size().height * scale;
+            let height = layout_at_scale(&mut folding, scale).size().height * scale;
             assert!(
                 (height - height.round()).abs() < 1e-3,
                 "{scale}x: the collapse left {height} device px"
@@ -1075,8 +1210,8 @@ mod tests {
             "the content is moved where it is drawn, not where it is laid out"
         );
         assert_eq!(
-            Widget::<(), (), ()>::size_hint(&moved),
-            Widget::<(), (), ()>::size_hint(&plain)
+            Widget::<(), (), GridRenderer>::size_hint(&moved),
+            Widget::<(), (), GridRenderer>::size_hint(&plain)
         );
     }
 

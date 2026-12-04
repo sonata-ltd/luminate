@@ -34,6 +34,11 @@
     clippy::manual_clamp
 )]
 
+pub mod exact;
+pub mod mix;
+pub mod snapshot;
+pub mod storage;
+
 /// A colour space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Space {

@@ -93,7 +93,8 @@ impl Luminate {
     /// Registers the bundled Inter faces with iced's text stack. Does nothing
     /// without the `bundled-font` feature, and nothing on a second call.
     ///
-    /// Call it in `main`, before `iced::application(..)`. The faces go
+    /// Call it in `main`, before [`application`](crate::application)`(..)`
+    /// (or iced's). The faces go
     /// straight into iced's process-wide font system rather than through
     /// `Application::font`, which copies every buffer it is handed and keeps
     /// the original too. Registering there does not bump the font system's

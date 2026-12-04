@@ -18,7 +18,7 @@ use iced::widget::{canvas, text_editor};
 use iced::{Color, Degrees, Event, Length, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::container;
-use iced_texture_cache::testing::{exact_sampling, headless_tiny_skia, texture_count};
+use iced_texture_cache::testing::{headless_tiny_skia, texture_count};
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{Renderer, layer};
@@ -38,9 +38,6 @@ struct Harness {
 
 impl Harness {
     fn new(renderer: Renderer) -> Self {
-        // Tiled and one-texture pictures compared reconstruction for
-        // reconstruction: see `tests/lod.rs`.
-        exact_sampling(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
@@ -200,8 +197,11 @@ fn assert_a_huge_canvas_draws_as_a_small_one(renderer: fn() -> Renderer, placeme
     let reference = Harness::new(renderer()).frame(place(stripes(400.0), placement, true));
     let difference = worst(&tiled, &reference);
     assert!(difference == 0, "{placement:?}: differs by {difference}");
+    // Red over white, at half opacity too: blended in linear light (wgpu,
+    // D62) half red is (255, 188, 188), in encoded values (tiny-skia)
+    // (255, 128, 128); white is 255 everywhere.
     assert!(
-        tiled.chunks(4).any(|p| p[0] > 200 && p[2] < 150),
+        tiled.chunks(4).any(|p| p[0] > 200 && p[2] < 230),
         "{placement:?}: nothing drawn"
     );
 }
@@ -226,8 +226,10 @@ fn assert_a_huge_editor_draws_as_a_small_one(renderer: fn() -> Renderer, placeme
     let reference = Harness::new(renderer()).frame(place(clipped.into(), placement, false));
     let difference = worst(&tiled, &reference);
     assert!(difference == 0, "{placement:?}: differs by {difference}");
+    // Text at half opacity over white is lighter in linear light (wgpu,
+    // D62: black at half is 188) than in encoded values (128).
     assert!(
-        tiled.chunks(4).any(|p| p[0] < 180),
+        tiled.chunks(4).any(|p| p[0] < 230),
         "{placement:?}: no text drawn"
     );
 }

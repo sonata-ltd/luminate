@@ -199,6 +199,7 @@ fn a_scale_change_re_records_exactly_once() {
 
 #[test]
 fn oversized_content_falls_back_inline_at_its_own_position() {
+    iced_texture_cache::testing::composition_runs(true);
     // Wider than the software texture limit (16 384 px): the cache refuses,
     // the widget draws its content in place instead of at the origin.
     let mut h = Harness::new(Size::new(17_000.0, 120.0));

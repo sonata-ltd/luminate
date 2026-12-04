@@ -114,7 +114,8 @@ fn composite_axis<Renderer: TextureRenderer>(
     };
     let first_pixel = (origin * scale).floor();
     let pixel_count = (((origin + length) * scale).ceil() - first_pixel) as u32;
-    let filter = renderer.filter_quality();
+    // The renderer's tier as it reads (an automatic `Snap` bilinearly).
+    let filter = renderer.read_quality();
     let mut composite_band = |start: f32, end: f32, alpha: f32| {
         let strip = match axis {
             Axis::Vertical => Rectangle {

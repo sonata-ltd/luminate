@@ -5,26 +5,29 @@
 //!
 //! # Colour space
 //!
-//! Every cache texture holds premultiplied colour. In the default build
-//! (`web-colors`) both backends store iced's sRGB-encoded "web colours"
-//! premultiplied *after* encoding: a byte is `encode(c) · a`. The software
-//! backend always stores that, `iced_tiny_skia` passing iced's colours to
-//! tiny-skia unconverted. So a texel is taken to linear light by
+//! Every cache texture holds premultiplied colour. The software backend
+//! stores iced's colours sRGB-encoded and premultiplied *after* encoding:
+//! a byte is `encode(c) · a` (`iced_tiny_skia` passes iced's colours to
+//! tiny-skia unconverted). So a texel is taken to linear light by
 //! un-premultiplying, decoding and premultiplying again, `decode(s / a) · a`,
 //! and a result goes back the same way.
 //!
-//! The arithmetic is integer from end to end, so that the two backends
-//! produce the same bytes: the decode is a table of 16-bit linear values
-//! (`LINEAR`), the un-premultiply a rounded integer division, the average a
-//! sum, and the encode a search of the table for the byte whose linear
-//! value, premultiplied, is nearest the average. `shader/reduce.wgsl` is the
-//! same, step for step.
+//! The arithmetic is integer from end to end: the decode is a table of
+//! 16-bit linear values (`LINEAR`), the un-premultiply a rounded integer
+//! division, the average a sum, and the encode a search of the table for
+//! the byte whose linear value, premultiplied, is nearest the average.
+//! `shader/reduce.wgsl` has the same byte path, step for step, for a plain
+//! unorm texture (`the_gpu_halves_byte_for_byte_as_the_cpu`).
 //!
-//! A gamma-corrected build stores `encode(c · a)` in sRGB-typed textures on
-//! wgpu, which the hardware decodes to linear premultiplied values on read
-//! and encodes on write; there the GPU pass averages those values (16-bit
-//! fixed point), and the software backend, which stores web colours in
-//! either build, cannot agree with it bit for bit.
+//! On wgpu every cache is [`CACHE_FORMAT`](crate::CACHE_FORMAT), sRGB-typed,
+//! holding `encode(c · a)` (gamma-correct linear colour, the only colour
+//! contract since D60): the GPU pass recovers each texel's stored bytes from
+//! the hardware's decode and averages them exactly as `blend.wgsl`'s
+//! `blend_resolve` does (alpha half up; each colour its linear mean, stored
+//! as the nearest byte valid at that alpha, D85), written so the target
+//! stores those very bytes (D101; `blend::Tables::resolve` is its CPU
+//! mirror). The two backends' caches hold different encodings, so they
+//! cannot agree bit for bit; each is exact within its own backend.
 
 /// A 2×2 halving of premultiplied, sRGB-encoded texels: the four texels'
 /// linear-light, premultiplied average. Texels are `[c, c, c, alpha]` in

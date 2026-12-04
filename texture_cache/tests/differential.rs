@@ -33,10 +33,11 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, column, container, row, scrollable, space};
+
 use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{exact_sampling, force_tiles, headless_tiny_skia};
+use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::{Morph, Renderer, TextureCache, content_stack, frosted};
@@ -164,6 +165,24 @@ struct State {
     /// only what tells `A` reaches it: a fill's own region, scrolls and
     /// maps included, is all a fill's change or removal gets.
     a_auto: bool,
+    /// A CSS filter on `A` (item 4): 0 none; 1 blur and saturate; 2 a
+    /// drop shadow; 3 hue-rotate and contrast.
+    a_filter: usize,
+    /// A pane with a backdrop filter among `A`'s members: 0 none; 1 the
+    /// backdrop root's, mirrored (blur, invert); 2 the root's, read past
+    /// the pane (hue-rotate); 3 a named source (`Backdrop::of` B's cache,
+    /// blurred, mirrored at the pane: D5); 4 the same source read past the
+    /// pane, the pane a translucent group with a member, turned and on a
+    /// fractional place (D6); 5 the root's read past the pane by a drop
+    /// shadow cast to the right (its input lies left of the pane: review r1
+    /// finding 5) under a filter of the pane's own (backdrop and content
+    /// one group: finding 7); 6 two overlapping panes inverting, the
+    /// second reading the first as drawn (finding 6); 7 no pane: `A`'s own
+    /// backdrop filter (finding 9). With `a_preserve` each is a plane of
+    /// `A`'s 3D context (3 and 4: named sources on planes, finding 8).
+    pane: usize,
+    /// The pane painted before `B` rather than after it.
+    pane_first: bool,
 }
 
 const START: State = State {
@@ -199,6 +218,9 @@ const START: State = State {
     fill_paint: 0,
     fill_place: 0,
     a_auto: true,
+    a_filter: 0,
+    pane: 0,
+    pane_first: false,
 };
 
 thread_local! {
@@ -241,6 +263,7 @@ fn clip_button(content: El<'static>) -> El<'static> {
 struct Caches {
     root: TextureCache,
     a: TextureCache,
+    b: TextureCache,
 }
 
 impl Caches {
@@ -248,6 +271,7 @@ impl Caches {
         Self {
             root: TextureCache::new(),
             a: TextureCache::new(),
+            b: TextureCache::new(),
         }
     }
 }
@@ -436,14 +460,44 @@ fn fill(kind: usize, paint: usize) -> El<'static> {
         .into()
 }
 
-#[allow(clippy::too_many_lines)] // one scene, every mutation's part of it
+/// The pane of `State::pane` 4: a translucent group, turned, on a
+/// fractional place, with a member over its own translucent plane.
+fn pane_group(
+    list: iced_animate::filter::FilterList,
+    backdrop: iced_texture_cache::effect::Backdrop,
+) -> El<'static> {
+    layer(stack![
+        solid(Color::from_rgba(0.9, 0.2, 0.1, 0.5), 30.0, 24.0),
+        layer(solid(Color::from_rgba(0.1, 0.3, 0.9, 0.6), 12.0, 10.0))
+            .translate(Vector::new(14.0, 9.0)),
+    ])
+    .backdrop_filter(list)
+    .backdrop(backdrop)
+    .opacity(0.7)
+    .transform(TransformList::new().rotate(Degrees(17.0)))
+    .translate(Vector::new(10.5, 12.25))
+    .into()
+}
+
 fn scene(state: State, caches: &Caches) -> El<'static> {
+    scene_with_named_input(state, caches, &caches.b)
+}
+
+#[allow(clippy::too_many_lines)] // one scene, every mutation's part of it
+fn scene_with_named_input(
+    state: State,
+    caches: &Caches,
+    named_source: &TextureCache,
+) -> El<'static> {
     OWN.with(|own| own.set(state.own));
     let width = if state.a_large { 1400.0 } else { 90.0 };
-    let b = layer(stack![
-        solid(PALETTE[3], 24.0, 24.0),
-        layer(solid(PALETTE[1], 8.0, 8.0)).translate(Vector::new(4.0, 4.0)),
-    ])
+    let b = cached(
+        caches.b.clone(),
+        stack![
+            solid(PALETTE[3], 24.0, 24.0),
+            layer(solid(PALETTE[1], 8.0, 8.0)).translate(Vector::new(4.0, 4.0)),
+        ],
+    )
     .transform_style(if state.b_preserve {
         TransformStyle::Preserve3d
     } else {
@@ -467,8 +521,69 @@ fn scene(state: State, caches: &Caches) -> El<'static> {
             .width(width)
             .height(50.0)
             .into(),
-        b,
     ];
+    // A backdrop-filtered pane, before or after `B` in paint order.
+    let pane: Option<El<'static>> = (state.pane > 0 && state.pane != 7).then(|| {
+        use iced_animate::filter::{DropShadow, Filter, FilterList};
+        use iced_animate::values::Length;
+        use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+        let invert = || FilterList::new([Filter::Invert(1.0)]);
+        if state.pane == 5 {
+            return layer(solid(Color::from_rgba(0.1, 0.3, 0.9, 0.3), 30.0, 24.0))
+                .backdrop_filter(FilterList::new([Filter::DropShadow(DropShadow::new(
+                    Vector::new(14.0, 0.0),
+                    Color::from_rgba(0.0, 0.0, 0.4, 0.7),
+                ))]))
+                .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding))
+                .filter(invert())
+                .translate(Vector::new(30.0, 12.0))
+                .into();
+        }
+        if state.pane == 6 {
+            return stack![
+                layer(solid(Color::TRANSPARENT, 30.0, 24.0))
+                    .backdrop_filter(invert())
+                    .translate(Vector::new(10.0, 12.0)),
+                layer(solid(Color::TRANSPARENT, 30.0, 24.0))
+                    .backdrop_filter(invert())
+                    .translate(Vector::new(24.0, 20.0)),
+            ]
+            .into();
+        }
+        let (list, backdrop) = match state.pane {
+            1 => (
+                FilterList::new([Filter::Blur(Length::px(3.0)), Filter::Invert(1.0)]),
+                Backdrop::root(),
+            ),
+            2 => (
+                FilterList::new([Filter::HueRotate(Degrees(120.0))]),
+                Backdrop::root().with_edge(BackdropEdge::Surrounding),
+            ),
+            3 => (
+                FilterList::new([Filter::Blur(Length::px(2.0))]),
+                Backdrop::of(named_source.clone()).with_edge(BackdropEdge::Mirror),
+            ),
+            _ => (
+                FilterList::new([Filter::Blur(Length::px(2.0)), Filter::Invert(0.8)]),
+                Backdrop::of(named_source.clone()),
+            ),
+        };
+        if state.pane == 4 {
+            return pane_group(list, backdrop);
+        }
+        layer(solid(Color::TRANSPARENT, 30.0, 24.0))
+            .backdrop_filter(list)
+            .backdrop(backdrop)
+            .translate(Vector::new(10.0, 12.0))
+            .into()
+    });
+    if state.pane_first {
+        a_members.extend(pane);
+        a_members.push(b);
+    } else {
+        a_members.push(b);
+        a_members.extend(pane);
+    }
     if state.fill > 0 {
         let leaf = fill(state.fill, state.fill_paint);
         a_members.push(match state.fill_place {
@@ -538,6 +653,22 @@ fn scene(state: State, caches: &Caches) -> El<'static> {
         });
     if state.a_group {
         a = a.opacity(0.7);
+    }
+    if state.pane == 7 {
+        use iced_animate::filter::{Filter, FilterList};
+        a = a.backdrop_filter(FilterList::new([Filter::Invert(1.0)]));
+    }
+    if state.a_filter > 0 {
+        use iced_animate::filter::{DropShadow, Filter, FilterList};
+        use iced_animate::values::Length;
+        a = a.filter(match state.a_filter {
+            1 => FilterList::new([Filter::Blur(Length::px(2.5)), Filter::Saturate(2.0)]),
+            2 => FilterList::new([Filter::DropShadow(
+                DropShadow::new(Vector::new(6.0, 4.0), Color::from_rgba(0.0, 0.0, 0.4, 0.7))
+                    .with_blur(Length::px(3.0)),
+            )]),
+            _ => FilterList::new([Filter::HueRotate(Degrees(90.0)), Filter::Contrast(1.6)]),
+        });
     }
     if state.a_morph {
         a = a.morph(
@@ -666,6 +797,8 @@ struct Window {
     renderer: Renderer,
     cache: Option<user_interface::Cache>,
     now: Instant,
+    /// Whether the last frame's update asked for another frame.
+    asked: bool,
 }
 
 impl Window {
@@ -674,6 +807,7 @@ impl Window {
             renderer,
             cache: Some(user_interface::Cache::default()),
             now: Instant::now(),
+            asked: false,
         }
     }
 
@@ -682,12 +816,19 @@ impl Window {
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
             UserInterface::build(root, SIZE, cache, &mut self.renderer);
-        let _ = ui.update(
+        let (state, _) = ui.update(
             &[Event::Window(window::Event::RedrawRequested(self.now))],
             mouse::Cursor::Unavailable,
             &mut self.renderer,
             &mut clipboard::Null,
             &mut Vec::new(),
+        );
+        self.asked = matches!(
+            state,
+            user_interface::State::Updated {
+                redraw_request: window::RedrawRequest::NextFrame,
+                ..
+            }
         );
         self.renderer.reset(Rectangle::with_size(SIZE));
         ui.draw(
@@ -735,7 +876,22 @@ fn mutate(state: &mut State, caches: &Caches, random: &mut Random) -> &'static s
             f();
         }
     };
-    match random.below(30) {
+    match random.below(33) {
+        30 => {
+            // A filter set, changed or removed: no application invalidation.
+            state.a_filter = (state.a_filter + 1 + random.below(3) as usize) % 4;
+            "A's CSS filter: none, blur and saturate, a drop shadow, hue-rotate and contrast"
+        }
+        31 => {
+            state.pane = (state.pane + 1 + random.below(7) as usize) % 8;
+            "a backdrop-filtered pane in A: none, mirrored, read past, a named source \
+             mirrored, a named source in a translucent group, a shadow read past under \
+             a filter, two overlapping, A's own"
+        }
+        32 => {
+            state.pane_first = !state.pane_first;
+            "the pane painted before or after B"
+        }
         28 => {
             // Added, replaced or removed, a fill tells its layer itself (its
             // own region): no application invalidation.
@@ -914,6 +1070,161 @@ fn fresh(renderer: fn() -> Renderer, state: State) -> Vec<u8> {
     shot
 }
 
+/// A fresh current scene, with only B carrying the prior source state D20
+/// selects. The prime uses different root/A caches, so current ordinary
+/// content is still built fresh instead of inheriting the tested history.
+fn fresh_with_previous_b(
+    renderer: fn() -> Renderer,
+    state: State,
+    previous: Option<State>,
+) -> Vec<u8> {
+    use iced_texture_cache::TextureRenderer as _;
+
+    let Some(previous) = previous.filter(|_| matches!(state.pane, 3 | 4)) else {
+        return fresh(renderer, state);
+    };
+    iced_texture_cache::testing::cull_members(false);
+    let current = Caches::new();
+    let prime = Caches {
+        b: current.b.clone(),
+        ..Caches::new()
+    };
+    let mut window = Window::new(renderer());
+    let before = named_reference_filter_runs();
+    let primed = window.frame(
+        stack![
+            scene(previous, &prime),
+            frosted(current.b.clone())
+                .radius(2.0)
+                .width(1.0)
+                .height(1.0)
+                .opacity(0.0),
+        ]
+        .into(),
+    );
+    let prime_runs = named_reference_filter_runs() - before;
+    assert!(
+        iced_texture_cache::testing::hold_snapshot_version(&window.renderer, &current.b).is_none()
+    );
+    // Publish while the actual prior UI owners still exist. Current root/A
+    // state is then rebuilt fresh after the immutable input was selected.
+    let target =
+        iced_texture_cache::FrameTarget::new(Size::new(SIZE.width as u32, SIZE.height as u32), 1.0)
+            .expect("the original scale-one reference target");
+    window.renderer.begin_frame(target).expect("not recording");
+    let prior = iced_texture_cache::testing::hold_snapshot_version(&window.renderer, &current.b)
+        .expect("public begin selected prior B before its ancestors are replaced");
+    let shot = window.frame(scene(state, &current));
+    assert_primed_b_native(&mut window.renderer, &current.b, &prior);
+    iced_texture_cache::testing::cull_members(true);
+    let before = named_reference_filter_runs();
+    let original_prime = fresh(renderer, previous);
+    assert_eq!(
+        primed, original_prime,
+        "source interest adds no authored pixels to the prime"
+    );
+    assert_eq!(
+        prime_runs,
+        named_reference_filter_runs() - before,
+        "the zero-opacity companion executes no additional F; original Root work is preserved"
+    );
+    shot
+}
+
+fn named_reference_filter_runs() -> u64 {
+    iced_texture_cache::testing::canonical_software_backdrop_filter_runs()
+        + iced_texture_cache::testing::canonical_gpu_backdrop_filter_runs()
+}
+
+/// B's authored native picture is a 24x24 opaque yellow own plane with an
+/// opaque green 8x8 member at (4,4), surrounded by the two-texel transparent
+/// source gutter. Ancestor filters, placement and previous panes do not
+/// change this source-local material. No observed tested bytes define it.
+fn assert_primed_b_native(
+    renderer: &mut Renderer,
+    source: &TextureCache,
+    prior: &iced_texture_cache::testing::HeldSnapshotVersion,
+) {
+    use iced_texture_cache::testing;
+
+    let held = testing::hold_snapshot_version(renderer, source)
+        .expect("the completed prime supplies a real immutable B publication");
+    assert!(
+        testing::held_snapshot_geometry_equal(prior, &held),
+        "current ancestors cannot rewrite the selected prior source placement"
+    );
+    let (size, native) = testing::held_snapshot_level_bytes(renderer, &held, 0)
+        .expect("all native B pixels remain owned after current scene drawing");
+    assert_eq!(
+        testing::held_snapshot_level_bytes(renderer, prior, 0),
+        Some((size, native.clone())),
+        "prior native pixels stay immutable through current drawing"
+    );
+    assert_eq!(
+        size,
+        Size::new(28, 28),
+        "B's source extent including its native gutter"
+    );
+    let mut expected = Vec::with_capacity(28 * 28 * 4);
+    for y in 0..28 {
+        for x in 0..28 {
+            let pixel = if !(2..26).contains(&x) || !(2..26).contains(&y) {
+                [0, 0, 0, 0]
+            } else if (6..14).contains(&x) && (6..14).contains(&y) {
+                [26, 153, 26, 255]
+            } else {
+                [230, 204, 26, 255]
+            };
+            expected.extend_from_slice(&pixel);
+        }
+    }
+    assert!(
+        native == expected,
+        "complete immutable B differs from its authored raw own/member picture; first byte {:?}",
+        native.iter().zip(&expected).position(|(a, b)| a != b)
+    );
+}
+
+/// No-prior control independent of the temporal-reference helper: the
+/// current source is painted, but no prior publication exists. Logical F on
+/// transparent input is compared against a never-recorded source handle.
+fn assert_named_source_starts_missing(renderer: fn() -> Renderer, state: State) {
+    use iced_texture_cache::testing;
+
+    assert!(matches!(state.pane, 3 | 4));
+    testing::cull_members(false);
+    let caches = Caches::new();
+    let mut window = Window::new(renderer());
+    let before = named_reference_filter_runs();
+    let missing = window.frame(scene(state, &caches));
+    let missing_runs = named_reference_filter_runs() - before;
+    assert!(testing::hold_snapshot_version(&window.renderer, &caches.b).is_none());
+    let orphan = TextureCache::new();
+    let mut absent_window = Window::new(renderer());
+    let before = named_reference_filter_runs();
+    let absent = absent_window.frame(scene_with_named_input(state, &Caches::new(), &orphan));
+    assert!(testing::hold_snapshot_version(&absent_window.renderer, &orphan).is_none());
+    assert!(!testing::holds_texture(
+        &absent_window.renderer,
+        orphan.id()
+    ));
+    assert_eq!(
+        missing, absent,
+        "only named input differs: painted B is unavailable as a prior source"
+    );
+    assert_eq!(
+        missing_runs,
+        named_reference_filter_runs() - before,
+        "missing publication has the transparent-input F work, without sampling actual B"
+    );
+    testing::cull_members(true);
+    assert_eq!(
+        missing,
+        fresh_with_previous_b(renderer, state, None),
+        "the first-window reference must remain unprimed"
+    );
+}
+
 fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
     let worst = a
         .iter()
@@ -1080,7 +1391,6 @@ type SeedResult = (Result<(), String>, [[u64; 6]; 2]);
 /// settings and counters are a thread's: see `testing`): its failure, if
 /// any, and its retained windows' discovery totals.
 fn one_seed(renderer: fn() -> Renderer, seed: u64) -> SeedResult {
-    exact_sampling(true);
     force_tiles(true);
     iced_texture_cache::testing::reset_discovery_counts();
     let result = run(renderer, seed, frames());
@@ -1178,6 +1488,720 @@ fn retained_equals_fresh() {
     assert_retained_equals_fresh(headless_tiny_skia, usize::MAX);
 }
 
+/// Draws `states` one frame each in one retained window, then the last one
+/// `settle` frames more; `Err` with the first frame that differs from a
+/// fresh window's.
+/// Panes over a named source in their own scene (D5, mirrored; D6, a
+/// translucent turned group with a member) follow the source and the
+/// scene, retained as fresh: the source moved, the pane
+/// painted before it, A a group, A in tiles, A filtered.
+fn assert_named_backdrops_follow_their_sources(renderer: fn() -> Renderer) {
+    let mut failures = Vec::new();
+    for pane in [3, 4] {
+        for pane_first in [false, true] {
+            let base = State {
+                pane,
+                pane_first,
+                ..START
+            };
+            assert_named_source_starts_missing(renderer, base);
+            let states = [
+                START,
+                base,
+                State {
+                    b_overflow: true,
+                    ..base
+                },
+                State {
+                    a_group: true,
+                    ..base
+                },
+                State {
+                    a_large: true,
+                    ..base
+                },
+                State {
+                    a_filter: 1,
+                    ..base
+                },
+                base,
+            ];
+            if let Err(error) = replay(renderer, &states, 2) {
+                failures.push(format!("pane {pane}, first {pane_first}: {error}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A pane with a backdrop filter (here the root's, variant 1), replaced in
+/// its slot among A's members by a layer with a member of its own (the
+/// group pane), draws the new layer's own plane. Found by takeover 6 (775
+/// px by up to 80 steps); the cause was not of backdrops: a layer kept its
+/// texture when its content's widget tree changed shape
+/// (`a_layer_whose_content_changes_shape_records_it`).
+#[test]
+fn a_backdrop_pane_replaced_by_a_layer_with_members_draws_it() {
+    let caches = Caches::new();
+    let mut window = Window::new(headless_tiny_skia());
+    let mut failures = Vec::new();
+    let mut previous = None;
+    assert_named_source_starts_missing(headless_tiny_skia, State { pane: 4, ..START });
+    for state in [State { pane: 1, ..START }, State { pane: 4, ..START }] {
+        let retained = window.frame(scene(state, &caches));
+        let reference = fresh_with_previous_b(headless_tiny_skia, state, previous);
+        let (difference, pixels) = worst(&retained, &reference);
+        if difference != 0 {
+            failures.push(format!("pane {}: {pixels} px by {difference}", state.pane));
+        }
+        previous = Some(state);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("; "));
+}
+
+#[test]
+fn named_backdrops_follow_their_sources() {
+    assert_named_backdrops_follow_their_sources(headless_tiny_skia);
+}
+
+/// Every backdrop pane as a plane of `A`'s 3D context (review r1 findings
+/// 5–9: the paths `context_with_backdrops` resolves piece by piece) follows
+/// the scene, retained as fresh: `B` moved, the pane painted before it, `B`
+/// a context of its own, `A`'s plane repainted, `A` made a group (flat)
+/// and back, the pane changed.
+fn assert_three_d_backdrops_follow_their_scene(renderer: fn() -> Renderer) {
+    let mut failures = Vec::new();
+    for pane in 1..=7 {
+        let base = State {
+            pane,
+            a_preserve: true,
+            ..START
+        };
+        if matches!(pane, 3 | 4) {
+            assert_named_source_starts_missing(renderer, base);
+        }
+        let states = [
+            State {
+                a_preserve: true,
+                ..START
+            },
+            base,
+            State {
+                b_overflow: true,
+                ..base
+            },
+            State {
+                pane_first: true,
+                ..base
+            },
+            State {
+                b_preserve: true,
+                ..base
+            },
+            // A's plane repainted by a fill that tells it itself (a colour
+            // change would need the application's invalidation).
+            State { fill: 1, ..base },
+            State {
+                fill: 1,
+                fill_paint: 1,
+                ..base
+            },
+            State {
+                a_group: true,
+                ..base
+            },
+            State {
+                pane: pane % 7 + 1,
+                ..base
+            },
+            base,
+        ];
+        if let Err(error) = replay(renderer, &states, 2) {
+            failures.push(format!("pane {pane}: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn three_d_backdrops_follow_their_scene() {
+    assert_three_d_backdrops_follow_their_scene(headless_tiny_skia);
+}
+
+fn replay(renderer: fn() -> Renderer, states: &[State], settle: usize) -> Result<(), String> {
+    force_tiles(true);
+    let caches = Caches::new();
+    let mut window = Window::new(renderer());
+    let last = *states.last().expect("a state");
+    let frames = states
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(last, settle));
+    let mut result = Ok(());
+    let mut previous = None;
+    for (frame, state) in frames.enumerate() {
+        let retained = window.frame(scene(state, &caches));
+        let reference = fresh_with_previous_b(renderer, state, previous);
+        let (difference, pixels) = worst(&retained, &reference);
+        if difference != 0 {
+            result = Err(format!(
+                "frame {frame}: {pixels} px differ by up to {difference}; state {state:?}"
+            ));
+            break;
+        }
+        previous = Some(state);
+    }
+    force_tiles(false);
+    result
+}
+
+/// `DIFFERENTIAL_LONG` seeds 8, 12, 18 and 25, minimised: a backdrop pane
+/// in a tiled group whose morph turns on, then off. Under the morph the
+/// pane's backdrop is made while the group's own tiles behind it are not
+/// all recorded; once they are, the group's surface tiles holding the pane
+/// must be recorded again (their stamp covers the backdrop's inputs, the
+/// generations of the tiles it reads), or the pane stays stale.
+fn assert_backdrop_follows_the_tiles_behind_it(renderer: fn() -> Renderer) {
+    let failures: Vec<String> = [1, 2]
+        .into_iter()
+        .filter_map(|pane| {
+            let at_rest = State {
+                a_large: true,
+                a_group: true,
+                pane,
+                ..START
+            };
+            let morphed = State {
+                a_morph: true,
+                ..at_rest
+            };
+            // A turned large and grouped under the morph (its tiles first
+            // recorded then), or at rest first.
+            [
+                vec![START, morphed, at_rest],
+                vec![START, at_rest, morphed, at_rest],
+            ]
+            .into_iter()
+            .find_map(|states| replay(renderer, &states, 3).err())
+            .map(|error| format!("pane {pane}: {error}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A filtered `A` (and a pane's backdrop over it) whose fill's paint
+/// changes by its own region invalidation alone (no new version): the
+/// filtered picture, the backdrop and the surfaces holding them follow the
+/// texture re-recorded.
+fn assert_filters_follow_a_region_invalidation(renderer: fn() -> Renderer) {
+    let mut failures = Vec::new();
+    for a_filter in 0..4 {
+        for (a_large, a_group, pane) in [
+            (false, false, 0),
+            (false, true, 1),
+            (true, false, 0),
+            (true, true, 2),
+        ] {
+            if a_filter == 0 && pane == 0 {
+                continue;
+            }
+            let before = State {
+                a_filter,
+                a_large,
+                a_group,
+                pane,
+                fill: 1,
+                a_auto: false,
+                ..START
+            };
+            let after = State {
+                fill_paint: 1,
+                ..before
+            };
+            if let Err(error) = replay(renderer, &[START, before, after], 2) {
+                failures.push(format!(
+                    "filter {a_filter}, large {a_large}, group {a_group}, pane {pane}: {error}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn filters_follow_a_region_invalidation() {
+    assert_filters_follow_a_region_invalidation(headless_tiny_skia);
+}
+
+#[test]
+fn a_backdrop_pane_in_a_tiled_group_follows_the_tiles_behind_it() {
+    assert_backdrop_follows_the_tiles_behind_it(headless_tiny_skia);
+}
+
+/// A named source's content: an opaque block with a translucent patch over
+/// it and transparent space around both (transparent source regions).
+fn source_content(colour: Color) -> El<'static> {
+    stack![
+        space().width(90.0).height(60.0),
+        solid(colour, 64.0, 42.0),
+        layer(solid(Color::from_rgba(0.1, 0.8, 0.2, 0.4), 22.0, 15.0))
+            .translate(Vector::new(30.0, 20.0)),
+    ]
+    .into()
+}
+
+/// The pane of the D5/D6 references: plain (memberless, transparent), or
+/// a translucent group with a member; turned, on a fractional place,
+/// blurred and inverted.
+fn reference_pane(
+    backdrop: iced_texture_cache::effect::Backdrop,
+    group: bool,
+    at: Vector,
+) -> El<'static> {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::values::Length;
+    let content: El<'static> = if group {
+        stack![
+            solid(Color::from_rgba(0.9, 0.2, 0.1, 0.5), 34.0, 22.0),
+            layer(solid(Color::from_rgba(0.1, 0.3, 0.9, 0.6), 12.0, 10.0))
+                .translate(Vector::new(15.0, 8.0)),
+        ]
+        .into()
+    } else {
+        solid(Color::TRANSPARENT, 34.0, 22.0)
+    };
+    layer(content)
+        .backdrop_filter(FilterList::new([
+            Filter::Blur(Length::px(2.5)),
+            Filter::Invert(0.7),
+        ]))
+        .backdrop(backdrop)
+        .opacity(if group { 0.6 } else { 1.0 })
+        .transform(TransformList::new().rotate(Degrees(13.0)))
+        .translate(at)
+        .into()
+}
+
+/// D5 and D6: a pane reading a named source (`Backdrop::of`, mirrored at
+/// the pane) draws what the same pane reading its backdrop root draws when
+/// the root holds the same picture behind it — a path that renders the
+/// root's paint-order prefix through the scene's own maps
+/// (`render_prefix`), not the named source through where it was drawn.
+/// The source is moved by a fractional offset, holds transparent and
+/// translucent regions, and is drawn in one texture or in tiles; the pane
+/// is turned, plain or a translucent group with a member (D6: backdrop and
+/// content one group, its opacity once); the named source in the pane's
+/// scene (its maps) or in another (where each was drawn; read as the
+/// source's snapshot, D19, so from the window's second frame).
+fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
+    use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+    let colour = Color::from_rgb(0.85, 0.75, 0.2);
+    let place = Vector::new(10.25, 8.5);
+    let inner = Vector::new(40.5, 24.75);
+    let mut failures = Vec::new();
+    for tiles in [false, true] {
+        force_tiles(tiles);
+        for group in [false, true] {
+            for same_scene in [false, true] {
+                let source = TextureCache::new();
+                let root_scene = cached(
+                    source.clone(),
+                    stack(vec![
+                        source_content(colour),
+                        reference_pane(Backdrop::root(), group, inner),
+                    ]),
+                )
+                .translate(place);
+                let want = Window::new(renderer()).frame(root_scene.into());
+                let named = TextureCache::new();
+                let named_scene = |reads: &TextureCache| -> El<'static> {
+                    let backdrop = Backdrop::of(reads.clone()).with_edge(BackdropEdge::Mirror);
+                    let members: Vec<El<'static>> = vec![
+                        cached(named.clone(), source_content(colour))
+                            .translate(place)
+                            .into(),
+                        reference_pane(backdrop, group, place + inner),
+                    ];
+                    if same_scene {
+                        layer(stack(members)).into()
+                    } else {
+                        iced::widget::stack(members).into()
+                    }
+                };
+                // In another scene the pane reads the source's snapshot
+                // (D19): on the window's first frame none is taken yet, so
+                // it draws as over a source never drawn (a transparent
+                // backdrop, its content still drawn); from the second frame,
+                // the root's picture.
+                let unread = Window::new(renderer()).frame(named_scene(&TextureCache::new()));
+                let mut window = Window::new(renderer());
+                for frame in 0..2 {
+                    let got = window.frame(named_scene(&named));
+                    let want = if same_scene || frame > 0 {
+                        &want
+                    } else {
+                        &unread
+                    };
+                    let (difference, pixels) = worst(&got, want);
+                    println!(
+                        "named mirror: tiles {tiles}, group {group}, same scene {same_scene}, \
+                         frame {frame}: {pixels} px differ by up to {difference}"
+                    );
+                    if difference != 0 {
+                        failures.push(format!(
+                            "tiles {tiles}, group {group}, same scene {same_scene}, \
+                             frame {frame}: {pixels} px by {difference}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    force_tiles(false);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_named_mirror_matches_the_root() {
+    assert_named_mirror_matches_the_root(headless_tiny_skia);
+}
+
+/// D8: a pane inside the source it reads sees the source's previous frame.
+/// Its first frame: a transparent backdrop, its own content drawn — the
+/// same as the pane with no backdrop filter. Its second: the source's
+/// first frame under it — the same as the pane reading its backdrop root
+/// over a plain copy of its own first-frame self; the filter (inverting an
+/// opaque picture) makes the backdrop opaque, so the copy is hidden.
+fn assert_feedback_reads_the_previous_frame(renderer: fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+    let colour = Color::from_rgb(0.85, 0.75, 0.2);
+    let blue = Color::from_rgba(0.1, 0.3, 0.9, 0.5);
+    let at = Vector::new(12.0, 10.0);
+    let pane = |backdrop: Option<Backdrop>| -> El<'static> {
+        let pane = layer(solid(blue, 30.0, 20.0)).translate(at);
+        match backdrop {
+            Some(backdrop) => pane
+                .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+                .backdrop(backdrop)
+                .into(),
+            None => pane.into(),
+        }
+    };
+    let scene = |source: &TextureCache, members: Vec<El<'static>>| -> El<'static> {
+        let mut all = vec![solid(colour, 64.0, 42.0)];
+        all.extend(members);
+        cached(source.clone(), stack(all))
+            .translate(Vector::new(6.0, 5.0))
+            .into()
+    };
+    let source = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let feedback = || {
+        pane(Some(
+            Backdrop::of(source.clone()).with_edge(BackdropEdge::Mirror),
+        ))
+    };
+    let first = window.frame(scene(&source, vec![feedback()]));
+    let asked_first = window.asked;
+    let second = window.frame(scene(&source, vec![feedback()]));
+    let plain = TextureCache::new();
+    let want_first = Window::new(renderer()).frame(scene(&plain, vec![pane(None)]));
+    let reference = TextureCache::new();
+    let want_second = Window::new(renderer()).frame(scene(
+        &reference,
+        vec![pane(None), pane(Some(Backdrop::root()))],
+    ));
+    let (d1, p1) = worst(&first, &want_first);
+    let (d2, p2) = worst(&second, &want_second);
+    println!("feedback: first frame {p1} px by {d1}; second {p2} px by {d2}; asked {asked_first}");
+    assert_eq!(
+        (d1, d2),
+        (0, 0),
+        "first {p1} px by {d1}, second {p2} px by {d2}"
+    );
+    assert!(asked_first, "the first frame asks for the next");
+}
+
+#[test]
+fn feedback_reads_the_previous_frame() {
+    assert_feedback_reads_the_previous_frame(headless_tiny_skia);
+}
+
+/// D8: feedback runs on its own while its source changes and stops once it
+/// settles (a halving brightness over a translucent pane converges); a
+/// change of the source's content starts it again.
+/// A feedback side: `source` holds a plain `colour` rectangle and a
+/// translucent pane whose backdrop is `reads` (mirrored, at half
+/// brightness), placed at `x`.
+fn feedback_side(
+    source: &TextureCache,
+    reads: &TextureCache,
+    colour: Color,
+    x: f32,
+) -> El<'static> {
+    use iced_animate::filter::Filter;
+    let blue = Color::from_rgba(0.1, 0.3, 0.9, 0.5);
+    feedback_side_with(source, reads, colour, x, Filter::Brightness(0.5), blue)
+}
+
+/// [`feedback_side`] with another backdrop filter and pane colour.
+fn feedback_side_with(
+    source: &TextureCache,
+    reads: &TextureCache,
+    colour: Color,
+    x: f32,
+    filter: iced_animate::filter::Filter,
+    pane: Color,
+) -> El<'static> {
+    use iced_animate::filter::FilterList;
+    use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+    cached(
+        source.clone(),
+        stack![
+            solid(colour, 64.0, 42.0),
+            layer(solid(pane, 30.0, 20.0))
+                .backdrop_filter(FilterList::new([filter]))
+                .backdrop(Backdrop::of(reads.clone()).with_edge(BackdropEdge::Mirror))
+                .translate(Vector::new(12.0, 10.0)),
+        ],
+    )
+    .translate(Vector::new(x, 5.0))
+    .into()
+}
+
+/// D12: feedback that never reaches a fixed point is not stopped. A pane
+/// with no colour of its own inverting its own previous frame flips every
+/// frame: it asks for every next frame, and consecutive frames differ.
+fn assert_oscillating_feedback_runs_on(renderer: fn() -> Renderer) {
+    use iced_animate::filter::Filter;
+    let source = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let colour = Color::from_rgb(0.85, 0.75, 0.2);
+    let side = || {
+        feedback_side_with(
+            &source,
+            &source,
+            colour,
+            6.0,
+            Filter::Invert(1.0),
+            Color::TRANSPARENT,
+        )
+    };
+    let mut last = window.frame(side());
+    for frame in 1..40 {
+        assert!(window.asked, "frame {frame}: still running");
+        let next = window.frame(side());
+        if frame > 2 {
+            assert_ne!(worst(&last, &next).0, 0, "frame {frame}: it flips");
+        }
+        last = next;
+    }
+}
+
+#[test]
+fn oscillating_feedback_runs_on() {
+    assert_oscillating_feedback_runs_on(headless_tiny_skia);
+}
+
+/// D8/D12: two windows' feedback reads on one thread are each published by
+/// their own window's frame boundaries only. Found in takeover 7: one
+/// window's boundary published (and compared) the other's panes with its
+/// own renderer and frame count. Each of two windows drawn in turn, one a
+/// frame behind the other, draws what it draws alone, and settles alike.
+fn assert_feedback_windows_are_independent(renderer: fn() -> Renderer) {
+    let colour = Color::from_rgb(0.85, 0.75, 0.2);
+    let alone = {
+        let source = TextureCache::new();
+        let mut window = Window::new(renderer());
+        (0..14)
+            .map(|_| window.frame(feedback_side(&source, &source, colour, 6.0)))
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (TextureCache::new(), TextureCache::new());
+    let (mut first, mut second) = (Window::new(renderer()), Window::new(renderer()));
+    let _ = first.frame(feedback_side(&a, &a, colour, 6.0));
+    for frame in 0..13 {
+        let x = first.frame(feedback_side(&a, &a, colour, 6.0));
+        let y = second.frame(feedback_side(&b, &b, colour, 6.0));
+        let (dx, px) = worst(&x, &alone[frame + 1]);
+        let (dy, py) = worst(&y, &alone[frame]);
+        assert_eq!(
+            (dx, dy),
+            (0, 0),
+            "frame {frame}: first {px} px off, second {py} px off"
+        );
+    }
+}
+
+#[test]
+fn feedback_windows_are_independent() {
+    assert_feedback_windows_are_independent(headless_tiny_skia);
+}
+
+/// D12: the stop is a true fixed point, not a freeze: the settled picture
+/// is the one a window drawing every frame (asked or not) and publishing
+/// every capture (`testing::feedback_never_same`) reaches after 60.
+fn assert_feedback_settles(renderer: fn() -> Renderer) {
+    let side = feedback_side;
+    // One source reading itself: runs, settles, runs again on a change.
+    let source = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let reference = TextureCache::new();
+    let mut always = Window::new(renderer());
+    let mut colour = Color::from_rgb(0.85, 0.75, 0.2);
+    let mut runs = Vec::new();
+    for change in 0..2 {
+        if change == 1 {
+            colour = Color::from_rgb(0.2, 0.7, 0.8);
+            source.invalidate();
+            reference.invalidate();
+        }
+        // The reference runs every frame and publishes every capture,
+        // whatever the change detection says.
+        iced_texture_cache::testing::feedback_never_same(true);
+        let mut want = Vec::new();
+        for _ in 0..60 {
+            want = always.frame(side(&reference, &reference, colour, 6.0));
+        }
+        iced_texture_cache::testing::feedback_never_same(false);
+        let mut last = window.frame(side(&source, &source, colour, 6.0));
+        let mut run = 1;
+        while window.asked && run < 60 {
+            last = window.frame(side(&source, &source, colour, 6.0));
+            run += 1;
+        }
+        let again = window.frame(side(&source, &source, colour, 6.0));
+        assert_eq!(worst(&last, &again).0, 0, "settled after {run} frames");
+        let (difference, pixels) = worst(&last, &want);
+        assert_eq!(
+            difference, 0,
+            "change {change}: settled {pixels} px away from the fixed point"
+        );
+        assert!(run < 60, "feedback settles (change {change})");
+        assert!(
+            run > 2,
+            "feedback ran on its own (change {change}: {run} frames)"
+        );
+        runs.push(run);
+    }
+    println!("feedback settled after {runs:?} frames");
+}
+
+#[test]
+fn feedback_settles() {
+    assert_feedback_settles(headless_tiny_skia);
+}
+
+/// D8: a cycle through two sources (A's pane reads B, B's pane reads A)
+/// draws the same frames whichever of the two is drawn first.
+fn assert_feedback_ignores_draw_order(renderer: fn() -> Renderer) {
+    let side = feedback_side;
+    // Each window its own caches: what one renderer notes of a cache is not
+    // the other's.
+    let (a, b) = (TextureCache::new(), TextureCache::new());
+    let (a2, b2) = (TextureCache::new(), TextureCache::new());
+    let (ca, cb) = (
+        Color::from_rgb(0.85, 0.75, 0.2),
+        Color::from_rgb(0.3, 0.6, 0.9),
+    );
+    let mut ab = Window::new(renderer());
+    let mut ba = Window::new(renderer());
+    for frame in 0..6 {
+        let first: El<'static> =
+            iced::widget::stack![side(&a, &b, ca, 4.0), side(&b, &a, cb, 80.0)].into();
+        let second: El<'static> =
+            iced::widget::stack![side(&b2, &a2, cb, 80.0), side(&a2, &b2, ca, 4.0)].into();
+        let (x, y) = (ab.frame(first), ba.frame(second));
+        let (difference, pixels) = worst(&x, &y);
+        assert_eq!(
+            difference, 0,
+            "frame {frame}: {pixels} px differ by the draw order"
+        );
+    }
+}
+
+#[test]
+fn feedback_ignores_draw_order() {
+    assert_feedback_ignores_draw_order(headless_tiny_skia);
+}
+
+/// A layer replaced in its slot by a layer of other content (the same
+/// widget, so iced keeps its state and texture) records the new content:
+/// the content's widget tree changed shape. Found through the harness's
+/// group pane (`a_backdrop_pane_replaced_by_a_layer_with_members_draws_it`);
+/// at HEAD 2504116 too (600 px with a member, 720 without, by 25 steps).
+/// A paint change within the same shape (a new colour) must still be told
+/// (`TextureCache::invalidate`), as the layer's documentation says; not
+/// asserted here.
+#[test]
+fn a_layer_whose_content_changes_shape_records_it() {
+    use iced_animate::filter::{Filter, FilterList};
+    let pane = |filtered: bool| -> El<'static> {
+        let pane = layer(solid(Color::TRANSPARENT, 30.0, 24.0));
+        let pane = if filtered {
+            pane.backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+        } else {
+            pane
+        };
+        pane.translate(Vector::new(10.0, 12.0)).into()
+    };
+    let group = |member: bool| -> El<'static> {
+        let mut members = vec![solid(Color::from_rgb(0.9, 0.2, 0.1), 30.0, 24.0)];
+        if member {
+            members.push(
+                layer(solid(Color::from_rgb(0.1, 0.3, 0.9), 12.0, 10.0))
+                    .translate(Vector::new(14.0, 9.0))
+                    .into(),
+            );
+        }
+        layer(stack(members))
+            .translate(Vector::new(10.0, 12.0))
+            .into()
+    };
+    let scene = |cache: &TextureCache, slot: El<'static>| -> El<'static> {
+        cached(
+            cache.clone(),
+            stack(vec![solid(PALETTE[0], 90.0, 50.0), slot]),
+        )
+        .into()
+    };
+    let mut failures = Vec::new();
+    for filtered in [true, false] {
+        for member in [true, false] {
+            let cache = TextureCache::new();
+            let mut window = Window::new(headless_tiny_skia());
+            let _ = window.frame(scene(&cache, pane(filtered)));
+            for frame in 0..2 {
+                let got = window.frame(scene(&cache, group(member)));
+                let want = Window::new(headless_tiny_skia())
+                    .frame(scene(&TextureCache::new(), group(member)));
+                let (difference, pixels) = worst(&got, &want);
+                println!(
+                    "replaced slot: filtered {filtered}, member {member}, frame {frame}: \
+                     {pixels} px by {difference}"
+                );
+                if difference != 0 {
+                    failures.push(format!(
+                        "filtered {filtered}, member {member}, frame {frame}: {pixels} px by {difference}"
+                    ));
+                }
+            }
+        }
+    }
+    // Back: the plain pane again.
+    let cache = TextureCache::new();
+    let mut window = Window::new(headless_tiny_skia());
+    let _ = window.frame(scene(&cache, group(true)));
+    let got = window.frame(scene(&cache, pane(false)));
+    let want = Window::new(headless_tiny_skia()).frame(scene(&TextureCache::new(), pane(false)));
+    let (difference, pixels) = worst(&got, &want);
+    if difference != 0 {
+        failures.push(format!("group to pane: {pixels} px by {difference}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 mod gpu {
     use super::*;
 
@@ -1199,5 +2223,49 @@ mod gpu {
         // window's and a fresh one's), and a 4 GB GPU (RTX 3050 laptop)
         // holds about sixty headless renderers at once.
         assert_retained_equals_fresh(headless_wgpu, 8);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_backdrop_pane_in_a_tiled_group_follows_the_tiles_behind_it() {
+        assert_backdrop_follows_the_tiles_behind_it(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn three_d_backdrops_follow_their_scene() {
+        assert_three_d_backdrops_follow_their_scene(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn feedback_reads_the_previous_frame() {
+        assert_feedback_reads_the_previous_frame(headless_wgpu);
+    }
+
+    /// D12 on wgpu: settles through the GPU's change reduction, its answers
+    /// arriving frames later.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn feedback_settles() {
+        assert_feedback_settles(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn oscillating_feedback_runs_on() {
+        assert_oscillating_feedback_runs_on(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn feedback_windows_are_independent() {
+        assert_feedback_windows_are_independent(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn feedback_ignores_draw_order() {
+        assert_feedback_ignores_draw_order(headless_wgpu);
     }
 }

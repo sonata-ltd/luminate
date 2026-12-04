@@ -7,6 +7,19 @@ warnings denied, tests, README doctests, rustdoc, feature checks, and
 `cargo deny`. CI also checks other operating systems, and
 `cargo-semver-checks` on tags. Never force-push shared branches.
 
+`ci.sh` runs the tests with `cargo nextest run` (in the dev shell; settings
+in `.config/nextest.toml`), which runs every test in its own process and the
+tests of all binaries side by side. nextest does not run doctests, so each
+nextest step is followed by `cargo test --doc` with the same packages and
+features. A test must therefore not rely on another test having run in the
+same process; plain `cargo test` still runs the same tests.
+
+`ci.sh` builds and logs under `CARGO_TARGET_DIR` (else `target`), so runs
+with different target directories can go side by side. Its package lane
+(`cargo publish --dry-run`) needs the network and uses a cargo home of its
+own under the target directory, seeded from yours, which it only reads.
+`CI_LANES="package fmt"` runs only the named lanes (not a full ci).
+
 ## Commits
 
 Keep each commit to one logical change. Use a conventional commit subject
@@ -50,8 +63,9 @@ See `RELEASING.md` for the publish order.
 ## GPU tests
 
 GPU tests are `#[ignore]`d ("needs a GPU adapter"); run them with
-`cargo test --workspace --all-features -- --ignored`. Every headless `wgpu`
-renderer takes its share of a budget shared by all processes: a device slot
+`cargo test --workspace --all-features -- --ignored` (libtest, not
+nextest). Every headless `wgpu` renderer takes its share of a budget
+shared by all processes: a device slot
 and units of video memory (`LUMINATE_GPU_PERMITS`, default 48 devices, or
 `off`; `LUMINATE_GPU_VRAM_MIB`, default 3 072; see "Headless GPU renderers
 in tests" in `texture_cache/README.md`). A test whose renderer draws large

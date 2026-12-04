@@ -9,14 +9,23 @@
 //! computed here from those squares alone: their intersection, in `f64`,
 //! and each device pixel covered by the product, over its edges, of
 //! `clamp(0.5 + d, 0, 1)` (`d` the pixel centre's signed distance to the
-//! edge), the rule `clip.rs` states. The member is white, larger than
-//! every square, over black.
+//! edge), the rule `clip.rs` states (`space::clip`). The member is white,
+//! larger than every square, over black.
+//!
+//! Each backend is held EXACTLY to that coverage in its own blending space
+//! (D62: linear light on wgpu, encoded bytes on tiny-skia), every 8-bit
+//! store either byte around its exact value (`space::composite`).
 //!
 //! The counters and settings are the drawing thread's (see `testing`), so
 //! the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
+// `tests/space` (D62's references), named apart from iced's `space` widget.
+#[path = "space/mod.rs"]
+mod model;
+
+use model::{Space, clip, composite, into_transparent, opaque_over};
 
 use std::time::Duration;
 
@@ -28,7 +37,7 @@ use iced::widget::space;
 use iced::{Color, Degrees, Event, Padding, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{clip_allocations, exact_sampling, headless_tiny_skia};
+use iced_texture_cache::testing::{clip_allocations, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{Renderer, layer};
 use iced_texture_cache::{container, scrollable};
@@ -38,10 +47,6 @@ use iced_texture_cache::{container, scrollable};
 const GPU_MIB: &[(&str, u64)] = &[];
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
-
-fn set_up() {
-    exact_sampling(true);
-}
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
     container(space())
@@ -158,112 +163,95 @@ fn scene(
     }
 }
 
-/// The intersection of convex polygons `a` and `b` (Sutherland–Hodgman,
-/// clockwise on screen), in `f64`.
-#[allow(clippy::many_single_char_names)] // points and edges of polygons
-fn cut(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut out = a.to_vec();
-    for i in 0..b.len() {
-        let (p, q) = (b[i], b[(i + 1) % b.len()]);
-        let side = |r: (f64, f64)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
-        let input = std::mem::take(&mut out);
-        for j in 0..input.len() {
-            let (r, t) = (input[j], input[(j + 1) % input.len()]);
-            let (sr, st) = (side(r), side(t));
-            if sr >= 0.0 {
-                out.push(r);
-            }
-            if (sr >= 0.0) != (st >= 0.0) {
-                let f = sr / (sr - st);
-                out.push((r.0 + (t.0 - r.0) * f, r.1 + (t.1 - r.1) * f));
-            }
-        }
+/// The clip of a nest `depth` deep, `step` degrees a level, `side` wide,
+/// centred on `centre` (device pixels), as a polygon: the intersection of
+/// its squares (level `k` is `side − 2k` square, turned `k · step`).
+fn nest_polygon(depth: usize, step: f32, side: f32, centre: (f64, f64)) -> clip::Polygon {
+    let mut polygon: Option<clip::Polygon> = None;
+    for k in 1..=depth {
+        let edge = f64::from(side) - 2.0 * k as f64;
+        let square = clip::turned_rect(centre, (edge, edge), f64::from(step) * k as f64, centre);
+        polygon = Some(match polygon {
+            None => square,
+            Some(polygon) => clip::cut(&polygon, &square),
+        });
     }
-    out
+    polygon.expect("a nest is at least one deep")
 }
 
-/// The expected red channel of every pixel of the grid: white covered by
-/// each nest's clip, over black, the two at `opacity` over white. The clip
-/// is the polygon the squares intersect to, computed here; a pixel is
-/// covered by the product, over its edges, of `clamp(0.5 + d, 0, 1)`.
+/// [`nest_polygon`] as half-planes.
+fn nest_planes(depth: usize, step: f32, side: f32, centre: (f64, f64)) -> Vec<(f64, f64, f64)> {
+    clip::half_planes(&nest_polygon(depth, step, side, centre))
+}
+
+/// The bytes each pixel of the grid may hold in `space` (every channel
+/// alike: the member is white), as inclusive ranges: white covered by its
+/// nest's clip over black — and, in a group at `opacity`, that stored in
+/// the group's surface, then composited at `opacity` over the window's
+/// white.
 fn expected(
+    space: Space,
     columns: usize,
     rows: usize,
     depth: usize,
     step: f32,
     side: f32,
     opacity: f32,
-) -> Vec<f64> {
+) -> Vec<(u8, u8)> {
     let (width, height) = (
         (columns as f32 * side) as usize,
         (rows as f32 * side) as usize,
     );
-    // The polygon about the origin, as half-planes `(a, b, c)`.
-    let mut polygon: Option<Vec<(f64, f64)>> = None;
-    for k in 1..=depth {
-        let half = f64::from(side) / 2.0 - k as f64;
-        let angle = (f64::from(step) * k as f64).to_radians();
-        let square: Vec<(f64, f64)> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-            .iter()
-            .map(|(u, v)| {
-                let (u, v) = (u * half, v * half);
-                (
-                    u * angle.cos() - v * angle.sin(),
-                    u * angle.sin() + v * angle.cos(),
-                )
-            })
-            .collect();
-        polygon = Some(match polygon {
-            None => square,
-            Some(polygon) => cut(&polygon, &square),
-        });
-    }
-    let polygon = polygon.expect("a nest is at least one deep");
-    let planes: Vec<(f64, f64, f64)> = (0..polygon.len())
-        .filter_map(|i| {
-            let (p, q) = (polygon[i], polygon[(i + 1) % polygon.len()]);
-            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
-            let length = dx.hypot(dy);
-            (length > 0.0).then(|| {
-                let (a, b) = (-dy / length, dx / length);
-                (a, b, -(a * p.0 + b * p.1))
-            })
-        })
-        .collect();
-    let mut out = vec![0.0; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            let (column, row) = (x / side as usize, y / side as usize);
+    let nests: Vec<clip::Polygon> = (0..rows * columns)
+        .map(|i| {
+            let (column, row) = (i % columns, i / columns);
             let centre = (
                 (column as f64 + 0.5) * f64::from(side),
                 (row as f64 + 0.5) * f64::from(side),
             );
-            let p = (x as f64 + 0.5 - centre.0, y as f64 + 0.5 - centre.1);
-            let covered: f64 = planes
-                .iter()
-                .map(|(a, b, c)| (0.5 + a * p.0 + b * p.1 + c).clamp(0.0, 1.0))
-                .product();
-            // The group (black and the member) at `opacity` over the
-            // window's white.
-            let opacity = f64::from(opacity);
-            out[y * width + x] = 255.0 * covered * opacity + 255.0 * (1.0 - opacity);
+            nest_polygon(depth, step, side, centre)
+        })
+        .collect();
+    let mut out = vec![(0, 0); width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let (column, row) = (x / side as usize, y / side as usize);
+            // Finish pass RUNSON (D77/D93, runs on): the exact area of the
+            // pixel the nest covers; the model was the centre ramps.
+            let covered = clip::area(&nests[row * columns + column], x as u32, y as u32);
+            let (lo, hi) = opaque_over(space, 255, covered, 0);
+            out[y * width + x] = if opacity < 1.0 {
+                // Each byte the surface may hold, composited at `opacity`.
+                (lo..=hi)
+                    .map(|t| opaque_over(space, t, f64::from(opacity), 255))
+                    .fold((u8::MAX, u8::MIN), |(a, b), (c, d)| (a.min(c), b.max(d)))
+            } else {
+                (lo, hi)
+            };
         }
     }
     out
 }
 
-/// The largest difference of the red channel from `expected`, and where.
-fn worst(shot: &[u8], expected: &[f64], width: usize) -> (f64, (usize, usize)) {
-    let mut worst = (0.0, (0, 0));
-    for (index, want) in expected.iter().enumerate() {
-        let (x, y) = (index % width, index / width);
-        let got = f64::from(shot[(y * width + x) * 4]);
-        let off = (got - want).abs();
-        if off > worst.0 {
-            worst = (off, (x, y));
+/// The pixels of `shot` (`width` wide) whose colour channels are not in
+/// their `expected` range: how many, and the first few.
+fn misses(shot: &[u8], expected: &[(u8, u8)], width: usize) -> (usize, Vec<String>) {
+    let (mut count, mut first) = (0, Vec::new());
+    for (index, &(lo, hi)) in expected.iter().enumerate() {
+        let at = index * 4;
+        let got = &shot[at..at + 3];
+        if got.iter().any(|g| !(lo..=hi).contains(g)) {
+            count += 1;
+            if first.len() < 6 {
+                first.push(format!(
+                    "({}, {}) {got:?} want {lo}..={hi}",
+                    index % width,
+                    index / width
+                ));
+            }
         }
     }
-    worst
+    (count, first)
 }
 
 /// The largest difference of two frames' bytes, and how many differ.
@@ -272,31 +260,6 @@ fn differ(a: &[u8], b: &[u8]) -> (u8, usize) {
         let d = x.abs_diff(*y);
         (most.max(d), count + usize::from(d > 0))
     })
-}
-
-/// What a frame may differ from the geometry by, in levels of 255: the
-/// rounding of the result to eight bits (½), and of the rotations composed
-/// in `f32` on the way to device pixels, which move an edge by well under a
-/// hundredth of a pixel here (½ more). Measured: at most 1 on both
-/// backends. The 16-vertex superset this replaced let up to 255 through at
-/// a 20-gon's corners.
-const TOLERANCE: f64 = 1.0;
-
-/// [`TOLERANCE`] for a nest in a group at `opacity`: two eight-bit writes
-/// instead of one — the group's surface, then its blend over the window —
-/// and Vulkan only recommends that a write round to nearest: it may give
-/// either integer next to the value (`convertFloatToUint`, "Fixed-Point
-/// Data Conversions"). Intel's and llvmpipe's blends do not round to
-/// nearest: a value that is an integer up to `f32` rounding comes out one
-/// below it about half the time — iced's own quads at alpha ½ over white
-/// do it, with nothing of this crate's in the way (measured: 127 of 256
-/// grey levels one below on Intel, 64 on llvmpipe, none on NVIDIA). So the
-/// blend may be off by under one level, the surface by under one scaled by
-/// `opacity`, and the rotations by under a hundredth of a level. Measured
-/// at ½: at most 1.21 on Intel and llvmpipe, under 0.9 on NVIDIA and
-/// tiny-skia.
-fn group_tolerance(opacity: f32) -> f64 {
-    1.0 + f64::from(opacity) + 0.01
 }
 
 struct Case {
@@ -354,11 +317,14 @@ const CASES: [Case; 4] = [
     },
 ];
 
-/// Every case, four frames each in one window: each frame within
-/// [`TOLERANCE`] of the geometry, and the same as the first — the retained
-/// scene (and the group's retained surface) survive; at rest, no clip is
-/// allocated again. Returns the last frame of each case.
+/// Every case, four frames each in one window: each frame exactly the
+/// geometry in the backend's own space (see [`expected`]), and the same as
+/// the first (composition runs on: the exact-area contract) — the retained
+/// scene (and the group's retained surface)
+/// survive; at rest, no clip is allocated again. Returns the last frame of
+/// each case.
 fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
+    iced_texture_cache::testing::composition_runs(true);
     let mut shots = Vec::new();
     for case in &CASES {
         let Case {
@@ -371,18 +337,14 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
             opacity,
         } = *case;
         let size = Size::new(columns as f32 * side, rows as f32 * side);
-        let want = expected(columns, rows, depth, step, side, opacity);
         let mut window = Window::new(renderer(), size);
+        let space = Space::of(&window.renderer);
+        let want = expected(space, columns, rows, depth, step, side, opacity);
         let first = window.frame(scene(columns, rows, depth, step, side, opacity));
-        let (off, at) = worst(&first, &want, size.width as usize);
-        let tolerance = if opacity < 1.0 {
-            group_tolerance(opacity)
-        } else {
-            TOLERANCE
-        };
+        let (count, at) = misses(&first, &want, size.width as usize);
         assert!(
-            off <= tolerance,
-            "{name}: off the geometry by {off} at {at:?}"
+            count == 0,
+            "{name} ({space:?}): {count} pixels off the geometry, first {at:?}"
         );
         let _ = window.frame(scene(columns, rows, depth, step, side, opacity));
         let allocated = clip_allocations();
@@ -405,7 +367,6 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
 
 #[test]
 fn deep_clips_are_exact() {
-    set_up();
     let _ = assert_deep_clips_are_exact(headless_tiny_skia);
 }
 
@@ -426,7 +387,6 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn deep_clips_are_exact() {
-        set_up();
         let _ = assert_deep_clips_are_exact(headless_wgpu);
     }
 
@@ -446,7 +406,6 @@ mod gpu {
                 iced_texture_cache::testing::simulate_clip_mask_tile(None);
             }
         }
-        set_up();
         let _reset = Reset;
         let unlimited = assert_deep_clips_are_exact(headless_wgpu);
         for (texture, limit) in [(false, 64), (true, 1024)] {
@@ -500,7 +459,10 @@ mod gpu {
     /// Overlapping clipped composites (two nests, one over the other, the
     /// upper at 0.7) and moving clips (the nest turned further each
     /// frame): drawn from coverage masks under an 8-plane store, as with
-    /// the planes, frame after frame, and as on the CPU.
+    /// the planes, frame after frame; and the planes on wgpu and the CPU
+    /// each exactly the geometry in its own space (D62; until takeover 38
+    /// the CPU's frames were compared with the masks' within a step, which
+    /// the two spaces part by up to 74).
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn masked_clips_overlap_and_move_as_planes_do() {
@@ -511,7 +473,6 @@ mod gpu {
                 iced_texture_cache::testing::simulate_clip_mask_tile(None);
             }
         }
-        set_up();
         let _reset = Reset;
         let size = Size::new(160.0, 160.0);
         let overlapping = |step: f32| -> El<'static> {
@@ -548,13 +509,47 @@ mod gpu {
                 most <= 1,
                 "frame {frame}: mask against planes {most}, {count} bytes"
             );
-            let (most, count) = differ(&cpu[frame], &masked[frame]);
-            assert!(
-                most <= 1,
-                "frame {frame}: mask against the CPU {most}, {count} bytes"
-            );
+            let step = 12.0 + 4.5 * frame as f32;
+            for (space, shot) in [
+                (Space::Linear, &planes[frame]),
+                (Space::Encoded, &cpu[frame]),
+            ] {
+                let want = overlapping_expected(space, step);
+                let (count, at) = misses(shot, &want, 160);
+                assert!(
+                    count == 0,
+                    "frame {frame} ({space:?}): {count} pixels off the geometry, first {at:?}"
+                );
+            }
         }
         assert!(planes[0] != planes[3], "the clips moved");
+    }
+
+    /// The bytes each pixel of `masked_clips_overlap_and_move_as_planes_do`'s
+    /// scene may hold in `space`: over black, the lower nest's white at its
+    /// clip's coverage; over that, the upper nest's white at its coverage
+    /// stored in the group's transparent surface (`space::into_transparent`),
+    /// composited at 0.7.
+    fn overlapping_expected(space: Space, step: f32) -> Vec<(u8, u8)> {
+        let lower = nest_planes(5, step, 120.0, (64.0, 64.0));
+        let upper = nest_planes(6, step * 0.8, 120.0, (96.0, 90.0));
+        let mut out = Vec::with_capacity(160 * 160);
+        for y in 0..160 {
+            for x in 0..160 {
+                let (lo, hi) = opaque_over(space, 255, clip::coverage(&lower, x, y), 0);
+                let texels = into_transparent(space, 255, clip::coverage(&upper, x, y));
+                out.push(
+                    (lo..=hi)
+                        .flat_map(|under| {
+                            texels
+                                .iter()
+                                .map(move |&(k, a)| composite(space, k, a, 0.7, under))
+                        })
+                        .fold((u8::MAX, u8::MIN), |(a, b), (c, d)| (a.min(c), b.max(d))),
+                );
+            }
+        }
+        out
     }
 
     /// Clips kept in a texture — the path of a device without storage
@@ -564,7 +559,6 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn clips_in_a_texture_draw_as_clips_in_a_buffer() {
-        set_up();
         let in_buffer = assert_deep_clips_are_exact(headless_wgpu);
         let allocations = iced_texture_cache::testing::clip_storage_allocations();
         let in_texture = {

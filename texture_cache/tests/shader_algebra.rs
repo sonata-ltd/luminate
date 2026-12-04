@@ -20,7 +20,9 @@
 //! unguarded, in the shader's own shape (`local`'s `outer − inner`, a fan
 //! or disk edge, the fan's `t1`, `partial`'s piece end and quadrature
 //! node), so the parity contract (`docs/design/gradient.md`) can say per
-//! adapter which of them a compiler folds.
+//! adapter which of them a compiler folds. Item 4 adds the read object's
+//! arithmetic (D44 T2-c: `composite.wgsl`'s `read_row` and `read_point`,
+//! the products and sums guarded, the quotient the exact `divide`).
 #![cfg(feature = "wgpu")]
 // The patterns are cancellations on purpose, named as the shaders name them.
 #![allow(clippy::eq_op, clippy::many_single_char_names)]
@@ -34,10 +36,10 @@ const SHADER: &str = r"
 struct Inputs {
     // x: 0, which `opaque` XORs in; the rest unused.
     key: vec4<u32>,
-    v: array<vec4<f32>, 16>,
+    v: array<vec4<f32>, 18>,
 }
 @group(0) @binding(0) var<uniform> inputs: Inputs;
-@group(0) @binding(1) var<storage, read_write> out: array<f32, 32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32, 36>;
 
 fn opaque(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ inputs.key.x); }
 
@@ -76,10 +78,12 @@ fn main() {
     out[14] = h.x * h.w - h.y * h.z;
     out[15] = opaque(h.x * h.w) - opaque(h.y * h.z);
     // x − L·⌊x / L⌋: a phase reduction (the same contraction as a clip
-    // plane's `0.5 + a·x + b·y + c`).
+    // plane's `0.5 + a·x + b·y + c`). Guarded, the quotient is the exact
+    // `divide` (`divide.wgsl`), as `gradient.wgsl` takes it (D17): RADV's
+    // `/` lands an ulp below the integer quotient here.
     let m = inputs.v[8];
     out[16] = m.x - m.y * floor(m.x / m.y);
-    out[17] = m.x - opaque(m.y * floor(m.x / m.y));
+    out[17] = m.x - opaque(m.y * floor(divide(m.x, m.y)));
     // x − (y − z): a point from a corner's centre (`size − r`).
     let n = inputs.v[9];
     out[18] = n.x - (n.y - n.z);
@@ -99,7 +103,7 @@ fn main() {
     // u + (θ − (u − 360·⌊u/360⌋)): the fan's unwrapped angle, `t1`.
     let fan = inputs.v[13];
     out[26] = fan.x + (fan.y - (fan.x - 360.0 * floor(fan.x / 360.0)));
-    out[27] = fan.x + opaque(fan.y - (fan.x - 360.0 * floor(fan.x / 360.0)));
+    out[27] = fan.x + opaque(fan.y - (fan.x - 360.0 * floor(divide(fan.x, 360.0))));
     // s + p·(e − s): `partial`'s graded piece end.
     let pe = inputs.v[14];
     out[28] = pe.x + pe.z * (pe.y - pe.x);
@@ -108,6 +112,17 @@ fn main() {
     let qn = inputs.v[15];
     out[30] = 0.5 * (qn.x + qn.y) + 0.5 * (qn.y - qn.x) * qn.z;
     out[31] = 0.5 * (qn.x + qn.y) + opaque(0.5 * (qn.y - qn.x) * qn.z);
+    // (h0·x + h1·y) + h2: one row of the read object (`composite.wgsl`'s
+    // `read_row`, D44 R2 step 3), here with y = x; guarded as `read_row`
+    // guards it, every product and sum.
+    let rr = inputs.v[16];
+    out[32] = rr.x * rr.w + rr.y * rr.w + rr.z;
+    out[33] = opaque(opaque(opaque(rr.x * rr.w) + opaque(rr.y * rr.w)) + rr.z);
+    // U + u/w: the read object's texel coordinate (`read_point`, step 4),
+    // guarded through the exact `divide`.
+    let rd = inputs.v[17];
+    out[34] = rd.x + rd.y / rd.z;
+    out[35] = opaque(rd.x + divide(rd.y, rd.z));
 }
 ";
 
@@ -250,6 +265,23 @@ fn patterns() -> Vec<Pattern> {
             folded: f32::NAN,
             fused: (0.5 * (qb - qa)).mul_add(qx, 0.5 * (qa + qb)),
         },
+        // The products cancel exactly as rounded; contracted, the second
+        // keeps the first's rounding error (-2^-24 from 1).
+        Pattern {
+            name: "read row",
+            inputs: [b, -b, 1.0, b],
+            ieee: (b * b + -b * b) + 1.0,
+            folded: f32::NAN,
+            fused: (-b).mul_add(b, b * b) + 1.0,
+        },
+        // D17's quotient, where RADV's `/` lands an ulp off.
+        Pattern {
+            name: "read U + u/w",
+            inputs: [3.0, x, l, 0.0],
+            ieee: 3.0 + x / l,
+            folded: f32::NAN,
+            fused: f32::NAN,
+        },
     ]
 }
 
@@ -279,7 +311,7 @@ fn run(patterns: &[Pattern]) -> Option<(String, Vec<f32>)> {
         block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
 
     // The key (0), then each pattern's inputs at `v[i]`.
-    let mut data = vec![0.0_f32; 4 + 16 * 4];
+    let mut data = vec![0.0_f32; 4 + 18 * 4];
     for (i, pattern) in patterns.iter().enumerate() {
         data[4 + 4 * i..8 + 4 * i].copy_from_slice(&pattern.inputs);
     }
@@ -289,7 +321,7 @@ fn run(patterns: &[Pattern]) -> Option<(String, Vec<f32>)> {
         contents: &bytes,
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let size = 32 * 4;
+    let size = 36 * 4;
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shader_algebra output"),
         size,
@@ -304,7 +336,11 @@ fn run(patterns: &[Pattern]) -> Option<(String, Vec<f32>)> {
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shader_algebra"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            [include_str!("../src/shader/divide.wgsl"), SHADER]
+                .concat()
+                .into(),
+        ),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("shader_algebra"),

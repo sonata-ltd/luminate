@@ -194,8 +194,8 @@ fn columns_glass(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8> {
             1.0,
             Frost {
                 radius: 1.0,
-                downscale: 1,
                 corners: 0.0.into(),
+                filter: iced_animate::filter::FilterList::none(),
             },
         );
     })
@@ -236,8 +236,8 @@ fn placed_glass(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8> {
             1.0,
             Frost {
                 radius: 1.0,
-                downscale: 1,
                 corners: 0.0.into(),
+                filter: iced_animate::filter::FilterList::none(),
             },
         );
     })
@@ -349,10 +349,25 @@ fn a_raster_with_no_target_is_an_error() {
     an_unbounded_raster_is_an_error(headless_tiny_skia);
 }
 
-/// Round 7: what the target shows of a software raster past the software
-/// texture limit is not drawn, an error counted (and logged at `error`).
-#[test]
-fn a_raster_past_the_software_limit_is_an_error() {
+/// Keep the original whole-raster allocation contract explicit.
+struct CompositionRuns(bool);
+
+impl CompositionRuns {
+    fn select(enabled: bool) -> Self {
+        let previous = iced_texture_cache::testing::composition_runs_enabled();
+        iced_texture_cache::testing::composition_runs(enabled);
+        Self(previous)
+    }
+}
+
+impl Drop for CompositionRuns {
+    fn drop(&mut self) {
+        iced_texture_cache::testing::composition_runs(self.0);
+    }
+}
+
+fn raster_past_the_software_limit(runs: bool) -> (Vec<u8>, u64) {
+    let _runs = CompositionRuns::select(runs);
     let mut renderer = headless_tiny_skia();
     let cache = TextureCache::new();
     let _ = renderer.record(&cache, Size::new(4, 4), 1.0, |r| {
@@ -377,8 +392,39 @@ fn a_raster_past_the_software_limit_is_an_error() {
         Composite::new(FilterQuality::Bilinear),
     );
     let pixels = renderer.screenshot(target, 1.0, Color::WHITE);
-    assert_eq!(iced_texture_cache::testing::oversized_rasters() - errors, 1);
-    assert!(pixels.chunks(4).all(|p| p == [255, 255, 255, 255]));
+    (
+        pixels,
+        iced_texture_cache::testing::oversized_rasters() - errors,
+    )
+}
+
+/// Round 7's legacy whole-raster path still refuses a texture wider than
+/// its allocation limit and leaves the original white target untouched.
+#[test]
+fn a_raster_past_the_software_limit_is_an_error() {
+    let (pixels, errors) = raster_past_the_software_limit(false);
+    assert_eq!(errors, 1);
+    assert_eq!(pixels.len(), 16_385 * 4);
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [255, 255, 255, 255])
+    );
+}
+
+/// The canonical run streams bounded native windows over this same target.
+/// Every target pixel lies strictly inside the unchanged authored rectangle;
+/// every source texel is opaque red, so reconstruction is exactly opaque red.
+#[test]
+fn a_canonical_raster_past_the_software_limit_draws_the_complete_target() {
+    let (pixels, errors) = raster_past_the_software_limit(true);
+    assert_eq!(errors, 0);
+    assert_eq!(pixels.len(), 16_385 * 4);
+    for (x, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*pixel, [255, 0, 0, 255], "target pixel {x}");
+    }
 }
 
 #[cfg(feature = "wgpu")]

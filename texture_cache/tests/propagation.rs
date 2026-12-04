@@ -24,7 +24,7 @@ use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, Vector, mouse
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    exact_sampling, force_tiles, headless_tiny_skia, log_received_regions, surface_tile_records,
+    force_tiles, headless_tiny_skia, log_received_regions, surface_tile_records,
     take_received_regions,
 };
 use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
@@ -395,7 +395,6 @@ fn regions_of(change: &Change, cache: &TextureCache) -> Vec<Option<Vec<Rectangle
 /// and its margin); the picture is the from-scratch one, and what changed
 /// on screen is within what `A` was told.
 fn assert_a_region_reaches_every_ancestor(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let caches = Caches::new();
     let change = change(renderer, &caches, false);
     let patch = PATCH + Vector::new(M_AT.x, M_AT.y);
@@ -457,7 +456,6 @@ fn assert_a_region_reaches_every_ancestor(renderer: fn() -> Renderer) {
 /// everything (`C` still its region); `A` records every surface tile `B`'s
 /// footprint meets, and the picture is the from-scratch one.
 fn assert_a_singular_map_tells_everything(renderer: fn() -> Renderer) {
-    exact_sampling(true);
     let caches = Caches::new();
     let change = change(renderer, &caches, true);
     let in_c = PATCH.expand(REACH) + Vector::new(M_AT.x + 30.0, M_AT.y + 20.0);

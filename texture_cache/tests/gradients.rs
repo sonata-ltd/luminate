@@ -6,6 +6,8 @@
 #![allow(clippy::must_use_candidate, clippy::items_after_statements)]
 
 mod digest;
+#[path = "space/mod.rs"]
+mod space;
 
 use std::time::Duration;
 
@@ -16,8 +18,9 @@ use iced::time::Instant;
 use iced::{Color, Degrees, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::iced_animate::gradient::{
-    CircleSize, ColorSpace, Component, Extent, Gradient, GradientMix, HueMethod, Interpolation,
-    LineOffset, PolarSpace, Position, RadialShape, RectangularSpace, Side, StopColor,
+    CircleSize, ColorSpace, Component, Encoding, Extent, Gradient, GradientMix, HueMethod,
+    Interpolation, LineOffset, PolarSpace, Position, RadialShape, RectangularSpace, Side,
+    StopColor,
 };
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{Renderer, gradient};
@@ -629,14 +632,19 @@ fn fine_stripes() -> Gradient {
         .with_repeating(true)
 }
 
-/// `g` over `shape` with gradient box `gradient_box`, as a paint.
+/// `g` over `shape` with gradient box `gradient_box`, as a paint, resolved
+/// for the drawing renderer's storage `encoding`
+/// (`GradientRenderer::gradient_encoding`: tiny-skia's is
+/// `Encoding::Srgb`, `wgpu`'s `Encoding::Linear`).
 fn extreme_paint(
     g: &Gradient,
     shape: Rectangle,
     gradient_box: Rectangle,
     dither: bool,
+    encoding: Encoding,
 ) -> iced_texture_cache::GradientPaint {
-    let resolved = std::sync::Arc::new(g.resolve(gradient_box.size()).expect("valid"));
+    let resolved =
+        std::sync::Arc::new(g.resolve_for(gradient_box.size(), encoding).expect("valid"));
     iced_texture_cache::GradientPaint::new(resolved, shape)
         .with_gradient_box(gradient_box)
         .with_dither(dither)
@@ -697,7 +705,7 @@ fn identical_stops_far_along_the_line_stay_their_colour_minified() {
 /// Review round 5 (findings 2 and 3): paints drawn directly, not into a
 /// layer's texture, whose shapes or gradient boxes lie far past `i32`
 /// device pixels, seen through a 4×2 viewport.
-fn extreme_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
+fn extreme_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
     let r =
         |x: f32, y: f32, w: f32, h: f32| Rectangle::new(iced::Point::new(x, y), Size::new(w, h));
     let tiny = r(0.0, 0.0, 4.0, 2.0);
@@ -705,11 +713,11 @@ fn extreme_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
     vec![
         (
             "a 4×2 fill, dithered, its box from -3e9",
-            extreme_paint(&fine_stripes(), tiny, far_box, true),
+            extreme_paint(&fine_stripes(), tiny, far_box, true, encoding),
         ),
         (
             "a 4×2 fill, plain, its box from -3e9",
-            extreme_paint(&fine_stripes(), tiny, far_box, false),
+            extreme_paint(&fine_stripes(), tiny, far_box, false, encoding),
         ),
         (
             "a 6e9 wide fill, dithered",
@@ -718,11 +726,12 @@ fn extreme_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
                 r(-3e9, 0.0, 6e9, 2.0),
                 r(-3e9, 0.0, 6e9, 2.0),
                 true,
+                encoding,
             ),
         ),
         (
             "a 6e9 square fill, dithered",
-            extreme_paint(&fine_stripes(), far_box, far_box, true),
+            extreme_paint(&fine_stripes(), far_box, far_box, true, encoding),
         ),
         (
             "a fill from the origin 6e9 wide and tall",
@@ -731,6 +740,7 @@ fn extreme_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
                 r(0.0, 0.0, 6e9, 6e9),
                 r(0.0, 0.0, 6e9, 6e9),
                 true,
+                encoding,
             ),
         ),
         (
@@ -740,6 +750,7 @@ fn extreme_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
                 r(-1e30, -1e30, 2e30, 2e30),
                 r(-1e30, -1e30, 2e30, 2e30),
                 true,
+                encoding,
             ),
         ),
     ]
@@ -770,7 +781,7 @@ fn direct(
 #[test]
 fn a_far_gradient_box_dithers_without_overflow() {
     let size = Size::new(4.0, 2.0);
-    for (name, paint) in &extreme_paints()[..2] {
+    for (name, paint) in &extreme_paints(Encoding::Srgb)[..2] {
         let pixels = direct(&mut headless_tiny_skia(), paint, size);
         assert_eq!(pixels.len(), 4 * 2 * 4, "{name}");
         assert!(pixels.chunks(4).all(|p| p[3] == 255), "{name}: {pixels:?}");
@@ -782,7 +793,7 @@ fn a_far_gradient_box_dithers_without_overflow() {
 #[test]
 fn a_huge_fill_drawn_directly_rasterises_only_the_viewport() {
     let size = Size::new(4.0, 2.0);
-    for (name, paint) in &extreme_paints()[2..] {
+    for (name, paint) in &extreme_paints(Encoding::Srgb)[2..] {
         let before = iced_texture_cache::testing::gradient_raster_pixels();
         let pixels = direct(&mut headless_tiny_skia(), paint, size);
         let work = iced_texture_cache::testing::gradient_raster_pixels() - before;
@@ -798,7 +809,7 @@ fn a_huge_fill_drawn_directly_rasterises_only_the_viewport() {
 #[test]
 fn direct_software_drawing_is_bounded_by_the_viewport() {
     let shape = Rectangle::with_size(Size::new(4096.0, 64.0));
-    let paint = extreme_paint(&fine_stripes(), shape, shape, true);
+    let paint = extreme_paint(&fine_stripes(), shape, shape, true, Encoding::Srgb);
     let before = iced_texture_cache::testing::gradient_raster_pixels();
     let _ = direct(&mut headless_tiny_skia(), &paint, Size::new(4.0, 2.0));
     let work = iced_texture_cache::testing::gradient_raster_pixels() - before;
@@ -844,13 +855,13 @@ fn unreset(
 }
 
 /// Fills too large for a frame, from a 4 096×64 one to the extreme ones.
-fn unreset_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
+fn unreset_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
     let shape = Rectangle::with_size(Size::new(4096.0, 64.0));
     let mut paints = vec![(
         "a 4 096×64 fill, dithered",
-        extreme_paint(&fine_stripes(), shape, shape, true),
+        extreme_paint(&fine_stripes(), shape, shape, true, encoding),
     )];
-    paints.extend(extreme_paints().into_iter().skip(2));
+    paints.extend(extreme_paints(encoding).into_iter().skip(2));
     paints
 }
 
@@ -861,7 +872,7 @@ fn unreset_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
 /// after it, and as a reset renderer draws it.
 #[test]
 fn a_never_reset_renderer_rasterises_at_its_screenshot() {
-    for (name, paint) in &unreset_paints() {
+    for (name, paint) in &unreset_paints(Encoding::Srgb) {
         let (expected, _) = unreset(&mut headless_tiny_skia(), paint, true);
         let (pixels, work) = unreset(&mut headless_tiny_skia(), paint, false);
         assert!(
@@ -890,7 +901,13 @@ fn unkeepables_after_a_raster(renderer: &mut Renderer, reset: bool) -> (Vec<u8>,
     use iced_texture_cache::GradientRenderer as _;
     let size = Size::new(32.0, 16.0);
     let shape = Rectangle::with_size(Size::new(4096.0, 64.0));
-    let paint = extreme_paint(&fine_stripes(), shape, shape, false);
+    let paint = extreme_paint(
+        &fine_stripes(),
+        shape,
+        shape,
+        false,
+        renderer.gradient_encoding(),
+    );
     let mut editor = <Renderer as iced::advanced::text::Renderer>::Editor::with_text("W");
     editor.update(
         Size::new(16.0, 16.0),
@@ -975,7 +992,7 @@ fn unkeepable_content_after_a_waiting_raster_is_drawn_in_order() {
 
 /// Fills with detail at every device pixel at the scales tested: a ramp
 /// across the 4×2 target and stripes 1 px wide.
-fn scaled_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
+fn scaled_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
     let shape = Rectangle::with_size(Size::new(4.0, 2.0));
     let ramp = Gradient::linear(Side::Right)
         .stop_at(Color::BLACK, LineOffset::amount(0.0))
@@ -985,8 +1002,14 @@ fn scaled_paints() -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
         .stop_at(Color::WHITE, LineOffset::amount(1.0))
         .with_repeating(true);
     vec![
-        ("a ramp", extreme_paint(&ramp, shape, shape, false)),
-        ("1 px stripes", extreme_paint(&stripes, shape, shape, false)),
+        (
+            "a ramp",
+            extreme_paint(&ramp, shape, shape, false, encoding),
+        ),
+        (
+            "1 px stripes",
+            extreme_paint(&stripes, shape, shape, false, encoding),
+        ),
     ]
 }
 
@@ -1029,7 +1052,7 @@ fn at_scale(
 /// duplicated): as a reset renderer draws it directly, at 1×, 1.5× and 2×.
 #[test]
 fn deferred_drawing_adopts_the_target_scale() {
-    for (name, paint) in &scaled_paints() {
+    for (name, paint) in &scaled_paints(Encoding::Srgb) {
         for scale in [1.0, 1.5, 2.0] {
             let expected = at_scale(&mut headless_tiny_skia(), paint, scale, true);
             let deferred = at_scale(&mut headless_tiny_skia(), paint, scale, false);
@@ -1055,6 +1078,27 @@ mod gpu {
             ))
         })
         .expect("a GPU adapter is available")
+    }
+
+    /// The GPU tests' per-backend reference (D62's contract tests, takeover
+    /// 36): what `draw` draws on a `wgpu` renderer through the CPU's raster
+    /// (a gradient store of no vectors: every draw takes the fallback) —
+    /// the CPU model of the gradient (`Device::shade`, the arithmetic the
+    /// shader mirrors operation for operation) in this backend's own
+    /// storage (linear values, quantised as its sRGB targets store them,
+    /// D68), blitted texel for pixel. Until D62 the tiny-skia renderer's
+    /// raster was the GPU's reference; it is the same model in another
+    /// storage now (sRGB-encoded values: up to 73 levels apart).
+    fn on_the_cpu<T>(draw: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                iced_texture_cache::testing::simulate_gradient_store_limit(None);
+            }
+        }
+        let _reset = Reset;
+        iced_texture_cache::testing::simulate_gradient_store_limit(Some(0));
+        draw()
     }
 
     /// Frames of `roots` in one user interface (widget state kept), each
@@ -1122,7 +1166,7 @@ mod gpu {
             ]
         };
         let gpu = frames(&mut headless_wgpu(), roots(), size, 1.0);
-        let cpu = frames(&mut headless_tiny_skia(), roots(), size, 1.0);
+        let cpu = on_the_cpu(|| frames(&mut headless_wgpu(), roots(), size, 1.0));
         for (i, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
             let (most, count) = worst(cpu, gpu);
             assert!(most <= 1, "frame {i}: {most}, {count} bytes");
@@ -1144,7 +1188,7 @@ mod gpu {
             ]
         };
         let gpu = frames(&mut headless_wgpu(), roots(), size, 1.0);
-        let cpu = frames(&mut headless_tiny_skia(), roots(), size, 1.0);
+        let cpu = on_the_cpu(|| frames(&mut headless_wgpu(), roots(), size, 1.0));
         for (i, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
             let (most, count) = worst(cpu, gpu);
             assert!(most <= 1, "frame {i}: {most}, {count} bytes");
@@ -1253,7 +1297,7 @@ mod gpu {
             };
             let roots = || sizes.iter().map(|size| root(*size)).collect::<Vec<_>>();
             let gpu = frames(&mut headless_wgpu(), roots(), viewport, scale);
-            let cpu = frames(&mut headless_tiny_skia(), roots(), viewport, scale);
+            let cpu = on_the_cpu(|| frames(&mut headless_wgpu(), roots(), viewport, scale));
             for (i, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
                 let (most, count) = worst(cpu, gpu);
                 largest = largest.max(most);
@@ -1315,13 +1359,18 @@ mod gpu {
     fn an_oversized_gradient_falls_back_to_the_cpu_raster() {
         let size = Size::new(100.0, 64.0);
         let (_, g) = cases().swap_remove(3); // hard stops: 3 segments
-        let cpu = shot(
-            &mut headless_tiny_skia(),
-            element(g.clone(), true),
-            size,
-            1.5,
-            Color::BLACK,
-        );
+        // The CPU's raster in this backend's storage: every draw given to
+        // it from the start (a store of no vectors), where the case below
+        // reaches it only once the store runs out partway.
+        let cpu = on_the_cpu(|| {
+            shot(
+                &mut headless_wgpu(),
+                element(g.clone(), true),
+                size,
+                1.5,
+                Color::BLACK,
+            )
+        });
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -1395,13 +1444,7 @@ mod gpu {
         for width in [4096.0, 100_000.0] {
             let size = Size::new(64.0, 2.0);
             let element = || wide_strip(GradientMix::frozen([(1.0, stripes())]), width, 64.0);
-            let cpu = shot(
-                &mut headless_tiny_skia(),
-                element(),
-                size,
-                1.0,
-                Color::BLACK,
-            );
+            let cpu = on_the_cpu(|| shot(&mut headless_wgpu(), element(), size, 1.0, Color::BLACK));
             let gpu = shot(&mut headless_wgpu(), element(), size, 1.0, Color::BLACK);
             assert!(
                 cpu.chunks(4).take(2).any(|p| p[0] == 0),
@@ -1455,9 +1498,9 @@ mod gpu {
             seed
         };
         let size = Size::new(16.0, 8.0);
-        let ranged = iced_texture_cache::testing::gradient_range_fallbacks();
+        let mut on_cpu = 0;
         let (mut largest, mut drawn) = (0_u8, 0);
-        let mut cpu_renderer = headless_tiny_skia();
+        let mut cpu_renderer = headless_wgpu();
         let mut gpu_renderer = headless_wgpu();
         for case in 0..400 {
             let mut pick = |n: usize| (next() % n as u64) as usize;
@@ -1502,8 +1545,10 @@ mod gpu {
                     .height(8)
                     .into()
             };
-            let cpu = shot(&mut cpu_renderer, element(), size, 1.0, Color::BLACK);
+            let cpu = on_the_cpu(|| shot(&mut cpu_renderer, element(), size, 1.0, Color::BLACK));
+            let before = iced_texture_cache::testing::gradient_range_fallbacks();
             let gpu = shot(&mut gpu_renderer, element(), size, 1.0, Color::BLACK);
+            on_cpu += iced_texture_cache::testing::gradient_range_fallbacks() - before;
             let (most, _) = worst(&cpu, &gpu);
             largest = largest.max(most);
             drawn += 1;
@@ -1514,7 +1559,6 @@ mod gpu {
                 &gpu[..32]
             );
         }
-        let on_cpu = iced_texture_cache::testing::gradient_range_fallbacks() - ranged;
         eprintln!(
             "extreme inputs: {drawn} drawn ({on_cpu} draws past the shader's range), worst {largest}"
         );
@@ -1560,17 +1604,40 @@ mod gpu {
                             shot(&mut gpu_renderer, element(), size, scale, Color::BLACK),
                         ),
                     ] {
+                        // Each backend in its own storage (D62): the
+                        // footprint averages in the space it stores.
+                        let storage = if backend == "cpu" {
+                            space::Space::Encoded
+                        } else {
+                            space::Space::Linear
+                        };
                         let width = (16.0 * scale).round() as usize;
                         for x in 0..width {
                             let red = f32::from(bytes[x * 4]);
                             let expected = if name == "repeating" {
-                                // Mid grey, in sRGB (interpolated there).
-                                127.5
+                                // The period's average of a ramp black to
+                                // white interpolated in sRGB (encoded
+                                // `t` at `t`), taken in the storage's space:
+                                // mid grey 127.5 encoded; in linear light
+                                // the mean of decode(t), encoded.
+                                match storage {
+                                    space::Space::Encoded => 127.5,
+                                    space::Space::Linear => {
+                                        let n = 100_000;
+                                        let mean = (0..n)
+                                            .map(|i| {
+                                                space::decode((f64::from(i) + 0.5) / f64::from(n))
+                                            })
+                                            .sum::<f64>()
+                                            / f64::from(n);
+                                        (space::encode(mean) * 255.0) as f32
+                                    }
+                                }
                             } else {
                                 let left = x as f32 / scale;
                                 let right = (x + 1) as f32 / scale;
                                 let white = ((right - 5.25) / (right - left)).clamp(0.0, 1.0);
-                                255.0 * white
+                                (storage.to_encoded(f64::from(white)) * 255.0) as f32
                             };
                             assert!(
                                 (red - expected).abs() <= 1.5,
@@ -1620,17 +1687,19 @@ mod gpu {
                 LineOffset::amount(20_000_000.0),
             );
         let size = Size::new(32.0, 16.0);
-        let mut cpu = headless_tiny_skia();
+        let mut cpu = headless_wgpu();
         let mut gpu = headless_wgpu();
         for name in ["conic wedge", "hsl turn", "rings", "far along"] {
             for scale in [1.0, 1.5, 3.0] {
-                let a = shot(
-                    &mut cpu,
-                    clone_case(name, &wedge, &turn, &rings, &far),
-                    size,
-                    scale,
-                    Color::BLACK,
-                );
+                let a = on_the_cpu(|| {
+                    shot(
+                        &mut cpu,
+                        clone_case(name, &wedge, &turn, &rings, &far),
+                        size,
+                        scale,
+                        Color::BLACK,
+                    )
+                });
                 let b = shot(
                     &mut gpu,
                     clone_case(name, &wedge, &turn, &rings, &far),
@@ -1690,7 +1759,8 @@ mod gpu {
             ("hard-edged elliptic rings", rings(6.4, 2.4)),
         ];
         let size = Size::new(40.0, 40.0);
-        let mut cpu = headless_tiny_skia();
+        let mut tiny_skia = headless_tiny_skia();
+        let mut cpu = headless_wgpu();
         let mut gpu = headless_wgpu();
         for (name, g) in &cases {
             for scale in [1.0, 1.5, 3.0] {
@@ -1701,7 +1771,7 @@ mod gpu {
                         .height(40)
                         .into()
                 };
-                let a = shot(&mut cpu, element(), size, scale, Color::BLACK);
+                let a = on_the_cpu(|| shot(&mut cpu, element(), size, scale, Color::BLACK));
                 let b = shot(&mut gpu, element(), size, scale, Color::BLACK);
                 let (most, count) = worst(&a, &b);
                 let at = (0..a.len())
@@ -1719,10 +1789,23 @@ mod gpu {
                     &b[at / 4 * 4..at / 4 * 4 + 4]
                 );
                 if scale == 1.0 && name.starts_with("zero width, the") {
-                    // Row 20, column 20: 98% white (250 of 255).
+                    // Row 20, column 20: 98% white, in each storage (D62):
+                    // 250 of 255 encoded (tiny-skia), encode(0.98) = 252.7
+                    // in linear light (wgpu, its CPU raster and shader).
                     let i = (20 * 40 + 20) * 4;
+                    let encoded = shot(&mut tiny_skia, element(), size, scale, Color::BLACK);
+                    assert!(
+                        encoded[i].abs_diff(250) <= 1,
+                        "{name}: {:?}",
+                        &encoded[i..i + 4]
+                    );
+                    let linear = (space::encode(0.98) * 255.0).round() as u8;
                     for shot in [&a, &b] {
-                        assert!(shot[i].abs_diff(250) <= 1, "{name}: {:?}", &shot[i..i + 4]);
+                        assert!(
+                            shot[i].abs_diff(linear) <= 1,
+                            "{name}: {:?}, expected {linear}",
+                            &shot[i..i + 4]
+                        );
                     }
                 }
             }
@@ -1765,7 +1848,9 @@ mod gpu {
     }
 
     /// Cross-fades and snapshots: the shader's sum and bilinear rescale
-    /// are the CPU's.
+    /// are the CPU's. A CONSISTENCY check only (round 36 follow-up): the
+    /// oracle for cross-fades is `gradient_reference` as stored,
+    /// `gradient_evidence.rs` `cross_fades_meet_the_stored_reference*`.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn cross_fades_and_snapshots_agree_on_both_backends() {
@@ -1782,13 +1867,15 @@ mod gpu {
             ("snapshot", with_snapshot),
         ] {
             for (scale, dither) in [(1.0, false), (1.5, true)] {
-                let cpu = shot(
-                    &mut headless_tiny_skia(),
-                    mix_element(mix.clone(), dither),
-                    size,
-                    scale,
-                    Color::BLACK,
-                );
+                let cpu = on_the_cpu(|| {
+                    shot(
+                        &mut headless_wgpu(),
+                        mix_element(mix.clone(), dither),
+                        size,
+                        scale,
+                        Color::BLACK,
+                    )
+                });
                 let gpu = shot(
                     &mut headless_wgpu(),
                     mix_element(mix.clone(), dither),
@@ -1869,11 +1956,12 @@ mod gpu {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Both backends, every case, at 1× and a fractional 1.5×, dithered and
-    /// not, over black and over white.
+    /// The shader against the CPU's raster in its own storage (until D62:
+    /// `both_backends_agree`, against tiny-skia's), every case, at 1× and a
+    /// fractional 1.5×, dithered and not, over black and over white.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn both_backends_agree() {
+    fn the_shader_draws_as_the_cpu_raster() {
         let mut gpu = headless_wgpu();
         let mut report = Vec::new();
         for (name, g) in cases() {
@@ -1882,13 +1970,15 @@ mod gpu {
                     for background in [Color::BLACK, Color::WHITE] {
                         let size = Size::new(100.0, 64.0);
                         let start = std::time::Instant::now();
-                        let cpu = shot(
-                            &mut headless_tiny_skia(),
-                            element(g.clone(), dither),
-                            size,
-                            scale,
-                            background,
-                        );
+                        let cpu = on_the_cpu(|| {
+                            shot(
+                                &mut headless_wgpu(),
+                                element(g.clone(), dither),
+                                size,
+                                scale,
+                                background,
+                            )
+                        });
                         let middle = start.elapsed();
                         let wgpu = shot(
                             &mut gpu,
@@ -1953,10 +2043,10 @@ mod gpu {
             .into()
         };
         let size = Size::new(24.0, 24.0);
-        let mut cpu = headless_tiny_skia();
+        let mut cpu = headless_wgpu();
         let mut gpu = headless_wgpu();
         for scale in [1.0, 1.5, 3.0] {
-            let a = shot(&mut cpu, far(), size, scale, Color::BLACK);
+            let a = on_the_cpu(|| shot(&mut cpu, far(), size, scale, Color::BLACK));
             let b = shot(&mut gpu, far(), size, scale, Color::BLACK);
             let (most, count) = worst(&a, &b);
             assert!(most <= 1, "@{scale}: {most}, {count} bytes");
@@ -1971,10 +2061,10 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn extreme_direct_paints_draw_as_on_the_cpu() {
         let size = Size::new(4.0, 2.0);
-        let mut cpu_renderer = headless_tiny_skia();
+        let mut cpu_renderer = headless_wgpu();
         let mut gpu_renderer = headless_wgpu();
-        for (name, paint) in extreme_paints() {
-            let cpu = direct(&mut cpu_renderer, &paint, size);
+        for (name, paint) in extreme_paints(Encoding::Linear) {
+            let cpu = on_the_cpu(|| direct(&mut cpu_renderer, &paint, size));
             let before = iced_texture_cache::testing::gradient_raster_pixels();
             let gpu = direct(&mut gpu_renderer, &paint, size);
             let work = iced_texture_cache::testing::gradient_raster_pixels() - before;
@@ -1991,8 +2081,8 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_never_reset_renderer_rasterises_at_its_screenshot_on_both_backends() {
-        for (name, paint) in &unreset_paints() {
-            let (cpu, _) = unreset(&mut headless_tiny_skia(), paint, false);
+        for (name, paint) in &unreset_paints(Encoding::Linear) {
+            let (cpu, _) = on_the_cpu(|| unreset(&mut headless_wgpu(), paint, false));
             let (expected, _) = unreset(&mut headless_wgpu(), paint, true);
             let (gpu, work) = unreset(&mut headless_wgpu(), paint, false);
             let (most, count) = worst(&cpu, &gpu);
@@ -2011,9 +2101,9 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn deferred_drawing_adopts_the_target_scale_on_both_backends() {
-        for (name, paint) in &scaled_paints() {
+        for (name, paint) in &scaled_paints(Encoding::Linear) {
             for scale in [1.0, 1.5, 2.0] {
-                let cpu = at_scale(&mut headless_tiny_skia(), paint, scale, true);
+                let cpu = on_the_cpu(|| at_scale(&mut headless_wgpu(), paint, scale, true));
                 let expected = at_scale(&mut headless_wgpu(), paint, scale, true);
                 let deferred = at_scale(&mut headless_wgpu(), paint, scale, false);
                 assert_eq!(
@@ -2026,13 +2116,65 @@ mod gpu {
         }
     }
 
+    /// D17: period decisions far along the line. A repeating line of
+    /// period `L` (hard stops at its half) whose box starts about 10⁹ px to
+    /// the fill's left, so every pixel's `t` is near 10⁹ and `⌊t/L⌋` is
+    /// where an inexact `/` (RADV's is up to 2 ulp off) picks the period
+    /// before: both backends alike (≤ 2 steps, as `both_backends_agree`).
+    /// Not a fail-first case: with the old `/` it was green on AMD too
+    /// (takeover 12); `shader_algebra` is the red for D17.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn far_periods_draw_as_on_the_cpu() {
+        let mut gpu = headless_wgpu();
+        let red = Color::from_rgb(1.0, 0.0, 0.0);
+        let blue = Color::from_rgb(0.0, 0.0, 1.0);
+        let size = Size::new(400.0, 8.0);
+        let mut off = Vec::new();
+        let mut cases = 0;
+        for length in [360.0_f32, 7.0, 1000.0] {
+            for k in 0..96_u16 {
+                let offset = 1.0e9_f32 + 64.0 * f32::from(k);
+                let g = Gradient::linear(Side::Right)
+                    .stop_at(red, LineOffset::amount(0.0))
+                    .stop_at(red, LineOffset::amount(length / 2.0))
+                    .stop_at(blue, LineOffset::amount(length / 2.0))
+                    .stop_at(blue, LineOffset::amount(length))
+                    .with_repeating(true);
+                let root = || -> El<'static> {
+                    gradient(g.clone())
+                        .gradient_box(Rectangle::new(
+                            iced::Point::new(-offset, 0.0),
+                            Size::new(2.0 * offset + 400.0, 8.0),
+                        ))
+                        .dither(false)
+                        .width(400)
+                        .height(8)
+                        .into()
+                };
+                let cpu =
+                    on_the_cpu(|| shot(&mut headless_wgpu(), root(), size, 1.0, Color::BLACK));
+                let wgpu = shot(&mut gpu, root(), size, 1.0, Color::BLACK);
+                let (most, count) = worst(&cpu, &wgpu);
+                cases += 1;
+                if most > 2 {
+                    off.push(format!(
+                        "L {length}, offset {offset}: max {most}, {count} bytes"
+                    ));
+                }
+            }
+        }
+        println!("far periods: {} of {cases} cases differ", off.len());
+        assert!(off.is_empty(), "{}", off.join("\n"));
+    }
+
     /// `unkeepable_content_after_a_waiting_raster_is_drawn_in_order` on
     /// the GPU: in order, as the CPU draws it.
     #[cfg(feature = "canvas")]
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn unkeepable_content_after_a_waiting_raster_is_drawn_in_order_on_the_gpu() {
-        let (cpu, _) = unkeepables_after_a_raster(&mut headless_tiny_skia(), false);
+        let (cpu, _) = on_the_cpu(|| unkeepables_after_a_raster(&mut headless_wgpu(), false));
         for reset in [true, false] {
             let (pixels, errors) = unkeepables_after_a_raster(&mut headless_wgpu(), reset);
             assert_unkeepables_in_order(&format!("reset {reset}"), &pixels, errors);

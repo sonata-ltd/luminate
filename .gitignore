@@ -1,4 +1,6 @@
 /target
+# Per-agent or per-task target directories (CARGO_TARGET_DIR=target-…).
+/target-*/
 /result
 /.direnv
 *-out/
@@ -6,3 +8,7 @@
 # The browser comparison harness: local tooling only, never used by ci.sh
 # or the tests (see docs/design/gradient.md).
 /tools/browser-harness/
+
+# Local development context (plans, decisions, agent handbacks, probes and
+# logs) kept on this machine only; see dev-context/README.md.
+/dev-context/

@@ -59,6 +59,35 @@ pub fn inferred<'a>() -> Element<'a, Message> {
     .into()
 }
 
+/// Filters and backdrop filters through the namespace's compositing
+/// module: a filter chain, a backdrop over the backdrop root, and glass
+/// over a named source with a chain.
+#[must_use]
+pub fn filtered<'a>() -> Element<'a, Message> {
+    use lum::animate::values::Length;
+    use lum::iced::{Color, Vector};
+    use widget::compositing::{
+        Backdrop, BackdropEdge, DropShadow, Filter, FilterList, TextureCache, frosted,
+    };
+    let source = TextureCache::new();
+    let chain = FilterList::new([
+        Filter::Blur(Length::px(2.0)),
+        Filter::DropShadow(DropShadow::new(Vector::new(0.0, 4.0), Color::BLACK)),
+    ]);
+    column![
+        layer(text("filtered")).filter(chain),
+        layer(text("backdrop"))
+            .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+            .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
+        layer(text("source")).cache(source.clone()),
+        frosted(source)
+            .radius(6.0)
+            .filter(Filter::Grayscale(1.0))
+            .height(20),
+    ]
+    .into()
+}
+
 /// Iced's style types and Catalogs, through the namespace's module paths.
 #[must_use]
 pub fn styled<'a>() -> Element<'a, Message> {

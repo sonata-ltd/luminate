@@ -448,7 +448,9 @@ impl End {
 
         match record {
             Record::Fresh | Record::Reused => {
-                let filter = renderer.filter_quality();
+                // The renderer's tier as it reads (an automatic `Snap`
+                // bilinearly).
+                let filter = renderer.read_quality();
                 let mut quad = quad(line, self.min_bounds, physical, origin, scale_factor);
                 quad.y = quad_top(
                     block,

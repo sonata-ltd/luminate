@@ -17,7 +17,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Element, Font, Padding};
 use iced_animate::curves::{BOUNCY, QUICK, SMOOTH};
 use iced_animate::widget::{shape, sized};
-use iced_animate::{Curve, Easing, Motion, Presence, key, motion_set};
+use iced_animate::{Curve, DeviceGrid, Easing, Motion, Presence, key, motion_set};
 
 use crate::{
     ACTIVE, BOX, CellStyle, Chip, IDLE, MUTED, cell, marker, small_button, small_button_maybe,
@@ -145,7 +145,7 @@ where
     Theme: text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     let side = m.to(key!(), SMOOTH, if on { 76.0_f32 } else { BOX });
 
@@ -181,7 +181,7 @@ where
     Theme: text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     let pad = m.to(key!(), SMOOTH, Padding::from(if on { 18.0 } else { 4.0 }));
 
@@ -248,7 +248,7 @@ where
     Theme: text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     // Each field gets its own track under a key derived from this one, so
     // they stay independent values while sharing an identity and a curve.
@@ -277,7 +277,7 @@ where
     Theme: text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     let target = if on { 64.0_f32 } else { 0.0 };
 
@@ -311,7 +311,7 @@ where
     Theme: text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     let target = if on { 64.0_f32 } else { 0.0 };
 
@@ -352,7 +352,7 @@ where
     Theme: text::Catalog + container::Catalog + button::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
-    Renderer: TextRenderer<Font = Font> + 'a,
+    Renderer: TextRenderer<Font = Font> + DeviceGrid + 'a,
 {
     // `enter` replays only the first time it sees a key, so the page never has
     // to track which chips are new. `retire` is its mirror: it marks the key as

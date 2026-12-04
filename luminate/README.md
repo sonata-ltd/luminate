@@ -58,7 +58,8 @@ fn main() -> iced::Result {
     // Before the application starts: text shaped earlier would not see them.
     Luminate::load_fonts();
 
-    iced::application(App::new, App::update, App::view)
+    // iced's `application`, every window's view under its settling root.
+    iced_luminate::application(App::new, App::update, App::view)
         // The kit's theme is the application's theme (`Theme` is `Copy`).
         .theme(|app: &App| *app.luminate.theme())
         .default_font(FONT)
@@ -83,6 +84,21 @@ wraps the root of the view in the engine's clock. Nothing animates without
 it. `button`, `input`, `sidebar`, `header`, `card`, and `pager` turn descriptors
 into `Element`s; `theme()` and `motion()` expose the parts, so a page animates
 its own values against `luminate.motion()`.
+
+### Entry points and settling frames
+
+`iced_luminate::application` and `iced_luminate::daemon` are iced's
+`application` and `daemon` (they return iced's own builder) with every
+window's view under its settling root (`animate::settle`): a frame that draws
+something soft-edged as moving (a shape or a layer after a discrete move) gets
+one more frame, which draws it at rest, and no more. A daemon's roots are keyed
+by the window's `window::Id`. Started from `iced::application` instead, an
+application puts `animate::settle::root` around its complete view itself (a
+`host` wrapping the complete view is a root too); without one, a window draws
+no settling frame, and the first ask is warned about. A root enables the
+mechanism; it is complete only for what iced lets it observe: what iced 0.14
+does not tell an application is listed in the repository's
+`docs/known-issues.md`.
 
 ### Descriptors
 
@@ -139,7 +155,7 @@ with `Theme::light` or `Theme::dark`.
 
 The kit ships Inter (variable, upright and italic) under the SIL Open Font
 License 1.1 (feature `bundled-font`, on by default). `Luminate::load_fonts()`
-registers them with iced's text stack (call it before `iced::application`);
+registers them with iced's text stack (call it before the application starts);
 `typography::FONT` is the matching `iced::Font` for `default_font`. The licence
 text is at
 <https://github.com/sonata-ltd/luminate/blob/master/luminate/src/theme/typography/assets/OFL.txt>.
@@ -207,14 +223,18 @@ content is trusted: `layer(content).culled_discovery(true)`.
 |---|---|---|
 | `bundled-font` | yes | Embeds Inter and enables `Luminate::load_fonts()`. |
 | `wgpu`, `tiny-skia` | yes | Backends, passed to `iced` and `iced_texture_cache`. |
-| `crisp`, `web-colors`, `thread-pool`, `linux-theme-detection`, `x11`, `wayland` | yes | iced's own defaults, passed through. |
+| `crisp`, `thread-pool`, `linux-theme-detection`, `x11`, `wayland` | yes | iced's own defaults, passed through. |
 | `svg` | always on | The kit draws icons with `svg`. |
 | `image`, `canvas`, `hot`, `strict-assertions` | no | Passed to `iced` (and `iced_texture_cache` where it applies). |
 
-To turn `web-colors` off (gamma-correct linear colour), disable the defaults
-and re-list what you need. `iced_luminate` passes the features through to
-`iced` and `iced_texture_cache`; if the application also names `iced`
-directly, that line must agree with this one:
+Colour is gamma-correct: there is no `web-colors` feature, and iced's
+`web-colors` (one of iced's own defaults) must stay off. wgpu blends in
+linear light and iced's `tiny_skia` in encoded sRGB, each the same for flat
+and 3D content (see `iced_texture_cache`'s README, "Colour and formats").
+`iced_luminate` never enables `web-colors`. If the application also names
+`iced` directly, that line must disable iced's defaults and re-list what it
+needs; otherwise `web-colors` comes back through feature unification and
+the build fails to compile with a message naming this fix:
 
 ```toml
 [dependencies]

@@ -7,6 +7,8 @@
 //! Every assertion runs on both backends.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
+#[path = "space/mod.rs"]
+mod blending;
 mod digest;
 
 use std::time::Duration;
@@ -20,8 +22,8 @@ use iced::{Color, Degrees, Event, Point, Rectangle, Size, Vector, mouse, window}
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    content_draws, exact_sampling, force_tiles, headless_tiny_skia, pyramid, recorded_tile_levels,
-    settle_hashes, surface_tile_records, synchronous_readbacks, texture_count,
+    content_draws, force_tiles, headless_tiny_skia, pyramid, recorded_tile_levels, settle_hashes,
+    surface_tile_records, synchronous_readbacks, texture_count,
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{GenieShape, Renderer, layer};
@@ -40,14 +42,6 @@ const WINDOW: Size = Size::new(120.0, 90.0);
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-/// The lock every test here takes; it also has wgpu read every texture
-/// texel by texel, so that a layer in tiles and one in a texture are
-/// compared reconstruction for reconstruction (`tests/sampling.rs` measures
-/// the hardware path against this).
-fn set_up() {
-    exact_sampling(true);
-}
-
 /// A window that draws frames of one tree, keeping its state between them.
 struct Window {
     renderer: Renderer,
@@ -57,6 +51,7 @@ struct Window {
 
 impl Window {
     fn new(renderer: Renderer) -> Self {
+        iced_texture_cache::testing::composition_runs(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
@@ -65,6 +60,8 @@ impl Window {
     }
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
+        let trace = std::env::var_os("LUMINATE_LOD_TRACE").is_some();
+        iced_texture_cache::testing::log_composites(trace);
         self.now += Duration::from_millis(16);
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -87,7 +84,73 @@ impl Window {
         );
         self.cache = Some(ui.into_cache());
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
+        let shot = self.renderer.screenshot(physical, 1.0, Color::WHITE);
+        if trace {
+            use blending::resample::{Kernel, Texture, apply, invert};
+            for c in iced_texture_cache::testing::take_composites() {
+                let Some((edges, _, scale)) = c.owned else {
+                    continue;
+                };
+                let inverse = invert(c.to_device);
+                let local = |x, y| {
+                    let (u, v, _) = apply(inverse, (x, y));
+                    (u, v)
+                };
+                let (x, y) = local(48.5, 40.5);
+                let corners = [
+                    local(48., 40.),
+                    local(49., 40.),
+                    local(48., 41.),
+                    local(49., 41.),
+                ];
+                let min = |axis: usize| {
+                    corners
+                        .iter()
+                        .map(|p| if axis == 0 { p.0 } else { p.1 })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let max = |axis: usize| {
+                    corners
+                        .iter()
+                        .map(|p| if axis == 0 { p.0 } else { p.1 })
+                        .fold(f64::NEG_INFINITY, f64::max)
+                };
+                if max(0) < f64::from(edges[0])
+                    || min(0) > f64::from(edges[2])
+                    || max(1) < f64::from(edges[1])
+                    || min(1) > f64::from(edges[3])
+                {
+                    continue;
+                }
+                let Some((size, bytes)) =
+                    iced_texture_cache::testing::texture_bytes(&self.renderer, c.texture)
+                else {
+                    continue;
+                };
+                let texture = Texture {
+                    width: size.width as usize,
+                    height: size.height as usize,
+                    texels: bytes.as_chunks::<4>().0.to_vec(),
+                };
+                let tx = (x - f64::from(c.bounds.x)) * f64::from(scale);
+                let ty = (y - f64::from(c.bounds.y)) * f64::from(scale);
+                let owns = x >= f64::from(edges[0])
+                    && x < f64::from(edges[2])
+                    && y >= f64::from(edges[1])
+                    && y < f64::from(edges[3]);
+                eprintln!(
+                    "LOD sample center=({x},{y}) scale={scale} owns={owns} edges={edges:?} bounds={:?} localtexel=({tx},{ty}) sample={:?}",
+                    c.bounds,
+                    texture.sample(
+                        blending::Space::of(&self.renderer),
+                        Kernel::Bilinear,
+                        tx,
+                        ty
+                    )
+                );
+            }
+        }
+        crate::digest::note(shot)
     }
 }
 
@@ -122,6 +185,13 @@ fn disagreements_away_from_edges(shot: &[u8], reference: &[u8]) -> usize {
             let uniform = (y - 1..=y + 1)
                 .all(|yy| (x - 1..=x + 1).all(|xx| at(reference, w, xx, yy) == colour));
             if uniform && at(shot, w, x, y) != colour {
+                if std::env::var_os("LUMINATE_LOD_TRACE").is_some() {
+                    eprintln!(
+                        "LOD ({x}, {y}): got {:?}, expected {:?}",
+                        at(shot, w, x, y),
+                        colour
+                    );
+                }
                 count += 1;
             }
         }
@@ -216,7 +286,6 @@ fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
 /// resolution at the next level, nothing left out. Compared with the layer
 /// in one texture at half resolution, away from its colours' edges.
 fn assert_a_genie_shows_all_of_a_layer_past_the_budget(renderer: fn() -> Renderer) {
-    set_up();
     let genie = |resolution: f32| -> El<'static> {
         unbounded(
             layer(canvas(Quadrants).width(9000.0).height(9000.0))
@@ -268,10 +337,13 @@ fn assert_a_genie_shows_all_of_a_layer_past_the_budget(renderer: fn() -> Rendere
 /// resolution, so its surface is in tiles, at the coarser level the
 /// distance allows (an eighth here). It is still one group — the member
 /// over the content at half opacity, once — and equals the same group in
-/// one texture recorded at an eighth of the resolution, exactly.
+/// one texture at the same original recording resolution, exactly. Both
+/// routes reduce on the same lattice. `test_resolution(0.125)` instead moves
+/// the full-resolution recording's padding origin from -2 to -8 before
+/// reduction, and is a different source lattice (the control below).
 fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer) {
     use iced_texture_cache::transform::scene::TransformStyle;
-    set_up();
+    iced_texture_cache::testing::composition_runs(true);
     let scene = |resolution: f32| -> El<'static> {
         // Its square lies on the coarse level's texel grid (offsets of 8 from
         // the layer's), so the two draw it alike.
@@ -305,28 +377,132 @@ fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer)
         .transform_style(TransformStyle::Flat)
         .into()
     };
+    let capture = |resolution| {
+        let before = iced_texture_cache::testing::tile_work().1;
+        let renderer = renderer();
+        let space = blending::Space::of(&renderer);
+        let image = shot(renderer, || scene(resolution));
+        (
+            image,
+            iced_texture_cache::testing::tile_work().1 - before,
+            space,
+        )
+    };
     force_tiles(false);
-    let reference = shot(renderer(), || scene(0.125));
+    let (reference, reference_tiles, space) = capture(1.0);
+    assert_eq!(
+        reference_tiles, 0,
+        "reference must record its own source in one texture"
+    );
     force_tiles(true);
     let _ = recorded_tile_levels();
-    let tiled = shot(renderer(), || scene(1.0));
+    let (tiled, tiled_tiles, _) = capture(1.0);
+    assert!(
+        tiled_tiles > 0,
+        "partition control must record actual own tiles"
+    );
     let levels = recorded_tile_levels();
     force_tiles(false);
     assert_eq!(levels, 0b1000, "levels recorded: {levels:b}");
     let difference = worst(&tiled, &reference);
     assert_eq!(difference, 0, "differs by {difference}");
-    // Green at half opacity over the content, once.
+    // The member's green (204) at the group's half opacity over the white
+    // page, once, as the backend stores it in its own blending space (D62;
+    // takeover 37: was `p[1] > 150 && p[0] < 150`, encoded bytes, which
+    // linear light puts at red 187.5).
+    let member = [0_u8, 204, 0].map(|c| space.over(c, 0.5, 255));
     assert!(
-        tiled.chunks(4).any(|p| p[1] > 150 && p[0] < 150),
-        "no member"
+        tiled
+            .chunks(4)
+            .any(|p| (0..3).all(|i| blending::holds(p[i], member[i]))),
+        "no member: green at half opacity over white is {member:?} in {space:?}"
     );
+}
+
+/// The old far-group reference used full recordings anchored at -8 and -2
+/// respectively, then three 2x2 reductions. Their phase differs by 6/8 of
+/// a coarse texel; they are not two allocations of one canonical source.
+/// Keep that different-input scenario as an independently derived control.
+#[test]
+fn reference_resolution_changes_the_full_recording_reduction_phase() {
+    use iced::advanced::renderer::Quad;
+    use iced_texture_cache::{TextureCache, TextureRenderer as _};
+    let mut renderer = headless_tiny_skia();
+    let record = |renderer: &mut Renderer, inset: f32| {
+        let full = TextureCache::new();
+        let reduced = TextureCache::new();
+        let _ = renderer.record(&full, Size::new(64, 64), 1., |r| {
+            r.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(Point::new(inset, inset), Size::new(10., 10.)),
+                    ..Quad::default()
+                },
+                Color::BLACK,
+            );
+        });
+        assert!(renderer.reduce(&full, &reduced, 3, (0, 0), Size::new(8, 8), 0.125, None));
+        iced_texture_cache::testing::texture_bytes(renderer, reduced.id())
+            .unwrap()
+            .1
+    };
+    let coarse_reference = record(&mut renderer, 8.);
+    let original = record(&mut renderer, 2.);
+    assert_eq!((-2_f64 - (-8_f64)) * 0.125, 0.75);
+    // At origin -8 the first coarse cell is padding; the next is entirely
+    // inside the 10x10 black square. At -2 the first cell has a 6x6 square:
+    // after two halvings its quadrants have alpha64,128,128,255, and the
+    // third half-up store is (64+128+128+255+2)/4 =144.
+    assert_eq!(&coarse_reference[..4], &[0, 0, 0, 0]);
+    assert_eq!(&coarse_reference[(8 + 1) * 4..(8 + 2) * 4], &[0, 0, 0, 255]);
+    assert_eq!(&original[..4], &[0, 0, 0, 144]);
+}
+
+#[test]
+fn a_coarse_group_prefilters_its_own_single_texture() {
+    let scene = || {
+        unbounded(
+            layer(stack![
+                canvas(Grid(10.)).width(1100.).height(1100.),
+                layer(container(space()).width(32.).height(32.).style(|_| {
+                    container::Style::default().background(Color::from_rgb(0., 0.8, 0.))
+                }))
+                .translate(Vector::new(64., 64.)),
+            ])
+            .opacity(0.5)
+            .transform(TransformList::new().scale(0.125, 0.125))
+            .transform_origin(TransformOrigin::TOP_LEFT),
+        )
+    };
+    force_tiles(false);
+    let before = iced_texture_cache::testing::tile_work().1;
+    let whole = shot(headless_tiny_skia(), scene);
+    assert_eq!(
+        iced_texture_cache::testing::tile_work().1,
+        before,
+        "whole source must not tile"
+    );
+    force_tiles(true);
+    let tiled = shot(headless_tiny_skia(), scene);
+    assert!(
+        iced_texture_cache::testing::tile_work().1 > before,
+        "partition must use actual own tiles"
+    );
+    force_tiles(false);
+    let first = whole
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(tiled.as_chunks::<4>().0.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a != b);
+    assert_eq!(worst(&whole, &tiled), 0, "first {first:?}");
 }
 
 /// Under steep perspective the near part of a layer is at full resolution
 /// and its far part coarser; where the levels meet nothing shows: away from
 /// its colours' edges the picture is the layer's in one texture.
 fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
-    set_up();
+    iced_texture_cache::testing::composition_runs(true);
     let scene = || -> El<'static> {
         let plane = layer(canvas(Grid(100.0)).width(4000.0).height(4000.0))
             .transform(TransformList::new().rotate_x(Degrees(-80.0)))
@@ -355,7 +531,6 @@ fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
 /// A tiled group's surface is in tiles too: scrolled, only the tiles that
 /// come into view are recorded, and a frame at rest records none.
 fn assert_a_scroll_records_only_new_surface_tiles(renderer: fn() -> Renderer) {
-    set_up();
     // 100 x 40 000: too tall for one texture on either backend; one tile
     // wide.
     let scene =
@@ -399,7 +574,6 @@ fn assert_a_scroll_records_only_new_surface_tiles(renderer: fn() -> Renderer) {
 /// Scrolling far through a genie-free huge layer and a far plane keeps the
 /// textures held within the budget.
 fn assert_memory_stays_within_budget(renderer: fn() -> Renderer) {
-    set_up();
     let mut window = Window::new(renderer());
     let mut most = 0;
     for step in 0..12 {
@@ -460,7 +634,6 @@ fn is_area_filtered(shot: &[u8]) -> Result<(), String> {
 /// iced's own image sampling gives at the coarser resolution.
 #[cfg(feature = "image")]
 fn assert_an_image_in_a_coarse_level_is_area_filtered(renderer: fn() -> Renderer) {
-    set_up();
     let scene = || -> El<'static> {
         let picture = iced::widget::image(checker_image(2048))
             .width(2048.0)
@@ -486,7 +659,6 @@ fn assert_an_image_in_a_coarse_level_is_area_filtered(renderer: fn() -> Renderer
 /// area-filtered (linear half grey), not aliased.
 #[cfg(feature = "image")]
 fn assert_a_member_in_a_coarse_surface_is_prefiltered(renderer: fn() -> Renderer) {
-    set_up();
     let scene = || -> El<'static> {
         let member = layer(
             iced::widget::image(checker_image(512))
@@ -513,7 +685,6 @@ fn assert_a_member_in_a_coarse_surface_is_prefiltered(renderer: fn() -> Renderer
 /// follow a change of its perspective (and its origin), which its members
 /// are seen through, like any change of what they show.
 fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
-    set_up();
     let scene =
         |distance: f32, origin: TransformOrigin| -> El<'static> {
             let member =
@@ -559,7 +730,6 @@ fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
 /// one new surface tile is recorded, the two already there are not (with
 /// one stamp for the whole surface, all three were).
 fn assert_a_member_tile_rerecords_only_the_surface_tiles_it_lands_in(renderer: fn() -> Renderer) {
-    set_up();
     let scene = |y: f32| -> El<'static> {
         let member = layer(canvas(Grid(10.0)).width(100.0).height(20_000.0))
             .translate(Vector::new(0.0, 512.0));
@@ -583,7 +753,6 @@ fn assert_a_member_tile_rerecords_only_the_surface_tiles_it_lands_in(renderer: f
 /// uploads a large raster on a later frame unless it is loaded first.
 #[cfg(feature = "image")]
 fn assert_an_image_shows_on_its_first_frame(renderer: fn() -> Renderer) {
-    set_up();
     let mut window = Window::new(renderer());
     let first = window.frame(unbounded(layer(
         iced::widget::image(checker_image(1024))
@@ -603,7 +772,6 @@ fn assert_an_image_shows_on_its_first_frame(renderer: fn() -> Renderer) {
 /// Equal to the same over a layer one texture holds.
 fn assert_glass_reads_a_layer_too_large_for_one_texture(renderer: fn() -> Renderer) {
     use iced_texture_cache::{TextureCache, cached, frosted};
-    set_up();
     let scene = |source: &TextureCache, height: f32| -> El<'static> {
         stack![
             container(unbounded(cached(
@@ -712,7 +880,6 @@ fn draws_since(renderer: &Renderer, before: (u64, u64, u64, u64)) -> (u64, u64, 
 /// overlaps (one here), reduces only those, and the picture is the one a
 /// from-scratch build gives.
 fn assert_invalidate_region_redraws_only_the_areas_it_overlaps(renderer: fn() -> Renderer) {
-    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let mut window = Window::new(renderer());
@@ -753,7 +920,6 @@ fn assert_invalidate_region_redraws_only_the_areas_it_overlaps(renderer: fn() ->
 /// wgpu on the GPU, without the frame waiting); the picture is the one a
 /// from-scratch build gives.
 fn assert_invalidate_reduces_only_the_areas_that_changed(renderer: fn() -> Renderer) {
-    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let mut window = Window::new(renderer());
@@ -797,7 +963,6 @@ fn node_areas_in_use() -> u64 {
 /// A far region shown again draws nothing: its coarse tiles come back from
 /// the reduction pyramid kept between frames.
 fn assert_a_far_region_shown_again_draws_nothing(renderer: fn() -> Renderer) {
-    set_up();
     force_tiles(true);
     let cache = iced_texture_cache::TextureCache::new();
     let scene = |away: f32| -> El<'static> {

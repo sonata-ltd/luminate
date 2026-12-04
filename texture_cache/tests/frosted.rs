@@ -14,20 +14,24 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
-use iced::{Color, Event, Rectangle, Size, mouse, window};
+use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
+use iced_animate::values::Length;
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::effect::Backdrop;
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{blur_count, derived_len, headless_tiny_skia};
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
+use iced_texture_cache::testing::{
+    backdrop_filter_runs, blur_count, derived_len, filter_runs, group_surface_records,
+    headless_tiny_skia, streamed_filter_chunks, transparent_grouped_reads,
+};
+use iced_texture_cache::{Renderer, TextureCache, cached, frosted, layer};
 use iced_texture_cache::{container, row};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const FRAME: Duration = Duration::from_millis(16);
 const WINDOW: Size = Size::new(80.0, 80.0);
-/// Window for `the_same_sigma_survives_every_downscale` alone: see that
-/// test's doc comment for why it needs a bigger canvas than the other
-/// tests in this file.
+/// A wider window, for `glass_reads_a_layers_members_too`.
 const BIG_WINDOW: Size = Size::new(200.0, 60.0);
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -37,6 +41,27 @@ struct Harness {
     cache: Option<user_interface::Cache>,
     now: Instant,
     window: Size,
+}
+
+/// Keep a focused runs-on proof from changing later tests when it fails.
+struct CompositionRuns(bool);
+
+impl CompositionRuns {
+    fn enabled() -> Self {
+        Self::set(true)
+    }
+
+    fn set(enabled: bool) -> Self {
+        let previous = iced_texture_cache::testing::composition_runs_enabled();
+        iced_texture_cache::testing::composition_runs(enabled);
+        Self(previous)
+    }
+}
+
+impl Drop for CompositionRuns {
+    fn drop(&mut self) {
+        iced_texture_cache::testing::composition_runs(self.0);
+    }
 }
 
 impl Harness {
@@ -51,6 +76,10 @@ impl Harness {
 
     /// One frame; returns the RGBA screenshot at scale 1.
     fn frame<'a>(&mut self, root: impl Into<El<'a>>) -> Vec<u8> {
+        self.frame_over(root, Color::WHITE)
+    }
+
+    fn frame_over<'a>(&mut self, root: impl Into<El<'a>>, clear: Color) -> Vec<u8> {
         self.now += FRAME;
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -74,7 +103,45 @@ impl Harness {
         self.cache = Some(ui.into_cache());
 
         let physical = Size::new(self.window.width as u32, self.window.height as u32);
-        self.renderer.screenshot(physical, 1.0, Color::WHITE)
+        self.renderer.screenshot(physical, 1.0, clear)
+    }
+
+    /// One explicitly targeted frame at `scale`; used when a coverage edge
+    /// must land between device-pixel centres independently of layout's
+    /// scale-one crisp placement.
+    fn frame_scaled<'a>(&mut self, root: impl Into<El<'a>>, scale: f32) -> Vec<u8> {
+        use iced_texture_cache::{FrameTarget, TextureRenderer as _};
+
+        self.now += FRAME;
+        let physical = Size::new(
+            (self.window.width * scale).round() as u32,
+            (self.window.height * scale).round() as u32,
+        );
+        let target = FrameTarget::new(physical, scale).expect("valid frame target");
+        self.renderer.begin_frame(target).expect("not recording");
+        let cache = self.cache.take().expect("returned after every frame");
+        let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
+            UserInterface::build(root, self.window, cache, &mut self.renderer);
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(self.now))],
+            mouse::Cursor::Unavailable,
+            &mut self.renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        self.renderer.reset(Rectangle::with_size(self.window));
+        ui.draw(
+            &mut self.renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        self.cache = Some(ui.into_cache());
+        self.renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("drawn for its target")
     }
 
     fn blurs(&self) -> u64 {
@@ -92,6 +159,1376 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     [px[0], px[1], px[2], px[3]]
 }
 
+/// D20: Frosted consumes the same source-owned frame-boundary version as a
+/// named Backdrop read. The first unavailable version is transparent, and a
+/// source repaint becomes visible only after the following boundary; the
+/// mutable live cache is never a fallback.
+#[test]
+fn frosted_reads_the_boundary_snapshot_not_the_live_source() {
+    let _runs = CompositionRuns::enabled();
+    let one = Size::new(1.0, 1.0);
+    let source = TextureCache::new();
+    let scene = |colour| {
+        stack![
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(colour),),
+            shape().width(1.0).height(1.0).fill(Color::WHITE),
+            frosted(source.clone())
+                .filter(Filter::Brightness(1.0))
+                .width(1.0)
+                .height(1.0),
+        ]
+    };
+    let mut harness = Harness::new(one);
+    let first = harness.frame(scene(RED));
+    assert_eq!(first, [255, 255, 255, 255], "no published source yet");
+
+    source.invalidate();
+    let changed = harness.frame(scene(Color::from_rgb8(0, 0, 255)));
+    assert_eq!(
+        changed,
+        [255, 0, 0, 255],
+        "the boundary selected the completed red version, not live blue"
+    );
+    let settled = harness.frame(scene(Color::from_rgb8(0, 0, 255)));
+    assert_eq!(
+        settled,
+        [0, 0, 255, 255],
+        "the next boundary publishes blue"
+    );
+}
+
+/// D20 draw order cannot choose a source version. The white cover prevents
+/// the source's own paint from determining the asserted pixel; a leading
+/// reader in the source-after case establishes demand before that source is
+/// recorded, and both orders still select only their boundary publication.
+#[test]
+fn frosted_snapshot_is_draw_order_independent() {
+    let _runs = CompositionRuns::enabled();
+    let one = Size::new(1.0, 1.0);
+    let scene = |source: &TextureCache, colour: Color, source_first: bool| -> El<'static> {
+        let source_widget: El<'static> =
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(colour)).into();
+        let pane = || -> El<'static> {
+            frosted(source.clone())
+                .filter(Filter::Brightness(1.0))
+                .width(1.0)
+                .height(1.0)
+                .into()
+        };
+        let white = || -> El<'static> { shape().width(1.0).height(1.0).fill(Color::WHITE).into() };
+        if source_first {
+            stack![source_widget, white(), pane()].into()
+        } else {
+            // The leading pane establishes a reader before the source is
+            // painted; the trailing pane exposes the same boundary-selected
+            // version without letting the source itself determine the pixel.
+            stack![pane(), source_widget, white(), pane()].into()
+        }
+    };
+
+    let source_a = TextureCache::new();
+    let source_b = TextureCache::new();
+    let mut before = Harness::new(one);
+    let mut after = Harness::new(one);
+    assert_eq!(before.frame(scene(&source_a, RED, true)), [255; 4]);
+    assert_eq!(
+        after.frame(scene(&source_b, Color::from_rgb8(0, 0, 255), false)),
+        [255; 4]
+    );
+    assert_eq!(before.frame(scene(&source_a, RED, true)), [255, 0, 0, 255]);
+    assert_eq!(
+        after.frame(scene(&source_b, Color::from_rgb8(0, 0, 255), false)),
+        [0, 0, 255, 255]
+    );
+}
+
+/// The immutable named read preserves the actual target when its source
+/// has not published. Once selected, the completed red source is sampled
+/// through the graph in both ordinary-run settings.
+#[test]
+fn composition_run_glass_matches_the_real_frame_over_nontransparent_background() {
+    use iced_animate::filter::Filter;
+
+    let one = Size::new(1.0, 1.0);
+    let scene = |source: &TextureCache| {
+        stack![
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            frosted(source.clone())
+                .radius(0.0)
+                .filter(Filter::Brightness(1.0))
+                .width(1.0)
+                .height(1.0),
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgba(0.0, 0.0, 1.0, 0.5)),
+        ]
+    };
+    for enabled in [false, true] {
+        let _runs = CompositionRuns::set(enabled);
+        let source = TextureCache::new();
+        let mut harness = Harness::new(one);
+        let before = iced_texture_cache::testing::canonical_software_backdrop_filter_runs();
+
+        // The authored red is drawn underneath the unrelated half-blue
+        // sibling. With no selected F, named Over leaves the red intact.
+        assert_eq!(harness.frame(scene(&source)), [127, 0, 128, 255]);
+        assert_eq!(
+            iced_texture_cache::testing::hold_snapshot(&harness.renderer, &source),
+            Vec::<TextureCache>::new()
+        );
+        assert_eq!(
+            iced_texture_cache::testing::canonical_software_backdrop_filter_runs(),
+            before,
+            "an unavailable source has no F to filter"
+        );
+
+        assert_eq!(harness.frame(scene(&source)), [127, 0, 128, 255]);
+        assert_eq!(
+            iced_texture_cache::testing::hold_snapshot(&harness.renderer, &source).len(),
+            1,
+            "the next frame reads the completed red source"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::canonical_software_backdrop_filter_runs() - before,
+            1,
+            "the immutable source was filtered even with ordinary runs disabled"
+        );
+        assert_eq!(harness.derivatives(), 0, "immutable F uses the graph");
+    }
+}
+
+/// The legacy derivative oracle takes an explicitly recorded texture
+/// through the low-level legacy draw, without the public snapshot widget.
+#[test]
+fn legacy_frosted_draw_retains_its_filtered_derivative() {
+    use iced::advanced::renderer::Quad;
+    use iced_animate::transform::Transform;
+    use iced_texture_cache::{Composite, FilterQuality, Frost, TextureRenderer as _};
+
+    let _runs = CompositionRuns::set(false);
+    let mut renderer = headless_tiny_skia();
+    let cache = TextureCache::new();
+    let size = Size::new(1, 1);
+    let bounds = Rectangle::with_size(Size::new(1.0, 1.0));
+    let _ = renderer.record(&cache, size, 1.0, |renderer| {
+        renderer.fill_quad(
+            Quad {
+                bounds,
+                ..Quad::default()
+            },
+            RED,
+        );
+    });
+    renderer.reset(bounds);
+    renderer.draw_cached(
+        &cache,
+        bounds,
+        bounds,
+        bounds,
+        Composite::new(FilterQuality::Bilinear),
+    );
+    renderer.draw_frosted(
+        &cache,
+        bounds,
+        bounds,
+        Transform::IDENTITY,
+        1.0,
+        Frost {
+            radius: 0.0,
+            corners: iced::border::Radius::default(),
+            filter: FilterList::new([Filter::Invert(1.0)]),
+        },
+    );
+    assert_eq!(
+        renderer.screenshot(size, 1.0, Color::WHITE),
+        [0, 255, 255, 255]
+    );
+    assert_eq!(
+        derived_len(&renderer),
+        1,
+        "the explicitly selected legacy derivative"
+    );
+}
+
+/// A named read is the selected source, not whatever the target accumulated
+/// before the pane. This distinguishes D19/D20's source snapshot from an
+/// implicit root backdrop even when both occupy precisely the same pixel.
+#[test]
+fn composition_run_named_glass_ignores_unrelated_target_prefix() {
+    let one = Size::new(1.0, 1.0);
+    let scene = |source: &TextureCache| {
+        stack![
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgb(0.0, 1.0, 0.0)),
+            frosted(source.clone())
+                .radius(0.0)
+                .filter(Filter::Brightness(1.0))
+                .width(1.0)
+                .height(1.0),
+        ]
+    };
+
+    let source = TextureCache::new();
+    let mut control = Harness::new(one);
+    let _control_runs = CompositionRuns::set(false);
+    let expected_first = control.frame(scene(&source));
+    let expected = control.frame(scene(&source));
+    assert_eq!(
+        expected_first,
+        [0, 255, 0, 255],
+        "first read is transparent"
+    );
+    assert_eq!(
+        expected,
+        [255, 0, 0, 255],
+        "the published named source is red"
+    );
+
+    let source = TextureCache::new();
+    let mut run = Harness::new(one);
+    let _run_guard = CompositionRuns::set(true);
+    let actual_first = run.frame(scene(&source));
+    let actual = run.frame(scene(&source));
+    assert_eq!(actual_first, expected_first);
+    assert_eq!(actual, expected, "the green target prefix is not named B");
+}
+
+/// The real grouped-node Root path keeps the backdrop reader and P's
+/// painted extent independent, then applies group opacity once. The nested
+/// layer is a member translated past the outer layer's 2-pixel border box,
+/// so the four pixels are respectively reader-only, reader+P, P-only and
+/// neither.
+#[test]
+fn composition_run_grouped_root_folds_all_four_regions_once() {
+    let scene = |prefix: Color| {
+        let own: El<'static> = row![
+            shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgba8(0, 255, 0, 0.5)),
+        ]
+        .into();
+        let member: El<'static> = layer(
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgba8(0, 255, 0, 0.5)),
+        )
+        .translate(Vector::new(2.0, 0.0))
+        .into();
+        stack![
+            shape().width(4.0).height(1.0).fill(prefix),
+            container(
+                layer(stack![own, member])
+                    .opacity(0.5)
+                    .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+                    .backdrop(Backdrop::root()),
+            )
+            .width(2.0)
+            .height(1.0),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut run = Harness::new(Size::new(4.0, 1.0));
+    let before_filter = backdrop_filter_runs();
+    let before_record = group_surface_records();
+    let actual = run.frame(scene(Color::from_rgb8(0, 0, 255)));
+    assert_eq!(
+        backdrop_filter_runs() - before_filter,
+        0,
+        "the grouped Root goes through the run graph, not the old derivative"
+    );
+    assert_eq!(
+        group_surface_records() - before_record,
+        1,
+        "P is recorded once independently of F"
+    );
+
+    // In encoded premultiplied steps, S=opaque blue, F=opaque black,
+    // P=half-alpha green and group opacity o=1/2:
+    // reader only: oF+(1-o)S = [0,0,127.5,255];
+    // overlap: o(P+(1-Pa)F)+(1-o)S = [0,64,127.5,255];
+    // P only: oP+(1-oPa)S = [0,64,191.25,255]; neither leaves S.
+    assert_eq!(
+        actual,
+        [
+            0, 0, 128, 255, 0, 64, 128, 255, 0, 64, 191, 255, 0, 0, 255, 255,
+        ]
+    );
+
+    let before_record = group_surface_records();
+    let changed = run.frame(scene(Color::from_rgb8(255, 0, 0)));
+    assert_eq!(
+        group_surface_records() - before_record,
+        0,
+        "changing only the Root prefix must not record P again"
+    );
+    assert_ne!(
+        changed, actual,
+        "the new prefix still changes Root B and dst"
+    );
+}
+
+/// A CSS filter after the backdrop group stores C once at opacity one,
+/// filters that store to G, then uses the original Reader as the regional
+/// Replace mask. G spill outside Reader is ordinary Over; transparent G
+/// under Reader still replaces the backdrop rather than disappearing.
+#[test]
+fn composition_run_post_filter_keeps_reader_replace_and_spill_over() {
+    let scene = || {
+        let own: El<'static> = row![
+            shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
+            shape().width(1.0).height(1.0).fill(RED),
+        ]
+        .into();
+        let member: El<'static> = layer(shape().width(1.0).height(1.0).fill(RED))
+            .translate(Vector::new(2.0, 0.0))
+            .into();
+        stack![
+            shape()
+                .width(4.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            container(
+                layer(stack![own, member])
+                    .opacity(0.5)
+                    .filter(FilterList::new([Filter::Opacity(1.0 / 3.0)]))
+                    .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+                    .backdrop(Backdrop::root()),
+            )
+            .width(2.0)
+            .height(1.0),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(4.0, 1.0));
+    let before_old = backdrop_filter_runs();
+    let before_records = group_surface_records();
+    let actual = harness.frame(scene());
+    assert_eq!(
+        backdrop_filter_runs() - before_old,
+        0,
+        "post-C uses the run graph, not the old backdrop derivative",
+    );
+    assert_eq!(
+        group_surface_records() - before_records,
+        1,
+        "P has one intentional group surface before exact C",
+    );
+    // F is opaque black; P is opaque red at overlap and spill. CSS
+    // opacity(1/3) stores G red/alpha 85. At authored group opacity 1/2,
+    // the exact premultiplied group results are Reader-only [0,0,128,170],
+    // overlap [43,0,128,170], G-only [43,0,213,255], and unchanged blue.
+    // The screenshot then composites the two translucent results over the
+    // harness's opaque white frame background, yielding the first two pixels
+    // below. This final white composition is outside the glass group.
+    assert_eq!(
+        actual,
+        [
+            85, 85, 213, 255, 128, 85, 213, 255, 43, 0, 213, 255, 0, 0, 255, 255,
+        ],
+    );
+    let after_filters = filter_runs();
+    let after_records = group_surface_records();
+    let settled = harness.frame(scene());
+    assert_eq!(settled, actual, "a settled F/G node is byte-stable");
+    assert_eq!(
+        filter_runs(),
+        after_filters,
+        "a settled exact node must retain G instead of rerunning C→G",
+    );
+    assert_eq!(
+        group_surface_records(),
+        after_records,
+        "a settled node must retain its intentional P/C store",
+    );
+}
+
+/// A later glass node reads the earlier node's authored post-C G, not its
+/// P or pre-filter C, and does not rerun that filter on a settled frame.
+/// This is the smallest public D109 dependency that distinguishes the
+/// persistent nested F/G route from the legacy `P over F` adapter.
+#[test]
+fn composition_run_nested_glass_reads_retained_child_g_once() {
+    let scene = || {
+        let child = layer(shape().width(1.0).height(1.0).fill(RED))
+            .filter(FilterList::new([Filter::Opacity(1.0 / 3.0)]))
+            .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+            .backdrop(Backdrop::root());
+        let parent = layer(shape().width(1.0).height(1.0).fill(Color::TRANSPARENT))
+            .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+            .backdrop(Backdrop::root());
+        stack![
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            child,
+            parent,
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(1.0, 1.0));
+    let before_records = group_surface_records();
+    let actual = harness.frame(scene());
+    // Child C is opaque red. Opacity(1/3) stores premultiplied G as
+    // [85,0,0,85]. The transparent parent P replaces with its identity F,
+    // which is that retained G. The harness then composites it over white.
+    assert_eq!(actual, [255, 170, 170, 255]);
+    // The exact pink byte above proves the child C→G filter ran; the
+    // software backend's public filter counter tracks a different retained
+    // filter path, so only its settled-frame delta is a cache assertion.
+    assert_eq!(
+        group_surface_records() - before_records,
+        1,
+        "the child keeps one intentional P/C surface; the transparent parent reuses its own P",
+    );
+
+    let after_filters = filter_runs();
+    let after_records = group_surface_records();
+    let settled = harness.frame(scene());
+    assert_eq!(settled, actual, "the nested F/G graph is byte-stable");
+    assert_eq!(filter_runs(), after_filters, "nested G was retained");
+    assert_eq!(
+        group_surface_records(),
+        after_records,
+        "settled nested P/C surfaces were retained",
+    );
+}
+
+/// Two intersecting glass planes reverse their depth order across the
+/// screen, so each is behind the other somewhere and D109 evaluates a real
+/// cycle. Each exclusion-keyed backdrop omits that glass's own P (D113),
+/// while retaining the other plane exactly once.
+#[test]
+fn composition_run_crossing_glass_cycle_excludes_each_own_picture() {
+    use iced::Degrees;
+    use iced_texture_cache::transform::TransformList;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let root = TextureCache::new();
+    let pane = |colour: Color, turn: f32| {
+        let own: El<'static> = shape().width(8.0).height(1.0).fill(colour).into();
+        layer(own)
+            .opacity(0.5)
+            .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+            .backdrop(Backdrop::root())
+            .transform(TransformList::new().rotate_y(Degrees(turn)))
+    };
+    let scene = || {
+        cached(
+            root.clone(),
+            stack![
+                layer(
+                    shape()
+                        .width(8.0)
+                        .height(1.0)
+                        .fill(Color::from_rgb8(0, 0, 255)),
+                )
+                // Keep the opaque backdrop root behind both panes. At z=0
+                // it legitimately lies between their rotated halves and
+                // hides the farther pane, so the graph cycle is not visible
+                // even though both dependency directions exist.
+                .transform(TransformList::new().translate_z(-10.0)),
+                pane(Color::from_rgba8(255, 0, 0, 0.5), 10.0),
+                pane(Color::from_rgba8(0, 255, 0, 0.5), -10.0),
+            ],
+        )
+        .transform_style(TransformStyle::Preserve3d)
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(8.0, 1.0));
+    let before_old = backdrop_filter_runs();
+    let actual = harness.frame(scene());
+    assert_eq!(
+        backdrop_filter_runs() - before_old,
+        0,
+        "context glass must use the exclusion graph, not legacy prefix textures",
+    );
+    let left = pixel(&actual, 8, 2, 0);
+    let right = pixel(&actual, 8, 5, 0);
+    // Each group has opacity 1/2. With green behind red, F_red is the green
+    // group result [0,64,191], so the red group source is
+    // 1/2·([128,0,0]+1/2·F) and its keep is 1/2 of the original blue S:
+    // The current target S already contains that green group. Interpolating
+    // red C with the current S therefore gives [64,48,143]. Reversing depth
+    // gives [48,64,143]. Accept either orientation: the transform convention
+    // chooses which side is nearer, while the two exact values prove the
+    // cycle and own-P exclusion.
+    let expected = [[64, 48, 143, 255], [48, 64, 143, 255]];
+    assert!(
+        expected.contains(&left),
+        "unexpected left cycle byte {left:?}"
+    );
+    assert!(
+        expected.contains(&right),
+        "unexpected right cycle byte {right:?}"
+    );
+    assert_ne!(left, right, "the planes did not reverse depth order");
+
+    let settled = harness.frame(scene());
+    assert_eq!(settled, actual, "the cyclic graph is stable at rest");
+}
+
+/// A glass plane kept inside a 3D context retains unfiltered P and runs its
+/// authored CSS filter once as the graph's C→G stage. Empty G does not erase
+/// the Reader role: transparent Replace still consumes half the blue root.
+#[test]
+fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let root = TextureCache::new();
+    let scene = || {
+        cached(
+            root.clone(),
+            stack![
+                shape()
+                    .width(1.0)
+                    .height(1.0)
+                    .fill(Color::from_rgb8(0, 0, 255)),
+                layer(shape().width(1.0).height(1.0).fill(Color::TRANSPARENT))
+                    .opacity(0.5)
+                    .filter(FilterList::new([Filter::Opacity(0.0)]))
+                    .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+                    .backdrop(Backdrop::root()),
+            ],
+        )
+        .transform_style(TransformStyle::Preserve3d)
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let blue = [0_u8, 0, 255, 255];
+    let mut harness = Harness::new(Size::new(1.0, 1.0));
+    for (background, outside) in [
+        (Color::WHITE, [255_u8; 4]),
+        (Color::BLACK, [0, 0, 0, 255]),
+        (Color::TRANSPARENT, [0; 4]),
+    ] {
+        // G is zero and full Reader coverage retains exactly half the
+        // opaque blue scope. Compositing that unquantized premultiplied
+        // result over the outside clear contributes half O. Quantise
+        // each channel once, including the exact half-byte ties.
+        let expected: [u8; 4] = std::array::from_fn(|channel| {
+            let steps = u16::from(blue[channel]) + u16::from(outside[channel]);
+            u8::try_from(steps.div_ceil(2)).unwrap()
+        });
+        assert_eq!(harness.frame_over(scene(), background), expected);
+    }
+}
+
+/// A named source has no completed pixels on its first frame. Context glass
+/// still emits a logical transparent Reader operation; it must not `continue`
+/// into the legacy context bake or draw P as an ordinary unfiltered layer.
+#[test]
+fn composition_run_context_first_named_frame_is_logical_transparent_glass() {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let source = TextureCache::new();
+    let context = TextureCache::new();
+    let scene = || {
+        cached(
+            context.clone(),
+            stack![
+                shape()
+                    .width(1.0)
+                    .height(1.0)
+                    .fill(Color::from_rgb8(0, 255, 0)),
+                layer(
+                    shape()
+                        .width(1.0)
+                        .height(1.0)
+                        .fill(Color::from_rgba8(0, 0, 255, 0.5)),
+                )
+                .opacity(0.5)
+                .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+                // This handle is intentionally not drawn or published anywhere.
+                // The first-frame source choice is therefore unambiguously
+                // unavailable rather than a same-context live capture.
+                .backdrop(Backdrop::of(source.clone())),
+            ],
+        )
+        .transform_style(TransformStyle::Preserve3d)
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(1.0, 1.0));
+    let before = backdrop_filter_runs();
+    let before_transparent = transparent_grouped_reads();
+    let actual = harness.frame(scene());
+    assert_eq!(
+        backdrop_filter_runs() - before,
+        0,
+        "first-frame context glass must not use the legacy backdrop bake",
+    );
+    assert_eq!(
+        transparent_grouped_reads() - before_transparent,
+        1,
+        "the unavailable named source must use logical transparent glass",
+    );
+    // The recorded P is premultiplied half-blue. The unavailable external
+    // named source contributes no F. At opacity 1/2, P contributes [0,0,64,64],
+    // leaving 191/255 of the unrelated opaque green underneath. Every
+    // channel below is integral at the store.
+    let picture = [0_u16, 0, 128, 128];
+    let under = [0_u16, 255, 0, 255];
+    let keep = 255 - picture[3] / 2;
+    let expected = std::array::from_fn::<_, 4, _>(|channel| {
+        u8::try_from(picture[channel] / 2 + keep * under[channel] / 255).unwrap()
+    });
+    assert_eq!(expected, [0, 191, 64, 255]);
+    assert_eq!(actual, expected);
+}
+
+/// D4: a backdrop-only layer is still one logical Reader/P operation even
+/// though no CSS grouping property is set on it. Composition runs must not
+/// leave this case in `prepare_backdrop`, whose historical single B texture
+/// refuses when the pane is wider than the backend limit.
+#[test]
+fn composition_run_plain_backdrop_past_limit_uses_bounded_reader() {
+    struct RestoreLimits {
+        surface_tiles: Option<u32>,
+        max_texture_size: Option<u32>,
+    }
+    impl RestoreLimits {
+        fn new() -> Self {
+            Self {
+                surface_tiles: iced_texture_cache::testing::force_surface_tiles_setting(),
+                max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+            }
+        }
+    }
+    impl Drop for RestoreLimits {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_surface_tiles(self.surface_tiles);
+            iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+        }
+    }
+
+    let scene = || {
+        stack![
+            shape()
+                .width(40.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            // Backdrop-filter alone deliberately does not set Picture::grouped.
+            // The black opaque F followed by half-red P differs from drawing P
+            // directly over blue, so the old refusal cannot pass vacuously.
+            layer(
+                shape()
+                    .width(40.0)
+                    .height(1.0)
+                    .fill(Color::from_rgba8(255, 0, 0, 0.5)),
+            )
+            .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+            .backdrop(Backdrop::root()),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let _restore = RestoreLimits::new();
+    let window = Size::new(40.0, 1.0);
+    let mut whole = Harness::new(window);
+    let expected = whole.frame(scene());
+    assert_eq!(&expected[..4], &[128, 0, 0, 255]);
+
+    iced_texture_cache::testing::force_surface_tiles(Some(8));
+    iced_texture_cache::testing::simulate_max_texture_size(Some(16));
+    let before_legacy = backdrop_filter_runs();
+    let mut bounded = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..6 {
+        actual = bounded.frame(scene());
+    }
+    assert_eq!(
+        backdrop_filter_runs() - before_legacy,
+        0,
+        "composition runs must not enter the legacy single-backdrop bake",
+    );
+    assert_eq!(actual, expected);
+}
+
+/// D4: partitioning a grouped P surface into storage tiles does not split
+/// the logical Reader/P operation or apply group opacity once per tile.
+/// Reversing storage policy alone must preserve every final byte.
+#[test]
+fn composition_run_tiled_picture_surface_matches_one_texture() {
+    struct ForcedSurfaceTiles(Option<u32>);
+    impl Drop for ForcedSurfaceTiles {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_surface_tiles(self.0);
+        }
+    }
+    let scene = || {
+        let own: El<'static> = shape()
+            .width(4.0)
+            .height(1.0)
+            .fill(Color::from_rgba8(255, 0, 0, 0.5))
+            .into();
+        let transparent: El<'static> =
+            layer(shape().width(4.0).height(1.0).fill(Color::TRANSPARENT)).into();
+        stack![
+            shape()
+                .width(4.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(stack![own, transparent])
+                .opacity(0.5)
+                .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut whole = Harness::new(Size::new(4.0, 1.0));
+    let expected = whole.frame(scene());
+    let previous_tiles = iced_texture_cache::testing::force_surface_tiles_setting();
+    iced_texture_cache::testing::force_surface_tiles(Some(2));
+    let _forced = ForcedSurfaceTiles(previous_tiles);
+    let mut tiled = Harness::new(Size::new(4.0, 1.0));
+    let actual = tiled.frame(scene());
+    assert_eq!(actual, expected);
+}
+
+/// Storage tiles are assembled into one C lattice before the authored CSS
+/// filter. The green zero-blur shadows at x=2 and x=4 respectively cross a
+/// P-window seam and spill beyond Reader support; neither is a tile-local
+/// filter or a second application of group opacity.
+#[test]
+fn composition_run_tiled_post_filter_matches_one_texture_across_seam() {
+    struct ForcedSurfaceTiles(Option<u32>);
+    impl Drop for ForcedSurfaceTiles {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_surface_tiles(self.0);
+        }
+    }
+    let scene = || {
+        let own: El<'static> = row![
+            shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
+            shape().width(1.0).height(1.0).fill(RED),
+            shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
+            shape().width(1.0).height(1.0).fill(RED),
+        ]
+        .into();
+        stack![
+            shape()
+                .width(5.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(own)
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(1.0, 0.0), Color::from_rgb8(0, 255, 0))
+                        .with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut whole = Harness::new(Size::new(5.0, 1.0));
+    let expected = whole.frame(scene());
+    assert_eq!(
+        expected,
+        [
+            127, 127, 255, 255, 128, 0, 128, 255, 0, 128, 128, 255, 128, 0, 128, 255, 0, 128, 128,
+            255,
+        ],
+    );
+
+    let previous_tiles = iced_texture_cache::testing::force_surface_tiles_setting();
+    iced_texture_cache::testing::force_surface_tiles(Some(2));
+    let _forced = ForcedSurfaceTiles(previous_tiles);
+    let mut tiled = Harness::new(Size::new(5.0, 1.0));
+    assert_eq!(tiled.frame(scene()), expected);
+}
+
+/// D4: neither C nor G has to fit one backend texture. The same canonical
+/// P windows feed bounded filter jobs whose G windows remain one logical
+/// output: the seam, G-only spill and group opacity are byte-identical to a
+/// fitting whole-image execution.
+#[test]
+fn composition_run_oversized_post_filter_streams_c_and_g() {
+    struct RestoreLimits {
+        surface_tiles: Option<u32>,
+        max_texture_size: Option<u32>,
+    }
+    impl RestoreLimits {
+        fn new() -> Self {
+            Self {
+                surface_tiles: iced_texture_cache::testing::force_surface_tiles_setting(),
+                max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+            }
+        }
+    }
+    impl Drop for RestoreLimits {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_surface_tiles(self.surface_tiles);
+            iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+        }
+    }
+    let scene = || {
+        let own: El<'static> = row![
+            shape().width(1023.0).height(1.0).fill(Color::TRANSPARENT),
+            shape().width(1.0).height(1.0).fill(RED),
+            shape().width(75.0).height(1.0).fill(Color::TRANSPARENT),
+            shape().width(1.0).height(1.0).fill(RED),
+        ]
+        .into();
+        stack![
+            shape()
+                .width(1132.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(own)
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(32.0, 0.0), Color::from_rgb8(0, 255, 0))
+                        .with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let window = Size::new(1131.0, 1.0);
+    let mut whole = Harness::new(window);
+    let expected = whole.frame(scene());
+    assert_eq!(&expected[0..4], &[127, 127, 255, 255]);
+    assert_eq!(&expected[1023 * 4..1024 * 4], &[128, 0, 128, 255]);
+    assert_eq!(&expected[1055 * 4..1056 * 4], &[0, 128, 128, 255]);
+    assert_eq!(&expected[1099 * 4..1100 * 4], &[128, 0, 128, 255]);
+    iced_texture_cache::testing::force_surface_tiles(Some(1024));
+    // P's 1,024-texel storage windows fit. The whole 1,100-texel C and the
+    // 1,131-texel G do not.
+    iced_texture_cache::testing::simulate_max_texture_size(Some(1120));
+    let _restore = RestoreLimits::new();
+    let mut streamed = Harness::new(window);
+    // Surface tiles are recorded at frame boundaries. Exercise the stable
+    // operation rather than accepting the first ordinary blue placeholder.
+    let mut actual = Vec::new();
+    for _ in 0..8 {
+        actual = streamed.frame(scene());
+    }
+    assert_eq!(actual, expected);
+}
+
+/// D4: the mathematical read window of one output texel may be wider than
+/// the backend texture limit even though the actual C support it intersects
+/// is small. Planning must clip the read to that finite source support and
+/// stream bounded G windows; rejecting the raw filter reach (or drawing P
+/// unfiltered) changes the result.
+#[test]
+fn composition_run_one_texel_extreme_reach_reads_bounded_c() {
+    struct RestoreLimit {
+        max_texture_size: Option<u32>,
+    }
+    impl RestoreLimit {
+        fn new() -> Self {
+            Self {
+                max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+            }
+        }
+    }
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+        }
+    }
+    let scene = || {
+        stack![
+            shape()
+                .width(8.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(shape().width(1.0).height(1.0).fill(RED))
+                .filter(FilterList::new([Filter::Blur(Length::px(40.0))]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let window = Size::new(8.0, 1.0);
+    let mut whole = Harness::new(window);
+    let expected = whole.frame(scene());
+    assert_ne!(
+        expected,
+        [0, 0, 255, 255].repeat(8),
+        "the filter oracle must differ from the unfiltered/background result"
+    );
+
+    // The source C is one texel, but this blur's per-output read reach is
+    // wider than 64 texels. Only the intersection with C is real input.
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let _restore = RestoreLimit::new();
+    let mut bounded = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..4 {
+        actual = bounded.frame(scene());
+    }
+    assert_eq!(actual, expected);
+}
+
+fn overflowing_post_c_scene() -> El<'static> {
+    let own: El<'static> = shape().width(8.0).height(1.0).fill(RED).into();
+    // A fixed-width row is constrained by the 8-pixel viewport. Make the
+    // remaining C support genuine painted overflow instead: the group's
+    // semantic P/C lattice is 40 texels while its Reader remains eight.
+    let overflow: El<'static> = layer(
+        shape()
+            .width(32.0)
+            .height(1.0)
+            .fill(Color::from_rgb8(0, 255, 0)),
+    )
+    .translate(Vector::new(8.0, 0.0))
+    .into();
+    stack![
+        shape()
+            .width(40.0)
+            .height(1.0)
+            .fill(Color::from_rgb8(0, 0, 255)),
+        layer(stack![own, overflow])
+            .filter(FilterList::new([Filter::Blur(Length::px(3.0))]))
+            .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+            .backdrop(Backdrop::root()),
+    ]
+    .into()
+}
+
+struct RestoreD4Limits {
+    surface_tiles: Option<u32>,
+    max_texture_size: Option<u32>,
+}
+
+impl RestoreD4Limits {
+    fn new() -> Self {
+        Self {
+            surface_tiles: iced_texture_cache::testing::force_surface_tiles_setting(),
+            max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+        }
+    }
+}
+
+impl Drop for RestoreD4Limits {
+    fn drop(&mut self) {
+        iced_texture_cache::testing::force_surface_tiles(self.surface_tiles);
+        iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+    }
+}
+
+/// D4 partition invariance: choosing surface windows may only change
+/// storage, never whether a member's painted overflow contributes to C/G.
+#[test]
+fn composition_run_overflow_is_identical_whole_and_surface_windows() {
+    let _runs = CompositionRuns::enabled();
+    let _restore = RestoreD4Limits::new();
+    let window = Size::new(40.0, 1.0);
+    let mut whole = Harness::new(window);
+    let mut expected = Vec::new();
+    for _ in 0..6 {
+        expected = whole.frame(overflowing_post_c_scene());
+    }
+
+    iced_texture_cache::testing::force_surface_tiles(Some(8));
+    let mut tiled = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..6 {
+        actual = tiled.frame(overflowing_post_c_scene());
+    }
+    assert_eq!(actual, expected);
+}
+
+/// D4's second reach boundary: the finite C support itself is wider than a
+/// backend texture and one bounded G window reads across it. The software
+/// adapter must evaluate C through its immutable P windows; assembling C as
+/// one hidden pixmap or drawing P unfiltered is not an allowed fallback.
+#[test]
+fn composition_run_actual_c_past_limit_uses_streamed_executor() {
+    let _runs = CompositionRuns::enabled();
+    let window = Size::new(40.0, 1.0);
+    // Keep the logical C source identical on both sides of the comparison:
+    // surface tiling retains the painted overflow beyond the eight-pixel
+    // Reader. Only the simulated texture limit below changes whether that
+    // same C input is consumed as one finite image or through the streamed
+    // callback executor.
+    iced_texture_cache::testing::force_surface_tiles(Some(8));
+    let _restore = RestoreD4Limits::new();
+    let mut whole = Harness::new(window);
+    let mut expected = Vec::new();
+    for _ in 0..6 {
+        expected = whole.frame(overflowing_post_c_scene());
+    }
+    assert_ne!(expected, [0, 0, 255, 255].repeat(40));
+    assert_ne!(&expected[..8 * 4], &[255, 255, 255, 255].repeat(8));
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(16));
+    let before_streamed = iced_texture_cache::testing::streamed_group_filter_parts();
+    let mut streamed = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..6 {
+        actual = streamed.frame(overflowing_post_c_scene());
+    }
+    assert!(
+        iced_texture_cache::testing::streamed_group_filter_parts() > before_streamed,
+        "the fixture must exercise a finite C input wider than the simulated texture limit"
+    );
+    assert_eq!(actual, expected);
+}
+
+/// D4's ordinary filtered-layer route uses the same finite-support rule as
+/// post-C glass. A raw kernel reach wider than the device limit does not
+/// justify the historical logged-unfiltered fallback when the real source
+/// intersection is one texel.
+#[test]
+fn flat_filter_extreme_reach_reads_bounded_source() {
+    struct RestoreLimit {
+        max_texture_size: Option<u32>,
+    }
+    impl RestoreLimit {
+        fn new() -> Self {
+            Self {
+                max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+            }
+        }
+    }
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+        }
+    }
+    let scene = || {
+        stack![
+            shape()
+                .width(16.0)
+                .height(16.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(shape().width(8.0).height(8.0).fill(RED)).filter(FilterList::new([
+                Filter::DropShadow(
+                    DropShadow::new(Vector::new(0.0, 0.0), Color::BLACK)
+                        .with_blur(Length::px(40.0)),
+                ),
+            ])),
+        ]
+    };
+    let window = Size::new(16.0, 16.0);
+    let mut whole = Harness::new(window);
+    let expected = whole.frame(scene());
+    assert_ne!(expected, [0, 0, 255, 255].repeat(16 * 16));
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let _restore = RestoreLimit::new();
+    let mut bounded = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..4 {
+        actual = bounded.frame(scene());
+    }
+    assert_eq!(actual, expected);
+}
+
+/// D4: unlike `flat_filter_extreme_reach_reads_bounded_source`, the finite
+/// source intersection itself is wider than the backend limit for one output
+/// texel. The ordinary filtered-layer path must stream that C window; its old
+/// side-one refusal drew the layer unfiltered.
+#[test]
+fn flat_filter_finite_source_past_limit_streams_instead_of_refusing() {
+    struct RestoreLimit {
+        max_texture_size: Option<u32>,
+    }
+    impl RestoreLimit {
+        fn new() -> Self {
+            Self {
+                max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
+            }
+        }
+    }
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
+        }
+    }
+    let scene = || {
+        stack![
+            shape()
+                .width(40.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            layer(shape().width(40.0).height(1.0).fill(RED))
+                .filter(FilterList::new([Filter::Blur(Length::px(20.0))])),
+        ]
+    };
+    let window = Size::new(40.0, 1.0);
+    let mut whole = Harness::new(window);
+    let expected = whole.frame(scene());
+    assert_ne!(expected, [255, 0, 0, 255].repeat(40));
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(16));
+    let _restore = RestoreLimit::new();
+    let before_streamed = streamed_filter_chunks();
+    let mut streamed = Harness::new(window);
+    let mut actual = Vec::new();
+    for _ in 0..6 {
+        actual = streamed.frame(scene());
+    }
+    assert!(
+        streamed_filter_chunks() > before_streamed,
+        "the fixture must exercise the bounded ordinary streamed input",
+    );
+    assert_eq!(actual, expected);
+}
+
+/// A post-filter that removes every G texel does not remove the logical
+/// Reader operation. Its authored group opacity still replaces that region
+/// with transparent G; dropping the group as "nothing to draw" would leave
+/// the blue destination unchanged.
+#[test]
+fn composition_run_zero_alpha_post_filter_keeps_transparent_replace() {
+    let scene = || {
+        stack![
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            container(
+                layer(shape().width(1.0).height(1.0).fill(Color::TRANSPARENT))
+                    .opacity(0.5)
+                    .filter(FilterList::new([Filter::Opacity(0.0)]))
+                    .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
+                    .backdrop(Backdrop::root()),
+            )
+            .width(1.0)
+            .height(1.0),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(1.0, 1.0));
+    let before_old = backdrop_filter_runs();
+    let before_records = group_surface_records();
+    let actual = harness.frame(scene());
+    assert_eq!(backdrop_filter_runs() - before_old, 0);
+    assert_eq!(group_surface_records() - before_records, 1);
+    // G is transparent. The raw group result is half the opaque blue S,
+    // [0,0,128,128]; the harness then composites it over opaque white.
+    assert_eq!(actual, [127, 127, 255, 255]);
+}
+
+/// Source masking happens before the authored post-filter, while the
+/// ancestor destination clip cuts the expanded G support afterwards. A
+/// zero-blur shadow makes the expanded texel independently calculable: the
+/// red source stays at x=1, its opaque green shadow spills to x=2, and the
+/// destination clip removes that spill only after the filter produced it.
+#[test]
+fn composition_run_post_filter_spill_is_clipped_after_filtering() {
+    let scene = || {
+        let own: El<'static> = row![
+            shape().width(0.5).height(0.5).fill(Color::TRANSPARENT),
+            shape().width(0.5).height(0.5).fill(RED),
+        ]
+        .into();
+        let glass = layer(own)
+            .opacity(0.5)
+            .filter(FilterList::new([Filter::DropShadow(
+                DropShadow::new(Vector::new(0.5, 0.0), Color::from_rgb8(0, 255, 0))
+                    .with_blur(Length::px(0.0)),
+            )]))
+            // F is transparent, so C's only ink is the red P texel.
+            .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+            .backdrop(Backdrop::root());
+        stack![
+            shape()
+                .width(2.0)
+                .height(0.5)
+                .fill(Color::from_rgb8(0, 0, 255)),
+            // A stack clip is an authored renderer clip. A container's own
+            // viewport only constrains layout and would not cut filter spill
+            // from a child whose layout already fits.
+            stack![
+                shape().width(1.0).height(0.5).fill(Color::TRANSPARENT),
+                glass,
+            ]
+            .clip(true),
+        ]
+    };
+
+    let _runs = CompositionRuns::enabled();
+    let mut harness = Harness::new(Size::new(2.0, 0.5));
+    let actual = harness.frame_scaled(scene(), 2.0);
+    // x0: transparent G under Reader replaces half the blue, then the
+    // frame's white background shows through. x1: opaque red G under Reader
+    // is half red/half blue. The green shadow was produced beyond x1, but
+    // the destination clip removes x2 after filtering; x2/x3 stay blue.
+    assert_eq!(
+        actual,
+        [
+            127, 127, 255, 255, 128, 0, 128, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ],
+    );
+}
+
+/// A grouped named read uses the selected source, not the unrelated target
+/// prefix, and agrees byte-for-byte with the established canonical path.
+/// The diagnostic is mechanism-sensitive: only the control may run the old
+/// pane derivative.
+#[test]
+fn composition_run_grouped_named_matches_canonical_without_old_filter() {
+    let one = Size::new(1.0, 1.0);
+    let scene = |source: &TextureCache| {
+        stack![
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            shape()
+                .width(1.0)
+                .height(1.0)
+                .fill(Color::from_rgb8(0, 255, 0)),
+            layer(
+                shape()
+                    .width(1.0)
+                    .height(1.0)
+                    .fill(Color::from_rgba8(0, 0, 255, 0.5)),
+            )
+            .opacity(0.5)
+            .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+            .backdrop(Backdrop::of(source.clone())),
+        ]
+    };
+
+    let _control_runs = CompositionRuns::set(false);
+    let source = TextureCache::new();
+    let mut control = Harness::new(one);
+    let expected_first = control.frame(scene(&source));
+    let expected_second = control.frame(scene(&source));
+
+    let _run_guard = CompositionRuns::set(true);
+    let source = TextureCache::new();
+    let mut run = Harness::new(one);
+    let before = backdrop_filter_runs();
+    let before_records = group_surface_records();
+    let actual_first = run.frame(scene(&source));
+    let after_first_records = group_surface_records();
+    let actual_second = run.frame(scene(&source));
+    assert_eq!(
+        backdrop_filter_runs() - before,
+        0,
+        "the grouped named path must not bake F into P"
+    );
+    assert_eq!(actual_first, expected_first);
+    assert_eq!(actual_second, expected_second);
+    // D19's first cross-scene read has transparent B. P=half-blue at group
+    // opacity 1/2 over the unrelated opaque-green target is [0,191,64].
+    assert_eq!(actual_first, [0, 191, 64, 255]);
+    // On frame two the completed selected red source is B. P over B makes
+    // C=[128,0,128,255], then group opacity 1/2 over green is exact here.
+    assert_eq!(actual_second, [64, 128, 64, 255]);
+    assert_eq!(
+        group_surface_records() - after_first_records,
+        0,
+        "publishing selected B must not record the unchanged P surface again"
+    );
+    assert_eq!(
+        after_first_records - before_records,
+        1,
+        "the grouped P surface is recorded once"
+    );
+}
+
+/// A deferred segment owns the exact P version present when it was
+/// enqueued. Re-recording the same cache before handover must not make the
+/// earlier group sample the later bytes; the later group does see them.
+#[test]
+fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
+    use iced::Point;
+    use iced::advanced::renderer::Quad;
+    use iced_texture_cache::{
+        Composite, FilterQuality, FrameTarget, Frost, Record, TextureRenderer as _,
+    };
+
+    let mut renderer = headless_tiny_skia();
+    let canvas = Rectangle::with_size(Size::new(2.0, 1.0));
+    let physical = Size::new(2, 1);
+    let target = FrameTarget::new(physical, 1.0).expect("valid frame target");
+    let picture = TextureCache::new();
+    let identities = [TextureCache::new(), TextureCache::new()];
+    let record = |renderer: &mut Renderer, colour: Color, x: f32| {
+        picture.invalidate();
+        let recorded = renderer.record(&picture, physical, 1.0, |renderer| {
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(Point::new(x, 0.0), Size::new(1.0, 1.0)),
+                    ..Quad::default()
+                },
+                colour,
+            );
+        });
+        assert_eq!(recorded, Record::Fresh);
+    };
+    let enqueue = |renderer: &mut Renderer, identity: &TextureCache, x: f32| {
+        let pane = Rectangle::new(Point::new(x, 0.0), Size::new(1.0, 1.0));
+        assert!(renderer.draw_grouped_glass(
+            identity.id(),
+            iced_texture_cache::GroupedGlassInput::default(),
+            &picture,
+            canvas,
+            canvas,
+            pane,
+            canvas,
+            Composite::new(FilterQuality::Bilinear),
+            Frost {
+                radius: 0.0,
+                corners: iced::border::Radius::default(),
+                filter: FilterList::new([Filter::Brightness(0.0)]),
+            },
+            false,
+        ));
+    };
+
+    let _runs = CompositionRuns::enabled();
+    // Establish independently that the exact cache version used as P has
+    // the intended bytes before exercising the deferred grouped handover.
+    renderer.begin_frame(target).expect("not recording");
+    record(&mut renderer, Color::from_rgb8(0, 0, 255), 0.0);
+    renderer.draw_cached(
+        &picture,
+        canvas,
+        canvas,
+        canvas,
+        Composite::new(FilterQuality::Bilinear),
+    );
+    assert_eq!(
+        renderer
+            .screenshot_frame(target, Color::BLACK)
+            .expect("captured frame"),
+        [0, 0, 255, 255, 0, 0, 0, 255]
+    );
+
+    renderer.begin_frame(target).expect("not recording");
+    renderer.fill_quad(
+        Quad {
+            bounds: canvas,
+            ..Quad::default()
+        },
+        Color::BLACK,
+    );
+    record(&mut renderer, Color::from_rgb8(0, 0, 255), 0.0);
+    enqueue(&mut renderer, &identities[0], 0.0);
+    record(&mut renderer, Color::from_rgb8(0, 255, 0), 1.0);
+    enqueue(&mut renderer, &identities[1], 1.0);
+    let actual = renderer
+        .screenshot_frame(target, Color::BLACK)
+        .expect("captured frame");
+
+    assert_eq!(actual, [0, 0, 255, 255, 0, 255, 0, 255]);
+}
+
 /// A red square with a pane of glass over it that overhangs its edges.
 ///
 /// The overhang is the whole point, and it is easy to get wrong:
@@ -103,7 +1540,7 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 /// `container` gives the stack a 60x60 first child while leaving the square
 /// at 40x40, so the 50x50 pane genuinely spills past the edge and there are
 /// blurred pixels to measure. Task 9 hit this; it is not hypothetical.
-fn glass_over_square(source: &TextureCache, radius: f32, downscale: u32) -> El<'_> {
+fn glass_over_square(source: &TextureCache, radius: f32) -> El<'_> {
     stack![
         container(cached(
             source.clone(),
@@ -113,110 +1550,10 @@ fn glass_over_square(source: &TextureCache, radius: f32, downscale: u32) -> El<'
         .height(60.0),
         frosted(source.clone())
             .radius(radius)
-            .downscale(downscale)
             .width(50.0)
             .height(50.0),
     ]
     .into()
-}
-
-/// A wide red-then-white strip, built for
-/// `the_same_sigma_survives_every_downscale` alone.
-///
-/// Fix round 1, attempt 1 (rejected): scaling `glass_over_square`'s 40x40
-/// square up 4x to 160x160 while holding sigma and downscale fixed did not
-/// change the measured divergence *at all* — profiles came out bit-for-bit
-/// identical to the 40x40 case. The reason: the measured edge is the
-/// square's own **outer** boundary, and what the pane can composite there
-/// is clamped to the source's own recorded footprint (content plus the 2px
-/// `BLEED` margin from `cached.rs`) — a fixed 2 real pixels, independent of
-/// how big the square is. Since `residual_sigma` is a function only of
-/// sigma and the downscale factor (never of the texture's own dimensions),
-/// growing the square left every number governing that boundary column
-/// unchanged, so the divergence at it was identical too.
-///
-/// This shape fixes it differently: red on the left half, white (not
-/// background/transparent) on the right, so the measured edge sits deep
-/// **inside** the recorded texture, 80px from either outer edge — comfortably
-/// more room than a sigma-8 kernel's few-pixel radius needs on either side,
-/// at any downscale up to 4. Nothing here is clamped by `BLEED`; the
-/// profile is a real, symmetric Gaussian crossing, which is what
-/// `residual_sigma` actually governs.
-fn glass_over_split(source: &TextureCache, radius: f32, downscale: u32) -> El<'_> {
-    let content = row![
-        shape().width(80.0).height(40.0).fill(RED),
-        shape().width(80.0).height(40.0).fill(Color::WHITE),
-    ];
-    stack![
-        cached(source.clone(), content),
-        frosted(source.clone())
-            .radius(radius)
-            .downscale(downscale)
-            .width(160.0)
-            .height(40.0),
-    ]
-    .into()
-}
-
-/// The brightness profile across the red/white seam, on the green channel:
-/// 0 on the red side, 255 on the white side.
-///
-/// The sample window below assumes the seam sits near x = 80
-/// (`glass_over_split`'s two halves are each 80 wide). **Verify that before
-/// trusting it** — dump the row and find the seam, then centre the window
-/// on it. Adjust the window, never the tolerances: those encode what the
-/// test means.
-fn edge_profile(rgba: &[u8]) -> Vec<f64> {
-    (55..105)
-        .map(|x| f64::from(pixel(rgba, BIG_WINDOW.width as u32, x, 20)[1]) / 255.0)
-        .collect()
-}
-
-/// Test 5 of the spec: storing the blur at 1/n must not change the picture.
-///
-/// Fix round 1: the original 40x40 geometry (`glass_over_square`, measuring
-/// the square's own outer edge) made this test tolerate a 4x calibration
-/// error in `residual_sigma` — widening the tolerance to cover a
-/// reconstruction artifact at that boundary also covered up the bug the
-/// test exists to catch, which defeats the point (see the spec: without
-/// this test, storing at 1/4 could silently change the picture). Scaling
-/// that same geometry up 4x did not help either — see `glass_over_split`'s
-/// doc comment for why, with the bit-identical profiles as evidence. The
-/// actual fix is measuring a different edge: `glass_over_split`'s red/white
-/// seam sits well inside the recorded texture, away from any
-/// `BLEED`-clamped boundary, so the profile is a genuine Gaussian crossing
-/// rather than a boundary-clamp artifact.
-///
-/// Measured worst case at this geometry, 8-bit exact: downscale 2 diverges
-/// from downscale 1 by at most 7/255 (at x = 76); downscale 4 diverges by
-/// at most 7/255 too (at x = 79). 10/255 below leaves a little margin over
-/// that measured maximum while staying far tighter than the 40x40 geometry
-/// ever allowed (which needed 50/255 and still could not be made to fail on
-/// a sigma-magnitude error). Confirmed (fix round 1) to go red on a genuine
-/// sigma-magnitude error: dropping the `/d` in `residual_sigma` (an ~4x
-/// error at downscale 4) fails immediately — see `task-10-report.md`,
-/// "Fix round 1", for the exact message.
-#[test]
-fn the_same_sigma_survives_every_downscale() {
-    let profiles: Vec<Vec<f64>> = [1, 2, 4]
-        .into_iter()
-        .map(|downscale| {
-            let source = TextureCache::new();
-            let mut harness = Harness::new(BIG_WINDOW);
-            let rgba = harness.frame(glass_over_split(&source, 8.0, downscale));
-            edge_profile(&rgba)
-        })
-        .collect();
-
-    for (downscale, profile) in [2, 4].into_iter().zip(&profiles[1..]) {
-        for (x, (reference, got)) in profiles[0].iter().zip(profile).enumerate() {
-            assert!(
-                (reference - got).abs() <= 10.0 / 255.0,
-                "downscale {downscale} diverged at pixel x = {}: {reference} against {got}",
-                x + 55
-            );
-        }
-    }
 }
 
 /// Test 6 of the spec.
@@ -225,11 +1562,11 @@ fn a_settled_frame_costs_no_blur_and_moving_the_glass_is_free() {
     let source = TextureCache::new();
     let mut harness = Harness::new(WINDOW);
 
-    let _ = harness.frame(glass_over_square(&source, 8.0, 4));
+    let _ = harness.frame(glass_over_square(&source, 8.0));
     assert_eq!(harness.blurs(), 1, "the first frame blurs once");
 
     for _ in 0..5 {
-        let _ = harness.frame(glass_over_square(&source, 8.0, 4));
+        let _ = harness.frame(glass_over_square(&source, 8.0));
     }
     assert_eq!(harness.blurs(), 1, "a settled frame re-blurs nothing");
 
@@ -238,7 +1575,6 @@ fn a_settled_frame_costs_no_blur_and_moving_the_glass_is_free() {
         cached(source.clone(), shape().width(40.0).height(40.0).fill(RED)),
         frosted(source.clone())
             .radius(8.0)
-            .downscale(4)
             .width(20.0)
             .height(20.0)
             .opacity(0.5),
@@ -246,10 +1582,10 @@ fn a_settled_frame_costs_no_blur_and_moving_the_glass_is_free() {
     assert_eq!(harness.blurs(), 1, "moving and fading the glass is free");
 
     source.invalidate();
-    let _ = harness.frame(glass_over_square(&source, 8.0, 4));
+    let _ = harness.frame(glass_over_square(&source, 8.0));
     assert_eq!(harness.blurs(), 2, "a new source epoch re-blurs once");
 
-    let _ = harness.frame(glass_over_square(&source, 16.0, 4));
+    let _ = harness.frame(glass_over_square(&source, 16.0));
     assert_eq!(harness.blurs(), 3, "a new radius re-blurs once");
     assert_eq!(harness.derivatives(), 2, "and keeps the old derivative");
 }
@@ -274,43 +1610,95 @@ fn glass_over_a_source_nobody_recorded_draws_nothing() {
 /// previous frame and catches up on the next.
 #[test]
 fn glass_drawn_before_its_source_shows_the_previous_epoch() {
+    use iced_texture_cache::testing::canonical_software_backdrop_filter_runs;
+
+    let _runs = CompositionRuns::enabled();
     let source = TextureCache::new();
     let mut harness = Harness::new(WINDOW);
 
-    // The pane first in the stack: it draws before the source does.
+    // Preserve the original pane-first scene and its two RED frames.
     let inverted = |color| {
         stack![
-            frosted(source.clone())
-                .radius(8.0)
-                .downscale(4)
-                .width(40.0)
-                .height(40.0),
+            frosted(source.clone()).radius(8.0).width(40.0).height(40.0),
             cached(source.clone(), shape().width(40.0).height(40.0).fill(color)),
         ]
     };
-
-    let rgba = harness.frame(inverted(RED));
-    assert_eq!(harness.blurs(), 0, "the source has no texture yet");
+    let before = canonical_software_backdrop_filter_runs();
+    let first = harness.frame(inverted(RED));
     assert_eq!(
-        pixel(&rgba, WINDOW.width as u32, 60, 60),
-        [255, 255, 255, 255]
+        canonical_software_backdrop_filter_runs() - before,
+        0,
+        "the first frame has no completed source to filter"
     );
+    assert_eq!(pixel(&first, WINDOW.width as u32, 60, 60), [255; 4]);
+    let second = harness.frame(inverted(RED));
+    assert_eq!(
+        canonical_software_backdrop_filter_runs() - before,
+        1,
+        "the second frame filters the completed source once"
+    );
+    assert_eq!(first, second, "the opaque source covers its early reader");
+    for y in 0..WINDOW.height as u32 {
+        for x in 0..WINDOW.width as u32 {
+            let expected = if x < 40 && y < 40 {
+                [255, 0, 0, 255]
+            } else {
+                [255; 4]
+            };
+            assert_eq!(
+                pixel(&first, WINDOW.width as u32, x, y),
+                expected,
+                "({x}, {y})"
+            );
+        }
+    }
+    assert_early_reader_exposes_the_previous_epoch();
+}
 
-    let _ = harness.frame(inverted(RED));
-    assert_eq!(harness.blurs(), 1, "it catches up on the next frame");
+/// A separate exact two-frame witness exposes the early reader instead of
+/// covering it with its source. The current blue source and selected old red
+/// source occupy distinct, complete pixel footprints.
+fn assert_early_reader_exposes_the_previous_epoch() {
+    use iced_animate::transform::Homography;
+    use iced_texture_cache::effect::Mapping;
+    use iced_texture_cache::testing::canonical_software_backdrop_filter_runs;
+
+    let source = TextureCache::new();
+    let mut harness = Harness::new(Size::new(2.0, 1.0));
+    let scene = |color| {
+        row![
+            frosted(source.clone())
+                .radius(0.0)
+                .filter(Filter::Brightness(1.0))
+                .with_mapping(Mapping::new(Homography::IDENTITY).expect("valid pane identity"))
+                .width(1.0)
+                .height(1.0),
+            cached(source.clone(), shape().width(1.0).height(1.0).fill(color)),
+        ]
+    };
+    let before = canonical_software_backdrop_filter_runs();
+    assert_eq!(
+        harness.frame(scene(RED)),
+        [255, 255, 255, 255, 255, 0, 0, 255]
+    );
+    assert_eq!(canonical_software_backdrop_filter_runs() - before, 0);
+    source.invalidate();
+    assert_eq!(
+        harness.frame(scene(Color::from_rgb8(0, 0, 255))),
+        [255, 0, 0, 255, 0, 0, 255, 255],
+        "the early pane reads previous red while the later source draws current blue"
+    );
+    assert_eq!(canonical_software_backdrop_filter_runs() - before, 1);
 }
 
 /// Test 2 of the spec, end to end: the halo the card's cube would have hit.
 ///
 /// The window is `34..52`, not the `42..52` first drafted. Dumping the row
-/// (same technique as `edge_profile`) at this radius (6) and downscale (1)
-/// shows the edge itself sits at x = 40/41 (partial alpha: green and blue
+/// at this radius (6) shows the edge itself sits at x = 40/41 (partial alpha: green and blue
 /// both drop to about 100/108 there) and the buffer runs out immediately
 /// past it — every pixel from x = 42 on is already fully transparent
-/// (`[255, 255, 255, 255]`, pure background) — the same `BLEED`-clamped
-/// boundary that `the_same_sigma_survives_every_downscale` above had to
-/// measure a different edge to avoid: a 40x40 square with a 2px `BLEED`
-/// margin leaves almost no room past the opaque edge. `42..52` therefore
+/// (`[255, 255, 255, 255]`, pure background) — a `BLEED`-clamped
+/// boundary: a 40x40 square with a 2px `BLEED` margin leaves almost no room past the opaque edge. `42..52` therefore
 /// samples only fully-transparent pixels,
 /// which are the fast path in `pixmap_to_rgba` (`a == 0`) and never touch
 /// the demultiply arithmetic at all — a straight-alpha bug there would not
@@ -323,7 +1711,7 @@ fn a_blurred_square_has_no_dark_fringe_on_white() {
     let source = TextureCache::new();
     let mut harness = Harness::new(WINDOW);
 
-    let rgba = harness.frame(glass_over_square(&source, 6.0, 1));
+    let rgba = harness.frame(glass_over_square(&source, 6.0));
 
     // From just inside the square's right edge to well past it, on the
     // white background.

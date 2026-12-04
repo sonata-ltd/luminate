@@ -34,9 +34,9 @@ use std::cell::Cell;
 use iced_core::border::Radius;
 use iced_core::widget::{Tree, tree};
 use iced_core::{Background, Border, Color, Element, Length, Rectangle, Shadow, Size};
-use iced_core::{Layout, Widget, layout, mouse, renderer};
+use iced_core::{Clipboard, Event, Layout, Shell, Widget, layout, mouse, renderer, window};
 
-use crate::{Anim, AnimLength, Tier};
+use crate::{Anim, AnimLength, Tier, settle};
 
 /// A bouncy spring may push a channel outside `0.0..=1.0`; the renderer's
 /// blending is undefined there.
@@ -257,6 +257,23 @@ impl Shape {
                 PixelSnap::Never => false,
             }
     }
+
+    /// Why the frame that draws the shape at `bounds` needs a settling
+    /// frame after it (D32), if it does: the shape snaps at rest, and the
+    /// draw is soft-edged as moved ([`snaps`](Self::snaps)) — its box is not
+    /// where its last draw put it, or there was no last draw. Asked before
+    /// the draw, which is what records `bounds`.
+    fn settles(&self, state: &State, bounds: Rectangle) -> Option<settle::Reason> {
+        let rests_snapped = settle::quads_snap()
+            && self.pixel_snap == PixelSnap::Auto
+            && !(self.width.is_live() || self.height.is_live());
+        match state.last_bounds.get() {
+            _ if !rests_snapped => None,
+            None => Some(settle::Reason::New),
+            Some(last) if last != bounds => Some(settle::Reason::Moved),
+            Some(_) => None,
+        }
+    }
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for Shape
@@ -269,6 +286,32 @@ where
 
     fn state(&self) -> tree::State {
         tree::State::new(State::default())
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.children.clear();
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        _shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        // The frame drawing the shape soft-edged as moved asks for the one
+        // after, which draws it at rest (D32): of the window's root
+        // (`settle`), in every update pass until it draws.
+        let state = tree.state.downcast_ref::<State>();
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+            && let Some(reason) = self.settles(state, layout.bounds())
+        {
+            let _ = settle::ask(reason);
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -304,9 +347,10 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
         // Asked before the visibility test, so the record stays current for a
         // shape that scrolls back into view.
-        let snap = self.snaps(tree.state.downcast_ref::<State>(), bounds);
+        let snap = self.snaps(state, bounds);
 
         if bounds.intersection(viewport).is_none() {
             return;

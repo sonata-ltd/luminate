@@ -1,0 +1,1209 @@
+//! Filtered pictures past one texture (`draw_filtered_windowed`): a layer
+//! in tiles, a group past one surface, and a filter whose extent passes the
+//! device limit are filtered in chunks, each from a window holding the
+//! filter's whole reach around it. They must show what one filtered texture
+//! shows (the same scene drawn without tiles or limits), byte for byte —
+//! never the layer unfiltered. Glass over a filtered layer in tiles shows
+//! exactly what it shows over one texture (D75: 0 bytes).
+
+#![cfg(feature = "tiny-skia")]
+
+use std::time::Duration;
+
+use iced::advanced::Renderer as _;
+use iced::advanced::renderer::Headless;
+use iced::advanced::{clipboard, renderer};
+use iced::time::Instant;
+use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
+use iced_animate::values::Length;
+use iced_animate::widget::shape;
+use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::effect::Backdrop;
+use iced_texture_cache::testing::{self, headless_tiny_skia};
+use iced_texture_cache::{FilterQuality, Renderer, container, layer, row, stack};
+
+#[path = "space/mod.rs"]
+mod space;
+
+type El<'a> = iced_texture_cache::Element<'a, ()>;
+
+/// Keep legacy allocation probes distinct from the canonical run controls.
+struct CompositionRuns(bool);
+
+impl CompositionRuns {
+    fn select(enabled: bool) -> Self {
+        let previous = testing::composition_runs_enabled();
+        testing::composition_runs(enabled);
+        Self(previous)
+    }
+}
+
+impl Drop for CompositionRuns {
+    fn drop(&mut self) {
+        testing::composition_runs(self.0);
+    }
+}
+
+fn shot(renderer: &mut Renderer, root: El<'_>, size: Size) -> Vec<u8> {
+    shot_then(renderer, root, size, |_| {})
+}
+
+/// `shot` without the ordinary two-equal-frames early exit. A deliberately
+/// large number of independent cache windows can publish in waves, with an
+/// unchanged empty frame before the next wave; that is not settlement.
+fn shot_frames(renderer: &mut Renderer, root: El<'_>, size: Size, frames: u64) -> Vec<u8> {
+    let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
+        UserInterface::build(root, size, user_interface::Cache::default(), renderer);
+    let mut out = Vec::new();
+    for frame in 0..frames {
+        let now = Instant::now() + Duration::from_millis(16 * (frame + 1));
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        renderer.reset(Rectangle::with_size(size));
+        ui.draw(
+            renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        out = renderer.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.0,
+            Color::WHITE,
+        );
+    }
+    out
+}
+
+/// `shot`, calling `after` with the renderer before the interface (and the
+/// layers' textures with it) is dropped.
+fn shot_then(
+    renderer: &mut Renderer,
+    root: El<'_>,
+    size: Size,
+    after: impl FnOnce(&Renderer),
+) -> Vec<u8> {
+    let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
+        UserInterface::build(root, size, user_interface::Cache::default(), renderer);
+    let mut out = Vec::new();
+    // Tiles arrive over frames: drawn until two frames agree.
+    for frame in 0..12_u64 {
+        let now = Instant::now() + Duration::from_millis(16 * (frame + 1));
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        renderer.reset(Rectangle::with_size(size));
+        ui.draw(
+            renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let next = renderer.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.0,
+            Color::WHITE,
+        );
+        if frame >= 2 && next == out {
+            break;
+        }
+        out = next;
+    }
+    after(renderer);
+    out
+}
+
+fn block(width: f32, height: f32, color: Color) -> El<'static> {
+    shape().width(width).height(height).fill(color).into()
+}
+
+const OPAQUE_STRIPE_BYTES: [[u8; 3]; 4] =
+    [[200, 30, 40], [20, 160, 60], [30, 40, 220], [240, 200, 20]];
+
+fn opaque_stripes() -> El<'static> {
+    row((0..24).map(|i| {
+        let [r, g, b] = OPAQUE_STRIPE_BYTES[i % OPAQUE_STRIPE_BYTES.len()];
+        block(100.0, 120.0, Color::from_rgb8(r, g, b))
+    }))
+    .into()
+}
+
+/// Stripes of colour 2 400 units wide: past one tile, so in tiles when
+/// tiles are forced.
+fn stripes() -> El<'static> {
+    let colors = [
+        Color::from_rgb8(200, 30, 40),
+        Color::from_rgb8(20, 160, 60),
+        Color::from_rgb8(30, 40, 220),
+        Color::from_rgba8(240, 200, 20, 0.6),
+    ];
+    row((0..24).map(|i| block(100.0, 120.0, colors[i % colors.len()]))).into()
+}
+
+fn scenes() -> Vec<(&'static str, El<'static>)> {
+    let blur = FilterList::new([Filter::Blur(Length::px(6.0))]);
+    let shadow = FilterList::new([
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(9.0, 7.0), Color::from_rgba(0.0, 0.0, 0.3, 0.8))
+                .with_blur(Length::px(5.0)),
+        ),
+        Filter::Saturate(2.5),
+    ]);
+    let place = |e: El<'static>| -> El<'static> { container(e).padding(30.0).into() };
+    // The filtered layer a plane of its parent's 3D context: filtered before
+    // projection, its chunks pieces of the plane (D9).
+    let context = |e: El<'static>, turn: f32| -> El<'static> {
+        use iced_texture_cache::transform::TransformList;
+        use iced_texture_cache::transform::scene::TransformStyle;
+        layer(stack![e])
+            .transform_style(TransformStyle::Preserve3d)
+            .perspective(2000.0)
+            .transform(TransformList::new().rotate_x(iced::Degrees(turn)))
+            .into()
+    };
+    let shadow_again = FilterList::new([
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(9.0, 7.0), Color::from_rgba(0.0, 0.0, 0.3, 0.8))
+                .with_blur(Length::px(5.0)),
+        ),
+        Filter::Saturate(2.5),
+    ]);
+    let blur_again = FilterList::new([Filter::Blur(Length::px(6.0))]);
+    vec![
+        (
+            "plane, shadow and saturate",
+            context(
+                place(
+                    layer(stripes())
+                        .filter_quality(FilterQuality::Bilinear)
+                        .filter(shadow_again)
+                        .into(),
+                ),
+                0.0,
+            ),
+        ),
+        (
+            "plane turned, group blurred",
+            context(
+                place(
+                    layer(stack![
+                        stripes(),
+                        container(layer(block(300.0, 60.0, Color::from_rgb8(10, 10, 10)))).padding(
+                            iced::Padding {
+                                top: 40.0,
+                                left: 900.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                            }
+                        ),
+                    ])
+                    .filter_quality(FilterQuality::Bilinear)
+                    .filter(blur_again)
+                    .into(),
+                ),
+                12.0,
+            ),
+        ),
+        (
+            "layer, blurred",
+            place(
+                layer(stripes())
+                    .filter_quality(FilterQuality::Bilinear)
+                    .filter(blur.clone())
+                    .into(),
+            ),
+        ),
+        (
+            "layer, shadow and saturate",
+            place(
+                layer(stripes())
+                    .filter_quality(FilterQuality::Bilinear)
+                    .filter(shadow)
+                    .into(),
+            ),
+        ),
+        (
+            "group, blurred",
+            place(
+                layer(stack![
+                    stripes(),
+                    container(layer(block(300.0, 60.0, Color::from_rgb8(10, 10, 10)))).padding(
+                        iced::Padding {
+                            top: 40.0,
+                            left: 900.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                        }
+                    ),
+                ])
+                .filter_quality(FilterQuality::Bilinear)
+                .filter(blur)
+                .into(),
+            ),
+        ),
+    ]
+}
+
+/// With `FILTER_DUMP` set to a directory, writes `image` there as a PPM.
+fn dump(name: &str, image: &[u8], size: Size) {
+    if let Some(dir) = std::env::var_os("FILTER_DUMP") {
+        let mut ppm = format!("P6 {} {} 255\n", size.width, size.height).into_bytes();
+        ppm.extend(image.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
+    }
+}
+
+fn worst(a: &[u8], b: &[u8]) -> u8 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
+}
+
+/// All 16 by 12 pixel footprints lie within opaque, constant SOURCE and
+/// the pane. There is no blur, transform, edge, or partial coverage. The
+/// outside sibling is the underlay of the completed authored root; it is
+/// not an input to that root's filter.
+fn root_reference_picture(
+    renderer: fn() -> Renderer,
+    source: [u8; 3],
+    filter: FilterList,
+    underlay: Option<Color>,
+) -> Vec<u8> {
+    let size = Size::new(16.0, 12.0);
+    let root: El<'static> = layer(stack![
+        block(
+            size.width,
+            size.height,
+            Color::from_rgb8(source[0], source[1], source[2])
+        ),
+        layer(block(size.width, size.height, Color::TRANSPARENT))
+            .backdrop_filter(filter)
+            .backdrop(Backdrop::root()),
+    ])
+    .into();
+    let scene = match underlay {
+        Some(color) => stack![block(size.width, size.height, color), root].into(),
+        None => root,
+    };
+    shot(&mut renderer(), scene, size)
+}
+
+/// D62's independent reference for the stores/composites used by the
+/// partition tests below. The large fixtures check EVERY output byte
+/// against the same backend's one-texture picture; these small constant
+/// fixtures separately establish what that backend's one-texture result
+/// means. They use only the CSS operations and `space`'s IEC transfer and
+/// source-over equations, not either renderer's filter implementation.
+fn assert_filter_stores_and_composites_meet_the_reference(renderer: fn() -> Renderer) {
+    use iced_texture_cache::{TextureCache, cached, frosted};
+
+    const SOURCE: [u8; 3] = [200, 30, 40];
+    let _runs = CompositionRuns::select(true);
+    let size = Size::new(16.0, 12.0);
+    let half = FilterList::new([Filter::Opacity(0.5)]);
+    let inverted_half = || FilterList::new([Filter::Invert(1.0), Filter::Opacity(0.5)]);
+    let space = space::Space::of(&renderer());
+
+    let filtered = shot(
+        &mut renderer(),
+        layer(block(
+            size.width,
+            size.height,
+            Color::from_rgb8(SOURCE[0], SOURCE[1], SOURCE[2]),
+        ))
+        .filter(half)
+        .into(),
+        size,
+    );
+    let backdrop = root_reference_picture(renderer, SOURCE, inverted_half(), None);
+    let white_backdrop =
+        root_reference_picture(renderer, SOURCE, inverted_half(), Some(Color::WHITE));
+    assert_eq!(
+        backdrop, white_backdrop,
+        "complete root over explicit versus screenshot white"
+    );
+    let black_backdrop =
+        root_reference_picture(renderer, SOURCE, inverted_half(), Some(Color::BLACK));
+    let identity_backdrop = root_reference_picture(
+        renderer,
+        SOURCE,
+        FilterList::new([Filter::Invert(0.0)]),
+        None,
+    );
+    let named = TextureCache::new();
+    let glass = shot(
+        &mut renderer(),
+        stack![
+            cached(
+                named.clone(),
+                block(
+                    size.width,
+                    size.height,
+                    Color::from_rgb8(SOURCE[0], SOURCE[1], SOURCE[2]),
+                ),
+            ),
+            // The named snapshot remains the authored source above. This
+            // explicit opaque sibling fixes the pane's current-frame
+            // destination independently at white.
+            block(size.width, size.height, Color::WHITE),
+            frosted(named)
+                .filter(inverted_half())
+                .width(size.width)
+                .height(size.height),
+        ]
+        .into(),
+        size,
+    );
+
+    let filtered_expected: [(u8, u8); 3] =
+        std::array::from_fn(|channel| space::opaque_over(space, SOURCE[channel], 0.5, 255));
+    // D108: opacity-one Root Replacement removes S inside the authored
+    // scope. F is half-alpha inverted SOURCE; only the completed scope is
+    // then composited over the independent outer underlay.
+    let inverted_expected: [(u8, u8); 3] =
+        std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));
+    let black_expected: [(u8, u8); 3] =
+        std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 0));
+    let named_expected: [(u8, u8); 3] =
+        std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));
+    let check = |name: &str, image: &[u8], expected: [(u8, u8); 3]| {
+        assert_eq!(image.len(), size.width as usize * size.height as usize * 4);
+        for (pixel, got) in image.as_chunks::<4>().0.iter().enumerate() {
+            for channel in 0..3 {
+                assert!(
+                    (expected[channel].0..=expected[channel].1).contains(&got[channel]),
+                    "{name} pixel {pixel} channel {channel}: {} outside {:?} in {space:?}",
+                    got[channel],
+                    expected[channel],
+                );
+            }
+            assert_eq!(got[3], 255, "{name} pixel {pixel}: alpha {}", got[3]);
+        }
+    };
+    check("opacity filter", &filtered, filtered_expected);
+    check("root backdrop", &backdrop, inverted_expected);
+    check("root over black", &black_backdrop, black_expected);
+    check(
+        "identity root",
+        &identity_backdrop,
+        SOURCE.map(|byte| (byte, byte)),
+    );
+
+    check("named glass", &glass, named_expected);
+}
+
+/// One texture, then in tiles, then in tiles past a small device limit (so
+/// in chunks smaller than the picture's reach would allow at full size).
+/// Returns the one-texture pictures.
+fn assert_filtered_pictures_match_one_texture(
+    renderer: fn() -> Renderer,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let size = Size::new(2460.0, 180.0);
+    let plain: Vec<_> = scenes()
+        .into_iter()
+        .map(|(name, scene)| (name, shot(&mut renderer(), scene, size)))
+        .collect();
+    for (setting, tiles, limit) in [
+        ("tiles", true, None),
+        ("tiles, limit 1100", true, Some(1100)),
+    ] {
+        testing::force_tiles(tiles);
+        testing::simulate_max_texture_size(limit);
+        for ((name, scene), (_, want)) in scenes().into_iter().zip(&plain) {
+            let got = shot(&mut renderer(), scene, size);
+            let diff = worst(&got, want);
+            println!("{setting}: {name}: worst {diff} steps");
+            // Exactly (D95's prerequisite): chunks, tiles and one texture
+            // run the same filter in the same lattice.
+            assert_eq!(diff, 0, "{setting}: {name}: {diff} steps from one texture");
+        }
+        testing::force_tiles(false);
+        testing::simulate_max_texture_size(None);
+    }
+    // The control: unfiltered differs from filtered by far more.
+    let unfiltered = shot(
+        &mut renderer(),
+        container(layer(stripes()).filter_quality(FilterQuality::Bilinear))
+            .padding(30.0)
+            .into(),
+        size,
+    );
+    let blurred = &plain
+        .iter()
+        .find(|(name, _)| *name == "layer, blurred")
+        .expect("the blurred layer")
+        .1;
+    assert!(worst(&unfiltered, blurred) > 40);
+    plain
+}
+
+#[test]
+fn filtered_pictures_past_one_texture_match_one_texture() {
+    let _ = assert_filtered_pictures_match_one_texture(headless_tiny_skia);
+}
+
+#[test]
+fn software_filter_stores_and_composites_meet_the_reference() {
+    assert_filter_stores_and_composites_meet_the_reference(headless_tiny_skia);
+}
+
+/// D4: the number of exact filtered windows is a property of the visible
+/// picture, not a semantic limit. A 1,100-texel cache limit makes the planner
+/// choose 1,024-texel chunks for this blur, so the 67,000-texel picture needs
+/// more than the historical 64 chunks. It must still equal the same picture
+/// filtered as one texture, byte for byte; drawing it unfiltered is visible
+/// throughout the alternating stripes.
+#[test]
+fn more_than_sixty_four_filter_chunks_match_one_texture() {
+    let size = Size::new(67_020.0, 40.0);
+    let scene = || -> El<'static> {
+        let stripes = row((0..67).map(|i| {
+            block(
+                1_000.0,
+                20.0,
+                if i % 2 == 0 {
+                    Color::from_rgb8(230, 20, 30)
+                } else {
+                    Color::from_rgb8(20, 40, 220)
+                },
+            )
+        }));
+        layer(stripes)
+            .filter_quality(FilterQuality::Bilinear)
+            .filter(FilterList::new([Filter::Blur(Length::px(4.0))]))
+            .into()
+    };
+
+    let expected = shot(&mut headless_tiny_skia(), scene(), size);
+    testing::force_tiles(true);
+    testing::simulate_max_texture_size(Some(1_100));
+    let actual = shot_frames(&mut headless_tiny_skia(), scene(), size, 20);
+    testing::simulate_max_texture_size(None);
+    testing::force_tiles(false);
+    let diff = worst(&actual, &expected);
+    let first = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+        .map(|(at, (a, b))| (at, *a, *b));
+    println!("more than 64 chunks: first {first:?}, worst {diff}");
+    assert_eq!(diff, 0, "more than 64 chunks differ by {diff} steps");
+}
+
+/// D4: 64 texels was also an arbitrary minimum chunk side. This blur's
+/// apron makes a 64-texel output window exceed the simulated 366-texel
+/// cache limit, while a 32-texel window fits. The planner must keep halving
+/// and filter exactly instead of substituting the unfiltered stripes. The
+/// source texture itself is only 304×64 texels and therefore fits this limit;
+/// the fixture isolates the filter-read window rather than tile allocation.
+#[test]
+fn filter_chunks_can_shrink_below_sixty_four_texels() {
+    let size = Size::new(320.0, 80.0);
+    let scene = || -> El<'static> {
+        let stripes = row((0..6).map(|i| {
+            block(
+                50.0,
+                60.0,
+                if i % 2 == 0 {
+                    Color::from_rgb8(230, 20, 30)
+                } else {
+                    Color::from_rgb8(20, 40, 220)
+                },
+            )
+        }));
+        layer(stripes)
+            .filter_quality(FilterQuality::Bilinear)
+            .filter(FilterList::new([Filter::Blur(Length::px(32.0))]))
+            .into()
+    };
+
+    let expected = shot(&mut headless_tiny_skia(), scene(), size);
+    testing::simulate_max_texture_size(Some(366));
+    let actual = shot_frames(&mut headless_tiny_skia(), scene(), size, 20);
+    testing::simulate_max_texture_size(None);
+    let diff = worst(&actual, &expected);
+    let first = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+        .map(|(at, (a, b))| (at, *a, *b));
+    let painted = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p != [255; 4])
+        .count();
+    println!("sub-64 chunks: first {first:?}, worst {diff}, painted {painted}");
+    assert_eq!(diff, 0, "sub-64 chunks differ by {diff} steps");
+}
+
+/// Glass over a filtered layer with corners, in tiles: its cells are read
+/// through the layer's filter with the layer's corners cut first, as the
+/// layer cuts them — the picture glass over it shows in one texture
+/// (D9). Returns the one-texture picture.
+/// One scene of glass over a filtered layer: the layer's corner radius and
+/// filter, where the layer lies (its padding) and where the pane lies.
+#[derive(Clone)]
+struct GlassCase {
+    name: &'static str,
+    radius: f32,
+    filter: FilterList,
+    layer_at: (f32, f32),
+    pane_at: (f32, f32),
+}
+
+fn invert_and_shadow() -> FilterList {
+    FilterList::new([
+        Filter::Invert(1.0),
+        Filter::DropShadow(DropShadow::new(
+            Vector::new(6.0, 8.0),
+            Color::from_rgba(0.0, 0.0, 0.3, 0.8),
+        )),
+    ])
+}
+
+/// `case` drawn in one texture (`tiles` false) or in tiles.
+fn glass_shot(renderer: fn() -> Renderer, case: &GlassCase, tiles: bool) -> Vec<u8> {
+    use iced_texture_cache::{TextureCache, cached, frosted};
+    let size = Size::new(2460.0, 180.0);
+    let source = TextureCache::new();
+    let scene: El<'static> = stack![
+        container(
+            cached(source.clone(), stripes())
+                .filter_quality(FilterQuality::Bilinear)
+                .border_radius(case.radius)
+                .filter(case.filter.clone()),
+        )
+        .padding(iced::Padding {
+            top: case.layer_at.1,
+            left: case.layer_at.0,
+            right: 0.0,
+            bottom: 0.0,
+        }),
+        container(frosted(source).radius(3.0).width(160.0).height(140.0)).padding(iced::Padding {
+            top: case.pane_at.1,
+            left: case.pane_at.0,
+            right: 0.0,
+            bottom: 0.0,
+        }),
+    ]
+    .into();
+    testing::force_tiles(tiles);
+    let shot = shot(&mut renderer(), scene, size);
+    testing::force_tiles(false);
+    shot
+}
+
+/// The scenes of glass over a filtered layer in tiles (D75): the rounded
+/// layer under invert and a shadow (a translucent shadow, so stored
+/// intermediates that round), the pane at fractional places, translucent
+/// throughout, and through a long repeated chain with blurs, shadows and
+/// opacity; and the controls that separated the causes (square corners: the
+/// stored filter output alone; invert alone: the corner cut alone).
+fn glass_cases() -> Vec<GlassCase> {
+    let shadow = |blur: f32| {
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(6.0, 8.0), Color::from_rgba(0.0, 0.0, 0.3, 0.8))
+                .with_blur(Length::px(blur)),
+        )
+    };
+    let base = GlassCase {
+        name: "rounded, invert + shadow",
+        radius: 24.0,
+        filter: invert_and_shadow(),
+        layer_at: (30.0, 30.0),
+        pane_at: (10.0, 10.0),
+    };
+    vec![
+        base.clone(),
+        GlassCase {
+            name: "square, invert + shadow",
+            radius: 0.0,
+            ..base.clone()
+        },
+        GlassCase {
+            name: "rounded, invert",
+            filter: FilterList::new([Filter::Invert(1.0)]),
+            ..base.clone()
+        },
+        // The pane at a fractional place (the layer at one:
+        // `fractional_layer_cases`).
+        GlassCase {
+            name: "fractional pane",
+            radius: 17.3,
+            pane_at: (10.3, 10.7),
+            ..base.clone()
+        },
+        GlassCase {
+            name: "translucent",
+            filter: FilterList::new([Filter::Opacity(0.55), shadow(0.0), Filter::Sepia(0.6)]),
+            ..base.clone()
+        },
+        GlassCase {
+            name: "repeated chain",
+            radius: 21.7,
+            filter: FilterList::new([
+                shadow(0.0),
+                Filter::Saturate(2.5),
+                Filter::Invert(0.7),
+                shadow(4.0),
+                Filter::Opacity(0.8),
+                Filter::Blur(Length::px(5.0)),
+                shadow(2.0),
+            ]),
+            pane_at: (10.5, 9.25),
+            ..base
+        },
+    ]
+}
+
+/// The layer itself at fractional places (with the pane at one too), on
+/// every backend since D87.
+fn fractional_layer_cases() -> Vec<GlassCase> {
+    let base = glass_cases().remove(0);
+    vec![
+        GlassCase {
+            name: "fractional layer and pane",
+            radius: 17.3,
+            layer_at: (30.4, 29.65),
+            pane_at: (10.3, 10.7),
+            ..base.clone()
+        },
+        GlassCase {
+            name: "fractional layer, repeated chain",
+            layer_at: (30.25, 30.5),
+            ..glass_cases().pop().expect("the repeated chain")
+        },
+    ]
+}
+
+fn assert_glass_over_a_rounded_filtered_layer_matches_one_texture(
+    renderer: fn() -> Renderer,
+    cases: Vec<GlassCase>,
+) -> Vec<Vec<u8>> {
+    let size = Size::new(2460.0, 180.0);
+    let mut pictures = Vec::new();
+    let mut failed = Vec::new();
+    for case in cases {
+        let want = glass_shot(renderer, &case, false);
+        let got = glass_shot(renderer, &case, true);
+        dump(&format!("glass-{}-one-texture", case.name), &want, size);
+        dump(&format!("glass-{}-tiles", case.name), &got, size);
+        let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+        println!(
+            "glass over a filtered layer in tiles, {}: {differing} bytes differ (worst {})",
+            case.name,
+            worst(&got, &want)
+        );
+        if differing != 0 {
+            failed.push(case.name);
+        }
+        pictures.push(want);
+    }
+    assert!(
+        failed.is_empty(),
+        "tiles differ from one texture: {failed:?}"
+    );
+    pictures
+}
+
+/// A cached layer of [`stripes`] alone (no filter, no glass, square
+/// corners) laid out at `at`, in one texture or in tiles, under `snap`.
+fn layer_shot(
+    renderer: fn() -> Renderer,
+    at: (f32, f32),
+    snap: iced_texture_cache::PixelSnap,
+    tiles: bool,
+) -> Vec<u8> {
+    use iced_texture_cache::{TextureCache, cached};
+    let size = Size::new(2460.0, 180.0);
+    let scene: El<'static> = container(
+        cached(TextureCache::new(), stripes())
+            .filter_quality(FilterQuality::Bilinear)
+            .pixel_snap(snap),
+    )
+    .padding(iced::Padding {
+        top: at.1,
+        left: at.0,
+        right: 0.0,
+        bottom: 0.0,
+    })
+    .into();
+    testing::force_tiles(tiles);
+    let shot = shot(&mut renderer(), scene, size);
+    testing::force_tiles(false);
+    shot
+}
+
+/// The independent model of a resting layer of [`stripes`] laid out at
+/// `at` under `PixelSnap::LayoutOnly` (the default), on the software
+/// backend at scale 1, over white: its layout origin rounds to the nearest
+/// device pixel (halves away from zero, as `f32::round`), the image moves
+/// with it unresampled, and each pixel shows the stripe under it weighted
+/// by the pixel's area covered, measured in `f64`. Returns the RGBA bytes
+/// and the number of pixels the UNSNAPPED place would cover only in part
+/// (so the cases tell the two apart).
+fn resting_stripes_model(at: (f32, f32)) -> (Vec<u8>, usize) {
+    let (width, height) = (2460_usize, 180_usize);
+    let origin = (f64::from(at.0).round(), f64::from(at.1).round());
+    let overlap = |lo: f64, hi: f64, pixel: usize| {
+        let (p0, p1) = (pixel as f64, pixel as f64 + 1.0);
+        (hi.min(p1) - lo.max(p0)).max(0.0)
+    };
+    // The stripes' colours over white, each as the backend stores and
+    // composites it: the opaque ones as they are; the 60 % one as tiny-skia
+    // blends encoded values: alpha byte 153, its colour premultiplied
+    // (`c · 153 / 255`, a whole number for each of 240, 200, 20) over
+    // white's `255 − 153`.
+    let colours: [[u8; 3]; 4] = [
+        [200, 30, 40],
+        [20, 160, 60],
+        [30, 40, 220],
+        [240, 200, 20].map(|c: u8| {
+            let premultiplied = u32::from(c) * 153;
+            assert_eq!(premultiplied % 255, 0, "an exact premultiplied byte");
+            (premultiplied / 255 + 102) as u8
+        }),
+    ];
+    let mut out = vec![255_u8; width * height * 4];
+    let mut partial_unsnapped = 0;
+    for y in 0..height {
+        for x in 0..width {
+            // Each stripe's share of the pixel's area.
+            let row = overlap(origin.1, origin.1 + 120.0, y);
+            let mut colour = [0.0_f64; 3];
+            let mut covered = 0.0;
+            for (i, rgb) in (0..24).map(|i| (i, colours[i % 4])) {
+                let left = origin.0 + 100.0 * i as f64;
+                let share = overlap(left, left + 100.0, x) * row;
+                covered += share;
+                for c in 0..3 {
+                    colour[c] += share * f64::from(rgb[c]);
+                }
+            }
+            assert!(
+                covered == 0.0 || covered == 1.0,
+                "({x}, {y}): a snapped place covers whole pixels ({covered})"
+            );
+            let at_pixel = (y * width + x) * 4;
+            for c in 0..3 {
+                let value = colour[c] + (1.0 - covered) * 255.0;
+                assert_eq!(value.fract(), 0.0);
+                out[at_pixel + c] = value as u8;
+            }
+            let unsnapped = overlap(f64::from(at.0), f64::from(at.0) + 2400.0, x)
+                * overlap(f64::from(at.1), f64::from(at.1) + 120.0, y);
+            if unsnapped > 0.0 && unsnapped < 1.0 {
+                partial_unsnapped += 1;
+            }
+        }
+    }
+    (out, partial_unsnapped)
+}
+
+/// D87: a cached layer at a fractional layout place, with no filter and no
+/// glass, in tiles shows exactly what it shows in one texture, and both
+/// what the model of a resting layer says (its origin snapped, the image
+/// moved with it). The tiles used to draw the content at the unsnapped
+/// place inside a snapped grid: up to 141 steps along the edges. Unsnapped
+/// (`PixelSnap::Never`), tiles still equal one texture.
+#[test]
+fn a_tiled_layer_at_a_fractional_place_matches_one_texture_and_the_model() {
+    use iced_texture_cache::PixelSnap;
+    let mut failed = Vec::new();
+    for at in [
+        (30.0, 30.0),
+        (30.4, 29.65),
+        (30.25, 30.5),
+        (29.5, 30.49),
+        (29.75, 29.25),
+    ] {
+        let (model, partial) = resting_stripes_model(at);
+        let one = layer_shot(headless_tiny_skia, at, PixelSnap::LayoutOnly, false);
+        let tiles = layer_shot(headless_tiny_skia, at, PixelSnap::LayoutOnly, true);
+        let count = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        let (one_model, tiles_model, tiles_one) = (
+            count(&one, &model),
+            count(&tiles, &model),
+            count(&tiles, &one),
+        );
+        println!(
+            "{at:?}: one texture vs model {one_model}, tiles vs model {tiles_model}, \
+             tiles vs one texture {tiles_one} bytes (worst {}); unsnapped would cover \
+             {partial} pixels in part",
+            worst(&tiles, &one)
+        );
+        if one_model + tiles_model + tiles_one != 0 {
+            failed.push(at);
+        }
+        let never_one = layer_shot(headless_tiny_skia, at, PixelSnap::Never, false);
+        let never_tiles = layer_shot(headless_tiny_skia, at, PixelSnap::Never, true);
+        let never = count(&never_tiles, &never_one);
+        println!("{at:?}, never snapped: tiles vs one texture {never} bytes");
+        if never != 0 {
+            failed.push(at);
+        }
+    }
+    assert!(failed.is_empty(), "differ at {failed:?}");
+}
+
+#[test]
+fn glass_over_a_rounded_filtered_layer_matches_one_texture() {
+    let mut cases = glass_cases();
+    cases.extend(fractional_layer_cases());
+    let _ =
+        assert_glass_over_a_rounded_filtered_layer_matches_one_texture(headless_tiny_skia, cases);
+}
+
+/// A backdrop filter over a root in tiles: what lies behind the pane is the
+/// root's tiles there, planned and drawn as they arrive; the result is what
+/// a root in one texture gives. Returns the one-texture picture.
+fn assert_a_backdrop_over_a_tiled_root_matches_one_texture(renderer: fn() -> Renderer) -> Vec<u8> {
+    let size = Size::new(2460.0, 180.0);
+    let scene = || -> El<'static> {
+        container(
+            layer(stack![
+                stripes(),
+                container(
+                    layer(block(700.0, 80.0, Color::TRANSPARENT))
+                        .filter_quality(FilterQuality::Bilinear)
+                        .backdrop_filter(FilterList::new([
+                            Filter::Blur(Length::px(7.0)),
+                            Filter::Invert(0.8),
+                        ]))
+                        .backdrop(Backdrop::root()),
+                )
+                .padding(iced::Padding {
+                    top: 20.0,
+                    left: 850.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                }),
+            ])
+            .filter_quality(FilterQuality::Bilinear),
+        )
+        .padding(30.0)
+        .into()
+    };
+    let want = shot(&mut renderer(), scene(), size);
+    testing::force_tiles(true);
+    let got = shot(&mut renderer(), scene(), size);
+    testing::force_tiles(false);
+    let diff = worst(&got, &want);
+    println!("backdrop over a tiled root: worst {diff} steps");
+    assert_eq!(diff, 0, "{diff} steps from one texture");
+    // The pane really filters: inverted there, unlike its surroundings.
+    let at = ((60 * 2460 + 1200) * 4) as usize;
+    let plain = shot(
+        &mut renderer(),
+        container(layer(stripes())).padding(30.0).into(),
+        size,
+    );
+    assert!(
+        want[at].abs_diff(plain[at]) > 40,
+        "{} vs {}",
+        want[at],
+        plain[at]
+    );
+    want
+}
+
+#[test]
+fn a_backdrop_over_a_tiled_root_matches_one_texture() {
+    let _ = assert_a_backdrop_over_a_tiled_root_matches_one_texture(headless_tiny_skia);
+}
+
+/// The planning pass asks for the root's tiles behind a pane even where the
+/// root itself shows none of them: here the root is minified to a quarter,
+/// so on screen it draws its coarse levels, while the pane — recorded at
+/// its own scale, the device's — reads it at full resolution. Only the
+/// pane wants the root's level-0 tiles; without the planning step they are
+/// never recorded and the pane's backdrop misses the root. Returns the
+/// one-texture picture.
+type Texels = Option<(iced::Size<u32>, Vec<u8>)>;
+
+fn assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(
+    renderer: fn() -> Renderer,
+    runs: bool,
+) -> (Vec<u8>, Vec<u8>, Texels) {
+    use iced_texture_cache::transform::TransformOrigin;
+
+    let _runs = CompositionRuns::select(runs);
+    // Wide enough to lay the root out whole; it shows a quarter as wide.
+    let size = Size::new(2460.0, 60.0);
+    let scene = || -> El<'static> {
+        container(
+            layer(stack![
+                stripes(),
+                container(
+                    layer(block(900.0, 100.0, Color::TRANSPARENT))
+                        .filter_quality(FilterQuality::Bilinear)
+                        .backdrop_filter(FilterList::new([
+                            Filter::Blur(Length::px(4.0)),
+                            Filter::Invert(0.8),
+                        ]))
+                        .backdrop(Backdrop::root()),
+                )
+                .padding(iced::Padding {
+                    top: 10.0,
+                    left: 400.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                }),
+            ])
+            .filter_quality(FilterQuality::Bilinear)
+            .scale(0.25)
+            .transform_origin(TransformOrigin::TOP_LEFT),
+        )
+        .padding(10.0)
+        .into()
+    };
+    // The reduced backdrop the pane composites, as stored.
+    let mut reduced = None;
+    let want = shot_then(&mut renderer(), scene(), size, |renderer| {
+        reduced =
+            testing::last_backdrop_reduction().and_then(|id| testing::texture_bytes(renderer, id));
+    });
+    if !runs {
+        assert!(
+            reduced.is_some(),
+            "the legacy minified backdrop is drawn reduced"
+        );
+    }
+
+    testing::force_tiles(true);
+    let got = shot(&mut renderer(), scene(), size);
+    testing::force_tiles(false);
+    dump("minified-one-texture", &want, size);
+    dump("minified-tiles", &got, size);
+    let diff = worst(&got, &want);
+    println!("backdrop over a minified tiled root: worst {diff} steps");
+    assert_eq!(diff, 0, "{diff} steps from one texture");
+    // The pane really filters: inverted there, unlike its surroundings.
+    let plain = shot(
+        &mut renderer(),
+        container(
+            layer(stripes())
+                .filter_quality(FilterQuality::Bilinear)
+                .scale(0.25)
+                .transform_origin(TransformOrigin::TOP_LEFT),
+        )
+        .padding(10.0)
+        .into(),
+        size,
+    );
+    // (280, 15): a blue stripe of the root, under the pane.
+    let at = ((15 * 2460 + 280) * 4) as usize;
+    assert!(
+        want[at].abs_diff(plain[at]) > 40,
+        "{} vs {}",
+        want[at],
+        plain[at]
+    );
+    (want, plain, reduced)
+}
+
+/// The minified-backdrop stage against an independent, per-backend cache
+/// reference. This is deliberately separate from the authored blur,
+/// translucent stripe and stacked-composite fixture above: simplifying that
+/// fixture would lose its coverage. Here all source stripes are opaque and
+/// aligned to every selected power-of-two level, and the only filter is an
+/// exact invert, so EVERY reduced cache texel has an independently known
+/// byte without reproducing the renderer's reduction algorithm.
+fn assert_minified_backdrop_reduction_meets_the_reference(renderer: fn() -> Renderer) {
+    use iced_texture_cache::transform::TransformOrigin;
+
+    // This inspects the compatibility path's stored filtered_mip allocation.
+    // Canonical runs retain their separate complete Whole/tiles comparison.
+    let _legacy = CompositionRuns::select(false);
+
+    let size = Size::new(2460.0, 60.0);
+    let scene: El<'static> = container(
+        layer(stack![
+            opaque_stripes(),
+            container(
+                layer(block(900.0, 96.0, Color::TRANSPARENT))
+                    .filter_quality(FilterQuality::Bilinear)
+                    .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+                    .backdrop(Backdrop::root()),
+            )
+            .padding(iced::Padding {
+                // Both pane edges lie on the selected factor-4 lattice;
+                // this analytic store probe deliberately has no coverage
+                // edge. The original complex fixture above retains its
+                // fractional/translucent edges.
+                top: 8.0,
+                left: 400.0,
+                right: 0.0,
+                bottom: 0.0,
+            }),
+        ])
+        .filter_quality(FilterQuality::Bilinear)
+        .scale(0.25)
+        .transform_origin(TransformOrigin::TOP_LEFT),
+    )
+    .padding(10.0)
+    .into();
+    let mut reduced = None;
+    let _ = shot_then(&mut renderer(), scene, size, |renderer| {
+        reduced =
+            testing::last_backdrop_reduction().and_then(|id| testing::texture_bytes(renderer, id));
+    });
+    let (reduced_size, reduced_texels) = reduced.expect("the analytic backdrop is drawn reduced");
+
+    // The pane reads local x=400..1300 and y=8..104. Every reduction
+    // footprint remains wholly inside one 100-texel stripe (100 is divisible
+    // by the selected factor), so the stored value is the exact inverted
+    // opaque stripe on either backend. The assertion intentionally covers
+    // the complete cache, not a characteristic pixel.
+    assert_eq!(900 % reduced_size.width, 0, "reduced width");
+    let step_x = 900 / reduced_size.width;
+    assert!(step_x.is_power_of_two(), "power-of-two reduction {step_x}");
+    // The cache is clipped to the pane's visible requested region, so its
+    // height need not cover all 100 authored source rows. The source is
+    // constant in y; every physically returned row therefore has the same
+    // independent value at a given x.
+    assert!(
+        (1..=96 / step_x).contains(&reduced_size.height),
+        "visible reduced height {:?} at factor {step_x}",
+        reduced_size.height
+    );
+    for y in 0..reduced_size.height {
+        for x in 0..reduced_size.width {
+            let stripe = ((400 + x * step_x) / 100) as usize;
+            let expected =
+                OPAQUE_STRIPE_BYTES[stripe % OPAQUE_STRIPE_BYTES.len()].map(|byte| 255 - byte);
+            let at = ((y * reduced_size.width + x) * 4) as usize;
+            assert_eq!(
+                &reduced_texels[at..at + 4],
+                &[expected[0], expected[1], expected[2], 255],
+                "reduced texel ({x}, {y}) at factor {step_x}",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_backdrop_over_a_minified_tiled_root_matches_one_texture() {
+    let _ =
+        assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(headless_tiny_skia, true);
+    let _ =
+        assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(headless_tiny_skia, false);
+
+    assert_minified_backdrop_reduction_meets_the_reference(headless_tiny_skia);
+}
+
+#[cfg(feature = "wgpu")]
+mod gpu {
+    use super::*;
+
+    /// Tests here whose GPU renderer uses more than the default video memory.
+    const GPU_MIB: &[(&str, u64)] = &[];
+
+    fn headless_wgpu() -> Renderer {
+        testing::gpu_permit::weighted(GPU_MIB, 160, || {
+            iced_test::futures::futures::executor::block_on(
+                <Renderer as iced::advanced::renderer::Headless>::new(
+                    iced::Font::DEFAULT,
+                    iced::Pixels(16.0),
+                    Some("wgpu"),
+                ),
+            )
+        })
+        .expect("a GPU adapter is available")
+    }
+
+    /// Glass over a rounded filtered layer in tiles on the GPU: exactly what
+    /// one texture gives (D75).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_glass_over_a_rounded_filtered_layer_matches_one_texture() {
+        let mut cases = glass_cases();
+        cases.extend(fractional_layer_cases());
+        let _ =
+            assert_glass_over_a_rounded_filtered_layer_matches_one_texture(headless_wgpu, cases);
+    }
+
+    /// D87 on the GPU: a cached layer at fractional places, no filter, no
+    /// glass, in tiles exactly as in one texture, snapped or not.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_a_tiled_layer_at_a_fractional_place_matches_one_texture() {
+        use iced_texture_cache::PixelSnap;
+        let mut failed = Vec::new();
+        for at in [(30.4, 29.65), (30.25, 30.5), (29.5, 30.49), (29.75, 29.25)] {
+            for snap in [PixelSnap::LayoutOnly, PixelSnap::Never] {
+                let one = layer_shot(headless_wgpu, at, snap, false);
+                let tiles = layer_shot(headless_wgpu, at, snap, true);
+                let differing = one.iter().zip(&tiles).filter(|(a, b)| a != b).count();
+                println!(
+                    "gpu: {at:?}, {snap:?}: tiles vs one texture {differing} bytes (worst {})",
+                    worst(&tiles, &one)
+                );
+                if differing != 0 {
+                    failed.push((at, snap));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "differ at {failed:?}");
+    }
+
+    /// D62: wgpu's filter, backdrop and named-glass stores/composites meet
+    /// their independent linear-light references. The complex rounded-glass
+    /// scenes are checked at every byte, whole versus tiled, by the test
+    /// above; comparing their final bytes to tiny-skia is not their contract.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_filter_stores_and_composites_meet_the_reference() {
+        assert_filter_stores_and_composites_meet_the_reference(headless_wgpu);
+    }
+
+    /// On the GPU, tiles and chunks give exactly what that backend's one
+    /// texture gives. The CPU test establishes the same invariant in its
+    /// encoded-byte space; the independent probe above establishes each
+    /// backend's own expected store/composite.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_filtered_pictures_past_one_texture_match_one_texture() {
+        let _ = assert_filtered_pictures_match_one_texture(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_a_backdrop_over_a_tiled_root_matches_one_texture() {
+        let _ = assert_a_backdrop_over_a_tiled_root_matches_one_texture(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_a_backdrop_over_a_minified_tiled_root_matches_one_texture() {
+        let _ =
+            assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(headless_wgpu, true);
+        let _ =
+            assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(headless_wgpu, false);
+
+        assert_minified_backdrop_reduction_meets_the_reference(headless_wgpu);
+    }
+}

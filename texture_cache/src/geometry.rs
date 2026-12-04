@@ -423,79 +423,6 @@ pub(crate) fn content_shape(bounds: Rectangle, content: Rectangle) -> Rectangle 
     }
 }
 
-/// What the rounded corners of a box of `size` take away at `point` (in the
-/// box's own units, from its top-left), as a factor on the straight-edge
-/// coverage a rasteriser already gives: `1` outside every corner's square;
-/// inside one, [`rounded_coverage`]'s value over the straight edges' own,
-/// both measured through `from_device`'s Jacobian along their normals, so
-/// that the rasteriser's coverage times this factor is the rounded
-/// coverage — without covering a straight edge twice. `radii` are clamped
-/// as there.
-///
-/// `context.wgsl`'s `corner_coverage` is the same; keep the two in step.
-#[cfg(feature = "tiny-skia")]
-pub(crate) fn corner_coverage(
-    point: Point,
-    size: Size,
-    radii: [f32; 4],
-    from_device: Affine,
-) -> f32 {
-    let (width, height) = (size.width, size.height);
-    let [top_left, top_right, bottom_right, bottom_left] = clamp_radii(size, radii);
-    let (x, y) = (point.x, point.y);
-    let [xx, yx, xy, yy, _, _] = from_device.to_array();
-    let corners = [
-        (top_left, top_left, top_left, x < top_left && y < top_left),
-        (
-            top_right,
-            width - top_right,
-            top_right,
-            x > width - top_right && y < top_right,
-        ),
-        (
-            bottom_right,
-            width - bottom_right,
-            height - bottom_right,
-            x > width - bottom_right && y > height - bottom_right,
-        ),
-        (
-            bottom_left,
-            bottom_left,
-            height - bottom_left,
-            x < bottom_left && y > height - bottom_left,
-        ),
-    ];
-    let mut arc = f32::NEG_INFINITY;
-    for (radius, centre_x, centre_y, within) in corners {
-        if radius > 0.0 && within {
-            let (away_x, away_y) = (x - centre_x, y - centre_y);
-            let reach = away_x.hypot(away_y);
-            if reach > 0.0 {
-                let (nx, ny) = (away_x / reach, away_y / reach);
-                let per_pixel = (xx * nx + yx * ny).hypot(xy * nx + yy * ny);
-                if per_pixel > 0.0 {
-                    arc = arc.max((reach - radius) / per_pixel);
-                }
-            }
-        }
-    }
-    if arc == f32::NEG_INFINITY {
-        return 1.0;
-    }
-    let (across_x, across_y) = (xx.hypot(xy), yx.hypot(yy));
-    let sides = (-x / across_x)
-        .max((x - width) / across_x)
-        .max(-y / across_y)
-        .max((y - height) / across_y);
-    let straight = (0.5 - sides).clamp(0.0, 1.0);
-    let rounded = (0.5 - sides.max(arc)).clamp(0.0, 1.0);
-    if straight > 0.0 {
-        rounded / straight
-    } else {
-        0.0
-    }
-}
-
 /// Scales `radii` down together until no two on the same side exceed it.
 ///
 /// Both backends clamp through this: the software mask per pixel, the wgpu
@@ -570,6 +497,10 @@ pub(crate) struct CompositeGeometry {
     /// texture's origin, at the layout's own size. A warp is defined on
     /// this rectangle, not on the padded one.
     pub content_bounds: Rectangle,
+    /// How far, in layout units, the content lands inside the texture: the
+    /// bleed made a whole number of texels (D104), so a texture at rest at
+    /// a fractional device scale still lies on the device grid.
+    pub inset: f32,
 }
 
 /// Sizes the texture for `bounds` padded by `bleed` logical pixels on every
@@ -607,17 +538,18 @@ pub(crate) fn composite_geometry(
         None => (bounds.x, bounds.y),
     };
 
-    // Finite, whatever the layout says (an infinite extent records as the
-    // largest finite one).
-    let padded = Size::new(
-        (bounds.width.ceil().max(1.0) + 2.0 * bleed as f32).min(f32::MAX),
-        (bounds.height.ceil().max(1.0) + 2.0 * bleed as f32).min(f32::MAX),
-    );
     // The layer's own resolution, whatever its extent: a tiled layer
     // addresses a window of this grid around what is in view
     // (`node::addressed`), so content far away never lowers the resolution
     // of what is near.
     let texture_scale = scale * supersample;
+    let inset = bleed_inset(bleed, texture_scale);
+    // Finite, whatever the layout says (an infinite extent records as the
+    // largest finite one).
+    let padded = Size::new(
+        (bounds.width.ceil().max(1.0) + 2.0 * inset).min(f32::MAX),
+        (bounds.height.ceil().max(1.0) + 2.0 * inset).min(f32::MAX),
+    );
     // Whole texels, rounded as ever; in `f64` past `f32`'s range. A count
     // past `u32` saturates `physical` only: such a layer is tiled, and its
     // extent is kept whole.
@@ -632,8 +564,8 @@ pub(crate) fn composite_geometry(
     let length = |texels: f64| (texels / f64::from(texture_scale)).min(f64::from(f32::MAX)) as f32;
     let physical = Size::new(texels(padded.width) as u32, texels(padded.height) as u32);
     let cache_bounds = Rectangle {
-        x: origin_x - bleed as f32,
-        y: origin_y - bleed as f32,
+        x: origin_x - inset,
+        y: origin_y - inset,
         width: length(texels(padded.width)),
         height: length(texels(padded.height)),
     };
@@ -650,6 +582,24 @@ pub(crate) fn composite_geometry(
         texture_scale,
         cache_bounds,
         content_bounds,
+        inset,
+    }
+}
+
+/// D104: how far, in layout units, content padded by `bleed` logical pixels
+/// lands inside a texture of `texture_scale` texels a unit: `bleed` made
+/// whole texels, rounded up (at 1.25, 2 logical pixels are 2.5 texels: 3,
+/// i.e. 2.4 logical), so the content's texel origin, and with an at-rest
+/// texture (`supersample` 1) its device origin, is whole. At least `bleed`,
+/// less than `bleed + 1 / texture_scale`; `bleed` for a scale that gives no
+/// finite count.
+pub(crate) fn bleed_inset(bleed: u32, texture_scale: f32) -> f32 {
+    let texels = (bleed as f32 * texture_scale).ceil();
+    let inset = texels / texture_scale;
+    if inset.is_finite() && texels > 0.0 {
+        inset
+    } else {
+        bleed as f32
     }
 }
 
@@ -852,14 +802,13 @@ pub(crate) fn tile_window(bounds: Rectangle, layer: Rectangle, scale: f32) -> [f
 pub(crate) struct Cut(std::sync::Arc<[[f64; 4]]>);
 
 impl Cut {
-    /// The most rectangles a cut holds: the composite shader carries them in
-    /// its uniform. Past it, the two whose union adds the least area are
-    /// merged, by what is painted alone — never by where a texture lies.
-    pub(crate) const MAX_RECTS: usize = 8;
+    /// Inline capacity of the legacy GPU composite uniform, never a limit
+    /// on painted geometry. Larger unions use an uncapped drawing route.
+    pub(crate) const INLINE_RECTS: usize = 8;
 
     /// The union of `rects` (`[x0, y0, x1, y1]`), without those another
-    /// holds, merged down to [`MAX_RECTS`](Self::MAX_RECTS). `None` for an
-    /// empty union, or one that is not finite.
+    /// holds. The entire union is retained; storage partitions never add
+    /// painted area. `None` for an empty union, or one that is not finite.
     pub(crate) fn new(rects: impl IntoIterator<Item = [f64; 4]>) -> Option<Self> {
         let holds = |outer: &[f64; 4], inner: &[f64; 4]| {
             outer[0] <= inner[0]
@@ -878,36 +827,10 @@ impl Cut {
             kept.retain(|other| !holds(&rect, other));
             kept.push(rect);
         }
-        let area = |r: &[f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
-        let union = |a: &[f64; 4], b: &[f64; 4]| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
-        };
-        while kept.len() > Self::MAX_RECTS {
-            let mut best = (f64::INFINITY, 0, 1);
-            for i in 0..kept.len() {
-                for j in i + 1..kept.len() {
-                    let added = area(&union(&kept[i], &kept[j])) - area(&kept[i]) - area(&kept[j]);
-                    if added < best.0 {
-                        best = (added, i, j);
-                    }
-                }
-            }
-            let (_, i, j) = best;
-            let merged = union(&kept[i], &kept[j]);
-            let _ = kept.remove(j);
-            kept[i] = merged;
-            kept.retain(|other| *other == merged || !holds(&merged, other));
-        }
         (!kept.is_empty()).then(|| Self(kept.into()))
     }
 
     /// Its rectangles' edges, `[x0, y0, x1, y1]`.
-    #[cfg(feature = "wgpu")]
     pub(crate) fn rects(&self) -> &[[f64; 4]] {
         &self.0
     }
@@ -1927,8 +1850,9 @@ mod tests {
     #[test]
     fn a_placed_page_shows_its_content_exactly_where_the_policy_says() {
         // Ties the three rules `Pager::draw` composes together: the policy
-        // places the origin, `composite_geometry` insets it by `BLEED`, and
-        // the record puts the content `BLEED` back in. The snap must displace
+        // places the origin, `composite_geometry` insets it by `BLEED` made
+        // whole texels (`inset`, D104), and the record puts the content
+        // `inset` back in. The snap must displace
         // the *image*; if it leaked into the recorded content instead, the
         // texture (recorded once, reused all slide) would carry a stale
         // sub-pixel phase.
@@ -1946,7 +1870,7 @@ mod tests {
         ] {
             let placed = pager_page_bounds(FilterQuality::CatmullRom, mode, page, pager, scale);
             let composite = composite_geometry(BLEED, placed, scale, 1.0, None);
-            let on_screen = composite.cache_bounds.x + BLEED as f32;
+            let on_screen = composite.cache_bounds.x + composite.inset;
 
             assert!(
                 (on_screen - expected).abs() < 1e-6,
@@ -1974,6 +1898,38 @@ mod tests {
         // The texture rounds up to whole pixels; the content does not grow
         // with it.
         assert!(geometry.cache_bounds.width >= 34.5);
+    }
+
+    /// D104: at rest (`LayoutOnly`, no supersample) the texture's first
+    /// texel and the content's origin inside it are whole device pixels at
+    /// every scale, fractional ones included (1.25: a 2-logical-pixel bleed
+    /// is 2.5 device pixels, made 3), with at least `bleed` logical pixels
+    /// of padding and at most one texel more. In `f64` from the `f32`
+    /// geometry, to within `f32`'s rounding of the logical values.
+    #[test]
+    fn a_resting_texture_lies_on_the_device_grid_at_every_scale() {
+        let mut off = Vec::new();
+        for scale in [0.75_f32, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            for anchor in [Point::new(12.37, 14.61), Point::new(3.5, 7.25)] {
+                let bounds = Rectangle::new(anchor, Size::new(240.0, 40.0));
+                let g = composite_geometry(2, bounds, scale, 1.0, Some(anchor));
+                let device = f64::from(g.cache_bounds.x) * f64::from(scale);
+                let inset = f64::from(g.inset) * f64::from(scale);
+                let whole = |v: f64| (v - v.round()).abs() < 1e-3;
+                if !whole(device) || !whole(inset) {
+                    off.push((scale, device, inset));
+                }
+                assert!(
+                    g.inset >= 2.0 && g.inset * scale < 2.0 * scale + 1.0,
+                    "{scale}"
+                );
+                assert!(
+                    (g.content_bounds.x - g.cache_bounds.x - g.inset).abs() < 1e-4,
+                    "{scale}"
+                );
+            }
+        }
+        assert!(off.is_empty(), "off the device grid: {off:?}");
     }
 
     #[test]

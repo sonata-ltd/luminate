@@ -225,10 +225,9 @@ mod tests {
             ))
             .expect("a GPU adapter");
         let gpu = crate::renderer::gpu_for_tests(&renderer).expect("a wgpu renderer");
-        if gpu.format.is_srgb() {
-            return; // loads decode: a gamma-corrected build hashes decoded bytes.
-        }
-        let bgra = matches!(gpu.format, wgpu::TextureFormat::Bgra8Unorm);
+        // The shader's byte path, on a plain unorm texture (loads are the
+        // stored bytes); caches, sRGB-typed, are `an_srgb_texture_hashes_its_stored_bytes`.
+        let format = wgpu::TextureFormat::Rgba8Unorm;
         let (device, queue) = (&gpu.device, &gpu.queue);
         let pipeline = HashPipeline::new(device);
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
@@ -253,20 +252,14 @@ mod tests {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: gpu.format,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
             let upload = |texels: &[u8]| {
-                let mut bytes = texels.to_vec();
-                if bgra {
-                    for texel in bytes.chunks_mut(4) {
-                        texel.swap(0, 2);
-                    }
-                }
                 queue.write_texture(
                     texture.as_image_copy(),
-                    &bytes,
+                    texels,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(width * 4),

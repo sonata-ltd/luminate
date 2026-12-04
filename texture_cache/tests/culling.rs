@@ -25,8 +25,8 @@ use iced::{Color, Degrees, Event, Length, Padding, Point, Rectangle, Size, Vecto
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::report::{self, ChildReport, DrawReport, DrawReporting};
 use iced_texture_cache::testing::{
-    DiscoveryCounts, cull_members, derived_textures, discovery_counts, exact_sampling, force_tiles,
-    glass_records, headless_tiny_skia, holds_texture, reset_discovery_counts,
+    DiscoveryCounts, cull_members, derived_textures, discovery_counts, force_tiles, glass_records,
+    headless_tiny_skia, holds_texture, reset_discovery_counts,
 };
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{Renderer, TextureCache, stack};
@@ -52,7 +52,6 @@ const ORANGE: Color = Color::from_rgb(1.0, 0.6, 0.0);
 const SIZE: Size = Size::new(200.0, 100.0);
 
 fn set_up() {
-    exact_sampling(true);
     force_tiles(false);
     cull_members(true);
 }
@@ -1260,6 +1259,128 @@ fn list_with_released(cache: TextureCache, glass: bool, reference: bool) -> El<'
     iced_texture_cache::row![pane, layer(list).auto_invalidate(reference)].into()
 }
 
+/// Opt-in diagnostic owners only; byte materialization is deferred until the
+/// sequence ends or an existing pixel assertion is about to report a failure.
+#[derive(Default)]
+struct CullingTrace {
+    frames: Vec<PublicationFrame>,
+}
+
+struct PublicationFrame {
+    frame: usize,
+    actual: Option<iced_texture_cache::testing::HeldSnapshotVersion>,
+    reference: Option<iced_texture_cache::testing::HeldSnapshotVersion>,
+}
+
+impl CullingTrace {
+    fn capture(
+        &mut self,
+        frame: usize,
+        actual: (&Renderer, &TextureCache),
+        reference: (&Renderer, &TextureCache),
+        shots: (&[u8], &[u8]),
+    ) {
+        use iced_texture_cache::testing::{hold_snapshot_version, snapshot_version};
+        if std::env::var_os("LUMINATE_TRACE_CULLING_PUBLICATION").is_none() {
+            return;
+        }
+        eprintln!(
+            "culling frame={frame} raw={:?} versions={:?} screen_diff={} bounds={:?} first={:?}",
+            (
+                holds_texture(actual.0, actual.1.id()),
+                holds_texture(reference.0, reference.1.id())
+            ),
+            (
+                snapshot_version(actual.0, actual.1),
+                snapshot_version(reference.0, reference.1)
+            ),
+            differing(shots.0, shots.1),
+            where_differing(shots.0, shots.1),
+            shots
+                .0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(shots.1.as_chunks::<4>().0)
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+                .map(|(index, (a, b))| (index % 200, index / 200, *a, *b)),
+        );
+        self.frames.push(PublicationFrame {
+            frame,
+            actual: hold_snapshot_version(actual.0, actual.1),
+            reference: hold_snapshot_version(reference.0, reference.1),
+        });
+    }
+
+    fn dump(&self, actual: &mut Renderer, reference: &mut Renderer) {
+        use iced_texture_cache::testing::{
+            held_snapshot_geometry_equal, held_snapshot_level_bytes, held_snapshot_level0_layout,
+        };
+        let mut previous_actual = None;
+        let mut previous_reference = None;
+        for (
+            index,
+            PublicationFrame {
+                frame,
+                actual: a,
+                reference: b,
+            },
+        ) in self.frames.iter().enumerate()
+        {
+            let a_bytes = a
+                .as_ref()
+                .and_then(|held| held_snapshot_level_bytes(actual, held, 0));
+            let b_bytes = b
+                .as_ref()
+                .and_then(|held| held_snapshot_level_bytes(reference, held, 0));
+            let pair_geometry = a
+                .as_ref()
+                .zip(b.as_ref())
+                .map(|(a, b)| held_snapshot_geometry_equal(a, b));
+            let prior_geometry = index.checked_sub(1).map(|previous| {
+                let PublicationFrame {
+                    actual: previous_a,
+                    reference: previous_b,
+                    ..
+                } = &self.frames[previous];
+                (
+                    a.as_ref()
+                        .zip(previous_a.as_ref())
+                        .map(|(a, previous)| held_snapshot_geometry_equal(a, previous)),
+                    b.as_ref()
+                        .zip(previous_b.as_ref())
+                        .map(|(b, previous)| held_snapshot_geometry_equal(b, previous)),
+                )
+            });
+            eprintln!(
+                "culling native frame={frame} sizes={:?} exact_pair={:?} exact_prior={:?} geometry_pair={pair_geometry:?} geometry_prior={prior_geometry:?} layouts={:?}",
+                (
+                    a_bytes.as_ref().map(|(size, _)| size),
+                    b_bytes.as_ref().map(|(size, _)| size)
+                ),
+                a_bytes.as_ref().zip(b_bytes.as_ref()).map(|(a, b)| a == b),
+                (
+                    a_bytes
+                        .as_ref()
+                        .zip(previous_actual.as_ref())
+                        .map(|(a, p)| a == p),
+                    b_bytes
+                        .as_ref()
+                        .zip(previous_reference.as_ref())
+                        .map(|(b, p)| b == p)
+                ),
+                (
+                    a.as_ref().map(held_snapshot_level0_layout),
+                    b.as_ref().map(held_snapshot_level0_layout)
+                ),
+            );
+            previous_actual = a_bytes;
+            previous_reference = b_bytes;
+        }
+    }
+}
+
 /// Frames of `scene` (built around a cache) with `events`, each compared
 /// with a window drawn in full given the same events (around a cache of its
 /// own); the texture of the cache held after each frame.
@@ -1270,11 +1391,26 @@ fn held_after_each_frame(
     scene: &dyn Fn(TextureCache, usize, bool) -> El<'static>,
     events: &dyn Fn(usize) -> Vec<Event>,
 ) -> Vec<bool> {
+    held_after_each_frame_with_native_lifetime(renderer, frames, cache, scene, events, false)
+}
+
+fn held_after_each_frame_with_native_lifetime(
+    renderer: fn() -> Renderer,
+    frames: usize,
+    cache: &TextureCache,
+    scene: &dyn Fn(TextureCache, usize, bool) -> El<'static>,
+    events: &dyn Fn(usize) -> Vec<Event>,
+    require_native_lifetime: bool,
+) -> Vec<bool> {
+    use iced_texture_cache::testing::hold_snapshot_version;
+
+    let mut native = Vec::new();
     let kept_in_full = TextureCache::new();
     let mut window = Window::new(renderer());
     let mut fresh = Window::new(renderer());
     let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
     let mut held = Vec::new();
+    let mut trace = CullingTrace::default();
     for frame in 0..frames {
         let events = events(frame);
         reset_discovery_counts();
@@ -1283,11 +1419,75 @@ fn held_after_each_frame(
         cull_members(false);
         let reference = fresh.frame_with(scene(kept_in_full.clone(), frame, true), &events, cursor);
         cull_members(true);
+        trace.capture(
+            frame,
+            (&window.renderer, cache),
+            (&fresh.renderer, &kept_in_full),
+            (&shot, &reference),
+        );
+        if differing(&shot, &reference) != 0 {
+            trace.dump(&mut window.renderer, &mut fresh.renderer);
+        }
         assert_eq!(differing(&shot, &reference), 0, "frame {frame}: {work:?}");
         assert_eq!(work.fallbacks, 0, "frame {frame}: {work:?}");
         held.push(holds_texture(&window.renderer, cache.id()));
+        if require_native_lifetime {
+            native.push(PublicationFrame {
+                frame,
+                actual: hold_snapshot_version(&window.renderer, cache),
+                reference: hold_snapshot_version(&fresh.renderer, &kept_in_full),
+            });
+        }
+    }
+    trace.dump(&mut window.renderer, &mut fresh.renderer);
+    if require_native_lifetime {
+        assert_native_survives_raw_drop(&native, &mut window.renderer, &mut fresh.renderer);
     }
     held
+}
+
+/// The source selected before the scroll survives independently of raw
+/// storage. Materialize bytes only after the original six-frame schedule.
+fn assert_native_survives_raw_drop(
+    frames: &[PublicationFrame],
+    actual: &mut Renderer,
+    reference: &mut Renderer,
+) {
+    use iced_texture_cache::testing::{held_snapshot_geometry_equal, held_snapshot_level_bytes};
+
+    assert_eq!(frames.len(), 6);
+    let before = frames[2]
+        .actual
+        .as_ref()
+        .expect("native source before scroll");
+    let dropped = frames[3]
+        .actual
+        .as_ref()
+        .expect("native source in drop frame");
+    let expected = frames[3]
+        .reference
+        .as_ref()
+        .expect("full traversal native source");
+    assert!(held_snapshot_geometry_equal(before, dropped));
+    assert!(held_snapshot_geometry_equal(dropped, expected));
+    let before = held_snapshot_level_bytes(actual, before, 0).expect("complete prior native bytes");
+    let dropped =
+        held_snapshot_level_bytes(actual, dropped, 0).expect("complete drop-frame native bytes");
+    let expected =
+        held_snapshot_level_bytes(reference, expected, 0).expect("complete reference native bytes");
+    assert_eq!(
+        dropped, before,
+        "raw release preserves the complete selected source"
+    );
+    assert_eq!(dropped, expected, "native source matches full traversal");
+    assert!(
+        frames[5].actual.is_none(),
+        "publication closes at original frame 5"
+    );
+    assert!(
+        frames[5].reference.is_none(),
+        "reference publication closes at frame 5"
+    );
 }
 
 /// The wheel: 1 000 px down at frame 3, back up at frame 7.
@@ -1323,22 +1523,30 @@ fn assert_a_member_culled_away_is_released(renderer: fn() -> Renderer) {
 
 fn assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it(renderer: fn() -> Renderer) {
     set_up();
-    // A pane of glass ahead of the list reads the member's texture in
-    // frames 0–3, the frame of the drop included: it stays past frame 3's
-    // boundary for that use, and goes at frame 4's, the first frame it is
-    // not used in.
-    let held = held_after_each_frame(
+    // D19 reads the previous completed immutable source in frame 3, not
+    // the culled raw cache. Raw storage can be reclaimed at that boundary;
+    // the selected native source must still match the complete reference,
+    // and its publication closes after the original no-reader interval.
+    let held = held_after_each_frame_with_native_lifetime(
         renderer,
         6,
         &TextureCache::new(),
         &|cache, frame, reference| list_with_released(cache, frame <= 3, reference),
         &away_and_back,
+        true,
     );
     assert_eq!(
-        held,
-        [true, true, true, true, false, false],
-        "texture held after each frame"
+        &held[..3],
+        &[true; 3],
+        "raw source is available while in view"
     );
+    assert_eq!(
+        &held[4..],
+        &[false; 2],
+        "raw source is reclaimed by the original frame-4 bound"
+    );
+    // Frame 3 may retain raw storage or release it: the independent native
+    // bytes/geometry proof above is mandatory on both backends either way.
 }
 
 /// A live list whose row 30 (1 500 px down) holds a member drawn into
@@ -1498,15 +1706,117 @@ fn list_with_tiled(cache: TextureCache, glass: bool, reference: bool) -> El<'sta
             .direction(hidden())
             .height(100.0);
     let pane: El<'static> = if glass {
-        iced_texture_cache::frosted(cache)
-            .radius(2.0)
-            .width(30.0)
-            .height(30.0)
-            .into()
+        let pane = iced_texture_cache::frosted(cache);
+        let pane = if std::env::var_os("LUMINATE_CULLING_PANE_CONTROL").is_some() {
+            pane.with_mapping(
+                iced_texture_cache::effect::Mapping::new(
+                    iced_animate::transform::Homography::IDENTITY,
+                )
+                .expect("the identity is a valid mapping"),
+            )
+        } else {
+            pane
+        };
+        pane.radius(2.0).width(30.0).height(30.0).into()
     } else {
         space().width(30.0).into()
     };
     iced_texture_cache::row![pane, layer(list).auto_invalidate(reference)].into()
+}
+
+/// The visible pane samples rows 1050..1080 of its source: authored content
+/// far outside the screen's 100-pixel viewport, with no filter edge support.
+fn far_source_pane_scene(cache: &TextureCache, color: Color) -> El<'static> {
+    let top: El<'static> = layer(solid(color, 40.0, 1100.0))
+        .cache(cache.clone())
+        .into();
+    let mut rows = vec![top];
+    rows.extend((1..40).map(cell));
+    let list =
+        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+            .direction(hidden())
+            .height(100.0);
+    let pane = iced_texture_cache::frosted(cache.clone())
+        .radius(0.0)
+        .filter(iced_animate::filter::Filter::Brightness(1.0))
+        .with_mapping(iced_texture_cache::effect::Mapping::with_translation(
+            Vector::new(0.0, -1050.0),
+        ))
+        .width(30.0)
+        .height(30.0);
+    iced_texture_cache::row![pane, layer(list).auto_invalidate(true)].into()
+}
+
+fn assert_a_pane_mapping_retains_offscreen_source_content(renderer: fn() -> Renderer) {
+    use iced_texture_cache::testing::{held_snapshot_level_bytes, hold_snapshot_version};
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            force_tiles(false);
+            cull_members(true);
+        }
+    }
+    set_up();
+    let _restore = Restore;
+    force_tiles(true);
+    cull_members(false);
+    let source = TextureCache::new();
+    let mut window = Window::new(renderer());
+    let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
+    let mut shots = Vec::new();
+    let mut versions = Vec::new();
+    for frame in 0..6 {
+        let events = match frame {
+            2 => vec![wheel(-2500.0)],
+            4 => vec![wheel(2500.0)],
+            _ => Vec::new(),
+        };
+        if frame == 4 {
+            source.invalidate();
+        }
+        let color = if frame < 4 { RED } else { BLUE };
+        shots.push(window.frame_with(far_source_pane_scene(&source, color), &events, cursor));
+        versions.push(hold_snapshot_version(&window.renderer, &source));
+    }
+    // Preserve all six boundaries before any diagnostic native readback.
+    // In frame 4 the source really repaints blue; only frame 5 may select it.
+    for (frame, shot) in shots.iter().enumerate() {
+        let expected = match frame {
+            0 => [255; 4],
+            5 => [0, 0, 255, 255],
+            _ => [255, 0, 0, 255],
+        };
+        for y in 0..30 {
+            for x in 0..30 {
+                let at = (y * SIZE.width as usize + x) * 4;
+                assert_eq!(
+                    &shot[at..at + 4],
+                    &expected,
+                    "frame {frame} pane ({x}, {y})"
+                );
+            }
+        }
+    }
+    let mut native = |frame: usize| {
+        held_snapshot_level_bytes(
+            &mut window.renderer,
+            versions[frame].as_ref().expect("completed source version"),
+            0,
+        )
+        .expect("complete native source bytes")
+    };
+    let before = native(1);
+    assert_eq!(
+        native(3),
+        before,
+        "viewport tile eviction is not source damage"
+    );
+    assert_ne!(
+        native(5),
+        before,
+        "the actual blue repaint changes the source"
+    );
 }
 
 fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> Renderer) {
@@ -1526,6 +1836,7 @@ fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> R
         _ => Vec::new(),
     };
     let mut rows = Vec::new();
+    let mut trace = CullingTrace::default();
     for frame in 0..11 {
         let records = glass_records();
         let shot = window.frame_with(
@@ -1542,9 +1853,19 @@ fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> R
             cursor,
         );
         cull_members(true);
+        trace.capture(
+            frame,
+            (&window.renderer, &cache),
+            (&fresh.renderer, &kept_in_full),
+            (&shot, &reference),
+        );
+        if differing(&shot, &reference) != 0 {
+            trace.dump(&mut window.renderer, &mut fresh.renderer);
+        }
         assert_eq!(differing(&shot, &reference), 0, "frame {frame}");
         rows.push((recorded, derived));
     }
+    trace.dump(&mut window.renderer, &mut fresh.renderer);
     force_tiles(false);
     // (glass inputs recorded that frame, (derived handles kept, held)) after
     // each frame.
@@ -1998,6 +2319,8 @@ both! {
     a_member_culled_away_is_released => assert_a_member_culled_away_is_released;
     a_member_used_in_the_frame_it_is_dropped_stays_for_it =>
         assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it;
+    a_pane_mapping_retains_offscreen_source_content =>
+        assert_a_pane_mapping_retains_offscreen_source_content;
     a_dropped_members_derived_textures_follow_the_rule =>
         assert_a_dropped_members_derived_textures_follow_the_rule;
     a_visible_transformed_member_stays_selected =>
