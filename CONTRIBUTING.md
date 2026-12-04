@@ -20,6 +20,12 @@ with different target directories can go side by side. Its package lane
 own under the target directory, seeded from yours, which it only reads.
 `CI_LANES="package fmt"` runs only the named lanes (not a full ci).
 
+The package lane checks the unit and integration tests in each archive with default
+and all features. It also runs the animation doctests in both configurations.
+Tests that use the private filter, gradient, and coverage reference crates run
+from the checkout, alongside the workspace examples. Cargo removes path-only
+dev-dependencies when it generates a release manifest.
+
 ## Commits
 
 Keep each commit to one logical change. Use a conventional commit subject

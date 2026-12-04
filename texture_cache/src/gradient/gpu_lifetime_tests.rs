@@ -350,6 +350,29 @@ fn capture(
     gpu: &crate::record::GpuContext,
     shape: Rectangle,
 ) -> Vec<u8> {
+    capture_over(
+        primitive,
+        pipeline,
+        gpu,
+        shape,
+        &[0; 1024],
+        Rectangle {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        },
+    )
+}
+
+fn capture_over(
+    primitive: &GradientPrimitive,
+    pipeline: &mut GradientPipeline,
+    gpu: &crate::record::GpuContext,
+    shape: Rectangle,
+    background: &[u8],
+    clip: Rectangle<u32>,
+) -> Vec<u8> {
     let size = Size::new(16, 16);
     primitive.prepare(
         pipeline,
@@ -370,7 +393,7 @@ fn capture(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: crate::CACHE_FORMAT,
+            format: pipeline.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -380,7 +403,7 @@ fn capture(
     );
     gpu.queue.write_texture(
         target.render().texture().as_image_copy(),
-        &[0u8; 16 * 16 * 4],
+        background,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(64),
@@ -391,17 +414,7 @@ fn capture(
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    primitive.render(
-        pipeline,
-        &mut encoder,
-        target.render(),
-        &Rectangle {
-            x: 0,
-            y: 0,
-            width: 16,
-            height: 16,
-        },
-    );
+    primitive.render(pipeline, &mut encoder, target.render(), &clip);
     gpu.queue.submit([encoder.finish()]);
     crate::renderer::read_back(gpu, target.render(), size)
 }
@@ -568,6 +581,114 @@ fn actual_recording_refreshes_fallback_owner_before_replacing_source() {
     );
 }
 
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn interactive_software_adapter_blends_the_retained_raster_exactly() {
+    let renderer = headless();
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let store = crate::record::WgpuCacheStore::new(gpu.clone(), Font::DEFAULT, Pixels(16.0));
+    let shape = Rectangle::new(Point::new(0.25, 0.75), Size::new(15.0, 14.0));
+    let original = iced_animate::gradient::Gradient::linear(Degrees(27.0))
+        .stop(Color::from_rgba(0.9, 0.3, 0.8, 0.65))
+        .stop(Color::from_rgba(0.2, 0.8, 0.6, 0.1))
+        .resolve_for(shape.size(), iced_animate::gradient::Encoding::Linear)
+        .unwrap();
+    let paint = GradientPaint::new(Arc::new(original), shape)
+        .with_corners(super::super::Corners::from(3.5));
+    let background: Vec<u8> = (0..256u32)
+        .flat_map(|i| [i as u8, (i * 29) as u8, (i * 11) as u8, (i * 37) as u8])
+        .collect();
+    let clip = Rectangle {
+        x: 2,
+        y: 1,
+        width: 11,
+        height: 12,
+    };
+    for format in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let mut reference = fixture_primitive(&paint, shape, false, store.gradient_frame());
+        reference.settings.gradient_store_limit = Some(0);
+        reference.settings.gradient_fallback_tile = Some(6);
+        let mut original = GradientPipeline::new(&gpu.device, &gpu.queue, format);
+        let expected = capture_over(&reference, &mut original, gpu, shape, &background, clip);
+        let mut native = fixture_primitive(&paint, shape, true, store.gradient_frame());
+        native.mode = GradientMode::Raster;
+        native.settings.gradient_fallback_tile = Some(6);
+        let mut pipeline = GradientPipeline::new(&gpu.device, &gpu.queue, format);
+        for _ in 0..2 {
+            assert_eq!(
+                capture_over(&native, &mut pipeline, gpu, shape, &background, clip),
+                expected
+            );
+            assert!(pipeline.compute.get().is_some());
+            assert!(pipeline.blit.get().is_none());
+            assert!(pipeline.shaded.is_none());
+            assert!(native.waiting.lock().unwrap().is_none());
+            pipeline.trim();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the llvmpipe adapter"]
+fn raster_blend_matches_the_unorm_alpha_at_rounding_boundaries() {
+    let renderer = headless();
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    if !gpu.is_lavapipe {
+        return;
+    }
+    let store = crate::record::WgpuCacheStore::new(gpu.clone(), Font::DEFAULT, Pixels(16.0));
+    let shape = Rectangle::with_size(Size::new(16.0, 16.0));
+    let clip = Rectangle {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    };
+    let mut reference = GradientPipeline::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let mut compute = GradientPipeline::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    // Each (alpha, source colour, destination colour) distinguishes the
+    // fixed-point conversions of a float division by 255 and a normalised
+    // texture read. The two differ by a stored colour level on these inputs.
+    for (alpha, source, under) in [
+        (52u8, 15u8, 189u8),
+        (54, 44, 240),
+        (193, 136, 174),
+        (219, 44, 191),
+        (249, 97, 144),
+    ] {
+        let opacity = f32::from(alpha) / 255.0;
+        let value = iced_animate::gradient::paint::srgb_decoded()[usize::from(source)] / opacity;
+        let color = Color::from_linear_rgba(value, value, value, opacity);
+        let resolved = iced_animate::gradient::Gradient::linear(Degrees(0.0))
+            .stop(color)
+            .resolve_for(shape.size(), iced_animate::gradient::Encoding::Linear)
+            .unwrap();
+        let paint = GradientPaint::new(Arc::new(resolved), shape);
+        let mut placed = paint.device(1.0, [0.0; 2]).unwrap();
+        placed.storage = storage_of(crate::CACHE_FORMAT);
+        assert_eq!(
+            placed.shade(paint.terms(), 0, 0),
+            [source, source, source, alpha]
+        );
+        let background = [under, under, under, 255].repeat(256);
+        let mut blit = fixture_primitive(&paint, shape, false, store.gradient_frame());
+        blit.settings.gradient_store_limit = Some(0);
+        let mut raster = fixture_primitive(&paint, shape, true, store.gradient_frame());
+        raster.mode = GradientMode::Raster;
+        let expected = capture_over(&blit, &mut reference, gpu, shape, &background, clip);
+        let result = capture_over(&raster, &mut compute, gpu, shape, &background, clip);
+        assert_eq!(
+            result[0], expected[0],
+            "alpha {alpha}, colour {source} over {under}"
+        );
+        reference.trim();
+        compute.trim();
+    }
+}
+
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
@@ -593,7 +714,11 @@ fn fixture_primitive(
     GradientPrimitive::new(
         paint,
         shape,
-        cached,
+        if cached {
+            GradientMode::Background
+        } else {
+            GradientMode::Immediate
+        },
         Arc::new(std::sync::Mutex::new(None)),
         frame,
     )

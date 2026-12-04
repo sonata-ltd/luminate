@@ -51,6 +51,73 @@ impl Tables {
         }
     }
 
+    pub(crate) fn identity_levels(&self) -> Vec<u32> {
+        let mut data = Vec::with_capacity(3 * 256 + 4096);
+        data.extend(self.linear);
+        data.extend(self.midpoint);
+        data.extend(self.cap);
+        data.extend(self.encode_buckets());
+        data
+    }
+
+    /// Rows 0..3 carry the byte tables; rows 3..19 carry the
+    /// 12-bit prefixes. Each entry has a scalar integer texture load.
+    pub(crate) fn single_levels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> wgpu::TextureView {
+        use wgpu::util::DeviceExt as _;
+        device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("single context colour levels"),
+                    size: wgpu::Extent3d {
+                        width: 256,
+                        height: 19,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Uint,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&self.identity_levels()),
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn encode_buckets(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..4096).map(|bucket| self.midpoint.partition_point(|t| *t <= bucket << 12) as u32)
+    }
+
+    /// Tables for the same fixed-point source-over on stored raster bytes.
+    /// The 12-bit prefix of a 24-bit light level identifies a bucket spanning
+    /// at most one encode threshold. The dispatch checks that threshold once.
+    /// For each source alpha, tabulate the kept destination contribution and
+    /// the output alpha at each possible destination byte.
+    pub(crate) fn raster_levels(&self) -> Vec<u32> {
+        let fixed = |x: f32| (x * ONE as f32 + 0.5).floor() as u32;
+        let mut data = Vec::with_capacity(3 * 256 + 4096 + 65_536 * 2);
+        data.extend(iced_animate::gradient::paint::srgb_decoded().map(fixed));
+        data.extend(self.cap);
+        data.extend(self.midpoint);
+        data.extend(self.encode_buckets());
+        for alpha in 0..256 {
+            let s = fixed((alpha as f32) * (1.0 / 255.0));
+            let keep = u64::from(ONE - s);
+            for k in 0..256 {
+                data.push(((u64::from(self.linear[k]) * keep + (1 << 23)) >> 24) as u32);
+                data.push(((u64::from(s) * 255 + k as u64 * keep + (1 << 23)) >> 24) as u32);
+            }
+        }
+        data
+    }
+
     /// D85: the colour byte stored for the nearest byte `nearest` at the
     /// final stored alpha byte `alpha` (`blend.wgsl`'s `blend_store_colour`).
     #[cfg(test)]
@@ -274,6 +341,7 @@ impl Presenter {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[format.remove_srgb_suffix()],
@@ -608,6 +676,22 @@ mod tests {
             l * 12.92
         } else {
             1.055 * l.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    #[test]
+    fn raster_buckets_contain_at_most_one_srgb_midpoint() {
+        let tables = Tables::new();
+        let levels = tables.raster_levels();
+        for i in 0..4096u32 {
+            let first = levels[3 * 256 + i as usize];
+            let last = ((i + 1) << 12).min(ONE + 1) - 1;
+            for value in [i << 12, last] {
+                assert_eq!(
+                    first + u32::from(value >= tables.midpoint[first as usize]),
+                    tables.encode(value)
+                );
+            }
         }
     }
 

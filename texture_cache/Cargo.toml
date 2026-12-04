@@ -10,9 +10,28 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# The examples depend on the workspace-only `luminate_examples_support` crate, which
-# cargo strips from the package; they live in the repository only.
-exclude = ["examples/**"]
+# Cargo removes path-only dev-dependencies from release manifests. Keep the
+# examples and suites using the workspace reference crates in the checkout.
+exclude = [
+    "*.orig",
+    "*.rej",
+    "*~",
+    "examples/**",
+    "build.rs",
+    "src/snapshot_quality_tests.rs",
+    "src/snapshot_quality_perimeter_tests.rs",
+    "src/snapshot_quality_baselines.tsv",
+    "tests/backdrop.rs",
+    "tests/backend.rs",
+    "tests/filters.rs",
+    "tests/frosted_compat.rs",
+    "tests/data/frosted_compat/**",
+    "tests/gradient_evidence.rs",
+    "tests/gradient_storage.rs",
+    "tests/named_group.rs",
+    "tests/transform.rs",
+    "tests/transform3d.rs",
+]
 
 [lints]
 workspace = true
@@ -35,6 +54,7 @@ tiny-skia = { workspace = true, optional = true }
 softbuffer = { version = "0.4", default-features = false, optional = true }
 iced_animate.workspace = true
 log.workspace = true
+rayon = "1.12"
 # D71's exact geometry and coverage core (`coverage`): exact rationals for the
 # certified tiers (already in Cargo.lock through image's dependencies).
 num-bigint = "=0.4.8"

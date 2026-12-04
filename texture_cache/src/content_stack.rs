@@ -13,7 +13,7 @@ use iced_core::{
 
 use crate::filter::FilterQuality;
 use crate::geometry::{lerp, snap_to_grid};
-use crate::record::TextureRenderer;
+use crate::record::SnapshotRenderer;
 
 /// A sliding page stack whose pages hold still in the layout.
 ///
@@ -353,7 +353,7 @@ impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -690,7 +690,7 @@ impl<'a, Message, Theme, Renderer> From<ContentStack<'a, Message, Theme, Rendere
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(stack: ContentStack<'a, Message, Theme, Renderer>) -> Self {
         Self::new(stack)
@@ -701,7 +701,7 @@ impl<'a, Message, Theme, Renderer> ContentStack<'a, Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     /// The pages, each a [`Layer`](crate::Layer) of its own, so that the
     /// layers inside a page are members of the page's layer, not baked into

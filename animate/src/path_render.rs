@@ -34,6 +34,7 @@ pub trait MeshSupport {
     fn draws_meshes(&self) -> bool;
 }
 
+#[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
 impl<A: MeshSupport, B: MeshSupport> MeshSupport for iced_renderer::fallback::Renderer<A, B> {
     fn draws_meshes(&self) -> bool {
         match self {

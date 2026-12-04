@@ -213,6 +213,30 @@ fn identities_left_behind_are_removed_exactly() {
     assert_eq!(handle.get(), list([Filter::Grayscale(0.0)]));
 }
 
+#[test]
+fn shortening_a_filter_list_exposes_the_declared_target() {
+    let motion = Motion::new();
+    let mut clock = FrameClock::new(&motion);
+    let key = MotionKey::unique();
+    let curve = linear(300);
+    let _ = motion.to(
+        key,
+        curve,
+        list([Filter::Brightness(2.0), Filter::Contrast(2.0)]),
+    );
+    let target = list([Filter::Brightness(1.5)]);
+    let handle = motion.to(key, curve, target.clone());
+    assert_eq!(handle.target(), target);
+    let _ = clock.run(3);
+    let sample = handle.get();
+    let [_, Filter::Contrast(contrast)] = sample.filters() else {
+        panic!("expected the outgoing contrast during interpolation: {sample:?}");
+    };
+    assert!(*contrast > 1.0 && *contrast < 2.0);
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), target);
+}
+
 /// §14.1's discrete case under an ease: the old list until progress ½,
 /// the new one from it, nothing in between.
 #[test]
@@ -458,4 +482,22 @@ fn random_retargets_never_grow_the_state() {
     // list's length; a switch holds its next list and a timeline), each
     // at most a shadow's 7 leaves.
     assert!(most <= 3 * 7 + 1, "{most}");
+}
+
+#[test]
+fn a_dropped_settled_filter_is_collected() {
+    let motion = Motion::new();
+    for _ in 0..100 {
+        let handle = motion.to(
+            MotionKey::unique(),
+            crate::curves::QUICK,
+            list([Filter::Brightness(2.0)]),
+        );
+        drop(handle);
+    }
+    for _ in 0..100 {
+        motion.end_build();
+        motion.collect();
+    }
+    assert_eq!(motion.track_count(), 0);
 }

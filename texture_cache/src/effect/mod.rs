@@ -813,7 +813,7 @@ fn order(a: f64, b: f64) -> (f64, f64) {
 /// (about ten roundings of the texel's unit area, 2e-15), which also
 /// covers the reference's quadrature (`filter_reference::disc`, within
 /// 1e-14 of the analytic cases).
-#[cfg(test)]
+#[cfg(all(test, workspace_reference_tests))]
 const AREA_ERROR: f64 = 1e-14;
 
 /// The area of `[ua, ub] × [va, vb]` (within `[0, r]²`) inside the disc of
@@ -929,9 +929,44 @@ fn theta_minus_sine(theta: f64) -> f64 {
 /// stores, which is the space filters work in (Filter Effects 1 §5).
 #[cfg(feature = "tiny-skia")]
 pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> Vec<u8> {
+    run_image(
+        pixels,
+        size,
+        job,
+        |[b, g, r, a]| [r, g, b, a].map(|v| f32::from(v) / 255.0),
+        |[r, g, b, a]| [b, g, r, a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+    )
+}
+
+/// A single materialized pass holds its source, gathered input, horizontal
+/// intermediate and output images concurrently. Keep large or multi-stage
+/// jobs on the existing tiled GPU path. The dimensional bound includes the
+/// horizontal pass (target columns by source rows).
+#[cfg(feature = "wgpu")]
+pub(crate) fn fits_native_image(size: Size<u32>, job: &FilterJob) -> bool {
+    let width = u64::from(size.width.max(job.size.width));
+    let height = u64::from(size.height.max(job.size.height));
+    // Reserve up to eight f32 RGBA images against the filter pool's budget.
+    job.mirror.is_none()
+        && job.plan.passes().len() <= 1
+        && width * height <= gpu::POOL_BUDGET / (8 * 16)
+}
+
+/// Exact layer filter on lavapipe's native cache bytes. The boundary table
+/// includes the white-at-alpha cap and the executor's working-byte rounding.
+#[cfg(feature = "wgpu")]
+pub(crate) fn run_native_image(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> Vec<u8> {
+    run_image(pixels, size, job, boundary::load, boundary::store)
+}
+
+fn run_image(
+    pixels: &[u8],
+    size: Size<u32>,
+    job: &FilterJob,
+    load: impl Fn([u8; 4]) -> [f32; 4],
+    store: impl Fn([f32; 4]) -> [u8; 4],
+) -> Vec<u8> {
     use iced_animate::filter::Image;
-    // RGBA from BGRA, and back.
-    const ORDER: [usize; 4] = [2, 1, 0, 3];
     let (width, height) = (i64::from(size.width), i64::from(size.height));
     // In the job's lattice (`FilterJob::with_anchor`): the source moved by
     // the anchor, the target and the mirror's box with it.
@@ -941,9 +976,12 @@ pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> V
         for x in 0..width {
             let at = usize::try_from((y * width + x) * 4).expect("a texel of the pixmap");
             let cut = job.corners.map_or(1.0, |mask| mask.coverage(x, y));
-            let texel: [f32; 4] =
-                std::array::from_fn(|c| f32::from(pixels[at + ORDER[c]]) / 255.0 * cut);
-            input.set(x + ax, y + ay, texel);
+            let texel = load(pixels[at..at + 4].try_into().expect("four cache bytes"));
+            input.set(
+                x.saturating_add(ax),
+                y.saturating_add(ay),
+                texel.map(|v| v * cut),
+            );
         }
     }
     let output = match job.mirror {
@@ -960,17 +998,9 @@ pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> V
         }
         None => job.plan.run(&input, job.in_lattice(job.target_rect())),
     };
-    let target = job.size;
-    let mut bytes = vec![0_u8; target.width as usize * target.height as usize * 4];
-    let w = target.width as usize;
-    for (k, texel) in output.texels().iter().enumerate() {
-        let at = k * 4;
-        if at + 4 > bytes.len() || w == 0 {
-            break;
-        }
-        for c in 0..4 {
-            bytes[at + ORDER[c]] = (texel[c].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+    let mut bytes = vec![0; job.size.width as usize * job.size.height as usize * 4];
+    for (pixel, &texel) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(output.texels()) {
+        *pixel = store(texel);
     }
     bytes
 }
@@ -1270,6 +1300,7 @@ mod tests {
     /// half an `f32` step of the value; past that, [`AREA_ERROR`] for the
     /// `f64` evaluation (see `disc_part`).
     #[test]
+    #[cfg(workspace_reference_tests)]
     fn large_corners_keep_their_coverage() {
         use filter_reference::disc::disc_cell_area;
         let mut worst = (0.0_f64, 0.0_f64, 0_i64, 0_i64);

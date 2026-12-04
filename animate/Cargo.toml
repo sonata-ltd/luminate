@@ -10,9 +10,16 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# The examples depend on the workspace-only `luminate_examples_support` crate, which
-# cargo strips from the package; they live in the repository only.
-exclude = ["examples/**"]
+# Cargo removes path-only dev-dependencies from release manifests. Keep the
+# examples and suites using the workspace reference crates in the checkout.
+exclude = [
+    "*.orig",
+    "*.rej",
+    "*~",
+    "examples/**",
+    "tests/filter_chains.rs",
+    "tests/filter_reference.rs",
+]
 
 [lints]
 workspace = true
@@ -20,7 +27,7 @@ workspace = true
 [dependencies]
 iced_core.workspace = true
 iced_graphics = { workspace = true, optional = true }
-iced_renderer.workspace = true
+iced_renderer = { workspace = true, optional = true }
 iced_wgpu = { workspace = true, optional = true }
 iced_tiny_skia = { workspace = true, optional = true }
 lyon_tessellation = { workspace = true, optional = true }
@@ -37,7 +44,7 @@ svgtypes = { workspace = true, optional = true }
 # `path_widget` test needs to build a reference canvas.
 iced = { workspace = true, features = ["tiny-skia", "wgpu", "thread-pool", "x11", "wayland", "canvas"] }
 iced_test.workspace = true
-luminate_examples_support.workspace = true
+luminate_examples_support = { workspace = true, features = ["stock-renderer"] }
 # The independent f64 reference the filter tests measure against.
 filter_reference.workspace = true
 
@@ -46,13 +53,15 @@ filter_reference.workspace = true
 svg-path = ["dep:svgtypes"]
 # The `path()` widget: draws through `iced_graphics::geometry`, which a
 # renderer offers when iced's `canvas` feature is on.
-geometry = ["dep:iced_graphics", "iced_graphics/geometry", "iced_renderer/geometry"]
-# Name iced's backend crates so the path widget knows which of them draws
-# meshes (`widget::MeshSupport`). `wgpu` also brings lyon, which the widget
-# tessellates with to project a swaying scene cheaply. Both are already in
-# any iced application's build that uses those backends.
-wgpu = ["dep:iced_wgpu", "dep:lyon_tessellation"]
-tiny-skia = ["dep:iced_tiny_skia"]
+geometry = ["dep:iced_graphics", "iced_graphics/geometry", "iced_renderer?/geometry"]
+# Stock renderer implementations of DeviceGrid and MeshSupport. The wgpu
+# path also uses lyon to tessellate meshes for perspective projection.
+wgpu = [
+    "dep:iced_wgpu", "dep:lyon_tessellation", "dep:iced_renderer",
+    # iced 0.14 selects its renderer alias and its GPU backends separately.
+    "iced_renderer/wgpu-bare", "iced_renderer/wgpu",
+]
+tiny-skia = ["dep:iced_tiny_skia", "dep:iced_renderer", "iced_renderer/tiny-skia"]
 # Pass-throughs to `iced_tiny_skia`: on Linux its softbuffer presenter refuses
 # to build without a platform, so `--all-features` (and docs.rs) needs one.
 # An iced application already enables these through `iced`.
@@ -65,3 +74,9 @@ all-features = true
 [[test]]
 name = "path_widget"
 required-features = ["geometry", "wgpu", "tiny-skia"]
+
+# The simulator uses iced's fallback renderer, whose DeviceGrid implementation
+# needs both stock backends enabled on this crate.
+[[test]]
+name = "sized"
+required-features = ["wgpu", "tiny-skia"]

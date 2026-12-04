@@ -1,10 +1,8 @@
 //! `frosted` end to end: record a source, put a pane of glass over it, read
 //! the frame back.
 //!
-//! Software backend only — `testing::headless_tiny_skia` needs no GPU and
-//! no executor, and being explicit about the backend is the point: a green
-//! run here says nothing about the wgpu chain, which is exactly why the
-//! radius is defined as a sigma rather than as a number of passes.
+//! The default suite uses headless tiny-skia. The ignored retained-blur
+//! counterpart exercises the same publication and movement on wgpu.
 
 #![cfg(feature = "tiny-skia")]
 
@@ -66,8 +64,12 @@ impl Drop for CompositionRuns {
 
 impl Harness {
     fn new(window: Size) -> Self {
+        Self::with_renderer(window, headless_tiny_skia())
+    }
+
+    fn with_renderer(window: Size, renderer: Renderer) -> Self {
         Self {
-            renderer: headless_tiny_skia(),
+            renderer,
             cache: Some(user_interface::Cache::default()),
             now: Instant::now(),
             window,
@@ -1449,7 +1451,8 @@ fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
     use iced::Point;
     use iced::advanced::renderer::Quad;
     use iced_texture_cache::{
-        Composite, FilterQuality, FrameTarget, Frost, Record, TextureRenderer as _,
+        Composite, FilterQuality, FrameTarget, Frost, Record, SnapshotRenderer as _,
+        TextureRenderer as _,
     };
 
     let mut renderer = headless_tiny_skia();
@@ -1559,35 +1562,116 @@ fn glass_over_square(source: &TextureCache, radius: f32) -> El<'_> {
 /// Test 6 of the spec.
 #[test]
 fn a_settled_frame_costs_no_blur_and_moving_the_glass_is_free() {
+    assert_retained_blur(
+        headless_tiny_skia(),
+        iced_texture_cache::testing::canonical_software_backdrop_filter_runs,
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_a_settled_frame_costs_no_blur_and_moving_the_glass_is_free() {
+    let renderer = iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(16.0),
+        Some("wgpu"),
+    ))
+    .expect("a GPU adapter is available");
+    assert_retained_blur(renderer, iced_texture_cache::testing::named_gpu_filter_runs);
+}
+
+fn assert_retained_blur(renderer: Renderer, filter_runs: fn() -> u64) {
+    use iced_texture_cache::TextureRenderer as _;
+
+    let _runs = CompositionRuns::enabled();
     let source = TextureCache::new();
-    let mut harness = Harness::new(WINDOW);
+    let mut harness = Harness::with_renderer(WINDOW, renderer);
+    let scene = |colour, radius, moved| {
+        let pane = frosted(source.clone())
+            .radius(radius)
+            .width(if moved { 32.0 } else { 40.0 })
+            .height(40.0)
+            .opacity(if moved { 0.5 } else { 1.0 });
+        stack![
+            cached(
+                source.clone(),
+                row![
+                    shape().width(32.0).height(40.0).fill(colour),
+                    shape().width(32.0).height(40.0).fill(Color::WHITE),
+                ]
+            ),
+            shape().width(64.0).height(40.0).fill(Color::WHITE),
+            container(pane).padding(iced::Padding::default().left(if moved { 20.0 } else { 0.0 })),
+        ]
+    };
+    let before = filter_runs();
+    let runs = || filter_runs() - before;
+    let first = harness.frame(scene(RED, 8.0, false));
+    assert!(first.iter().all(|&byte| byte == 255));
+    assert_eq!(runs(), 0, "the source has no completed publication yet");
 
-    let _ = harness.frame(glass_over_square(&source, 8.0));
-    assert_eq!(harness.blurs(), 1, "the first frame blurs once");
-
+    let visible = harness.frame(scene(RED, 8.0, false));
+    let sample = |frame: &[u8], x| pixel(frame, WINDOW.width as u32, x, 20);
+    let [red, g, b, a] = sample(&visible, 32);
+    assert!(red >= 254);
+    assert_eq!([b, a], [g, 255]);
+    assert!((1..255).contains(&g), "blur crosses the red/white edge");
+    assert_eq!(runs(), 1, "the published source blurs once");
     for _ in 0..5 {
-        let _ = harness.frame(glass_over_square(&source, 8.0));
+        assert_eq!(harness.frame(scene(RED, 8.0, false)), visible);
+        assert_eq!(runs(), 1);
     }
-    assert_eq!(harness.blurs(), 1, "a settled frame re-blurs nothing");
 
-    // A narrower, fainter, differently placed pane: still one blur.
-    let _ = harness.frame(stack![
-        cached(source.clone(), shape().width(40.0).height(40.0).fill(RED)),
-        frosted(source.clone())
-            .radius(8.0)
-            .width(20.0)
-            .height(20.0)
-            .opacity(0.5),
-    ]);
-    assert_eq!(harness.blurs(), 1, "moving and fading the glass is free");
+    let moved = harness.frame(scene(RED, 8.0, true));
+    assert_ne!(sample(&visible, 12), [255; 4]);
+    assert_eq!(sample(&moved, 12), [255; 4], "the pane left this pixel");
+    assert_eq!(sample(&visible, 42), [255; 4]);
+    assert_ne!(
+        sample(&moved, 42),
+        [255; 4],
+        "blur enters the new footprint"
+    );
+    let [r, faded, b, a] = sample(&moved, 32);
+    assert!(r >= 254);
+    assert_eq!([b, a], [faded, 255]);
+    // The GPU composites into a linear attachment, tiny-skia into encoded
+    // RGBA8. Blend the original sample with white in that backend's space.
+    let half = if harness.renderer.backend() == iced_texture_cache::Backend::Wgpu {
+        let linear = Color::from_rgb8(g, g, g).into_linear()[1];
+        Color::from_linear_rgba(0.0, linear.midpoint(1.0), 0.0, 1.0).into_rgba8()[1]
+    } else {
+        g.midpoint(255)
+    };
+    assert!(faded.abs_diff(half) <= 1, "expected {half}, saw {faded}");
+    assert_eq!(runs(), 1, "moving, resizing and fading reuse the blur");
 
+    let blue = Color::from_rgb8(0, 0, 255);
+    let version = |h: &Harness| {
+        iced_texture_cache::testing::snapshot_version(&h.renderer, &source)
+            .expect("published snapshot")
+            .1
+    };
+    let old_version = version(&harness);
     source.invalidate();
-    let _ = harness.frame(glass_over_square(&source, 8.0));
-    assert_eq!(harness.blurs(), 2, "a new source epoch re-blurs once");
+    assert_eq!(harness.frame(scene(blue, 8.0, false)), visible);
+    // WGPU compares recaptured bytes asynchronously and can publish a new
+    // version of the completed red frame before the blue repaint is ready.
+    let red_runs = 1 + u64::from(version(&harness) != old_version);
+    assert_eq!(runs(), red_runs, "once per published red version");
+    let repainted = harness.frame(scene(blue, 8.0, false));
+    assert_eq!(sample(&repainted, 32), [g, g, red, 255]);
+    assert_eq!(runs(), red_runs + 1, "publishing blue re-blurs once");
 
-    let _ = harness.frame(glass_over_square(&source, 16.0));
-    assert_eq!(harness.blurs(), 3, "a new radius re-blurs once");
-    assert_eq!(harness.derivatives(), 2, "and keeps the old derivative");
+    let wider = harness.frame(scene(blue, 16.0, false));
+    assert_ne!(sample(&wider, 24), sample(&repainted, 24));
+    assert_eq!(runs(), red_runs + 2, "a new radius re-blurs once");
+    assert_eq!(harness.frame(scene(blue, 8.0, false)), repainted);
+    assert_eq!(
+        runs(),
+        red_runs + 2,
+        "the previous radius is still retained"
+    );
 }
 
 /// Test 9 of the spec.

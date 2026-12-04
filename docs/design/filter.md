@@ -399,9 +399,13 @@ colour at alpha 0 now stores 0. iced's own primitives are outside it
 executor's WORKING VALUES are premultiplied ENCODED `f32`, `(P/255,
 A/255)` with `P/255 = encode(c)·α`: the software backend's cache bytes as
 they are. wgpu's caches hold `(b, A)` with `decode(b/255) = c_lin·α`.
-Every wgpu filter path (the passes on the GPU, and the executor fallback
-for oversized jobs, which loads and stores through the same shader)
-converts at the two boundaries through ONE table
+On interactive lavapipe a bounded, single-pass, unmirrored layer filter
+reads its recorded cache once, runs the image executor, and uploads the
+result to the ordinary retained layer texture. A cache hit reuses that
+texture. The size bound accounts for source rows and target columns of
+the separable intermediate. Hardware adapters, headless stores, mirrored
+jobs, larger jobs and multi-pass plans retain the existing shader route.
+Every wgpu filter path converts at the two boundaries through ONE table
 (`effect/boundary.rs`, read by `effect.wgsl`'s `to_working` and
 `to_cache`): a load un-premultiplies in linear light (straight colour
 clamped to 1; `A = 0` holds no colour), encodes, premultiplies in encoded
@@ -903,7 +907,11 @@ reads that are not feedback stay live, drawn with the scene.
   tiles, group surfaces, snapshot reads, and 3D context planes
   (`composite.wgsl` and `context.wgsl` `reconstruct_at`, `resample.rs`
   `Kernel::Nearest`), on both backends; wgpu reads it texel by texel,
-  never through the hardware's filtering. An automatic tier is resolved
+  never through the hardware's filtering. In a 3D context, geometric
+  coverage applies to the projected plane and its clips. A painted edge
+  inside a recording's transparent padding is a texel boundary: a
+  full-coverage pixel there shows the texel selected by its centre.
+  An automatic tier is resolved
   before a composite is built (`TextureRenderer::read_quality`): the
   automatic `Snap` (a software adapter's) snaps the same geometry but
   reads bilinearly; explicit `Bilinear` is bilinear everywhere. The
@@ -1223,6 +1231,13 @@ the canonical one — the source on the device lattice at its recorded scale
 — the store's derivative is kept (D57.0: anchored at the device lattice's
 origin too). Glass in a recording, and glass over a tiled layer's cells,
 keep the store's order (known-issues).
+
+For a standalone Frosted snapshot on the composition-run path, a plain
+window-anchored blur can retain the complete source and spill within the
+named derivative budget. Its final pane mask can move, resize or fade
+without changing that filter input. A pane-sized derivative can require a
+new filter pass when its sampling region changes. The CPU and GPU
+counterparts in `tests/frosted.rs` check both the filter work and the pixels.
 
 Evidence: `tests/glass_reach.rs` (`frosted` against the grid at whole and
 fractional places, and at scales 1, 1.25 and 2 for moved, scaled and turned

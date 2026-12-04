@@ -296,7 +296,7 @@ impl<T: Structure> Shared<T> {
 }
 
 /// A group of tracks a handle stands on: what `Anim` needs of them.
-pub(crate) trait Source: Send + Sync {
+pub(crate) trait Source: std::any::Any + Send + Sync {
     fn for_each(&self, f: &mut dyn FnMut(&Track));
     fn leaf_count(&self) -> usize;
 }

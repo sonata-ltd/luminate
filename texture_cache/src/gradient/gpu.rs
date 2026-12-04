@@ -428,6 +428,17 @@ const _: () = assert!(HEADERS == 128);
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
 const _: () = assert!(PARAMS_SIZE == 416 + 128 * 16 + 512 * 16);
 
+/// How a renderer services a gradient draw on first use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GradientMode {
+    /// A single-frame capture waits for the shader.
+    Immediate,
+    /// A window displays a complete CPU raster while a shader builds.
+    Background,
+    /// The window uses the CPU raster throughout the paint's lifetime.
+    Raster,
+}
+
 /// One gradient draw. Placed in device pixels in `prepare`, from iced's
 /// own placement of the primitive and the viewport's scale factor: the
 /// authoritative ones.
@@ -442,10 +453,7 @@ pub(crate) struct GradientPrimitive {
     /// counts in the other.
     settings: crate::diagnostics::GpuSettings,
     counters: Arc<crate::diagnostics::Gpu>,
-    /// Whether a pipeline it needs is built in the background (a windowed
-    /// renderer), drawing the CPU's raster until it is ready; else built at
-    /// once (a headless one: no later frame would show it).
-    background: bool,
+    mode: GradientMode,
     /// Where it tells the drawing widget it waited for a build
     /// (`GradientCache::waiting`).
     waiting: Arc<std::sync::Mutex<Option<Arc<dyn Waited>>>>,
@@ -734,14 +742,11 @@ fn packing(resolved: &iced_animate::gradient::Resolved) -> Vec<[f32; 4]> {
 }
 
 impl GradientPrimitive {
-    /// `windowed`: drawn by a window's renderer (pipelines built in the
-    /// background), not a headless one (`testing::build_gradient_pipelines_in_background`
-    /// makes a headless one build in the background too). `waiting`: the
-    /// drawing widget's `GradientCache::waiting`.
+    /// A placed draw, with the widget's readiness handle and store clock.
     pub(crate) fn new(
         paint: &GradientPaint,
         logical: Rectangle,
-        windowed: bool,
+        mode: GradientMode,
         waiting: Arc<std::sync::Mutex<Option<Arc<dyn Waited>>>>,
         frame: FrameClock,
     ) -> Self {
@@ -750,13 +755,83 @@ impl GradientPrimitive {
             paint: paint.clone(),
             logical,
             slot: AtomicUsize::new(0),
-            background: windowed || settings.gradient_background,
+            mode: if mode == GradientMode::Immediate && settings.gradient_background {
+                GradientMode::Background
+            } else {
+                mode
+            },
             settings,
             counters: crate::diagnostics::gpu(),
             waiting,
             frame,
             recording: None,
         }
+    }
+
+    fn prepare_raster(
+        &self,
+        pipeline: &mut GradientPipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        placed: Device,
+        shown: [i32; 4],
+        slot: usize,
+    ) {
+        let tile = self.settings.gradient_fallback_tile;
+        let terms = self.paint.terms();
+        let lease = self
+            .recording
+            .as_ref()
+            .map_or_else(std::sync::Weak::new, |recording| {
+                recording.retain(
+                    &self.frame,
+                    RasterKey {
+                        terms: Arc::downgrade(terms),
+                        device: placed,
+                        shown,
+                        tile,
+                    },
+                )
+            });
+        let kept = pipeline.rasters.iter_mut().find(|r| {
+            r.used.belongs_to(&self.frame)
+                && r.shown == shown
+                && r.tile == tile
+                && r.device == placed
+                && (Arc::ptr_eq(&r.terms, terms) || r.terms == *terms)
+        });
+        let raster = if let Some(kept) = kept {
+            kept.used.touch();
+            kept.leases
+                .retain(|lease| lease.upgrade().is_some_and(|lease| lease.live()));
+            if lease.strong_count() != 0 && !kept.leases.iter().any(|held| held.ptr_eq(&lease)) {
+                kept.leases.push(lease);
+            }
+            Arc::clone(&kept.raster)
+        } else {
+            let raster = Arc::new(fallback(pipeline, device, queue, self, &placed, shown));
+            pipeline.rasters.push(CachedRaster {
+                terms: Arc::clone(terms),
+                device: placed,
+                shown,
+                tile,
+                raster: Arc::clone(&raster),
+                used: FrameUse::new(&self.frame),
+                leases: if lease.strong_count() == 0 {
+                    Vec::new()
+                } else {
+                    vec![lease]
+                },
+            });
+            raster
+        };
+        pipeline.fallbacks.resize_with(slot + 1, || None);
+        pipeline.skipped.resize(slot + 1, false);
+        // Nothing that can show (or nothing made): the slot draws
+        // nothing rather than the shader on another draw's parameters.
+        pipeline.skipped[slot] = raster.tiles.is_empty();
+        pipeline.fallbacks[slot] = Some(raster);
+        self.slot.store(slot, Ordering::Relaxed);
     }
 
     pub(crate) fn in_recording(
@@ -1119,6 +1194,7 @@ impl Store {
 }
 
 pub(crate) struct GradientPipeline {
+    compute: OnceLock<super::raster_blend::Pipeline>,
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
     slots: Vec<Slot>,
@@ -1130,7 +1206,8 @@ pub(crate) struct GradientPipeline {
     skipped: Vec<bool>,
     /// The CPU fallback: a blit of the software raster, for a gradient
     /// whose segments the store cannot hold this frame.
-    blit: wgpu::RenderPipeline,
+    blit: OnceLock<wgpu::RenderPipeline>,
+    device: wgpu::Device,
     blit_layout: wgpu::BindGroupLayout,
     /// Per slot, the fallback's bind group (with its texture and uniform),
     /// when that slot fell back this frame.
@@ -1234,6 +1311,7 @@ struct CachedRaster {
 
 /// One texture of a fallback: at most the device's texture limit a side.
 struct FallbackTile {
+    compute: Option<super::raster_blend::Tile>,
     group: wgpu::BindGroup,
     texture: wgpu::Texture,
     _buffer: wgpu::Buffer,
@@ -1481,8 +1559,9 @@ impl Pipeline for GradientPipeline {
         });
         let no_snapshot = snapshot_texture(device, 1, 1);
         let destination_layout = crate::blend::destination_layout(device);
-        let (blit, blit_layout) = blit_pipeline(device, format, &destination_layout);
+        let blit_layout = blit_layout(device);
         Self {
+            compute: OnceLock::new(),
             tables: crate::blend::Tables::buffer(device),
             destination_layout,
             destination: None,
@@ -1492,7 +1571,8 @@ impl Pipeline for GradientPipeline {
             used: 0,
             shaded: None,
             skipped: Vec::new(),
-            blit,
+            blit: OnceLock::new(),
+            device: device.clone(),
             blit_layout,
             fallbacks: Vec::new(),
             rasters: Vec::new(),
@@ -1541,7 +1621,9 @@ impl Primitive for GradientPrimitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
-        pipeline.adopt(device, &self.settings, &self.counters);
+        if self.mode != GradientMode::Raster {
+            pipeline.adopt(device, &self.settings, &self.counters);
+        }
         // D70: the copy of the target the exact pass reads, as large as the
         // target (a frame or a cache of the viewport's size).
         let _ = crate::blend::Destination::ensure(
@@ -1554,7 +1636,7 @@ impl Primitive for GradientPrimitive {
         );
         let slot = pipeline.used;
         pipeline.used += 1;
-        if slot == pipeline.slots.len() {
+        while self.mode != GradientMode::Raster && slot >= pipeline.slots.len() {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iced_texture_cache gradient params"),
                 size: PARAMS_SIZE,
@@ -1593,6 +1675,10 @@ impl Primitive for GradientPrimitive {
         // D68: quantised in what the target stores, by the shader and by the
         // CPU's raster alike.
         placed.storage = storage_of(pipeline.format);
+        if self.mode == GradientMode::Raster {
+            self.prepare_raster(pipeline, device, queue, placed, shown, slot);
+            return;
+        }
         let local = Self::localise(&placed, shown, self.paint.terms());
         let mut params = Self::params(&placed, &local);
         let mut snapshot = None;
@@ -1641,7 +1727,12 @@ impl Primitive for GradientPrimitive {
         // What draws it: its variant's pipeline, or, while that is built in
         // the background, the CPU's raster (decision 4).
         let drawn = if fits {
-            pipeline.pipeline_for(device, &self.settings, variant, self.background)
+            pipeline.pipeline_for(
+                device,
+                &self.settings,
+                variant,
+                self.mode == GradientMode::Background,
+            )
         } else {
             None
         };
@@ -1656,7 +1747,7 @@ impl Primitive for GradientPrimitive {
         if fits && matches!(drawn, Some(Drawn::Shader(_))) {
             shared_out = true;
             let terms = self.paint.terms();
-            let raster_at_hand = self.background
+            let raster_at_hand = self.mode == GradientMode::Background
                 && pipeline.rasters.iter().any(|r| {
                     r.used.belongs_to(&self.frame)
                         && r.shown == shown
@@ -1737,60 +1828,7 @@ impl Primitive for GradientPrimitive {
                 );
                 crate::diagnostics::count(&self.counters.gradient_range_fallbacks);
             }
-            let terms = self.paint.terms();
-            let lease = self
-                .recording
-                .as_ref()
-                .map_or_else(std::sync::Weak::new, |recording| {
-                    recording.retain(
-                        &self.frame,
-                        RasterKey {
-                            terms: Arc::downgrade(terms),
-                            device: placed,
-                            shown,
-                            tile,
-                        },
-                    )
-                });
-            let kept = pipeline.rasters.iter_mut().find(|r| {
-                r.used.belongs_to(&self.frame)
-                    && r.shown == shown
-                    && r.tile == tile
-                    && r.device == placed
-                    && (Arc::ptr_eq(&r.terms, terms) || r.terms == *terms)
-            });
-            let raster = if let Some(kept) = kept {
-                kept.used.touch();
-                kept.leases
-                    .retain(|lease| lease.upgrade().is_some_and(|lease| lease.live()));
-                if lease.strong_count() != 0 {
-                    kept.leases.push(lease);
-                }
-                Arc::clone(&kept.raster)
-            } else {
-                let raster = Arc::new(fallback(pipeline, device, queue, self, &placed, shown));
-                pipeline.rasters.push(CachedRaster {
-                    terms: Arc::clone(terms),
-                    device: placed,
-                    shown,
-                    tile,
-                    raster: Arc::clone(&raster),
-                    used: FrameUse::new(&self.frame),
-                    leases: if lease.strong_count() == 0 {
-                        Vec::new()
-                    } else {
-                        vec![lease]
-                    },
-                });
-                raster
-            };
-            pipeline.fallbacks.resize_with(slot + 1, || None);
-            pipeline.skipped.resize(slot + 1, false);
-            // Nothing that can show (or nothing made): the slot draws
-            // nothing rather than the shader on another draw's parameters.
-            pipeline.skipped[slot] = raster.tiles.is_empty();
-            pipeline.fallbacks[slot] = Some(raster);
-            self.slot.store(slot, Ordering::Relaxed);
+            self.prepare_raster(pipeline, device, queue, placed, shown, slot);
             return;
         }
         params.counts[0] = count as u32;
@@ -1859,10 +1897,10 @@ impl Primitive for GradientPrimitive {
         }
         // What draws it: the CPU's raster, or the shader's pipeline.
         let raster = pipeline.fallbacks.get(slot).and_then(Option::as_deref);
-        // A raster's bytes, computed on threads of their own since its
-        // `prepare`, are uploaded at its first draw (`FallbackTile::upload`).
-        for tile in raster.iter().flat_map(|raster| &raster.tiles) {
-            tile.upload(&pipeline.queue);
+        if let Some(raster) = raster
+            && raster.upload_and_blend(pipeline, encoder, target.texture(), clip_bounds)
+        {
+            return;
         }
         let shaded = if raster.is_some() {
             None
@@ -1920,7 +1958,14 @@ impl Primitive for GradientPrimitive {
             clip_bounds.height,
         );
         if let Some(raster) = raster {
-            pass.set_pipeline(&pipeline.blit);
+            pass.set_pipeline(pipeline.blit.get_or_init(|| {
+                blit_pipeline(
+                    &pipeline.device,
+                    pipeline.format,
+                    &pipeline.blit_layout,
+                    &pipeline.destination_layout,
+                )
+            }));
             pass.set_bind_group(1, destination.bind_group(), &[]);
             for tile in &raster.tiles {
                 pass.set_bind_group(0, &tile.group, &[]);
@@ -2087,18 +2132,8 @@ fn blit_source(format: wgpu::TextureFormat) -> String {
     format!("{blit}\n{}\n{EXACT_OVER}", crate::blend::SHADER)
 }
 
-/// The fallback's pipeline: a blit of premultiplied bytes, over the target
-/// by the one exact blend (D70; its destination's copy in group 1).
-fn blit_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    destination_layout: &wgpu::BindGroupLayout,
-) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        source: wgpu::ShaderSource::Wgsl(blit_source(format).into()),
-    });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+fn blit_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("iced_texture_cache gradient fallback"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
@@ -2124,13 +2159,27 @@ fn blit_pipeline(
                 count: None,
             },
         ],
+    })
+}
+
+/// The fallback's pipeline: a blit of premultiplied bytes, over the target
+/// by the one exact blend (D70; its destination's copy in group 1).
+fn blit_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::BindGroupLayout,
+    destination_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("iced_texture_cache gradient fallback"),
+        source: wgpu::ShaderSource::Wgsl(blit_source(format).into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("iced_texture_cache gradient fallback"),
-        bind_group_layouts: &[&layout, destination_layout],
+        bind_group_layouts: &[layout, destination_layout],
         push_constant_ranges: &[],
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("iced_texture_cache gradient fallback"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
@@ -2155,8 +2204,7 @@ fn blit_pipeline(
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
         cache: None,
-    });
-    (pipeline, layout)
+    })
 }
 
 /// The software raster of `paint` over `rect` (device pixels: what can
@@ -2170,7 +2218,6 @@ fn fallback(
     placed: &Device,
     rect: [i32; 4],
 ) -> Fallback {
-    let paint = &primitive.paint;
     let area = |a: i32, b: i32| u64::try_from(i64::from(b) - i64::from(a)).unwrap_or(0);
     crate::diagnostics::count_by(
         &primitive.counters.gradient_raster_pixels,
@@ -2192,7 +2239,7 @@ fn fallback(
                 pipeline,
                 device,
                 queue,
-                paint,
+                primitive,
                 placed,
                 [left, top, right, bottom],
             ));
@@ -2214,19 +2261,16 @@ fn fallback_tile(
     pipeline: &GradientPipeline,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    paint: &GradientPaint,
+    primitive: &GradientPrimitive,
     placed: &Device,
     [left, top, right, bottom]: [i32; 4],
 ) -> FallbackTile {
+    let paint = &primitive.paint;
     let (w, h) = ((right - left) as u32, (bottom - top) as u32);
     let shade = {
         let (placed, terms) = (*placed, Arc::clone(paint.terms()));
         move || {
-            let bytes: Vec<u8> = placed
-                .shade_rect(&terms, [left, top, right, bottom])
-                .into_iter()
-                .flatten()
-                .collect();
+            let bytes = placed.shade_rect(&terms, [left, top, right, bottom]);
             // The refinement counts the drawing thread adds at the upload,
             // as when it rasterised the tile itself.
             (bytes, super::refinement())
@@ -2240,12 +2284,18 @@ fn fallback_tile(
     } else {
         // No thread: the closure is gone; shaded here instead (the same
         // function, the same bytes).
-        let bytes: Vec<u8> = placed
-            .shade_rect(paint.terms(), [left, top, right, bottom])
-            .into_iter()
-            .flatten()
-            .collect();
+        let bytes = placed.shade_rect(paint.terms(), [left, top, right, bottom]);
         Shading::Done(bytes, super::Refinement::default())
+    };
+    let compute = if primitive.mode == GradientMode::Raster
+        && super::raster_blend::Pipeline::supported(device)
+    {
+        pipeline
+            .compute
+            .get_or_init(|| super::raster_blend::Pipeline::new(device, pipeline.format))
+            .tile(device, [left, top], w, h)
+    } else {
+        None
     };
     let size = wgpu::Extent3d {
         width: w,
@@ -2286,6 +2336,7 @@ fn fallback_tile(
         ],
     });
     FallbackTile {
+        compute,
         group,
         texture,
         _buffer: buffer,
@@ -2296,8 +2347,42 @@ fn fallback_tile(
 /// A fallback tile's bytes: being computed on a thread (which returns the
 /// refinement counts it made), or computed.
 enum Shading {
-    Thread(std::thread::JoinHandle<(Vec<u8>, super::Refinement)>),
-    Done(Vec<u8>, super::Refinement),
+    Thread(std::thread::JoinHandle<(Vec<[u8; 4]>, super::Refinement)>),
+    Done(Vec<[u8; 4]>, super::Refinement),
+}
+
+impl Fallback {
+    /// Upload outstanding rasters. Draw them here when all tiles and the
+    /// attachment support the transfer/compute path. Other attachments use
+    /// the exact fragment blit below in `GradientPrimitive::render`.
+    fn upload_and_blend(
+        &self,
+        pipeline: &GradientPipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        clip: &Rectangle<u32>,
+    ) -> bool {
+        for tile in &self.tiles {
+            tile.upload(&pipeline.queue);
+        }
+        let Some(compute) = pipeline.compute.get() else {
+            return false;
+        };
+        if !target
+            .usage()
+            .contains(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC)
+            || crate::blend::exact_format(target.format()).is_none()
+            || target.format() != pipeline.format
+            || target.sample_count() != 1
+            || self.tiles.iter().any(|tile| tile.compute.is_none())
+        {
+            return false;
+        }
+        for tile in self.tiles.iter().filter_map(|tile| tile.compute.as_ref()) {
+            tile.draw(compute, encoder, target, clip, pipeline.timer.as_ref());
+        }
+        true
+    }
 }
 
 impl FallbackTile {
@@ -2316,6 +2401,10 @@ impl FallbackTile {
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             Shading::Done(bytes, counted) => (bytes, counted),
         };
+        let bytes = bytemuck::cast_slice(&bytes);
+        if let Some(tile) = &self.compute {
+            queue.write_buffer(&tile.source, 0, bytes);
+        }
         super::add_refinement(counted);
         let size = self.texture.size();
         queue.write_texture(
@@ -2325,7 +2414,7 @@ impl FallbackTile {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &bytes,
+            bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(size.width * 4),

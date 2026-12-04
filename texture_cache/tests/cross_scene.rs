@@ -427,9 +427,80 @@ fn assert_frosted_and_backdrop_share_boundary(renderer: fn() -> Renderer) {
     );
 }
 
+fn assert_magnified_snapshot(renderer: fn() -> Renderer) {
+    use iced_texture_cache::transform::TransformList;
+    for grouped in [false, true] {
+        let cache = TextureCache::new();
+        let scene = |_| {
+            let reader = if grouped {
+                bright_pane(&cache)
+            } else {
+                frosted(cache.clone())
+                    .filter(Filter::Brightness(1.0))
+                    .width(SIDE)
+                    .height(SIDE)
+                    .into()
+            };
+            scenes(vec![
+                cached(cache.clone(), block(RED))
+                    .transform(TransformList::new().matrix(Affine::with_scale(10_001.0, 10_001.0)))
+                    .opacity(FAINT)
+                    .into(),
+                reader,
+            ])
+        };
+        let (shots, _) = run(renderer, 3, 0, &scene);
+        assert_eq!(centre(&shots[0]), PAGE);
+        assert_eq!(centre(&shots[2]), RED, "grouped={grouped}");
+    }
+}
+
+#[test]
+fn magnified_snapshot_remains_visible() {
+    assert_magnified_snapshot(headless_tiny_skia);
+}
+
 #[test]
 fn reversed_scene_order_reads_alike() {
     assert_reversed_order(headless_tiny_skia);
+}
+
+#[test]
+fn absent_frosted_reader_settles_and_resumes_when_visible_or_published() {
+    let cache = TextureCache::new();
+    let mut window = Window::new(headless_tiny_skia());
+    let scene = |opacity, has_source, x| {
+        let reader = frosted(cache.clone())
+            .filter(Filter::Brightness(1.0))
+            .opacity(opacity)
+            .width(SIDE)
+            .height(SIDE);
+        let mut layers = vec![at(x, AT.1, reader)];
+        if has_source {
+            layers.push(at(AT.0, AT.1, source(&cache, RED)));
+        }
+        iced::widget::Stack::with_children(layers)
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .into()
+    };
+    for (opacity, x) in [(0.0, AT.0), (1.0, SIZE.0 + SIDE)] {
+        window.frame(scene(opacity, false, x));
+        assert!(!window.asked, "an invisible reader needs no bootstrap");
+    }
+    window.frame(scene(1.0, false, AT.0));
+    assert!(window.asked, "the newly visible reader bootstraps");
+    for _ in 0..120 {
+        window.frame(scene(1.0, false, AT.0));
+        assert!(!window.asked, "a stable absent source stays idle");
+    }
+    let first = window.frame(scene(1.0, true, AT.0));
+    assert_eq!(centre(&first), PAGE);
+    assert!(window.asked, "the new local source schedules its adoption");
+    let published = window.frame(scene(1.0, true, AT.0));
+    assert_eq!(centre(&published), RED);
+    window.frame(scene(1.0, true, AT.0));
+    assert!(!window.asked, "the adopted source is stable");
 }
 
 #[test]
@@ -666,6 +737,8 @@ fn foreign_widget_claims_close_recreate_and_resolve_without_order_winners() {
             PAGE,
             "two claims are ambiguous, never ordered"
         );
+        let _ = reader_window.frame(reader());
+        assert!(!reader_window.asked, "stable ambiguity stays idle");
 
         drop(red_window);
         assert_eq!(
@@ -933,6 +1006,96 @@ fn assert_mixed_foreign_mapping_readers(reverse: bool) {
 fn explicit_and_desktop_foreign_readers_share_vc_vp_in_both_orders() {
     assert_mixed_foreign_mapping_readers(false);
     assert_mixed_foreign_mapping_readers(true);
+}
+
+#[test]
+fn returning_foreign_reader_adopts_the_current_source() {
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let mut producer = Window::new(headless_tiny_skia());
+    let mut consumer = Window::new(headless_tiny_skia());
+    let publish = |color| -> El<'static> {
+        publishing(
+            publisher,
+            cached(source.clone(), block(color)).filter_quality(FilterQuality::Bilinear),
+        )
+        .into()
+    };
+    let read = || -> El<'static> {
+        frosted(source.clone())
+            .with_publisher(publisher)
+            .with_mapping(Mapping::at_origin())
+            .filter(FilterList::new([Filter::Brightness(1.0)]))
+            .width(SIDE)
+            .height(SIDE)
+            .into()
+    };
+    for color in [RED, BLUE, RED, BLUE] {
+        source.invalidate();
+        for _ in 0..4 {
+            producer.frame(publish(color));
+            consumer.frame(read());
+        }
+    }
+    assert_eq!(pixel(&consumer.frame(read()), SIDE / 2.0, SIDE / 2.0), BLUE);
+    let before =
+        iced_texture_cache::testing::snapshot_version(&producer.renderer, &source).unwrap();
+
+    consumer.frame(space().into());
+    source.invalidate();
+    for _ in 0..8 {
+        producer.frame(publish(GREEN));
+    }
+    assert!(iced_texture_cache::testing::snapshot_version(&producer.renderer, &source).is_none());
+    consumer.frame(read());
+    producer.frame(publish(GREEN));
+    assert_eq!(
+        pixel(&consumer.frame(read()), SIDE / 2.0, SIDE / 2.0),
+        GREEN
+    );
+    let after = iced_texture_cache::testing::snapshot_version(&producer.renderer, &source).unwrap();
+    assert_eq!(after.0, before.0);
+    assert!(after.1 > before.1 && after.2 > before.2);
+}
+
+#[test]
+fn removing_a_foreign_backdrop_releases_its_lease_on_a_retained_layer() {
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let layer_cache = TextureCache::new();
+    let mut producer = Window::new(headless_tiny_skia());
+    let mut consumer = Window::new(headless_tiny_skia());
+    let publish =
+        || -> El<'static> { publishing(publisher, cached(source.clone(), block(RED))).into() };
+    let layer = |reading| -> El<'static> {
+        let layer = cached(layer_cache.clone(), space().width(SIDE).height(SIDE));
+        if reading {
+            layer
+                .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+                .backdrop(
+                    Backdrop::of(source.clone())
+                        .with_publisher(publisher)
+                        .with_mapping(Mapping::at_origin()),
+                )
+                .into()
+        } else {
+            layer.into()
+        }
+    };
+    producer.frame(publish());
+    consumer.frame(layer(true));
+    producer.frame(publish());
+    assert_eq!(
+        pixel(&consumer.frame(layer(true)), SIDE / 2.0, SIDE / 2.0),
+        RED
+    );
+    consumer.frame(layer(false));
+    for _ in 0..4 {
+        producer.frame(publish());
+    }
+    assert!(iced_texture_cache::testing::snapshot_version(&producer.renderer, &source).is_none());
 }
 
 const WINDOW_LATTICE_SOURCE: Size = Size::new(96.0, 32.0);
@@ -2286,8 +2449,17 @@ fn assert_new_publisher(renderer: fn() -> Renderer) {
     let mut b: Option<Window> = None;
     let store = a.renderer.frames_of();
     let mut failures = Vec::new();
+    // Give the preceding frame its own colour: a reused older snapshot and
+    // a read of the newly drawn source must both fail on the recreation frame.
+    let colour_a = |frame| {
+        if frame == ANEW - 1 {
+            GREEN
+        } else {
+            colours(frame)
+        }
+    };
     for frame in 0..FRAMES {
-        if frame > 0 && colours(frame) != colours(frame - 1) {
+        if frame > 0 && colour_a(frame) != colour_a(frame - 1) {
             s.invalidate();
         }
         if frame == ANEW {
@@ -2300,11 +2472,11 @@ fn assert_new_publisher(renderer: fn() -> Renderer) {
         if b_first && let Some(b) = b.as_mut() {
             shot_b = Some(b.frame(scenes(vec![source(&s, YELLOW), pane(&s)])));
         }
-        let shot_a = a.frame(scenes(vec![source(&s, colours(frame)), pane(&s)]));
+        let shot_a = a.frame(scenes(vec![source(&s, colour_a(frame)), pane(&s)]));
         if !b_first && let Some(b) = b.as_mut() {
             shot_b = Some(b.frame(scenes(vec![source(&s, YELLOW), pane(&s)])));
         }
-        let want_a = shown(frame.checked_sub(1).map(colours));
+        let want_a = shown(frame.checked_sub(1).map(colour_a));
         let got = centre(&shot_a);
         if got != want_a {
             failures.push(format!(
@@ -3157,6 +3329,79 @@ fn faint_paint_is_invisible() {
     assert_faint_paint_is_invisible(headless_tiny_skia);
 }
 
+fn assert_two_publishers_observe_damage(renderer: fn() -> Renderer) {
+    use iced_texture_cache::Record;
+    use iced_texture_cache::testing::{force_tiles, force_tiles_setting, tile_work};
+
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            force_tiles(self.0);
+        }
+    }
+
+    let mut first = Window::new(renderer());
+    let mut second = Window::new(renderer());
+    let cache = TextureCache::new();
+    let record = |window: &mut Window| window.renderer.record(&cache, Size::new(1, 1), 1., |_| {});
+    assert_eq!(record(&mut first), Record::Fresh);
+    assert_eq!(record(&mut second), Record::Fresh);
+    cache.invalidate();
+    assert_eq!(record(&mut first), Record::Fresh);
+    assert_eq!(record(&mut first), Record::Reused);
+    assert_eq!(record(&mut second), Record::Fresh);
+
+    // An invalidation during the first store's record belongs to its next
+    // record, even if the second store acknowledges it before then.
+    cache.invalidate();
+    assert_eq!(
+        first.renderer.record(&cache, Size::new(1, 1), 1., |_| {
+            cache.invalidate();
+        }),
+        Record::Fresh
+    );
+    assert_eq!(record(&mut second), Record::Fresh);
+    assert_eq!(record(&mut first), Record::Fresh);
+
+    let make = |rgb| -> El<'static> { cached(cache.clone(), block(rgb)).into() };
+    for _ in 0..3 {
+        first.frame(make(RED));
+        second.frame(make(RED));
+    }
+    cache.invalidate();
+    for window in [&mut first, &mut second] {
+        assert_eq!(pixel(&window.frame(make(GREEN)), 8., 8.), GREEN);
+    }
+
+    let _restore = Restore(force_tiles_setting());
+    force_tiles(true);
+    let size = Size::new(2200., 40.);
+    let make = |rgb| -> El<'static> {
+        cached(
+            cache.clone(),
+            iced::widget::row![block(rgb), space().width(2100.)],
+        )
+        .into()
+    };
+    for _ in 0..3 {
+        first.frame_sized(make(RED), size, 1.);
+        second.frame_sized(make(RED), size, 1.);
+    }
+    cache.invalidate_region(Rectangle::with_size(Size::new(SIDE, SIDE)));
+    for window in [&mut second, &mut first] {
+        let before = tile_work().1;
+        let shot = window.frame_sized(make(GREEN), size, 1.);
+        let i = (8 * size.width as usize + 8) * 4;
+        assert_eq!(&shot[i..i + 3], &GREEN);
+        assert_eq!(tile_work().1 - before, 1, "only the first tile was damaged");
+    }
+}
+
+#[test]
+fn two_publishers_observe_damage() {
+    assert_two_publishers_observe_damage(headless_tiny_skia);
+}
+
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::*;
@@ -3175,6 +3420,18 @@ mod gpu {
             )
         })
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn magnified_snapshot_remains_visible() {
+        assert_magnified_snapshot(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn two_publishers_observe_damage() {
+        assert_two_publishers_observe_damage(headless_wgpu);
     }
 
     #[test]

@@ -209,21 +209,10 @@ fn assert_a_huge_canvas_draws_as_a_small_one(renderer: fn() -> Renderer, placeme
 fn assert_a_huge_editor_draws_as_a_small_one(renderer: fn() -> Renderer, placement: Placement) {
     let content = lines();
     let tiled = Harness::new(renderer()).frame(place(editor(&content, HUGE), placement, false));
-    // The reference's editor runs past a clip too, as a tile's always does:
-    // iced_tiny_skia draws a quad that is not within its clip through a clip
-    // mask (`engine.rs`: `!physical_bounds.is_within(&clip_bounds)`), and
-    // tiny-skia's masked pipeline anti-aliases the border's rounded corner
-    // up to 4 of 255 apart from the unmasked one, with no luminate code
-    // involved (`iced_tiny_skia_draws_a_clipped_quad_differently`). Under the
-    // same condition the two are the same, texel for texel.
-    let clipped = iced_texture_cache::scrollable(editor(&content, 300.0))
-        .direction(iced_texture_cache::scrollable::Direction::Vertical(
-            iced_texture_cache::scrollable::Scrollbar::new()
-                .with_width(0)
-                .with_scroller_width(0),
-        ))
-        .height(296.0);
-    let reference = Harness::new(renderer()).frame(place(clipped.into(), placement, false));
+    // A tile boundary restricts the destination, while an authored clip
+    // selects the masked quad pipeline. Give both editors the same clips.
+    let reference =
+        Harness::new(renderer()).frame(place(editor(&content, 300.0), placement, false));
     let difference = worst(&tiled, &reference);
     assert!(difference == 0, "{placement:?}: differs by {difference}");
     // Text at half opacity over white is lighter in linear light (wgpu,
@@ -306,10 +295,9 @@ fn assert_tiles_stay_bounded_while_scrolling(renderer: Renderer) {
     assert!(most <= 12, "{most} textures held");
 }
 
-/// Why a reference for tiled content must overflow a clip too: iced's
-/// software renderer anti-aliases a rounded quad that is not within its clip
-/// (through a clip mask) differently from the same quad within it, even
-/// where the clip is nowhere near. Plain `iced_tiny_skia`, no layer.
+/// Stock iced renders a rounded corner differently when a clip cuts the
+/// opposite end of the quad. An extra scrollable in just one editor fixture
+/// would change its corner pixels even at the top of the viewport.
 #[test]
 fn iced_tiny_skia_draws_a_clipped_quad_differently() {
     use iced::advanced::renderer::Quad;
@@ -319,7 +307,7 @@ fn iced_tiny_skia_draws_a_clipped_quad_differently() {
         .strong
         .color;
     let corner = |clip: Option<f32>| {
-        let mut renderer = headless_tiny_skia();
+        let mut renderer = iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0));
         renderer.reset(Rectangle::with_size(Size::new(104.0, 304.0)));
         let quad = Quad {
             bounds: Rectangle::new(Point::new(2.0, 2.0), Size::new(100.0, 300.0)),

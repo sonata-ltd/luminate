@@ -36,6 +36,8 @@ use crate::report::{Announcement, DrawReport, Step};
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     pub(crate) node: Rc<Node>,
+    /// A named reader needs this member (or a descendant) to publish its completed frame.
+    needed_by_reader: bool,
     /// Its layout bounds.
     pub(crate) bounds: Rectangle,
     /// What the containers on its way do, outermost first.
@@ -45,6 +47,7 @@ pub(crate) struct Candidate {
 impl PartialEq for Candidate {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.node, &other.node)
+            && self.needed_by_reader == other.needed_by_reader
             && self.bounds == other.bounds
             && self.steps == other.steps
     }
@@ -167,6 +170,7 @@ impl Operation for Walk {
                     Some(steps) => FOUND.with(|found| {
                         found.borrow_mut().push(Candidate {
                             node: Rc::clone(node),
+                            needed_by_reader: false,
                             bounds,
                             steps,
                         });
@@ -180,11 +184,39 @@ impl Operation for Walk {
 }
 
 /// Walks a layer's content (`walk` runs the operation over it).
-pub(crate) fn discover(bounds: Rectangle, walk: impl FnOnce(&mut dyn Operation)) -> Discovery {
+pub(crate) fn discover(
+    renderer: &impl crate::SnapshotRenderer,
+    bounds: Rectangle,
+    walk: impl FnOnce(&mut dyn Operation),
+) -> Discovery {
     let outer = FOUND.with(|found| std::mem::take(&mut *found.borrow_mut()));
     let mut operation = Walk::default();
     walk(&mut operation);
-    let candidates = FOUND.with(|found| std::mem::replace(&mut *found.borrow_mut(), outer));
+    let mut candidates = FOUND.with(|found| std::mem::replace(&mut *found.borrow_mut(), outer));
+    // A named source can contribute to a visible pane outside its own viewport.
+    // Include its path while a reader is interested so the next boundary sees
+    // the same completed placement as a full traversal. Reader removal changes
+    // the discovery result and lets the next pass drop that path again.
+    let mut demands = None;
+    for candidate in &mut candidates {
+        let own = candidate.node.own.borrow();
+        candidate.needed_by_reader = (own.is_glass_source()
+            && demands
+                .get_or_insert_with(|| renderer.demanded_source_publications())
+                .iter()
+                .any(|demand| demand.source.id() == own.id()))
+            || candidate
+                .node
+                .discovery
+                .borrow()
+                .as_ref()
+                .is_some_and(|children| {
+                    children
+                        .candidates
+                        .iter()
+                        .any(|child| child.needed_by_reader)
+                });
+    }
     count(WALKS);
     let shown = {
         use std::hash::{Hash, Hasher};
@@ -522,7 +554,7 @@ impl Culling {
             let offset = candidate.translation();
             let footprint = footprint(&candidate.node, 0)
                 .carried(perspective * matrix_of(Transformation::translate(offset.x, offset.y)));
-            if footprint.meets(visible) {
+            if candidate.needed_by_reader || footprint.meets(visible) {
                 boxes(&candidate.steps, candidate.bounds, &mut needed);
             }
         }
@@ -594,7 +626,8 @@ pub(crate) fn still_covers(node: &Node, visible: Rectangle) -> bool {
         let shows = footprint(&candidate.node, 0)
             .carried(perspective * matrix_of(Transformation::translate(offset.x, offset.y)))
             .meets(visible);
-        !shows || reaches(&candidate.steps, Some(under), discovery.bounds).0
+        !(candidate.needed_by_reader || shows)
+            || reaches(&candidate.steps, Some(under), discovery.bounds).0
     })
 }
 

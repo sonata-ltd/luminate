@@ -7,8 +7,9 @@
 //! byte (including arithmetic and operation order) is copied unchanged.
 
 pub(super) const SAMPLE_AUXILIARY: usize = 1 << 3;
-pub(super) const SAMPLE_VARIANTS: usize = 1 << 4;
-pub(crate) const SAMPLE_GENERAL: usize = SAMPLE_VARIANTS - 1;
+pub(super) const SAMPLE_IDENTITY: usize = 1 << 4;
+pub(super) const SAMPLE_VARIANTS: usize = SAMPLE_IDENTITY + 1;
+pub(crate) const SAMPLE_GENERAL: usize = SAMPLE_IDENTITY - 1;
 pub(super) const COMPOSE_SCOPE_HISTORY: usize = 1 << 5;
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,7 @@ enum Feature {
     Projective,
     Decoded,
     Auxiliary,
+    Identity,
     Groups,
     Depth,
     Marker,
@@ -32,6 +34,7 @@ impl Feature {
             "sample_projective" => Self::Projective,
             "sample_decoded" => Self::Decoded,
             "sample_auxiliary" => Self::Auxiliary,
+            "sample_identity" => Self::Identity,
             "compose_groups" => Self::Groups,
             "compose_depth" => Self::Depth,
             "compose_marker" => Self::Marker,
@@ -48,6 +51,7 @@ impl Feature {
             Self::Projective => sample & 2 != 0,
             Self::Decoded => sample & 4 != 0,
             Self::Auxiliary => sample & SAMPLE_AUXILIARY != 0,
+            Self::Identity => sample == SAMPLE_IDENTITY,
             Self::Groups => compose & 1 != 0,
             Self::Depth => compose & 2 != 0,
             Self::Marker => compose & 4 != 0,
@@ -267,7 +271,8 @@ mod tests {
         );
         let (_, names) = selected(0, 24, "fs_compose_exact");
         assert!(names.iter().any(|name| name == "identity_bytes"));
-        assert!(names.iter().any(|name| name == "sole_element"));
+        assert!(names.iter().any(|name| name == "single_coverage"));
+        assert!(!names.iter().any(|name| name == "cut" || name == "fold_add"));
     }
 
     #[test]

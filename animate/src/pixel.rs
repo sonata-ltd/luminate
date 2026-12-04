@@ -12,8 +12,9 @@
 //! Layout is measured in logical pixels. A widget that receives its renderer
 //! during layout asks [`DeviceGrid`] for that window's scale;
 //! `iced_texture_cache` implements it with the scale adopted for the frame.
-//! Raw iced renderers do not expose one and therefore use the legacy
-//! process-wide [`scale_factor`] fallback. The window's `Rescaled` event alone
+//! Enable this crate's matching `wgpu` and/or `tiny-skia` features for raw
+//! iced renderers. They use the legacy process-wide [`scale_factor`]
+//! fallback. The window's `Rescaled` event alone
 //! is no substitute for the renderer value — it carries the window factor
 //! without an application's own scale and would put the grid off device
 //! pixels whenever the two differ. An application on another renderer either
@@ -43,11 +44,6 @@ pub trait DeviceGrid {
     }
 }
 
-// In a backend-enabled build `()` remains useful to renderer-free tests and
-// custom widgets. With no named backend, `iced_renderer::Renderer` itself is
-// the stock compatibility surface (and may be unified to a backend by the
-// application's iced features), so its impl below covers `()` as well.
-#[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
 impl DeviceGrid for () {}
 
 #[cfg(feature = "wgpu")]
@@ -56,7 +52,7 @@ impl DeviceGrid for iced_wgpu::Renderer {}
 #[cfg(feature = "tiny-skia")]
 impl DeviceGrid for iced_tiny_skia::Renderer {}
 
-#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+#[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
 impl<A, B> DeviceGrid for iced_renderer::fallback::Renderer<A, B>
 where
     A: DeviceGrid,
@@ -69,9 +65,6 @@ where
         }
     }
 }
-
-#[cfg(not(any(feature = "wgpu", feature = "tiny-skia")))]
-impl DeviceGrid for iced_renderer::Renderer {}
 
 thread_local! {
     /// A factor in force on this thread alone, over the process-wide one:

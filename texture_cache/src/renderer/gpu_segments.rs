@@ -499,7 +499,9 @@ impl WgpuRenderer {
                     } else {
                         glass.render(&self.store, cache, *frame, view, retained, None)
                     };
-                    result.unwrap_or_else(|error| panic!("exact GPU glass frame failed: {error}"));
+                    if let Err(error) = result {
+                        log::error!("GPU composition run failed: {error}");
+                    }
                     // Only the proved clear prefix is reusable. Any previous
                     // glass output requires a fresh actual destination capture.
                     prefix_is_clear = false;

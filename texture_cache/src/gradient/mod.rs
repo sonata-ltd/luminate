@@ -27,6 +27,8 @@ pub(crate) mod edges;
 #[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 pub(crate) mod mix;
+#[cfg(feature = "wgpu")]
+mod raster_blend;
 pub(crate) use mix::{PaintTerm, SnapshotRaster};
 #[cfg(feature = "tiny-skia")]
 pub(crate) mod software;
@@ -704,79 +706,63 @@ impl Device {
     /// `i32` allows keeps `f32`'s precision near every pixel), the
     /// squares anchored to the box. Both backends' CPU rasters draw this.
     #[cfg_attr(not(any(feature = "tiny-skia", feature = "wgpu")), allow(dead_code))]
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "pixel offsets and square indices lie within the span of two i32 coordinates"
+    )]
     pub(crate) fn shade_rect(&self, terms: &[(f32, PaintTerm)], rect: [i32; 4]) -> Vec<[u8; 4]> {
+        use rayon::prelude::*;
+        const CHUNK_PIXELS: usize = 32;
+
         let width = usize::try_from(i64::from(rect[2]) - i64::from(rect[0])).unwrap_or(0);
         let height = usize::try_from(i64::from(rect[3]) - i64::from(rect[1])).unwrap_or(0);
         let mut out = vec![[0_u8; 4]; width * height];
-        let (right, bottom) = (i64::from(rect[2]), i64::from(rect[3]));
-        // Each square's measuring, then its rows' runs: (square, y, x0, x1).
-        let mut locals = Vec::new();
-        let mut runs: Vec<(usize, i64, i64, i64)> = Vec::new();
-        let mut top = i64::from(rect[1]);
-        while top < bottom {
-            let mut left = i64::from(rect[0]);
-            let rows = self.square(left, top);
-            while left < right {
-                let square = self.square(left, top);
-                locals.push(self.localise_square(terms, square));
-                for y in top..square[3].min(bottom) {
-                    runs.push((locals.len() - 1, y, left, square[2].min(right)));
-                }
-                left = square[2];
-            }
-            top = rows[3];
-        }
-        // A run's bytes: within `rect`, so `i32` and indices of `out`.
-        let shade_run = |&(k, y, x0, x1): &(usize, i64, i64, i64)| -> Vec<[u8; 4]> {
-            (x0..x1)
-                .map(|x| self.shade_local(&locals[k], x as i32, y as i32))
-                .collect()
-        };
-        let place = |out: &mut Vec<[u8; 4]>,
-                     &(_, y, x0, _): &(usize, i64, i64, i64),
-                     bytes: Vec<[u8; 4]>| {
-            let at = (y - i64::from(rect[1])) as usize * width + (x0 - i64::from(rect[0])) as usize;
-            out[at..at + bytes.len()].copy_from_slice(&bytes);
-        };
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        if width * height < 4096 || threads < 2 || runs.len() < 2 {
-            for run in &runs {
-                let bytes = shade_run(run);
-                place(&mut out, run, bytes);
-            }
+        if out.is_empty() {
             return out;
         }
-        // Many pixels (a CPU raster drawn while a pipeline builds, a
-        // software paint): the runs on threads of their own, interleaved
-        // (the costly exact pixels cluster). The refinement counts are the
-        // calling thread's, as when it computes alone.
-        let threads = threads.min(runs.len());
-        let done: Vec<WorkerRuns> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|share| {
-                    let (runs, shade_run) = (&runs, &shade_run);
-                    scope.spawn(move || {
-                        let bytes = (share..runs.len())
-                            .step_by(threads)
-                            .map(|i| (i, shade_run(&runs[i])))
-                            .collect();
-                        (bytes, refinement())
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|w| {
-                    w.join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        });
-        for (bytes, counted) in done {
-            for (i, run_bytes) in bytes {
-                place(&mut out, &runs[i], run_bytes);
+        let [left, top, right, bottom] = rect.map(i64::from);
+        // Each square keeps its own local field origin, including partial
+        // squares at every boundary of the requested rectangle.
+        let [x0, y0, ..] = self.square(left, top);
+        let columns = ((right - 1 - x0) / SQUARE + 1) as usize;
+        let rows = ((bottom - 1 - y0) / SQUARE + 1) as usize;
+        let mut locals = Vec::with_capacity(columns * rows);
+        for row in 0..rows {
+            for column in 0..columns {
+                locals.push(self.localise_square(
+                    terms,
+                    self.square(x0 + column as i64 * SQUARE, y0 + row as i64 * SQUARE),
+                ));
             }
-            add_refinement(counted);
+        }
+        let shade = |index: usize, pixels: &mut [[u8; 4]]| {
+            let mut x = left + (index % width) as i64;
+            let mut y = top + (index / width) as i64;
+            for pixel in pixels {
+                let square = ((y - y0) / SQUARE) as usize * columns + ((x - x0) / SQUARE) as usize;
+                *pixel = self.shade_local(&locals[square], x as i32, y as i32);
+                x += 1;
+                if x == right {
+                    x = left;
+                    y += 1;
+                }
+            }
+        };
+        if out.len() < 4096 {
+            shade(0, &mut out);
+        } else {
+            // Radial centres and corner edges cluster the expensive pixels.
+            // Small disjoint chunks let all visible tiles share one pool.
+            let counts = out
+                .par_chunks_mut(CHUNK_PIXELS)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let previous = REFINEMENT.with(|cell| cell.replace(Refinement::default()));
+                    shade(i * CHUNK_PIXELS, chunk);
+                    REFINEMENT.with(|cell| cell.replace(previous))
+                })
+                .reduce(Refinement::default, Refinement::merged);
+            add_refinement(counts);
         }
         out
     }
@@ -784,14 +770,7 @@ impl Device {
 
 /// Adds a worker thread's refinement counts to this thread's.
 fn add_refinement(counted: Refinement) {
-    count_refinement(|r| {
-        r.bounded += counted.bounded;
-        r.pixels += counted.pixels;
-        r.levels += counted.levels;
-        r.deepest = r.deepest.max(counted.deepest);
-        r.undecided += counted.undecided;
-        r.cells += counted.cells;
-    });
+    count_refinement(|r| *r = r.merged(counted));
 }
 
 /// A paint's terms measured for drawing near a point (see
@@ -804,10 +783,6 @@ pub(crate) struct Local {
     /// from (a snapshot's is unused).
     pub(crate) origins: Vec<[f32; 2]>,
 }
-
-/// One `shade_rect` worker's result: its runs' bytes (by run index) and
-/// the refinement it counted.
-type WorkerRuns = (Vec<(usize, Vec<[u8; 4]>)>, Refinement);
 
 /// How many levels [`Device::shade_local`] halves a sub-pixel whose bound
 /// straddles a rounding of the stored byte (D89): from a quarter pixel
@@ -837,6 +812,19 @@ pub struct Refinement {
     pub undecided: u64,
     /// Sub-pixels evaluated in refining (children, every pass).
     pub cells: u64,
+}
+
+impl Refinement {
+    fn merged(self, other: Self) -> Self {
+        Self {
+            bounded: self.bounded + other.bounded,
+            pixels: self.pixels + other.pixels,
+            levels: self.levels + other.levels,
+            deepest: self.deepest.max(other.deepest),
+            undecided: self.undecided + other.undecided,
+            cells: self.cells + other.cells,
+        }
+    }
 }
 
 thread_local! {

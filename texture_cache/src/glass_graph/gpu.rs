@@ -1376,11 +1376,11 @@ fn root_backdrop(
         .into_iter()
         .filter(|element| {
             let role = &prepared.roles[element.plane];
-            if role
-                .group
-                .as_ref()
-                .is_some_and(|group| node.excluded.contains(group.identity))
-            {
+            // The marker replaces every role of this pane. The plan's
+            // reduced exclusion set can omit the pane's own identity.
+            if role.group.as_ref().is_some_and(|group| {
+                group.identity == dense || node.excluded.contains(group.identity)
+            }) {
                 return false;
             }
             samples[element.plane].is_some()
@@ -2054,6 +2054,37 @@ fn post_filter_part(
     Ok(PostPicture { stored })
 }
 
+/// A graph or final-role failure, with the identity available at its evaluation site.
+pub(crate) struct ReaderFailure {
+    pub(crate) identity: Option<crate::TextureCacheId>,
+    pub(crate) error: ResolveError,
+}
+
+impl ResolveError {
+    pub(crate) fn for_reader(self, identity: crate::TextureCacheId) -> ReaderFailure {
+        ReaderFailure {
+            identity: Some(identity),
+            error: self,
+        }
+    }
+}
+
+impl From<ResolveError> for ReaderFailure {
+    fn from(error: ResolveError) -> Self {
+        let identity = match error {
+            ResolveError::ReaderBudget { identity }
+            | ResolveError::EmptyReaderRegion { identity }
+            | ResolveError::WrongRoot { identity, .. }
+            | ResolveError::DuplicateIdentity { identity }
+            | ResolveError::MissingPiece { identity, .. }
+            | ResolveError::IncompletePlane { identity, .. }
+            | ResolveError::EmptyPlane { identity } => Some(identity),
+            _ => None,
+        };
+        Self { identity, error }
+    }
+}
+
 /// Evaluates every top-level F for a deferred WGPU run. Prefix bytes never
 /// leave the GPU; Named B is sampled independently and its retained F is
 /// composited at the final Reader role over the actual prefix, while Root B
@@ -2071,6 +2102,7 @@ pub(crate) fn evaluate_run(
 ) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ResolveError> {
     let keys = named_cache::Keys::new(store, run, to_device);
     evaluate_run_with_named_keys(store, cache, frame, run, to_device, prefix, frozen, &keys)
+        .map_err(|failure| failure.error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2087,7 +2119,7 @@ pub(crate) fn evaluate_run_with_named_keys(
     prefix: &RootPrefix,
     frozen: &FrozenSources,
     named_keys: &named_cache::Keys,
-) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ResolveError> {
+) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ReaderFailure> {
     let traced = |stage: &str, error: ResolveError| {
         if std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some() {
             eprintln!("feedback GPU graph failed stage={stage} error={error}");
@@ -2144,6 +2176,7 @@ pub(crate) fn evaluate_run_with_named_keys(
             .glass
             .as_ref()
             .expect("validated glass payload");
+        let traced = |stage, error| traced(stage, error).for_reader(payload.identity);
         if crate::timing::cpu_enabled() {
             let kind = match &payload.backdrop {
                 GlassBackdrop::Named(_) => "Named",
@@ -2152,8 +2185,10 @@ pub(crate) fn evaluate_run_with_named_keys(
                 GlassBackdrop::NamedTransparent => "NamedTransparent",
                 GlassBackdrop::Root => "Root",
             };
-            let requested = region(node)?;
-            let windows = bounded_windows(store, requested)?.len();
+            let requested = region(node).map_err(|error| error.for_reader(payload.identity))?;
+            let windows = bounded_windows(store, requested)
+                .map_err(|error| error.for_reader(payload.identity))?
+                .len();
             eprintln!(
                 "GPU glass backdrop work: frame={frame} root={root:?} identity={:?} source={:?} kind={kind} region={requested:?} windows={windows} pieces={} prefix_grid={:?} prefix_size={:?} prefix_version={} reader={:?}",
                 payload.identity,
@@ -2166,7 +2201,7 @@ pub(crate) fn evaluate_run_with_named_keys(
                     .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
             );
         }
-        let requested = region(node)?;
+        let requested = region(node).map_err(|error| error.for_reader(payload.identity))?;
         let named_key = named_keys
             .get(payload.identity)
             .filter(|key| key.matches_input(requested))

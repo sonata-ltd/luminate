@@ -52,7 +52,11 @@ lane_tests() {
   # The release-only fallbacks (a reused key degrades instead of asserting).
   run cargo nextest run --release -p iced_animate
   run cargo test --doc --release -p iced_animate
-  run cargo check -p iced_animate --no-default-features
+  # Library-only release checks use the same features a standalone consumer gets.
+  local features
+  for features in "" geometry wgpu tiny-skia,x11; do
+    run cargo check --release --locked -p iced_animate --lib --no-default-features --features "$features"
+  done
   run cargo nextest run -p iced_animate --all-features
   run cargo test --doc -p iced_animate --all-features
   run cargo clippy -p iced_animate --all-targets --all-features -- -D warnings
@@ -168,6 +172,7 @@ lane_package() {
     fi
   done
   CARGO_HOME="$home" CARGO_TARGET_DIR="$package_target" run cargo publish --dry-run -p iced_animate -p iced_texture_cache -p iced_page_router -p iced_luminate --allow-dirty
+  CARGO_HOME="$home" CARGO_TARGET_DIR="$package_target" run tools/check-packaged-tests.sh "$package_target/package"
 }
 
 # --- lanes -------------------------------------------------------------------

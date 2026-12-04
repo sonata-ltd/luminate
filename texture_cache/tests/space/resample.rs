@@ -517,6 +517,7 @@ pub(crate) fn check(
 /// map to device pixels, rounded once to `f32` as declared) — from the
 /// independent `coverage_reference`; its colour is the one centre sample
 /// (`Composite::sample_at`).
+#[cfg(workspace_reference_tests)]
 pub(crate) fn check_exact_area(
     shot: &[u8],
     width: u32,

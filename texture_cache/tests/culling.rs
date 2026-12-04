@@ -25,8 +25,8 @@ use iced::{Color, Degrees, Event, Length, Padding, Point, Rectangle, Size, Vecto
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::report::{self, ChildReport, DrawReport, DrawReporting};
 use iced_texture_cache::testing::{
-    DiscoveryCounts, cull_members, derived_textures, discovery_counts, force_tiles, glass_records,
-    headless_tiny_skia, holds_texture, reset_discovery_counts,
+    DiscoveryCounts, cull_members, derived_textures, discovery_counts, force_tiles,
+    headless_tiny_skia, holds_texture, reset_discovery_counts, snapshot_counts,
 };
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{Renderer, TextureCache, stack};
@@ -1693,10 +1693,14 @@ fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer
     );
 }
 
-/// [`list_with_released`] with the member 1 100 px tall, so that with tiles
-/// forced it is drawn in tiles, and glass over it reads its tiles through
-/// glass inputs it keeps.
-fn list_with_tiled(cache: TextureCache, glass: bool, reference: bool) -> El<'static> {
+/// A 1 100 px tiled member and a pane reading its completed native snapshot.
+/// The pane can follow the source placement or sample fixed source-local coordinates.
+fn list_with_tiled(
+    cache: TextureCache,
+    glass: bool,
+    reference: bool,
+    fixed_mapping: bool,
+) -> El<'static> {
     let top: El<'static> =
         iced_texture_cache::row![layer(solid(ORANGE, 40.0, 1100.0)).cache(cache.clone())].into();
     let mut rows = vec![top];
@@ -1707,7 +1711,7 @@ fn list_with_tiled(cache: TextureCache, glass: bool, reference: bool) -> El<'sta
             .height(100.0);
     let pane: El<'static> = if glass {
         let pane = iced_texture_cache::frosted(cache);
-        let pane = if std::env::var_os("LUMINATE_CULLING_PANE_CONTROL").is_some() {
+        let pane = if fixed_mapping {
             pane.with_mapping(
                 iced_texture_cache::effect::Mapping::new(
                     iced_animate::transform::Homography::IDENTITY,
@@ -1820,6 +1824,14 @@ fn assert_a_pane_mapping_retains_offscreen_source_content(renderer: fn() -> Rend
 }
 
 fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> Renderer) {
+    for fixed_mapping in [false, true] {
+        tiled_reader_lifetime(renderer, fixed_mapping);
+    }
+}
+
+fn tiled_reader_lifetime(renderer: fn() -> Renderer, fixed_mapping: bool) {
+    use iced_texture_cache::testing::{held_snapshot_level_bytes, hold_snapshot_version};
+
     set_up();
     force_tiles(true);
     let cache = TextureCache::new();
@@ -1827,29 +1839,32 @@ fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> R
     let mut window = Window::new(renderer());
     let mut fresh = Window::new(renderer());
     let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
-    // Glass reads the member through its tiles in frames 0–4 and 7–8; the
-    // list scrolls it out of view at frame 3 and back at frame 9.
-    let glass = |frame: usize| !(5..7).contains(&frame);
-    let events = |frame: usize| match frame {
-        3 => vec![wheel(-2500.0)],
-        9 => vec![wheel(2500.0)],
-        _ => Vec::new(),
-    };
-    let mut rows = Vec::new();
+    let mut returning_source = None;
+    let mut panes = Vec::new();
+    let mut work = Vec::new();
+    let mut derived = Vec::new();
     let mut trace = CullingTrace::default();
     for frame in 0..11 {
-        let records = glass_records();
+        let glass = !(5..7).contains(&frame);
+        let events = match frame {
+            3 => vec![wheel(-2500.0)],
+            9 => vec![wheel(2500.0)],
+            _ => Vec::new(),
+        };
         let shot = window.frame_with(
-            list_with_tiled(cache.clone(), glass(frame), false),
-            &events(frame),
+            list_with_tiled(cache.clone(), glass, false, fixed_mapping),
+            &events,
             cursor,
         );
-        let recorded = glass_records() - records;
-        let derived = derived_textures(&window.renderer, &cache);
+        if frame == 7 {
+            returning_source = hold_snapshot_version(&window.renderer, &cache);
+        }
+        work.push(snapshot_counts(&window.renderer));
+        derived.push(derived_textures(&window.renderer, &cache).1);
         cull_members(false);
         let reference = fresh.frame_with(
-            list_with_tiled(kept_in_full.clone(), glass(frame), true),
-            &events(frame),
+            list_with_tiled(kept_in_full.clone(), glass, true, fixed_mapping),
+            &events,
             cursor,
         );
         cull_members(true);
@@ -1862,32 +1877,79 @@ fn assert_a_dropped_members_derived_textures_follow_the_rule(renderer: fn() -> R
         if differing(&shot, &reference) != 0 {
             trace.dump(&mut window.renderer, &mut fresh.renderer);
         }
-        assert_eq!(differing(&shot, &reference), 0, "frame {frame}");
-        rows.push((recorded, derived));
+        assert_eq!(
+            differing(&shot, &reference),
+            0,
+            "frame {frame}, fixed mapping {fixed_mapping}"
+        );
+        let pane: Vec<_> = shot
+            .as_chunks::<{ SIZE.width as usize * 4 }>()
+            .0
+            .iter()
+            .take(30)
+            .flat_map(|row| row[..30 * 4].iter().copied())
+            .collect();
+        panes.push(pane);
     }
     trace.dump(&mut window.renderer, &mut fresh.renderer);
     force_tiles(false);
-    // (glass inputs recorded that frame, (derived handles kept, held)) after
-    // each frame.
-    let (_, (kept, held)) = rows[2];
-    assert!(kept >= 2 && held == kept, "in view, read: {rows:?}");
-    // Frame 3: glass reads the member (its glass input), then the list's
-    // pass drops it. The input, used that frame, stays past its boundary;
-    // its tiles, which nothing used in frame 3, go at it.
-    let (_, (kept, held)) = rows[3];
-    assert!(
-        held >= 1 && held < kept,
-        "used in the frame of the drop: {rows:?}"
+
+    // No test owner kept the old publication alive through the idle interval.
+    // Compare the complete reacquired native source, including the rows far
+    // beyond the pane, with the independently rerasterized in-view source.
+    let visible = hold_snapshot_version(&window.renderer, &cache).expect("visible source");
+    let native = |renderer: &mut Renderer, version| {
+        held_snapshot_level_bytes(renderer, version, 0).expect("complete native parts")
+    };
+    let returning = native(
+        &mut window.renderer,
+        returning_source.as_ref().expect("returning source"),
     );
-    // Frame 5: nothing reads it; at frame 5's boundary every derived
-    // texture is freed, the handles kept until the next read.
-    assert_eq!(rows[5].1.1, 0, "freed after a frame unused: {rows:?}");
-    // Frame 7: glass over it again: the freed input is recorded again
-    // before it is read (the picture above matched the full traversal).
-    assert!(
-        rows[7].0 >= 1 && rows[7].1.1 >= 1,
-        "recorded again: {rows:?}"
+    let visible = native(&mut window.renderer, &visible);
+    assert_eq!(returning.0, visible.0);
+    assert_eq!(
+        differing(&returning.1, &visible.1),
+        0,
+        "native pixels after idle"
     );
+
+    assert_tiled_pane_frames(&panes, fixed_mapping);
+    assert!(
+        derived[2] >= 2,
+        "visible source has viewport tiles: {derived:?}"
+    );
+    assert!(
+        derived[3..9].iter().all(|&held| held == 0),
+        "offscreen viewport tiles released: {derived:?}"
+    );
+    assert!(
+        derived[9] >= 2,
+        "viewport tiles rebuilt on return: {derived:?}"
+    );
+    assert!(work[1].1 > 0);
+    assert_eq!(work[6].0, 0, "last reader released its publication");
+    assert_eq!(work[7].0, 1, "returning reader reacquired its source");
+    assert!(
+        work[2..=9].iter().all(|row| row.1 == work[1].1),
+        "scroll placement, idle and reacquisition reuse completed source pixels: {work:?}"
+    );
+}
+
+fn assert_tiled_pane_frames(panes: &[Vec<u8>], fixed_mapping: bool) {
+    // With a fixed source-local mapping the orange picture remains visible when
+    // the reader returns offscreen. AsDrawn instead follows the previous
+    // completed scroll placement, one boundary after each wheel event.
+    let white = vec![255; 30 * 30 * 4];
+    assert!(panes[1] != white, "the source contributes visible colour");
+    for (frame, pane) in panes.iter().enumerate() {
+        let reads_orange =
+            matches!(frame, 1..=3 | 10) || (fixed_mapping && matches!(frame, 4 | 7..=9));
+        assert_eq!(
+            differing(pane, if reads_orange { &panes[1] } else { &white }),
+            0,
+            "pane frame {frame}, fixed mapping {fixed_mapping}"
+        );
+    }
 }
 
 fn wheel(y: f32) -> Event {
@@ -2301,6 +2363,8 @@ macro_rules! both {
 }
 
 both! {
+    returning_reader_sees_repaint_completed_during_idle =>
+        assert_returning_reader_sees_repaint_completed_during_idle;
     an_eligible_path_draws_nothing_out_of_view => assert_an_eligible_path_draws_nothing_out_of_view;
     an_offscreen_member_moved_into_view_is_drawn =>
         assert_an_offscreen_member_moved_into_view_is_drawn;
@@ -2329,4 +2393,50 @@ both! {
         assert_a_stale_selection_expires_after_the_refresh;
     a_member_moved_away_by_its_transform_is_released_that_frame =>
         assert_a_member_moved_away_by_its_transform_is_released_that_frame;
+}
+
+// A reader that returns on frame 6 samples frame 5, including the row 550 px
+// below the viewport repainted during its absence. Frame 6 has new pixels.
+fn assert_returning_reader_sees_repaint_completed_during_idle(renderer: fn() -> Renderer) {
+    set_up();
+    let cache = TextureCache::new();
+    let mut window = Window::new(renderer());
+    for frame in 0..8 {
+        let color = match frame {
+            0..4 => RED,
+            4..6 => BLUE,
+            _ => GREEN,
+        };
+        let pane: El<'static> = if (2..6).contains(&frame) {
+            space().width(30.0).height(30.0).into()
+        } else {
+            iced_texture_cache::frosted(cache.clone())
+                .filter(iced_animate::filter::Filter::Brightness(1.0))
+                .with_mapping(iced_texture_cache::effect::Mapping::with_translation(
+                    Vector::new(0.0, -550.0),
+                ))
+                .width(30.0)
+                .height(30.0)
+                .into()
+        };
+        if matches!(frame, 4 | 6) {
+            cache.invalidate();
+        }
+        let rows = (0..16).map(|_| solid(color, 80.0, 50.0));
+        let source = layer(iced_texture_cache::column(rows))
+            .cache(cache.clone())
+            .live_at_rest(true);
+        let list = layer(
+            iced_texture_cache::scrollable(source)
+                .direction(hidden())
+                .height(100.0),
+        );
+        let shot = window.frame(iced_texture_cache::row![pane, list].into());
+        match frame {
+            1 => assert!(is(pixel(&shot, 15, 15), RED)),
+            6 => assert!(is(pixel(&shot, 15, 15), BLUE), "first read after idle"),
+            7 => assert!(is(pixel(&shot, 15, 15), GREEN)),
+            _ => {}
+        }
+    }
 }

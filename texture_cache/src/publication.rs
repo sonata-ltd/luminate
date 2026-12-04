@@ -1,6 +1,6 @@
 //! Application-owned cross-renderer publication domains (D15/D21).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -131,7 +131,10 @@ impl PublicationScope {
     /// item to an inert application message; iced redraws after delivering
     /// it. Unlike a process-global wake, this subscription is scope-local.
     pub fn wakes(&self) -> Subscription<()> {
-        Subscription::run_with(self.domain.id, |id| publication_events(*id))
+        Subscription::run_with(self.domain.id, |id| {
+            let domain = lock(directory()).get(id).and_then(Weak::upgrade);
+            publication_events(domain)
+        })
     }
 
     /// A long-lived scope-local task that redraws all application windows
@@ -139,7 +142,8 @@ impl PublicationScope {
     /// the task returned by application boot; it does not replace an app's
     /// subscription.
     pub fn wake_task<Message: Send + 'static>(&self) -> Task<Message> {
-        publication_after(Arc::clone(&self.domain), self.domain.finished())
+        Task::stream(publication_events(Some(Arc::clone(&self.domain))))
+            .then(|()| task::effect(Action::Window(window::Action::RedrawAll)))
     }
 
     pub(crate) async fn wait_for_complete(
@@ -201,6 +205,10 @@ pub(crate) struct Domain {
     state: Mutex<State>,
 }
 
+type SourceKey = (usize, crate::TextureCacheId);
+type PayloadMap = Arc<HashMap<SourceKey, Arc<TransferSnapshot>>>;
+type VersionMap = Arc<HashMap<SourceKey, crate::node::SnapshotVersion>>;
+
 #[derive(Default)]
 struct State {
     next_registration: u64,
@@ -211,18 +219,20 @@ struct State {
     /// Latest complete local source pair from every live store. Pixel
     /// payload transport is attached to this key next; selection already
     /// freezes this exact generation/Vc/Vp at reader boundaries.
-    complete: HashMap<(usize, crate::TextureCacheId), crate::node::SnapshotVersion>,
+    complete: VersionMap,
     /// Latest coherent metadata visible to the publishing store itself.
     /// Its immutable textures already exist there, so it need not wait for
     /// host images. A foreign reader never consults this map.
-    local_payloads: HashMap<(usize, crate::TextureCacheId), Arc<TransferSnapshot>>,
+    local_payloads: PayloadMap,
     /// Latest fully transported payload visible to foreign stores.
-    payloads: HashMap<(usize, crate::TextureCacheId), Arc<TransferSnapshot>>,
+    payloads: PayloadMap,
     /// Source handles requested by readers, keyed by the eligible publisher
     /// store. Keeping the request separate from completion is what lets an
     /// idle publisher capture a source that had no local snapshot reader.
     demands: HashMap<(usize, crate::TextureCacheId), crate::TextureCache>,
     interests: HashMap<(usize, crate::TextureCacheId), DemandInterests>,
+    /// Keys a reader may need again when capturing the preceding frame.
+    reader_keys: HashMap<usize, HashSet<SourceKey>>,
     boundaries: HashMap<usize, FrozenState>,
     revision: u64,
     waiting: Vec<Waker>,
@@ -296,12 +306,76 @@ pub struct PublicationDemand {
 
 #[derive(Clone, Default)]
 struct FrozenState {
-    late_local: std::collections::HashSet<crate::TextureCacheId>,
+    idle: bool,
+    late_local: HashMap<crate::TextureCacheId, Arc<TransferSnapshot>>,
     stores: HashMap<usize, u64>,
     registrations: HashMap<(usize, iced_core::window::Id), u64>,
-    complete: HashMap<(usize, crate::TextureCacheId), crate::node::SnapshotVersion>,
-    local_payloads: HashMap<(usize, crate::TextureCacheId), Arc<TransferSnapshot>>,
-    payloads: HashMap<(usize, crate::TextureCacheId), Arc<TransferSnapshot>>,
+    complete: VersionMap,
+    local_payloads: PayloadMap,
+    payloads: PayloadMap,
+}
+
+impl FrozenState {
+    fn local(&self, store: usize, source: crate::TextureCacheId) -> Option<&Arc<TransferSnapshot>> {
+        self.late_local
+            .get(&source)
+            .or_else(|| self.local_payloads.get(&(store, source)))
+    }
+}
+
+impl State {
+    fn wants_transfer(&self, key: SourceKey) -> bool {
+        self.demands.contains_key(&key)
+            || self.interests.get(&key).is_some_and(|interest| {
+                interest
+                    .readers
+                    .values()
+                    .any(|reader| reader.reader_store != key.0)
+            })
+    }
+
+    fn prune(&mut self, key: SourceKey) {
+        if self.demands.contains_key(&key) {
+            return;
+        }
+        let interest = self.interests.get(&key);
+        if interest.is_none() && self.local_payloads.contains_key(&key) {
+            Arc::make_mut(&mut self.local_payloads).remove(&key);
+        }
+        if !self.wants_transfer(key) && self.payloads.contains_key(&key) {
+            Arc::make_mut(&mut self.payloads).remove(&key);
+            Arc::make_mut(&mut self.complete).remove(&key);
+        }
+        // In-progress draws keep their immutable view until the frame ends.
+        self.reader_keys.retain(|&reader, keys| {
+            if keys.contains(&key)
+                && !interest.is_some_and(|interest| {
+                    interest
+                        .readers
+                        .values()
+                        .any(|lease| lease.reader_store == reader)
+                })
+            {
+                keys.remove(&key);
+                if let Some(frozen) = self.boundaries.get_mut(&reader).filter(|frame| frame.idle) {
+                    Arc::make_mut(&mut frozen.complete).remove(&key);
+                    Arc::make_mut(&mut frozen.payloads).remove(&key);
+                    Arc::make_mut(&mut frozen.local_payloads).remove(&key);
+                }
+            }
+            !keys.is_empty()
+        });
+    }
+}
+
+/// Zero placement is the projection requested when every reader uses a fixed map.
+fn satisfies_version(
+    current: crate::node::SnapshotVersion,
+    requested: crate::node::SnapshotVersion,
+) -> bool {
+    current.generation == requested.generation
+        && current.content == requested.content
+        && (requested.placement == 0 || current.placement == requested.placement)
 }
 
 fn transfer_is_complete(snapshot: &TransferSnapshot) -> bool {
@@ -524,16 +598,21 @@ impl Domain {
                 .keys()
                 .filter(|(candidate, _)| *candidate == store)
                 .count();
-            state.interests.retain(|(target, _), interest| {
-                if *target != store {
+            let mut affected = Vec::new();
+            state.interests.retain(|&(target, source), interest| {
+                if target != store {
                     return true;
                 }
+                affected.push((target, source));
                 interest.readers.retain(|_, reader| match reader.publisher {
                     Some(selected) => selected != window,
                     None => reader.reader_store == store || remaining_claims == 1,
                 });
                 !interest.readers.is_empty()
             });
+            for key in affected {
+                state.prune(key);
+            }
         }
         drop(state);
         if remove {
@@ -568,7 +647,7 @@ impl Domain {
         if !state.stores.contains_key(&store) {
             return false;
         }
-        match state.complete.entry((store, source)) {
+        match Arc::make_mut(&mut state.complete).entry((store, source)) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let _ = slot.insert(version);
                 true
@@ -585,12 +664,39 @@ impl Domain {
     }
 
     pub(crate) fn publish_transfer(&self, store: usize, transfer: TransferSnapshot) -> bool {
+        self.adopt_transfer(store, transfer, false)
+    }
+
+    fn adopt_transfer(&self, store: usize, transfer: TransferSnapshot, callback: bool) -> bool {
         let mut state = lock(&self.state);
-        if !state.stores.contains_key(&store) {
+        let key = (store, transfer.source);
+        if !state.stores.contains_key(&store)
+            || !(state.interests.contains_key(&key) || state.demands.contains_key(&key))
+        {
             return false;
         }
-        let key = (store, transfer.source);
         let mut transfer = transfer;
+        let export = state.wants_transfer(key);
+        // Dropping the final placement-dependent lease projects Vp to zero.
+        // A later export of the same pixels can reuse the richer announcement.
+        if let Some(prior) = state.local_payloads.get(&key)
+            && prior.version != transfer.version
+            && satisfies_version(prior.version, transfer.version)
+        {
+            transfer.version = prior.version;
+            transfer.held.clone_from(&prior.held);
+        }
+        // A callback may outlive its claim or the final lease. Compare against
+        // this domain's current announcement under the same lock as adoption.
+        if callback
+            && (!export
+                || state
+                    .local_payloads
+                    .get(&key)
+                    .is_none_or(|current| current.version != transfer.version))
+        {
+            return false;
+        }
         if !transfer_is_complete(&transfer) {
             // Vp may advance while Vc and the immutable pixels do not. A
             // previously transported Vc can be paired with the new coherent
@@ -616,34 +722,31 @@ impl Domain {
         {
             return false;
         }
-        let complete = transfer_is_complete(&transfer);
-        let prior = state.local_payloads.get(&key);
-        let version_changed = prior.is_none_or(|prior| prior.version != transfer.version);
-        let completion_changed =
-            prior.is_none_or(|prior| transfer_is_complete(prior.as_ref()) != complete);
-        // A same-store reader needs the immutable Held/Vc/Vp immediately;
-        // its textures already live in this store. The later host transfer
-        // fills in the images for foreign stores. Never let that metadata
-        // announcement replace an already complete payload of the same
-        // version when a duplicate scheduling attempt races completion.
-        if !version_changed
-            && prior.is_some_and(|prior| transfer_is_complete(prior.as_ref()))
-            && !complete
-        {
+        let complete = export && transfer_is_complete(&transfer);
+        let local_changed = state
+            .local_payloads
+            .get(&key)
+            .is_none_or(|prior| prior.version != transfer.version);
+        let foreign_changed = complete && state.complete.get(&key) != Some(&transfer.version);
+        if !local_changed && !foreign_changed {
             return false;
         }
-        let changed = version_changed || completion_changed;
-        let transfer = Arc::new(transfer);
-        let _ = state.local_payloads.insert(key, Arc::clone(&transfer));
-        if complete {
-            let _ = state.complete.insert(key, transfer.version);
-            let _ = state.payloads.insert(key, transfer);
+        if local_changed {
+            // Native readers already own their pixels. Keeping metadata separate lets
+            // the last foreign reader release host images while a native lease lives.
+            let local = TransferSnapshot {
+                images: Arc::from([]),
+                ..transfer.clone()
+            };
+            Arc::make_mut(&mut state.local_payloads).insert(key, Arc::new(local));
+        }
+        if foreign_changed {
+            Arc::make_mut(&mut state.complete).insert(key, transfer.version);
+            Arc::make_mut(&mut state.payloads).insert(key, Arc::new(transfer));
         }
         drop(state);
-        if changed {
-            self.notify();
-        }
-        changed
+        self.notify();
+        true
     }
 
     /// Registers a source demand against every renderer that is eligible to
@@ -743,6 +846,11 @@ impl Domain {
                     .readers
                     .values()
                     .any(|reader| reader.reader_store != target);
+        state
+            .reader_keys
+            .entry(reader_store)
+            .or_default()
+            .insert((target, source.id()));
         drop(state);
         if changed {
             self.notify();
@@ -782,25 +890,16 @@ impl Domain {
         if remove {
             let _ = state.interests.remove(&key);
         }
+        state.prune(key);
         drop(state);
         if changed {
             self.notify();
         }
     }
 
-    #[cfg(any(feature = "wgpu", test))]
+    #[cfg(test)]
     pub(crate) fn wanted(&self, store: usize, source: crate::TextureCacheId) -> bool {
-        let state = lock(&self.state);
-        state.demands.contains_key(&(store, source))
-            || state
-                .interests
-                .get(&(store, source))
-                .is_some_and(|interest| {
-                    interest
-                        .readers
-                        .values()
-                        .any(|reader| reader.reader_store != store)
-                })
+        lock(&self.state).wants_transfer((store, source))
     }
 
     pub(crate) fn demands_for(&self, store: usize) -> Vec<PublicationDemand> {
@@ -881,10 +980,7 @@ impl Domain {
         if late_local_version_in(frozen, reader_store, source).is_none() {
             return false;
         }
-        let _ = frozen
-            .local_payloads
-            .insert((reader_store, source), payload);
-        let _ = frozen.late_local.insert(source);
+        frozen.late_local.insert(source, payload);
         true
     }
 
@@ -894,7 +990,8 @@ impl Domain {
     pub(crate) fn start_boundary(&self, reader_store: usize) {
         let mut state = lock(&self.state);
         let frozen = FrozenState {
-            late_local: std::collections::HashSet::new(),
+            idle: false,
+            late_local: HashMap::new(),
             stores: state
                 .stores
                 .iter()
@@ -912,6 +1009,45 @@ impl Domain {
             payloads: state.payloads.clone(),
         };
         let _ = state.boundaries.insert(reader_store, frozen);
+    }
+
+    /// After drawing, keep just this reader's inputs for captures of the prior
+    /// frame at the next boundary. An idle window cannot pin unrelated images.
+    fn finish_boundary(&self, reader: usize) {
+        let mut state = lock(&self.state);
+        let Some(mut frozen) = state.boundaries.remove(&reader) else {
+            return;
+        };
+        if !frozen.idle {
+            let keys = state
+                .reader_keys
+                .get(&reader)
+                .into_iter()
+                .flatten()
+                .chain(state.demands.keys())
+                .copied();
+            let mut complete = HashMap::new();
+            let mut local = HashMap::new();
+            let mut payloads = HashMap::new();
+            for key in keys {
+                if key.0 == reader {
+                    if let Some(snapshot) = frozen.local(reader, key.1) {
+                        local.insert(key, Arc::clone(snapshot));
+                    }
+                } else if let Some(snapshot) = frozen.payloads.get(&key) {
+                    payloads.insert(key, Arc::clone(snapshot));
+                }
+                if let Some(version) = frozen.complete.get(&key) {
+                    complete.insert(key, *version);
+                }
+            }
+            frozen.complete = Arc::new(complete);
+            frozen.local_payloads = Arc::new(local);
+            frozen.payloads = Arc::new(payloads);
+            frozen.late_local.clear();
+            frozen.idle = true;
+        }
+        state.boundaries.insert(reader, frozen);
     }
 
     #[cfg(test)]
@@ -941,11 +1077,10 @@ impl Domain {
         let resolution = resolve_frozen(frozen, reader_store, source, publisher);
         let payload = match resolution {
             Resolution::Selected { store, version, .. } => (if store == reader_store {
-                &frozen.local_payloads
+                frozen.local(store, source)
             } else {
-                &frozen.payloads
+                frozen.payloads.get(&(store, source))
             })
-            .get(&(store, source))
             .filter(|payload| payload.version == version)
             .cloned(),
             Resolution::Missing | Resolution::Ambiguous { .. } => None,
@@ -984,7 +1119,7 @@ fn late_local_version_in(
     reader_store: usize,
     source: crate::TextureCacheId,
 ) -> Option<crate::node::SnapshotVersion> {
-    if frozen.late_local.contains(&source)
+    if frozen.late_local.contains_key(&source)
         || !frozen.stores.contains_key(&reader_store)
         || frozen
             .registrations
@@ -1044,7 +1179,7 @@ fn resolve_frozen(
             .keys()
             .filter_map(|&(store, candidate)| (candidate == source).then_some(store))
             .collect();
-        if frozen.local_payloads.contains_key(&(reader_store, source)) {
+        if frozen.local(reader_store, source).is_some() {
             let _ = completed.insert(reader_store);
         }
         let mut selected = Vec::new();
@@ -1077,8 +1212,7 @@ fn resolve_frozen(
             let (store, claim_generation) = (*store, *claim_generation);
             let version = if store == reader_store {
                 frozen
-                    .local_payloads
-                    .get(&(store, source))
+                    .local(store, source)
                     .map(|payload| payload.version)
                     .or_else(|| frozen.complete.get(&(store, source)).copied())
             } else {
@@ -1115,13 +1249,20 @@ impl Drop for StoreRegistration {
             state
                 .registrations
                 .retain(|(store, _), _| *store != self.store);
-            state.complete.retain(|(store, _), _| *store != self.store);
-            state
-                .local_payloads
-                .retain(|(store, _), _| *store != self.store);
-            state.payloads.retain(|(store, _), _| *store != self.store);
+            Arc::make_mut(&mut state.complete).retain(|(store, _), _| *store != self.store);
+            Arc::make_mut(&mut state.local_payloads).retain(|(store, _), _| *store != self.store);
+            Arc::make_mut(&mut state.payloads).retain(|(store, _), _| *store != self.store);
             state.demands.retain(|(store, _), _| *store != self.store);
-            state.interests.retain(|(store, _), _| *store != self.store);
+            let closing: Vec<_> = state
+                .interests
+                .keys()
+                .copied()
+                .filter(|key| key.0 == self.store)
+                .collect();
+            for key in closing {
+                state.interests.remove(&key);
+                state.prune(key);
+            }
             state.boundaries.remove(&self.store);
         }
     }
@@ -1215,31 +1356,16 @@ impl Future for PublicationPast {
     }
 }
 
-fn publication_events(id: u64) -> Pin<Box<dyn Stream<Item = ()> + Send>> {
-    let domain = lock(directory()).get(&id).and_then(Weak::upgrade);
+fn publication_events(domain: Option<Arc<Domain>>) -> impl Stream<Item = ()> {
     let seen = domain.as_ref().map_or(0, |domain| domain.finished());
-    Box::pin(stream::unfold(
-        (domain, seen),
-        |(domain, seen)| async move {
-            let domain = domain?;
-            let now = PublicationPast {
-                domain: Arc::clone(&domain),
-                seen,
-            }
-            .await;
-            Some(((), (Some(domain), now)))
-        },
-    ))
-}
-
-fn publication_after<Message: Send + 'static>(domain: Arc<Domain>, seen: u64) -> Task<Message> {
-    Task::future(PublicationPast {
-        domain: Arc::clone(&domain),
-        seen,
-    })
-    .then(move |now| {
-        task::effect::<Message>(Action::Window(window::Action::RedrawAll))
-            .chain(publication_after(Arc::clone(&domain), now))
+    stream::unfold((domain, seen), |(domain, seen)| async move {
+        let domain = domain?;
+        let now = PublicationPast {
+            domain: Arc::clone(&domain),
+            seen,
+        }
+        .await;
+        Some(((), (Some(domain), now)))
     })
 }
 
@@ -1254,12 +1380,31 @@ fn remember_reader(store: usize, domain: &Arc<Domain>) {
     let mut readers = lock(reader_domains());
     let domains = readers.entry(store).or_default();
     domains.retain(|candidate| candidate.strong_count() > 0);
-    if !domains.iter().any(|candidate| {
-        candidate
-            .upgrade()
-            .is_some_and(|candidate| Arc::ptr_eq(&candidate, domain))
-    }) {
+    if !domains
+        .iter()
+        .any(|candidate| std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain)))
+    {
         domains.push(Arc::downgrade(domain));
+    }
+}
+
+pub(crate) fn forget_reader(store: usize) {
+    let domains = lock(reader_domains()).remove(&store).unwrap_or_default();
+    for domain in domains.into_iter().filter_map(|weak| weak.upgrade()) {
+        let mut state = lock(&domain.state);
+        state.boundaries.remove(&store);
+        let keys = state.reader_keys.remove(&store).unwrap_or_default();
+        for key in keys {
+            if let Some(interest) = state.interests.get_mut(&key) {
+                interest
+                    .readers
+                    .retain(|_, reader| reader.reader_store != store);
+                if interest.readers.is_empty() {
+                    state.interests.remove(&key);
+                }
+            }
+            state.prune(key);
+        }
     }
 }
 
@@ -1351,7 +1496,12 @@ pub(crate) fn interest(
                 .iter()
                 .zip(&desired)
                 .all(|(lease, (domain, target))| {
-                    lease.domain.id == domain.id && lease.target == *target
+                    lease.domain.id == domain.id
+                        && lease.target == *target
+                        && lock(&domain.state)
+                            .interests
+                            .get(&(*target, source.id()))
+                            .is_some_and(|entry| entry.readers.contains_key(&lease.serial))
                 })
     });
     if unchanged {
@@ -1391,6 +1541,24 @@ pub(crate) fn demands(default: &Arc<Domain>, store: usize) -> Vec<PublicationDem
 }
 
 pub(crate) fn publish(default: &Arc<Domain>, store: usize, transfer: TransferSnapshot) -> bool {
+    broadcast(default, store, transfer, false)
+}
+
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn complete_readback(
+    default: &Arc<Domain>,
+    store: usize,
+    transfer: TransferSnapshot,
+) -> bool {
+    broadcast(default, store, transfer, true)
+}
+
+fn broadcast(
+    default: &Arc<Domain>,
+    store: usize,
+    transfer: TransferSnapshot,
+    callback: bool,
+) -> bool {
     let domains = known_domains(default, store);
     let Some((last, preceding)) = domains.split_last() else {
         return false;
@@ -1399,9 +1567,9 @@ pub(crate) fn publish(default: &Arc<Domain>, store: usize, transfer: TransferSna
     for domain in preceding {
         // Every domain must receive the transfer, including those after a
         // changed domain. A short-circuiting `any` would omit readers.
-        changed |= domain.publish_transfer(store, transfer.clone());
+        changed |= domain.adopt_transfer(store, transfer.clone(), callback);
     }
-    last.publish_transfer(store, transfer) || changed
+    last.adopt_transfer(store, transfer, callback) || changed
 }
 
 /// Whether any publication domain associated with `store` still has a live
@@ -1409,7 +1577,7 @@ pub(crate) fn publish(default: &Arc<Domain>, store: usize, transfer: TransferSna
 /// domain, but an explicitly scoped application interest can live in another
 /// associated domain; cancellation is valid only when all of them released
 /// the read.
-#[cfg(any(feature = "wgpu", test))]
+#[cfg(test)]
 pub(crate) fn wanted(default: &Arc<Domain>, store: usize, source: crate::TextureCacheId) -> bool {
     known_domains(default, store)
         .into_iter()
@@ -1428,12 +1596,11 @@ pub(crate) fn transfer_needed(
 ) -> bool {
     known_domains(default, store).into_iter().any(|domain| {
         let state = lock(&domain.state);
-        state
-            .local_payloads
-            .get(&(store, source))
-            .is_none_or(|payload| {
-                payload.version != version || !transfer_is_complete(payload.as_ref())
-            })
+        state.wants_transfer((store, source))
+            && state
+                .complete
+                .get(&(store, source))
+                .is_none_or(|current| !satisfies_version(*current, version))
     })
 }
 
@@ -1473,6 +1640,12 @@ pub(crate) fn freeze(default: &Arc<Domain>, reader_store: usize) {
     let domains = known_domains(default, reader_store);
     for domain in domains {
         domain.start_boundary(reader_store);
+    }
+}
+
+pub(crate) fn finish_boundary(default: &Arc<Domain>, reader: usize) {
+    for domain in known_domains(default, reader) {
+        domain.finish_boundary(reader);
     }
 }
 
@@ -1764,6 +1937,32 @@ where
 mod tests {
     use super::*;
 
+    use iced_runtime::futures::futures::{StreamExt as _, executor::block_on};
+
+    #[test]
+    fn wake_task_redraws_for_each_batch_on_a_bounded_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let scope = PublicationScope::new();
+                let mut stream = task::into_stream(scope.wake_task::<()>()).unwrap();
+                for _ in 0..10_000 {
+                    scope.domain.notify();
+                    scope.domain.notify();
+                    assert!(matches!(
+                        block_on(stream.next()),
+                        Some(Action::Window(window::Action::RedrawAll))
+                    ));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+                }
+                drop(stream);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn assert_closed_scope(domain: &Weak<Domain>, publisher: Publisher, default: &Arc<Domain>) {
         // Parallel lookups may still be using a temporary directory reference.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1981,6 +2180,8 @@ mod tests {
         let _claim = domain.claim(foreign, publisher);
         let source = crate::TextureCache::new();
         let other = crate::TextureCache::new();
+        assert!(domain.demand(local, &source, None));
+        assert!(domain.demand(local, &other, Some(publisher)));
         assert!(
             domain.publish_transfer(local, one_part_transfer(source.id(), version(8, 3), false))
         );
@@ -2032,6 +2233,7 @@ mod tests {
         assert_eq!(selected.snapshot.version, version(4, 1));
 
         let fresh = crate::TextureCache::new();
+        assert!(domain.demand(local, &fresh, None));
         assert_eq!(
             domain
                 .late_local_version(local, fresh.id())
@@ -2058,6 +2260,7 @@ mod tests {
         // already-frozen local publisher identity.
         let _later_claim = domain.claim(foreign, publisher);
         let source = crate::TextureCache::new();
+        assert!(domain.demand(local, &source, None));
         assert!(
             domain.publish_late_local(local, one_part_transfer(source.id(), version(1, 1), false))
         );
@@ -2498,6 +2701,138 @@ mod tests {
     }
 
     #[test]
+    fn frozen_readers_share_payload_maps_and_retire_abandoned_sources_at_frame_end() {
+        let domain = Domain::new();
+        let store = 10100;
+        let publisher = Publisher::in_domain(iced_core::window::Id::unique(), domain.id());
+        let _claim = domain.claim(store, publisher);
+        let readers: Vec<_> = (10101..10109).collect();
+        let mut leases = Vec::new();
+        let mut pixels = Vec::new();
+        let mut sources = Vec::new();
+        for i in 0..128 {
+            let source = crate::TextureCache::new();
+            let reader = readers[i % readers.len()];
+            leases.push(domain.acquire_interest(
+                store,
+                &source,
+                i as u64,
+                reader,
+                Some(publisher),
+                false,
+            ));
+            let snapshot = one_part_transfer(source.id(), version(1, 1), true);
+            pixels.push(Arc::downgrade(&snapshot.images[0].bytes));
+            assert!(domain.publish_transfer(store, snapshot));
+            sources.push(source);
+        }
+        for &reader in &readers {
+            domain.start_boundary(reader);
+            let state = lock(&domain.state);
+            let frozen = &state.boundaries[&reader];
+            assert!(Arc::ptr_eq(&state.payloads, &frozen.payloads));
+            assert!(Arc::ptr_eq(&state.local_payloads, &frozen.local_payloads));
+            assert!(Arc::ptr_eq(&state.complete, &frozen.complete));
+        }
+        // Retire seven windows. Each retains only its own prior-frame inputs.
+        for &reader in &readers[1..] {
+            domain.finish_boundary(reader);
+            assert_eq!(lock(&domain.state).boundaries[&reader].payloads.len(), 16);
+        }
+        drop(leases);
+        {
+            let state = lock(&domain.state);
+            assert!(state.interests.is_empty() && state.reader_keys.is_empty());
+            assert!(
+                state.local_payloads.is_empty()
+                    && state.payloads.is_empty()
+                    && state.complete.is_empty()
+            );
+            assert!(
+                readers[1..]
+                    .iter()
+                    .all(|reader| state.boundaries[reader].payloads.is_empty())
+            );
+        }
+        // A first read of an unrelated source late in an active frame still
+        // observes exactly what was complete at the start of that frame.
+        assert!(
+            domain
+                .resolved_transfer_at_boundary(readers[0], sources[1].id(), Some(publisher))
+                .unwrap()
+                .is_some()
+        );
+        assert!(pixels.iter().all(|image| image.strong_count() > 0));
+        domain.finish_boundary(readers[0]);
+        assert!(pixels.iter().all(|image| image.strong_count() == 0));
+    }
+
+    #[test]
+    fn local_only_demand_releases_host_pixels_and_callbacks_require_a_current_announcement() {
+        let domain = Domain::new();
+        let store = 10200;
+        let _store = domain.register_store(store);
+        let source = crate::TextureCache::new();
+        let local = domain.acquire_interest(store, &source, 1, store, None, false);
+        let foreign = domain.acquire_interest(store, &source, 2, store + 1, None, false);
+        let full = one_part_transfer(source.id(), version(1, 1), true);
+        let image = Arc::downgrade(&full.images[0].bytes);
+        assert!(domain.publish_transfer(store, full));
+        domain.start_boundary(store);
+        domain.finish_boundary(store);
+        drop(foreign);
+        assert_eq!(image.strong_count(), 0);
+        let stale = || one_part_transfer(source.id(), version(1, 1), true);
+        assert!(!complete_readback(&domain, store, stale()));
+        assert!(
+            domain
+                .resolved_transfer_at_boundary(store, source.id(), None)
+                .unwrap()
+                .is_some()
+        );
+        drop(local);
+        assert!(!complete_readback(&domain, store, stale()));
+        let _again = domain.acquire_interest(store, &source, 3, store + 1, None, false);
+        assert!(!complete_readback(&domain, store, stale()));
+        assert!(
+            domain.publish_transfer(store, one_part_transfer(source.id(), version(2, 1), false))
+        );
+        assert!(!complete_readback(&domain, store, stale()));
+        assert!(complete_readback(
+            &domain,
+            store,
+            one_part_transfer(source.id(), version(2, 1), true)
+        ));
+    }
+
+    #[test]
+    fn foreign_pixels_can_be_exported_again_after_placement_demand_ends() {
+        let domain = Domain::new();
+        let store = 10300;
+        let _store = domain.register_store(store);
+        let source = crate::TextureCache::new();
+        let _local = domain.acquire_interest(store, &source, 1, store, None, false);
+        let placed = domain.acquire_interest(store, &source, 2, store + 1, None, true);
+        assert!(
+            domain.publish_transfer(store, one_part_transfer(source.id(), version(7, 3), true))
+        );
+        drop(placed);
+        let _fixed = domain.acquire_interest(store, &source, 3, store + 1, None, false);
+        let fixed = version(7, 0);
+        assert!(transfer_needed(&domain, store, source.id(), fixed));
+        assert!(complete_readback(
+            &domain,
+            store,
+            one_part_transfer(source.id(), fixed, true)
+        ));
+        assert!(!transfer_needed(&domain, store, source.id(), fixed));
+        assert_eq!(
+            lock(&domain.state).payloads[&(store, source.id())].version,
+            version(7, 3)
+        );
+    }
+
+    #[test]
     fn payload_completion_is_atomic_and_late_versions_cannot_replace_it() {
         let domain = Domain::new();
         let source_store = 71;
@@ -2509,6 +2844,7 @@ mod tests {
             Publisher::window(iced_core::window::Id::unique()),
         );
         let source = crate::TextureCache::new();
+        assert!(domain.demand(reader_store, &source, None));
 
         assert!(
             domain.publish_transfer(source_store, closed_transfer(source.id(), version(2, 2)),)
@@ -2537,6 +2873,7 @@ mod tests {
         let publisher = Publisher::window(iced_core::window::Id::unique());
         let _claim = domain.claim(source_store, publisher);
         let source = crate::TextureCache::new();
+        assert!(domain.demand(reader_store, &source, None));
 
         assert!(domain.publish_transfer(
             source_store,
@@ -2778,6 +3115,7 @@ mod tests {
         let source = crate::TextureCache::new();
         let transfer = closed_transfer(source.id(), version(13, 21));
 
+        assert!(automatic.domain.demand(store, &source, None));
         assert!(publish(&default, store, transfer));
         freeze(&default, store);
 

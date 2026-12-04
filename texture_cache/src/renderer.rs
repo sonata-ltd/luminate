@@ -19,7 +19,9 @@ use iced_graphics::{compositor, mesh};
 use iced_animate::transform::{Affine, Homography, Transform};
 
 use crate::filter::FilterQuality;
-use crate::record::{Composite, Frost, Record, TextureRenderer, normalize_opacity};
+use crate::record::{
+    Composite, Frost, Record, SnapshotRenderer, TextureRenderer, normalize_opacity,
+};
 use crate::texture_cache::TextureCache;
 
 /// The independent Reader and P roles of one grouped backdrop operation.
@@ -343,6 +345,42 @@ fn append_grouped_reader_backdrops(
     }
 }
 
+// A standalone blur of a window-anchored snapshot can keep F over the
+// source and its spill. The final Reader still carries the pane's exact
+// transform, bounds, corners, clip and opacity. Keep the pane-sized demand
+// when the source derivative would require partitioning.
+fn snapshot_blur_support(
+    renderer: &impl TextureRenderer,
+    sources: &[crate::node::NamedGlassSource],
+    pane: Rectangle,
+    transform: Transform,
+    frost: &Frost,
+) -> Option<Rectangle> {
+    let [source] = sources else { return None };
+    if renderer.recording().is_some()
+        || Affine::from(renderer.transformation()) != Affine::IDENTITY
+        || source.space != crate::node::NamedSourceSpace::Target
+        || !frost.filter.filters().is_empty()
+        || source.destination_clip.is_some()
+    {
+        return None;
+    }
+    let scale = source.filter_scale;
+    let reach = crate::effect::FrostPlan::resolve(frost, scale)?.reach() as f32 / scale;
+    let unit = Rectangle::with_size(Size::new(1.0, 1.0));
+    let support = source.to_target.to_affine()?.bounds_of(unit).expand(reach);
+    let input = support.expand(reach);
+    let size = Size::new(
+        (input.width * scale).ceil() as u32,
+        (input.height * scale).ceil() as u32,
+    );
+    let texels = u64::from(size.width) * u64::from(size.height);
+    (texels <= crate::glass_graph::NAMED_F_BYTE_LIMIT / 4
+        && transform.to_affine()?.bounds_of(pane).is_within(&support)
+        && renderer.fits(size))
+    .then_some(support)
+}
+
 /// Every immutable snapshot window as one logical standalone Reader group.
 /// Overlapping gutters are replacement samples of the same canonical source
 /// lattice; the group identity ensures the pane is filtered and folded once.
@@ -350,6 +388,7 @@ fn append_grouped_reader_backdrops(
 fn frosted_snapshot_elements(
     input: &crate::record::FrostedSnapshotInput,
     sources: Vec<crate::node::NamedGlassSource>,
+    filter_support: Option<Rectangle>,
     root: crate::TextureCacheId,
     bounds: Rectangle,
     transform: Transform,
@@ -372,7 +411,18 @@ fn frosted_snapshot_elements(
             plane.op = crate::runs::RunOp::Replace { opacity };
             plane.block = block;
             plane.clip = destination_clip;
-            let reader = Box::new(plane.clone());
+            let reader = if let Some(support) = filter_support {
+                let mut reader = crate::ContextPlane::new(
+                    cache.clone(),
+                    support,
+                    support,
+                    iced_animate::transform::Matrix3d::IDENTITY,
+                );
+                reader.support = plane.support;
+                Box::new(reader)
+            } else {
+                Box::new(plane.clone())
+            };
             // Every source window is retained for one logical backdrop
             // sample. Only the first carries the pane's final Reader role;
             // the rest are data witnesses, never duplicate full-pane draws.
@@ -1575,6 +1625,7 @@ macro_rules! half {
                 // The end of the frame ends its last run (D93).
                 self.feedback_begun = false;
                 self.flush_run();
+                crate::publication::finish_boundary(self.store.publication_domain(), self.frames_of());
                 let begun = self.frame.take();
                 let drawn = self.scale_factor;
                 self.set_scale_factor(scale_factor);
@@ -2693,19 +2744,6 @@ impl TextureRenderer for WgpuRenderer {
             .reduce(source, target, levels, offset, size, scale_factor, gate)
     }
 
-    fn snapshot_reduce(
-        &mut self,
-        source: &TextureCache,
-        target: &TextureCache,
-        levels: u32,
-        offset: (i32, i32),
-        size: Size<u32>,
-        scale_factor: f32,
-    ) -> bool {
-        self.store
-            .snapshot_reduce(source, target, levels, offset, size, scale_factor)
-    }
-
     fn filter_texture(
         &mut self,
         source: &TextureCache,
@@ -2804,110 +2842,6 @@ impl TextureRenderer for WgpuRenderer {
 
     fn frames_of(&self) -> usize {
         self.store.snapshots().id()
-    }
-
-    fn snapshots(&self) -> &crate::SnapshotStore {
-        self.store.snapshots()
-    }
-
-    fn refresh_source_publication_interest(
-        &self,
-        source: &TextureCache,
-        publisher: Option<crate::effect::Publisher>,
-        uses_placement: bool,
-        interest: &mut Option<crate::PublicationInterest>,
-    ) {
-        crate::publication::interest(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            publisher,
-            uses_placement,
-            interest,
-        );
-    }
-
-    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
-        crate::publication::demands(self.store.publication_domain(), self.frames_of())
-    }
-
-    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
-        crate::publication::publish(self.store.publication_domain(), self.frames_of(), transfer)
-    }
-
-    fn source_transfer_needed(
-        &self,
-        source: crate::TextureCacheId,
-        version: crate::node::SnapshotVersion,
-    ) -> bool {
-        crate::publication::transfer_needed(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            version,
-        )
-    }
-
-    fn source_transfer_at_boundary(
-        &self,
-        source: crate::TextureCacheId,
-        publisher: Option<crate::effect::Publisher>,
-    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
-        crate::publication::selected(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            publisher,
-        )
-    }
-
-    fn late_local_source_version(
-        &self,
-        source: crate::TextureCacheId,
-    ) -> Option<crate::node::SnapshotVersion> {
-        crate::publication::late_local_version(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-        )
-    }
-
-    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
-        crate::publication::publish_late_local(
-            self.store.publication_domain(),
-            self.frames_of(),
-            transfer,
-        )
-    }
-
-    fn freeze_source_publication_boundary(&self) {
-        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
-    }
-
-    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
-        let (size, scale, bytes) = self.store.transfer_bytes(texture.id())?;
-        Some(crate::TransferImage {
-            size,
-            scale,
-            encoding: crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,
-            bytes: std::sync::Arc::from(bytes),
-        })
-    }
-
-    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
-        let imported = self.store.import_transfer_image(image);
-        if imported.is_some() {
-            crate::diagnostics::add(|local| &local.transport_imports, 1);
-        }
-        imported
-    }
-
-    fn complete_source_transfer(
-        &self,
-        transfer: crate::TransferSnapshot,
-        textures: &[TextureCache],
-    ) -> bool {
-        self.store.complete_transfer(transfer, textures)
     }
 
     fn transformation(&self) -> Transformation {
@@ -3269,98 +3203,6 @@ impl TextureRenderer for WgpuRenderer {
         });
     }
 
-    fn resolve_frosted_snapshot_sources(
-        &self,
-        input: &crate::record::FrostedSnapshotInput,
-        pane: Rectangle,
-        transform: Transform,
-    ) -> Option<Vec<crate::node::NamedGlassSource>> {
-        crate::node::snapshot_glass_sources(
-            &*self.store,
-            input,
-            self.recording().map(|(id, _)| id),
-            self.recording_grid(),
-            self.scale_factor(),
-            pane,
-            transform,
-        )
-    }
-
-    fn draw_frosted_snapshot(
-        &mut self,
-        input: &crate::record::FrostedSnapshotInput,
-        bounds: Rectangle,
-        clip: Rectangle,
-        transform: Transform,
-        opacity: f32,
-        frost: Frost,
-    ) {
-        // The established Frost contract treats zero radius plus no
-        // authored filters as “draws nothing”, not as an invalid plan.
-        // Do not enqueue an operation that the graph would later reject.
-        if frost.radius == 0.0 && frost.filter.filters().is_empty() {
-            return;
-        }
-        if !crate::runs::enabled() {
-            self.flush_run();
-        }
-        if self.keep(|| {
-            crate::display_list::Command::FrostedSnapshot(
-                input.clone(),
-                bounds,
-                clip,
-                transform,
-                opacity,
-                frost.clone(),
-            )
-        }) {
-            return;
-        }
-        if !self.draws() || !self.bounded() {
-            return;
-        }
-        let Some(opacity) = normalize_opacity(opacity) else {
-            return;
-        };
-        if !crate::geometry::is_finite(clip) {
-            return;
-        }
-        let Some(clip) = self.run_clip(clip, true) else {
-            return;
-        };
-        let places = Arc::clone(&self.store);
-        let sources = crate::node::snapshot_glass_sources(
-            &*places,
-            input,
-            self.recording().map(|(id, _)| id),
-            self.recording_grid(),
-            self.scale_factor(),
-            bounds,
-            transform,
-        )
-        .unwrap_or_else(|| panic!("an immutable frosted snapshot has an invalid target mapping"));
-        if sources.is_empty() {
-            return;
-        }
-        // Record provenance at acceptance. The run may be deferred until
-        // presentation, after this recording's producer frame has ended.
-        self.store.mark_reader();
-        let block = self.run.next_block();
-        for element in frosted_snapshot_elements(
-            input,
-            sources,
-            self.root.id(),
-            bounds,
-            transform,
-            opacity,
-            &frost,
-            block,
-        ) {
-            self.run
-                .push(element, clip, Affine::from(self.transformations.current()));
-        }
-    }
-
     #[allow(clippy::too_many_lines)] // the wgpu glass, read top to bottom
     fn draw_frosted(
         &mut self,
@@ -3619,6 +3461,22 @@ impl TextureRenderer for WgpuRenderer {
         );
         self.frosted_viewport_clip = previous;
     }
+}
+
+#[cfg(feature = "wgpu")]
+impl SnapshotRenderer for WgpuRenderer {
+    fn snapshot_reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+    ) -> bool {
+        self.store
+            .snapshot_reduce(source, target, levels, offset, size, scale_factor)
+    }
 
     #[allow(private_interfaces)]
     fn draw_grouped_glass(
@@ -3691,6 +3549,205 @@ impl TextureRenderer for WgpuRenderer {
                 .push(element, clip, Affine::from(self.transformations.current()));
         }
         true
+    }
+
+    fn draw_frosted_snapshot(
+        &mut self,
+        input: &crate::record::FrostedSnapshotInput,
+        bounds: Rectangle,
+        clip: Rectangle,
+        transform: Transform,
+        opacity: f32,
+        frost: Frost,
+    ) {
+        // The established Frost contract treats zero radius plus no
+        // authored filters as “draws nothing”, not as an invalid plan.
+        // Do not enqueue an operation that the graph would later reject.
+        if frost.radius == 0.0 && frost.filter.filters().is_empty() {
+            return;
+        }
+        if !crate::runs::enabled() {
+            self.flush_run();
+        }
+        if self.keep(|| {
+            crate::display_list::Command::FrostedSnapshot(
+                input.clone(),
+                bounds,
+                clip,
+                transform,
+                opacity,
+                frost.clone(),
+            )
+        }) {
+            return;
+        }
+        if !self.draws() || !self.bounded() {
+            return;
+        }
+        let Some(opacity) = normalize_opacity(opacity) else {
+            return;
+        };
+        if !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let Some(clip) = self.run_clip(clip, true) else {
+            return;
+        };
+        let places = Arc::clone(&self.store);
+        let Some(sources) = crate::node::snapshot_glass_sources(
+            &*places,
+            input,
+            self.recording().map(|(id, _)| id),
+            self.recording_grid(),
+            self.scale_factor(),
+            bounds,
+            transform,
+        ) else {
+            return;
+        };
+        if sources.is_empty() {
+            return;
+        }
+        // Record provenance at acceptance. The run may be deferred until
+        // presentation, after this recording's producer frame has ended.
+        self.store.mark_reader();
+        let block = self.run.next_block();
+        let support = snapshot_blur_support(self, &sources, bounds, transform, &frost);
+        for element in frosted_snapshot_elements(
+            input,
+            sources,
+            support,
+            self.root.id(),
+            bounds,
+            transform,
+            opacity,
+            &frost,
+            block,
+        ) {
+            self.run
+                .push(element, clip, Affine::from(self.transformations.current()));
+        }
+    }
+
+    fn resolve_frosted_snapshot_sources(
+        &self,
+        input: &crate::record::FrostedSnapshotInput,
+        pane: Rectangle,
+        transform: Transform,
+    ) -> Option<Vec<crate::node::NamedGlassSource>> {
+        crate::node::snapshot_glass_sources(
+            &*self.store,
+            input,
+            self.recording().map(|(id, _)| id),
+            self.recording_grid(),
+            self.scale_factor(),
+            pane,
+            transform,
+        )
+    }
+
+    fn snapshots(&self) -> &crate::SnapshotStore {
+        self.store.snapshots()
+    }
+
+    fn refresh_source_publication_interest(
+        &self,
+        source: &TextureCache,
+        publisher: Option<crate::effect::Publisher>,
+        uses_placement: bool,
+        interest: &mut Option<crate::PublicationInterest>,
+    ) {
+        crate::publication::interest(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            publisher,
+            uses_placement,
+            interest,
+        );
+    }
+
+    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
+        crate::publication::demands(self.store.publication_domain(), self.frames_of())
+    }
+
+    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
+        crate::publication::publish(self.store.publication_domain(), self.frames_of(), transfer)
+    }
+
+    fn source_transfer_needed(
+        &self,
+        source: crate::TextureCacheId,
+        version: crate::node::SnapshotVersion,
+    ) -> bool {
+        crate::publication::transfer_needed(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            version,
+        )
+    }
+
+    fn source_transfer_at_boundary(
+        &self,
+        source: crate::TextureCacheId,
+        publisher: Option<crate::effect::Publisher>,
+    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
+        crate::publication::selected(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            publisher,
+        )
+    }
+
+    fn late_local_source_version(
+        &self,
+        source: crate::TextureCacheId,
+    ) -> Option<crate::node::SnapshotVersion> {
+        crate::publication::late_local_version(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+        )
+    }
+
+    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
+        crate::publication::publish_late_local(
+            self.store.publication_domain(),
+            self.frames_of(),
+            transfer,
+        )
+    }
+
+    fn freeze_source_publication_boundary(&self) {
+        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
+    }
+
+    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
+        let (size, scale, bytes) = self.store.transfer_bytes(texture.id())?;
+        Some(crate::TransferImage {
+            size,
+            scale,
+            encoding: crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,
+            bytes: std::sync::Arc::from(bytes),
+        })
+    }
+
+    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
+        let imported = self.store.import_transfer_image(image);
+        if imported.is_some() {
+            crate::diagnostics::add(|local| &local.transport_imports, 1);
+        }
+        imported
+    }
+
+    fn complete_source_transfer(
+        &self,
+        transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        self.store.complete_transfer(transfer, textures)
     }
 }
 
@@ -4653,19 +4710,6 @@ impl TextureRenderer for TinySkiaRenderer {
             .reduce(source, target, levels, offset, size, scale_factor, gate)
     }
 
-    fn snapshot_reduce(
-        &mut self,
-        source: &TextureCache,
-        target: &TextureCache,
-        levels: u32,
-        offset: (i32, i32),
-        size: Size<u32>,
-        scale_factor: f32,
-    ) -> bool {
-        self.store
-            .snapshot_reduce(source, target, levels, offset, size, scale_factor)
-    }
-
     fn filter_texture(
         &mut self,
         source: &TextureCache,
@@ -4764,102 +4808,6 @@ impl TextureRenderer for TinySkiaRenderer {
 
     fn frames_of(&self) -> usize {
         self.store.snapshots().id()
-    }
-
-    fn snapshots(&self) -> &crate::SnapshotStore {
-        self.store.snapshots()
-    }
-
-    fn refresh_source_publication_interest(
-        &self,
-        source: &TextureCache,
-        publisher: Option<crate::effect::Publisher>,
-        uses_placement: bool,
-        interest: &mut Option<crate::PublicationInterest>,
-    ) {
-        crate::publication::interest(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            publisher,
-            uses_placement,
-            interest,
-        );
-    }
-
-    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
-        crate::publication::demands(self.store.publication_domain(), self.frames_of())
-    }
-
-    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
-        crate::publication::publish(self.store.publication_domain(), self.frames_of(), transfer)
-    }
-
-    fn source_transfer_needed(
-        &self,
-        source: crate::TextureCacheId,
-        version: crate::node::SnapshotVersion,
-    ) -> bool {
-        crate::publication::transfer_needed(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            version,
-        )
-    }
-
-    fn source_transfer_at_boundary(
-        &self,
-        source: crate::TextureCacheId,
-        publisher: Option<crate::effect::Publisher>,
-    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
-        crate::publication::selected(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-            publisher,
-        )
-    }
-
-    fn late_local_source_version(
-        &self,
-        source: crate::TextureCacheId,
-    ) -> Option<crate::node::SnapshotVersion> {
-        crate::publication::late_local_version(
-            self.store.publication_domain(),
-            self.frames_of(),
-            source,
-        )
-    }
-
-    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
-        crate::publication::publish_late_local(
-            self.store.publication_domain(),
-            self.frames_of(),
-            transfer,
-        )
-    }
-
-    fn freeze_source_publication_boundary(&self) {
-        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
-    }
-
-    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
-        let (size, scale, bytes) = self.store.transfer_bytes(texture.id())?;
-        Some(crate::TransferImage {
-            size,
-            scale,
-            encoding: crate::TransferEncoding::EncodedSrgbPremultipliedRgba8,
-            bytes: std::sync::Arc::from(bytes),
-        })
-    }
-
-    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
-        let imported = self.store.import_transfer_image(image);
-        if imported.is_some() {
-            crate::diagnostics::add(|local| &local.transport_imports, 1);
-        }
-        imported
     }
 
     fn transformation(&self) -> Transformation {
@@ -5186,93 +5134,6 @@ impl TextureRenderer for TinySkiaRenderer {
         });
     }
 
-    fn resolve_frosted_snapshot_sources(
-        &self,
-        input: &crate::record::FrostedSnapshotInput,
-        pane: Rectangle,
-        transform: Transform,
-    ) -> Option<Vec<crate::node::NamedGlassSource>> {
-        crate::node::snapshot_glass_sources(
-            &*self.store,
-            input,
-            self.recording().map(|(id, _)| id),
-            self.recording_grid(),
-            self.scale_factor(),
-            pane,
-            transform,
-        )
-    }
-
-    fn draw_frosted_snapshot(
-        &mut self,
-        input: &crate::record::FrostedSnapshotInput,
-        bounds: Rectangle,
-        clip: Rectangle,
-        transform: Transform,
-        opacity: f32,
-        frost: Frost,
-    ) {
-        if frost.radius == 0.0 && frost.filter.filters().is_empty() {
-            return;
-        }
-        if !crate::runs::enabled() {
-            self.flush_run();
-        }
-        if self.keep(|| {
-            crate::display_list::Command::FrostedSnapshot(
-                input.clone(),
-                bounds,
-                clip,
-                transform,
-                opacity,
-                frost.clone(),
-            )
-        }) {
-            return;
-        }
-        if !self.draws() || !self.bounded() {
-            return;
-        }
-        let Some(opacity) = normalize_opacity(opacity) else {
-            return;
-        };
-        if !crate::geometry::is_finite(clip) {
-            return;
-        }
-        let Some(clip) = self.run_clip(clip, true) else {
-            return;
-        };
-        let places = Arc::clone(&self.store);
-        let sources = crate::node::snapshot_glass_sources(
-            &*places,
-            input,
-            self.recording().map(|(id, _)| id),
-            self.recording_grid(),
-            self.scale_factor(),
-            bounds,
-            transform,
-        )
-        .unwrap_or_else(|| panic!("an immutable frosted snapshot has an invalid target mapping"));
-        if sources.is_empty() {
-            return;
-        }
-        self.store.mark_reader();
-        let block = self.run.next_block();
-        for element in frosted_snapshot_elements(
-            input,
-            sources,
-            self.root.id(),
-            bounds,
-            transform,
-            opacity,
-            &frost,
-            block,
-        ) {
-            self.run
-                .push(element, clip, Affine::from(self.transformations.current()));
-        }
-    }
-
     #[allow(clippy::too_many_lines)] // the software glass, read top to bottom
     fn draw_frosted(
         &mut self,
@@ -5559,6 +5420,22 @@ impl TextureRenderer for TinySkiaRenderer {
         );
         self.frosted_viewport_clip = previous;
     }
+}
+
+#[cfg(feature = "tiny-skia")]
+impl SnapshotRenderer for TinySkiaRenderer {
+    fn snapshot_reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+    ) -> bool {
+        self.store
+            .snapshot_reduce(source, target, levels, offset, size, scale_factor)
+    }
 
     #[allow(private_interfaces)]
     fn draw_grouped_glass(
@@ -5644,6 +5521,192 @@ impl TextureRenderer for TinySkiaRenderer {
                 .push(element, clip, Affine::from(self.transformations.current()));
         }
         true
+    }
+
+    fn draw_frosted_snapshot(
+        &mut self,
+        input: &crate::record::FrostedSnapshotInput,
+        bounds: Rectangle,
+        clip: Rectangle,
+        transform: Transform,
+        opacity: f32,
+        frost: Frost,
+    ) {
+        if frost.radius == 0.0 && frost.filter.filters().is_empty() {
+            return;
+        }
+        if !crate::runs::enabled() {
+            self.flush_run();
+        }
+        if self.keep(|| {
+            crate::display_list::Command::FrostedSnapshot(
+                input.clone(),
+                bounds,
+                clip,
+                transform,
+                opacity,
+                frost.clone(),
+            )
+        }) {
+            return;
+        }
+        if !self.draws() || !self.bounded() {
+            return;
+        }
+        let Some(opacity) = normalize_opacity(opacity) else {
+            return;
+        };
+        if !crate::geometry::is_finite(clip) {
+            return;
+        }
+        let Some(clip) = self.run_clip(clip, true) else {
+            return;
+        };
+        let places = Arc::clone(&self.store);
+        let Some(sources) = crate::node::snapshot_glass_sources(
+            &*places,
+            input,
+            self.recording().map(|(id, _)| id),
+            self.recording_grid(),
+            self.scale_factor(),
+            bounds,
+            transform,
+        ) else {
+            return;
+        };
+        if sources.is_empty() {
+            return;
+        }
+        self.store.mark_reader();
+        let block = self.run.next_block();
+        let support = snapshot_blur_support(self, &sources, bounds, transform, &frost);
+        for element in frosted_snapshot_elements(
+            input,
+            sources,
+            support,
+            self.root.id(),
+            bounds,
+            transform,
+            opacity,
+            &frost,
+            block,
+        ) {
+            self.run
+                .push(element, clip, Affine::from(self.transformations.current()));
+        }
+    }
+
+    fn resolve_frosted_snapshot_sources(
+        &self,
+        input: &crate::record::FrostedSnapshotInput,
+        pane: Rectangle,
+        transform: Transform,
+    ) -> Option<Vec<crate::node::NamedGlassSource>> {
+        crate::node::snapshot_glass_sources(
+            &*self.store,
+            input,
+            self.recording().map(|(id, _)| id),
+            self.recording_grid(),
+            self.scale_factor(),
+            pane,
+            transform,
+        )
+    }
+
+    fn snapshots(&self) -> &crate::SnapshotStore {
+        self.store.snapshots()
+    }
+
+    fn refresh_source_publication_interest(
+        &self,
+        source: &TextureCache,
+        publisher: Option<crate::effect::Publisher>,
+        uses_placement: bool,
+        interest: &mut Option<crate::PublicationInterest>,
+    ) {
+        crate::publication::interest(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            publisher,
+            uses_placement,
+            interest,
+        );
+    }
+
+    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
+        crate::publication::demands(self.store.publication_domain(), self.frames_of())
+    }
+
+    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
+        crate::publication::publish(self.store.publication_domain(), self.frames_of(), transfer)
+    }
+
+    fn source_transfer_needed(
+        &self,
+        source: crate::TextureCacheId,
+        version: crate::node::SnapshotVersion,
+    ) -> bool {
+        crate::publication::transfer_needed(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            version,
+        )
+    }
+
+    fn source_transfer_at_boundary(
+        &self,
+        source: crate::TextureCacheId,
+        publisher: Option<crate::effect::Publisher>,
+    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
+        crate::publication::selected(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+            publisher,
+        )
+    }
+
+    fn late_local_source_version(
+        &self,
+        source: crate::TextureCacheId,
+    ) -> Option<crate::node::SnapshotVersion> {
+        crate::publication::late_local_version(
+            self.store.publication_domain(),
+            self.frames_of(),
+            source,
+        )
+    }
+
+    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
+        crate::publication::publish_late_local(
+            self.store.publication_domain(),
+            self.frames_of(),
+            transfer,
+        )
+    }
+
+    fn freeze_source_publication_boundary(&self) {
+        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
+    }
+
+    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
+        let (size, scale, bytes) = self.store.transfer_bytes(texture.id())?;
+        Some(crate::TransferImage {
+            size,
+            scale,
+            encoding: crate::TransferEncoding::EncodedSrgbPremultipliedRgba8,
+            bytes: std::sync::Arc::from(bytes),
+        })
+    }
+
+    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
+        let imported = self.store.import_transfer_image(image);
+        if imported.is_some() {
+            crate::diagnostics::add(|local| &local.transport_imports, 1);
+        }
+        imported
     }
 }
 
@@ -5850,41 +5913,6 @@ impl TextureRenderer for Renderer {
         }
     }
 
-    fn resolve_frosted_snapshot_sources(
-        &self,
-        input: &crate::record::FrostedSnapshotInput,
-        pane: Rectangle,
-        transform: Transform,
-    ) -> Option<Vec<crate::node::NamedGlassSource>> {
-        match self {
-            Self::Primary(renderer) => {
-                renderer.resolve_frosted_snapshot_sources(input, pane, transform)
-            }
-            Self::Secondary(renderer) => {
-                renderer.resolve_frosted_snapshot_sources(input, pane, transform)
-            }
-        }
-    }
-
-    fn draw_frosted_snapshot(
-        &mut self,
-        input: &crate::record::FrostedSnapshotInput,
-        bounds: Rectangle,
-        clip: Rectangle,
-        transform: Transform,
-        opacity: f32,
-        frost: Frost,
-    ) {
-        match self {
-            Self::Primary(renderer) => {
-                renderer.draw_frosted_snapshot(input, bounds, clip, transform, opacity, frost);
-            }
-            Self::Secondary(renderer) => {
-                renderer.draw_frosted_snapshot(input, bounds, clip, transform, opacity, frost);
-            }
-        }
-    }
-
     fn draw_frosted_in_viewport(
         &mut self,
         source: &TextureCache,
@@ -5904,48 +5932,6 @@ impl TextureRenderer for Renderer {
         }
     }
 
-    #[allow(private_interfaces)]
-    fn draw_grouped_glass(
-        &mut self,
-        identity: crate::TextureCacheId,
-        input: crate::record::GroupedGlassInput,
-        picture: &TextureCache,
-        picture_bounds: Rectangle,
-        picture_content: Rectangle,
-        pane_bounds: Rectangle,
-        clip: Rectangle,
-        composite: Composite,
-        frost: Frost,
-        mirror: bool,
-    ) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.draw_grouped_glass(
-                identity,
-                input.clone(),
-                picture,
-                picture_bounds,
-                picture_content,
-                pane_bounds,
-                clip,
-                composite,
-                frost,
-                mirror,
-            ),
-            Self::Secondary(renderer) => renderer.draw_grouped_glass(
-                identity,
-                input,
-                picture,
-                picture_bounds,
-                picture_content,
-                pane_bounds,
-                clip,
-                composite,
-                frost,
-                mirror,
-            ),
-        }
-    }
-
     fn reduce(
         &mut self,
         source: &TextureCache,
@@ -5962,25 +5948,6 @@ impl TextureRenderer for Renderer {
             }
             Self::Secondary(renderer) => {
                 renderer.reduce(source, target, levels, offset, size, scale_factor, gate)
-            }
-        }
-    }
-
-    fn snapshot_reduce(
-        &mut self,
-        source: &TextureCache,
-        target: &TextureCache,
-        levels: u32,
-        offset: (i32, i32),
-        size: Size<u32>,
-        scale_factor: f32,
-    ) -> bool {
-        match self {
-            Self::Primary(renderer) => {
-                renderer.snapshot_reduce(source, target, levels, offset, size, scale_factor)
-            }
-            Self::Secondary(renderer) => {
-                renderer.snapshot_reduce(source, target, levels, offset, size, scale_factor)
             }
         }
     }
@@ -6138,121 +6105,6 @@ impl TextureRenderer for Renderer {
         }
     }
 
-    fn snapshots(&self) -> &crate::SnapshotStore {
-        match self {
-            Self::Primary(renderer) => renderer.snapshots(),
-            Self::Secondary(renderer) => renderer.snapshots(),
-        }
-    }
-
-    fn refresh_source_publication_interest(
-        &self,
-        source: &TextureCache,
-        publisher: Option<crate::effect::Publisher>,
-        uses_placement: bool,
-        interest: &mut Option<crate::PublicationInterest>,
-    ) {
-        match self {
-            Self::Primary(renderer) => renderer.refresh_source_publication_interest(
-                source,
-                publisher,
-                uses_placement,
-                interest,
-            ),
-            Self::Secondary(renderer) => renderer.refresh_source_publication_interest(
-                source,
-                publisher,
-                uses_placement,
-                interest,
-            ),
-        }
-    }
-
-    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
-        match self {
-            Self::Primary(renderer) => renderer.demanded_source_publications(),
-            Self::Secondary(renderer) => renderer.demanded_source_publications(),
-        }
-    }
-
-    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.publish_source_transfer(transfer),
-            Self::Secondary(renderer) => renderer.publish_source_transfer(transfer),
-        }
-    }
-
-    fn source_transfer_needed(
-        &self,
-        source: crate::TextureCacheId,
-        version: crate::node::SnapshotVersion,
-    ) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.source_transfer_needed(source, version),
-            Self::Secondary(renderer) => renderer.source_transfer_needed(source, version),
-        }
-    }
-
-    fn source_transfer_at_boundary(
-        &self,
-        source: crate::TextureCacheId,
-        publisher: Option<crate::effect::Publisher>,
-    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
-        match self {
-            Self::Primary(renderer) => renderer.source_transfer_at_boundary(source, publisher),
-            Self::Secondary(renderer) => renderer.source_transfer_at_boundary(source, publisher),
-        }
-    }
-
-    fn late_local_source_version(
-        &self,
-        source: crate::TextureCacheId,
-    ) -> Option<crate::node::SnapshotVersion> {
-        match self {
-            Self::Primary(renderer) => renderer.late_local_source_version(source),
-            Self::Secondary(renderer) => renderer.late_local_source_version(source),
-        }
-    }
-
-    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.publish_late_local_source(transfer),
-            Self::Secondary(renderer) => renderer.publish_late_local_source(transfer),
-        }
-    }
-
-    fn freeze_source_publication_boundary(&self) {
-        match self {
-            Self::Primary(renderer) => renderer.freeze_source_publication_boundary(),
-            Self::Secondary(renderer) => renderer.freeze_source_publication_boundary(),
-        }
-    }
-
-    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
-        match self {
-            Self::Primary(renderer) => renderer.export_transfer_image(texture),
-            Self::Secondary(renderer) => renderer.export_transfer_image(texture),
-        }
-    }
-
-    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
-        match self {
-            Self::Primary(renderer) => renderer.import_transfer_image(image),
-            Self::Secondary(renderer) => renderer.import_transfer_image(image),
-        }
-    }
-
-    fn complete_source_transfer(
-        &self,
-        transfer: crate::TransferSnapshot,
-        textures: &[TextureCache],
-    ) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.complete_source_transfer(transfer, textures),
-            Self::Secondary(renderer) => renderer.complete_source_transfer(transfer, textures),
-        }
-    }
-
     fn transformation(&self) -> Transformation {
         match self {
             Self::Primary(renderer) => renderer.transformation(),
@@ -6379,6 +6231,220 @@ impl TextureRenderer for Renderer {
             Self::Secondary(renderer) => {
                 let _ = renderer.primitives.pop();
             }
+        }
+    }
+}
+
+#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+impl SnapshotRenderer for Renderer {
+    fn snapshot_reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => {
+                renderer.snapshot_reduce(source, target, levels, offset, size, scale_factor)
+            }
+            Self::Secondary(renderer) => {
+                renderer.snapshot_reduce(source, target, levels, offset, size, scale_factor)
+            }
+        }
+    }
+
+    #[allow(private_interfaces)]
+    fn draw_grouped_glass(
+        &mut self,
+        identity: crate::TextureCacheId,
+        input: crate::record::GroupedGlassInput,
+        picture: &TextureCache,
+        picture_bounds: Rectangle,
+        picture_content: Rectangle,
+        pane_bounds: Rectangle,
+        clip: Rectangle,
+        composite: Composite,
+        frost: Frost,
+        mirror: bool,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.draw_grouped_glass(
+                identity,
+                input.clone(),
+                picture,
+                picture_bounds,
+                picture_content,
+                pane_bounds,
+                clip,
+                composite,
+                frost,
+                mirror,
+            ),
+            Self::Secondary(renderer) => renderer.draw_grouped_glass(
+                identity,
+                input,
+                picture,
+                picture_bounds,
+                picture_content,
+                pane_bounds,
+                clip,
+                composite,
+                frost,
+                mirror,
+            ),
+        }
+    }
+
+    fn draw_frosted_snapshot(
+        &mut self,
+        input: &crate::record::FrostedSnapshotInput,
+        bounds: Rectangle,
+        clip: Rectangle,
+        transform: Transform,
+        opacity: f32,
+        frost: Frost,
+    ) {
+        match self {
+            Self::Primary(renderer) => {
+                renderer.draw_frosted_snapshot(input, bounds, clip, transform, opacity, frost);
+            }
+            Self::Secondary(renderer) => {
+                renderer.draw_frosted_snapshot(input, bounds, clip, transform, opacity, frost);
+            }
+        }
+    }
+
+    fn resolve_frosted_snapshot_sources(
+        &self,
+        input: &crate::record::FrostedSnapshotInput,
+        pane: Rectangle,
+        transform: Transform,
+    ) -> Option<Vec<crate::node::NamedGlassSource>> {
+        match self {
+            Self::Primary(renderer) => {
+                renderer.resolve_frosted_snapshot_sources(input, pane, transform)
+            }
+            Self::Secondary(renderer) => {
+                renderer.resolve_frosted_snapshot_sources(input, pane, transform)
+            }
+        }
+    }
+
+    fn snapshots(&self) -> &crate::SnapshotStore {
+        match self {
+            Self::Primary(renderer) => renderer.snapshots(),
+            Self::Secondary(renderer) => renderer.snapshots(),
+        }
+    }
+
+    fn refresh_source_publication_interest(
+        &self,
+        source: &TextureCache,
+        publisher: Option<crate::effect::Publisher>,
+        uses_placement: bool,
+        interest: &mut Option<crate::PublicationInterest>,
+    ) {
+        match self {
+            Self::Primary(renderer) => renderer.refresh_source_publication_interest(
+                source,
+                publisher,
+                uses_placement,
+                interest,
+            ),
+            Self::Secondary(renderer) => renderer.refresh_source_publication_interest(
+                source,
+                publisher,
+                uses_placement,
+                interest,
+            ),
+        }
+    }
+
+    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
+        match self {
+            Self::Primary(renderer) => renderer.demanded_source_publications(),
+            Self::Secondary(renderer) => renderer.demanded_source_publications(),
+        }
+    }
+
+    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.publish_source_transfer(transfer),
+            Self::Secondary(renderer) => renderer.publish_source_transfer(transfer),
+        }
+    }
+
+    fn source_transfer_needed(
+        &self,
+        source: crate::TextureCacheId,
+        version: crate::node::SnapshotVersion,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.source_transfer_needed(source, version),
+            Self::Secondary(renderer) => renderer.source_transfer_needed(source, version),
+        }
+    }
+
+    fn source_transfer_at_boundary(
+        &self,
+        source: crate::TextureCacheId,
+        publisher: Option<crate::effect::Publisher>,
+    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
+        match self {
+            Self::Primary(renderer) => renderer.source_transfer_at_boundary(source, publisher),
+            Self::Secondary(renderer) => renderer.source_transfer_at_boundary(source, publisher),
+        }
+    }
+
+    fn late_local_source_version(
+        &self,
+        source: crate::TextureCacheId,
+    ) -> Option<crate::node::SnapshotVersion> {
+        match self {
+            Self::Primary(renderer) => renderer.late_local_source_version(source),
+            Self::Secondary(renderer) => renderer.late_local_source_version(source),
+        }
+    }
+
+    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.publish_late_local_source(transfer),
+            Self::Secondary(renderer) => renderer.publish_late_local_source(transfer),
+        }
+    }
+
+    fn freeze_source_publication_boundary(&self) {
+        match self {
+            Self::Primary(renderer) => renderer.freeze_source_publication_boundary(),
+            Self::Secondary(renderer) => renderer.freeze_source_publication_boundary(),
+        }
+    }
+
+    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
+        match self {
+            Self::Primary(renderer) => renderer.export_transfer_image(texture),
+            Self::Secondary(renderer) => renderer.export_transfer_image(texture),
+        }
+    }
+
+    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache> {
+        match self {
+            Self::Primary(renderer) => renderer.import_transfer_image(image),
+            Self::Secondary(renderer) => renderer.import_transfer_image(image),
+        }
+    }
+
+    fn complete_source_transfer(
+        &self,
+        transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.complete_source_transfer(transfer, textures),
+            Self::Secondary(renderer) => renderer.complete_source_transfer(transfer, textures),
         }
     }
 }
@@ -6917,6 +6983,7 @@ impl crate::GradientRenderer for WgpuRenderer {
     }
 
     fn draw_gradient(&mut self, paint: &crate::GradientPaint, cache: &crate::GradientCache) {
+        use crate::gradient::gpu::GradientMode;
         use iced_wgpu::primitive::Renderer as _;
         if self.keep(|| crate::display_list::Command::Gradient(paint.clone(), cache.clone())) {
             return;
@@ -6982,11 +7049,17 @@ impl crate::GradientRenderer for WgpuRenderer {
             width: root.width / k,
             height: root.height / k,
         };
-        let windowed = !self.store.headless();
+        let mode = if self.store.headless() {
+            GradientMode::Immediate
+        } else if self.store.gpu().is_lavapipe {
+            GradientMode::Raster
+        } else {
+            GradientMode::Background
+        };
         let primitive = crate::gradient::gpu::GradientPrimitive::new(
             paint,
             bounds,
-            windowed,
+            mode,
             std::sync::Arc::clone(&cache.waiting),
             self.store.gradient_frame(),
         );
@@ -8819,7 +8892,7 @@ mod tests {
             }),
             images: Arc::from([]),
         };
-        assert!(TextureRenderer::complete_source_transfer(
+        assert!(SnapshotRenderer::complete_source_transfer(
             &publisher,
             transfer,
             std::slice::from_ref(&source),

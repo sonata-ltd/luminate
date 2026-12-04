@@ -248,7 +248,11 @@ mod gpu {
             {
                 Ok((device, queue)) => {
                     let max_texture_dimension = device.limits().max_texture_dimension_2d;
-                    let device_type = adapter.get_info().device_type;
+                    let info = adapter.get_info();
+                    let device_type = info.device_type;
+                    let is_lavapipe = device_type == wgpu::DeviceType::Cpu
+                        && info.backend == wgpu::Backend::Vulkan
+                        && info.driver.eq_ignore_ascii_case("llvmpipe");
                     let filter_quality = crate::filter::auto(device_type);
 
                     match crate::filter::filter_quality() {
@@ -310,6 +314,7 @@ mod gpu {
                         format: presented,
                         frame_format: format,
                         max_texture_dimension,
+                        is_lavapipe,
                         filter_quality,
                     });
                 }
@@ -468,7 +473,9 @@ mod gpu {
     ) {
         let _span = crate::timing::cpu_span("window present_frame");
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        if crate::blend::Presenter::direct(target, gpu.frame_format) {
+        if crate::blend::Presenter::direct(target, gpu.frame_format)
+            && (!gpu.is_lavapipe || target.usage().contains(wgpu::TextureUsages::COPY_DST))
+        {
             renderer.present_segments(&view, viewport, background_color);
             return;
         }
@@ -489,19 +496,16 @@ mod gpu {
             // D67: composites onto the frame read it through a copy
             // (`blend::Destination`); a surface without COPY_SRC (or not in
             // the frame format) gets an offscreen frame (D70).
-            let copyable = surface
-                .get_capabilities(&self.adapter)
-                .usages
-                .contains(wgpu::TextureUsages::COPY_SRC);
-
+            let available = surface.get_capabilities(&self.adapter).usages;
+            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (available & wgpu::TextureUsages::COPY_SRC);
+            if gpu.is_lavapipe {
+                usage |= available & wgpu::TextureUsages::COPY_DST;
+            }
             surface.configure(
                 &gpu.device,
                 &wgpu::SurfaceConfiguration {
-                    usage: if copyable {
-                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
-                    } else {
-                        wgpu::TextureUsages::RENDER_ATTACHMENT
-                    },
+                    usage,
                     format: gpu.format,
                     present_mode: self.settings.present_mode,
                     width: size.width,
@@ -1069,7 +1073,7 @@ mod tests {
 
     use crate::record::TinySkiaCacheStore;
     use crate::renderer::TinySkiaRenderer;
-    use crate::{TextureCache, TextureRenderer};
+    use crate::{SnapshotRenderer, TextureCache, TextureRenderer};
 
     /// Two windows of one compositor: private content stores in one
     /// publication domain.

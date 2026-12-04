@@ -43,7 +43,7 @@ use iced_animate::transform::{Affine, Homography, Transform};
 use iced_core::{Point, Rectangle, Size};
 
 use crate::filter::FilterQuality;
-use crate::record::{Composite, Frost, GlassRead, Record, TextureRenderer};
+use crate::record::{Composite, Frost, GlassRead, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 type Reader = (
@@ -287,30 +287,21 @@ fn snapshot_source_placement(
             input.extent.x,
             input.extent.y,
         ))) * Homography::from(Affine::with_scale(input.extent.width, input.extent.height));
-    let source_to_anchor = input.placement.reader_to_source.inverse()?;
-    let source_placement = source_to_anchor * unit_to_source;
-    let to_target = match input.placement.anchor {
-        crate::effect::Anchor::Window => {
-            let probe = GlassRead {
-                cache: input.windows.first()?.cache.clone(),
-                size: input.windows.first()?.size,
-                scale: input.scale,
-                placement: source_placement,
-                placed_in: None,
-                epoch: input.version.content,
-                window: None,
-            };
-            source_in_target(places, &probe, target, true)?
-        }
+    let anchor_to_target = match input.placement.anchor {
+        crate::effect::Anchor::Window => match target {
+            Some(target) => target_to_window(places, target, true)?.inverse()?,
+            None => Homography::IDENTITY,
+        },
         crate::effect::Anchor::Pane => {
             pane_transform.flatten()
                 * Homography::from(Affine::with_translation(iced_core::Vector::new(
                     pane.x, pane.y,
                 )))
-                * source_placement
         }
     };
-    Some((to_target, source_placement))
+    let to_target = anchor_to_target * input.placement.source_to_anchor * unit_to_source;
+    to_target.inverse()?;
+    Some((to_target, anchor_to_target))
 }
 
 fn snapshot_source_clip(input: &crate::record::FrostedSnapshotInput) -> Option<Rectangle> {
@@ -363,9 +354,8 @@ pub(crate) fn snapshot_sources(
         grid,
         scale: filter_scale,
     });
-    let (to_target, source_placement) =
+    let (to_target, anchor_to_target) =
         snapshot_source_placement(places, input, target, pane, pane_transform)?;
-    let anchor_to_target = to_target * source_placement.inverse()?;
     let destination_clip = match input.placement.destination_clip {
         None => None,
         Some(clip) => match crate::clip::ClipPolygon::mapped_rect(anchor_to_target, clip) {
@@ -480,12 +470,13 @@ struct Target {
 }
 
 #[allow(clippy::cast_precision_loss)] // whole texels within `i32`
-fn grid_shift(grid: (i32, i32), scale: f32) -> Homography {
+fn grid_translation(grid: (i32, i32), scale: f32) -> iced_core::Vector {
     let s = scale.max(f32::MIN_POSITIVE);
-    Homography::from(Affine::with_translation(iced_core::Vector::new(
-        grid.0 as f32 / s,
-        grid.1 as f32 / s,
-    )))
+    iced_core::Vector::new(grid.0 as f32 / s, grid.1 as f32 / s)
+}
+
+fn grid_shift(grid: (i32, i32), scale: f32) -> Homography {
+    Homography::from(Affine::with_translation(grid_translation(grid, scale)))
 }
 
 /// The map from the own logical pixels of texture `id` (from its corner) to
@@ -562,11 +553,14 @@ fn source_in_target(
             Some(grid_shift(target.grid, target.scale) * read.placement)
         }
         Some(target) => {
-            let grid_to_window = own_to_window(places, target.id, this_frame)?
-                * grid_shift((-target.grid.0, -target.grid.1), target.scale);
-            Some(grid_to_window.inverse()? * in_window()?)
+            Some(target_to_window(places, target, this_frame)?.inverse()? * in_window()?)
         }
     }
+}
+
+fn target_to_window(places: &dyn Places, target: Target, this_frame: bool) -> Option<Homography> {
+    let from_grid = Affine::with_translation(-grid_translation(target.grid, target.scale));
+    Some(own_to_window(places, target.id, this_frame)? * Homography::from(from_grid))
 }
 
 /// What a pane of glass over `source` drawn into `target` reads, by where
@@ -713,7 +707,7 @@ pub(crate) fn collecting<T>(
 
 /// A pane of glass over `source` is drawn now: inside a recording, what it
 /// reads is noted as what that recording holds ([`collecting`]).
-pub(crate) fn note_drawn<R: TextureRenderer>(
+pub(crate) fn note_drawn<R: SnapshotRenderer>(
     renderer: &R,
     places: &dyn Places,
     source: TextureCacheId,
@@ -927,7 +921,7 @@ pub(crate) struct CanonicalGlass {
 /// `transform` (in the renderer's current space) over `source`, made or
 /// taken from the cache (see the module).
 #[allow(clippy::too_many_lines)] // one derivative, read top to bottom
-pub(crate) fn canonical_glass<R: TextureRenderer>(
+pub(crate) fn canonical_glass<R: SnapshotRenderer>(
     renderer: &mut R,
     places: &dyn Places,
     source: &TextureCache,
@@ -1094,7 +1088,7 @@ pub(crate) fn canonical_glass<R: TextureRenderer>(
 /// places that origin: see [`lattice_shift`]), and read as a whole-texel
 /// copy (point 4).
 #[allow(clippy::too_many_lines)] // one derivative, read top to bottom
-fn derive<R: TextureRenderer>(
+fn derive<R: SnapshotRenderer>(
     renderer: &mut R,
     key: Key,
     stamp: u64,
@@ -1220,7 +1214,7 @@ fn derive<R: TextureRenderer>(
 /// as it paints, filtered in its lattice: OPEN), a live warp, or a pane
 /// whose derivative is past one texture.
 #[allow(clippy::too_many_lines)] // one derivative, read top to bottom
-pub(crate) fn canonical_tiled<R: TextureRenderer>(
+pub(crate) fn canonical_tiled<R: SnapshotRenderer>(
     renderer: &mut R,
     places: &dyn Places,
     tiled: &super::TiledSource,
@@ -1254,9 +1248,7 @@ pub(crate) fn canonical_tiled<R: TextureRenderer>(
     });
     let from_window = match target {
         None => Some(Homography::from(Affine::IDENTITY)),
-        Some(target) => own_to_window(places, target.id, true)
-            .map(|own| own * grid_shift((-target.grid.0, -target.grid.1), target.scale))
-            .and_then(Homography::inverse),
+        Some(target) => target_to_window(places, target, true).and_then(Homography::inverse),
     };
     let Some(to_target) =
         from_window.and_then(|from| Some(from * super::to_root(renderer, tiled)?))
@@ -1398,9 +1390,7 @@ fn lattice_shift(places: &dyn Places, target: Option<Target>) -> (i64, i64) {
     let Some(target) = target else {
         return (0, 0);
     };
-    let Some(to_window) = own_to_window(places, target.id, true)
-        .map(|own| own * grid_shift((-target.grid.0, -target.grid.1), target.scale))
-        .and_then(Homography::to_affine)
+    let Some(to_window) = target_to_window(places, target, true).and_then(Homography::to_affine)
     else {
         return (0, 0);
     };
@@ -1434,7 +1424,7 @@ fn is_whole_translation(map: Homography) -> bool {
 /// its tiles, then its members (unless `keeps`); `viewport` in the current
 /// space.
 #[allow(clippy::too_many_arguments)]
-fn draw_flattened_into<R: TextureRenderer>(
+fn draw_flattened_into<R: SnapshotRenderer>(
     node: &std::rc::Rc<super::Node>,
     picture: &super::Picture,
     renderer: &mut R,

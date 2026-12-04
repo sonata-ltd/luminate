@@ -1780,7 +1780,7 @@ impl Resolved {
         // radius: computed once (finish pass, GRADIENT: the same operations
         // on the same values, so the same bits, without recomputing them for
         // every radius the integral asks for).
-        let frames: [Option<(f32, f32, f32)>; 4] = std::array::from_fn(|i| {
+        let frames: [Option<(f32, f32, f32, f32)>; 4] = std::array::from_fn(|i| {
             let (a, b) = (v[i], v[(i + 1) % 4]);
             let e = [b[0] - a[0], b[1] - a[1]];
             let length = e[0].hypot(e[1]);
@@ -1789,11 +1789,18 @@ impl Resolved {
             }
             let u = [e[0] / length, e[1] / length];
             let d = cross(u, a);
-            Some((d, a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]))
+            let (xa, xb) = (a[0] * u[0] + a[1] * u[1], b[0] * u[0] + b[1] * u[1]);
+            let turn = d * (xa - xb);
+            let angle = if turn == 0.0 {
+                0.0
+            } else {
+                angle_of(turn, xa * xb + d * d)
+            };
+            Some((d, xa, xb, angle))
         });
         let disk_area = |r: f32| -> f32 {
             let mut total = 0.0_f32;
-            for &(d, xa, xb) in frames.iter().flatten() {
+            for &(d, xa, xb, angle) in frames.iter().flatten() {
                 let crosses = r > d.abs();
                 let h = if crosses {
                     ((r - d.abs()) * (r + d.abs())).sqrt()
@@ -1819,7 +1826,12 @@ impl Resolved {
                         // No angle (WGSL leaves atan2(0, 0) undefined).
                         0.0
                     } else {
-                        0.5 * r * r * angle_of(turn, x1 * x2 + d * d)
+                        let angle = if n == 1 {
+                            angle
+                        } else {
+                            angle_of(turn, x1 * x2 + d * d)
+                        };
+                        0.5 * r * r * angle
                     };
                 }
             }

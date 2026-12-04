@@ -331,13 +331,15 @@ stack![
 `radius` is the standard deviation of a true Gaussian in logical pixels —
 CSS's `blur()` — on the kernel both backends share (`iced_animate::filter`),
 and `filter(list)` runs a CSS filter chain after it (`backdrop-filter`'s
-functions, over the named source). The source's picture is filtered
-**once per rasterisation of the source**, whole, at its own resolution
-(wide blurs are reduced inside the kernel within a measured bound).
-Moving the pane, resizing it, clipping it and fading it cost no filtering,
-only the composite (on `tiny_skia`, a resample of the pixels the pane
-covers, kept while it rests); only changing content underneath, the radius
-or the chain re-filters. Reconstruction is always bilinear, whatever
+functions, over the named source). A settled pane reuses its filtered
+source snapshot. For a plain blur over a window-anchored source drawn
+directly in the window, the renderer can keep the whole blurred source and
+its spill. Moving or resizing the pane within that area, or fading it,
+costs only the composite. Partitioned sources, derivatives beyond the
+retention budget, recordings, additional filter functions and mapped or
+cropped reads can instead filter the area the pane needs. Changing that
+area can run the filter again. A new published source version or a new
+radius also requires filtering. Reconstruction is always bilinear, whatever
 `set_filter_quality` says: sharpening what was deliberately blurred would
 ring on flat gradients and cost nine taps instead of one.
 
@@ -465,7 +467,13 @@ over thin wrappers that add cache storage and a per-window scale factor; iced's
 `application(..)` picks them up from the `Element` alias. Backend selection
 follows iced (`ICED_BACKEND=wgpu|tiny-skia` forces one);
 `TextureRenderer::backend` reports which one is active. `TextureRenderer` is
-the open trait a custom renderer implements to be cacheable: `record` returns
+the open trait for custom texture operations and reporting containers. Generic
+code that draws a `Layer`, `Frosted`, `ContentStack`, or `Pager` needs
+`SnapshotRenderer`. The wgpu, tiny-skia, and fallback renderers implement
+this sealed capability, which retains immutable pixels across frame boundaries,
+recordings, and window transfers.
+
+`TextureRenderer::record` returns
 `Record::{Fresh, Reused, Uncacheable}`; `fits` tells a widget beforehand
 whether a texture of a size is allowed, and a layer records content too
 large for one in tiles. A renderer used with `iced_animate::widget::Sized`

@@ -12,7 +12,7 @@ use crate::runs::{GlassBackdrop, Run};
 
 pub(crate) const ENTRY_LIMIT: usize = 8;
 /// Native level-zero retention budget, not a rendering/allocation limit.
-pub(crate) const BYTE_LIMIT: u64 = 16 * 1024 * 1024;
+pub(crate) use crate::glass_graph::NAMED_F_BYTE_LIMIT as BYTE_LIMIT;
 
 #[derive(Clone)]
 pub(crate) struct Key {

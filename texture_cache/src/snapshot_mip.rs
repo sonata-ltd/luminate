@@ -9,7 +9,7 @@
 use iced_core::Size;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{TextureCache, TextureRenderer, node::SourceHeld};
+use crate::{SnapshotRenderer, TextureCache, node::SourceHeld};
 
 /// Version-owned sampling state carried by every storage window of one
 /// logical snapshot draw. Equality is owner identity: two independently
@@ -923,7 +923,7 @@ impl Pixels {
     /// tiny reader over a maximum-size source consequently constructs a
     /// bounded number of tiles rather than enumerating the source pyramid.
     #[cfg(feature = "tiny-skia")]
-    pub(crate) fn prepare_cpu<R: TextureRenderer>(
+    pub(crate) fn prepare_cpu<R: SnapshotRenderer>(
         self: &std::sync::Arc<Self>,
         renderer: &mut R,
         sampling: &Sampling,
@@ -946,7 +946,7 @@ impl Pixels {
     /// coverage/order remain properties of those pieces, never of the mip
     /// windows returned here.
     #[cfg(feature = "tiny-skia")]
-    pub(crate) fn prepare_cpu_read<R: TextureRenderer>(
+    pub(crate) fn prepare_cpu_read<R: SnapshotRenderer>(
         self: &std::sync::Arc<Self>,
         renderer: &mut R,
         sampling: &Sampling,
@@ -1035,7 +1035,7 @@ impl Pixels {
     /// is identical to `prepare_cpu_read` through the sparse mip windows;
     /// no bytes cross to the host and no storage-format inference is made.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn prepare_gpu<R: TextureRenderer>(
+    pub(crate) fn prepare_gpu<R: SnapshotRenderer>(
         self: &std::sync::Arc<Self>,
         renderer: &mut R,
         sampling: &Sampling,
@@ -1050,7 +1050,7 @@ impl Pixels {
     /// Prepares the R2-F-only secondary raster for a point/area mixed read.
     /// The caller must retain the original source for D43 pixels.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn prepare_gpu_area<R: TextureRenderer>(
+    pub(crate) fn prepare_gpu_area<R: SnapshotRenderer>(
         self: &std::sync::Arc<Self>,
         renderer: &mut R,
         sampling: &Sampling,
@@ -1062,7 +1062,7 @@ impl Pixels {
     }
 
     #[cfg(feature = "wgpu")]
-    pub(crate) fn prepare_gpu_geometry<R: TextureRenderer>(
+    pub(crate) fn prepare_gpu_geometry<R: SnapshotRenderer>(
         self: &std::sync::Arc<Self>,
         renderer: &mut R,
         sampling: &Sampling,
@@ -1167,7 +1167,7 @@ impl Pixels {
         })
     }
 
-    fn tile_side<R: TextureRenderer>(&self, renderer: &R) -> Option<u32> {
+    fn tile_side<R: SnapshotRenderer>(&self, renderer: &R) -> Option<u32> {
         if let side @ 1.. = self.mips.lock().unwrap().tile_side {
             return Some(side);
         }
@@ -1189,7 +1189,7 @@ impl Pixels {
     /// assembles the complete canonical source window across storage parts
     /// (or prior-level tiles), then performs one native 2x2 reduction. It
     /// never treats a storage-window edge as transparent.
-    pub(crate) fn ensure_tile<R: TextureRenderer>(
+    pub(crate) fn ensure_tile<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
@@ -1256,7 +1256,7 @@ impl Pixels {
     /// The returned texture has exactly `size`; portions before zero or
     /// past the level extent remain transparent and count in footprint
     /// averages.
-    pub(crate) fn read_window<R: TextureRenderer>(
+    pub(crate) fn read_window<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
@@ -1281,7 +1281,7 @@ impl Pixels {
     /// therefore never mistaken for a missing snapshot merely because its
     /// bounding box exceeds one device texture. The returned half-open
     /// windows partition the request without overlap.
-    pub(crate) fn read_windows<R: TextureRenderer>(
+    pub(crate) fn read_windows<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
@@ -1321,7 +1321,7 @@ impl Pixels {
     /// Exact-copy one half-open logical window into a single native scratch
     /// texture. The requested size may include transparent logical exterior
     /// at an odd edge; only the in-grid contributors are copied.
-    fn assemble<R: TextureRenderer>(
+    fn assemble<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
@@ -1845,6 +1845,8 @@ pub(crate) fn halve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "tiny-skia")]
+    use crate::TextureRenderer as _;
     use iced_core::{Point, Rectangle};
 
     fn held(extent: Rectangle, layout_origin: Point, scale: f32) -> SourceHeld {

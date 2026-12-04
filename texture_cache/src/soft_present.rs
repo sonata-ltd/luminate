@@ -22,9 +22,14 @@ use iced_tiny_skia::Layer;
 /// them.
 #[derive(Debug, Default)]
 pub(crate) struct History {
-    frames: VecDeque<Vec<Layer>>,
-    background: Color,
+    frames: VecDeque<Frame>,
     max_age: u8,
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    layers: Vec<Layer>,
+    background: Color,
 }
 
 impl History {
@@ -57,12 +62,16 @@ impl History {
         } else {
             None
         };
-        let damage = last
-            .and_then(|last| {
-                (self.background == background)
-                    .then(|| damage::diff(last, &current, |layer| vec![layer.bounds], layer_damage))
-            })
-            .unwrap_or_else(|| vec![whole]);
+        let damage = if let Some(last) = last.filter(|last| last.background == background) {
+            damage::diff(
+                &last.layers,
+                &current,
+                |layer| vec![layer.bounds],
+                layer_damage,
+            )
+        } else {
+            vec![whole]
+        };
 
         if damage.is_empty() {
             if let Some(last) = last {
@@ -71,8 +80,10 @@ impl History {
             }
             return false;
         }
-        self.frames.push_front(current);
-        self.background = background;
+        self.frames.push_front(Frame {
+            layers: current,
+            background,
+        });
 
         let damage = damage::group(damage, whole);
         let mut pixmap = tiny_skia::PixmapMut::from_bytes(
@@ -107,4 +118,47 @@ fn layer_damage(previous: &Layer, current: &Layer) -> Vec<Rectangle> {
         }
     }
     damage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_core::{Font, Pixels, Size};
+
+    #[test]
+    fn background_damage_follows_the_acquired_buffer() {
+        let mut renderer = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(12.0));
+        let viewport = Viewport::with_physical_size(Size::new(1, 1), 1.0);
+        let mut history = History::default();
+        let mut mask = tiny_skia::Mask::new(1, 1).unwrap();
+        let mut buffers = [[0u32]; 2];
+        let mut draw = |buffer: usize, age, color| {
+            let pixels = &mut buffers[buffer];
+            let drawn = history.draw(&mut renderer, pixels, &mut mask, age, &viewport, color);
+            (drawn, pixels[0])
+        };
+
+        let (_, black) = draw(0, 0, Color::BLACK);
+        draw(1, 0, Color::BLACK);
+        draw(0, 2, Color::BLACK);
+        let (drawn, white) = draw(1, 2, Color::WHITE);
+        assert!(drawn);
+        assert_ne!(black, white);
+        assert_eq!(draw(0, 2, Color::WHITE), (true, white));
+
+        assert_eq!(draw(1, 2, Color::BLACK), (true, black));
+        assert_eq!(draw(0, 2, Color::WHITE), (false, white));
+        assert_eq!(draw(1, 2, Color::BLACK), (false, black));
+
+        history.clear();
+        assert!(history.draw(
+            &mut renderer,
+            &mut buffers[0],
+            &mut mask,
+            1,
+            &viewport,
+            Color::BLACK
+        ));
+        assert_eq!(buffers[0][0], black);
+    }
 }

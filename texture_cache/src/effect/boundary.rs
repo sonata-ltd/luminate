@@ -140,9 +140,10 @@ pub(crate) fn table() -> &'static [u32] {
 #[cfg(any(feature = "wgpu", test))]
 pub(crate) fn load(texel: [u8; 4]) -> [f32; 4] {
     let alpha = texel[3];
+    let row = &table()[usize::from(alpha) * 256..];
     let mut out = [f32::from(alpha) / 255.0; 4];
     for c in 0..3 {
-        out[c] = f32::from(to_working(texel[c], alpha)) / 255.0;
+        out[c] = f32::from((row[usize::from(texel[c])] >> 8) as u8) / 255.0;
     }
     out
 }
@@ -155,10 +156,11 @@ pub(crate) fn load(texel: [u8; 4]) -> [f32; 4] {
 pub(crate) fn store(texel: [f32; 4]) -> [u8; 4] {
     let software = texel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     let alpha = software[3];
+    let row = &table()[usize::from(alpha) * 256..];
     [
-        to_cache(software[0], alpha),
-        to_cache(software[1], alpha),
-        to_cache(software[2], alpha),
+        row[usize::from(software[0])] as u8,
+        row[usize::from(software[1])] as u8,
+        row[usize::from(software[2])] as u8,
         alpha,
     ]
 }

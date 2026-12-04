@@ -170,6 +170,14 @@ pub(crate) struct PassTimer {
 }
 
 impl PassTimer {
+    pub(crate) fn compute_writes(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        }
+    }
+
     /// The pass's `timestamp_writes`: its start and its end.
     pub(crate) fn writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
         wgpu::RenderPassTimestampWrites {

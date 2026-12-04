@@ -132,6 +132,8 @@ pub(crate) struct ExactVersion {
     root: Option<RootVersion>,
     common: Arc<[u8]>,
     local: Arc<[u8]>,
+    // Keep recently used radii independently for source-wide standalone blur.
+    standalone_blur_radius: Option<u32>,
 }
 
 impl ExactVersion {
@@ -140,6 +142,7 @@ impl ExactVersion {
             root,
             common,
             local: Arc::from(local),
+            standalone_blur_radius: None,
         }
     }
 
@@ -613,12 +616,23 @@ pub(crate) fn named_source_plane(
     if !crate::geometry::is_finite(whole) || !crate::geometry::is_finite(bounds) {
         return Err(ResolveError::InvalidFilter);
     }
+    // Convert the unit-box placement to source layout units. Divide each
+    // column directly so a 1:1 placement stays exactly 1:1 for widths
+    // such as 94. A rounded reciprocal can select the minification
+    // kernel at unit scale.
+    let mut placement = named.to_target.to_array();
+    for component in &mut placement[..4] {
+        *component /= whole.width;
+    }
+    for component in &mut placement[4..8] {
+        *component /= whole.height;
+    }
     let content = named.source_clip.unwrap_or(whole);
     let mut plane = crate::ContextPlane::new(
         named.cache.clone(),
         bounds,
         content,
-        named.to_target * Matrix3d::with_scale(1.0 / whole.width, 1.0 / whole.height, 1.0),
+        Matrix3d::new(placement),
     );
     plane.filter = named.filter;
     plane.window = Some((whole, named.source_scale));
@@ -960,12 +974,21 @@ pub(crate) struct RunTile {
     pub(crate) behind: Vec<usize>,
 }
 
+/// Maximum RGBA8 storage for eagerly retaining a complete named derivative.
+pub(crate) const NAMED_F_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// Limit the combined logical RGBA8 area and tile metadata in one run.
 /// This leaves room for an 8K Reader with its filter reach and tile metadata
 /// even when its backing textures have to be partitioned by the backend.
 const READER_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
-#[derive(Default)]
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_READER_BUDGET: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(READER_BUDGET_BYTES) };
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ReaderBudget {
     bytes: u64,
 }
@@ -989,9 +1012,13 @@ impl ReaderBudget {
         bytes: Option<u64>,
         identity: crate::TextureCacheId,
     ) -> Result<(), ResolveError> {
+        #[cfg(test)]
+        let limit = TEST_READER_BUDGET.get();
+        #[cfg(not(test))]
+        let limit = READER_BUDGET_BYTES;
         self.bytes = bytes
             .and_then(|bytes| self.bytes.checked_add(bytes))
-            .filter(|&total| total <= READER_BUDGET_BYTES)
+            .filter(|&total| total <= limit)
             .ok_or(ResolveError::ReaderBudget { identity })?;
         Ok(())
     }
@@ -1554,12 +1581,26 @@ pub(crate) fn prepare_run_scene(
                 }
             }
             let digest = version.finish();
+            // Keep recently used standalone blur radii under the normal age
+            // policy. Large or partitioned inputs use a single current slot.
+            let standalone_blur_radius = (pieces.len() == 1
+                && region.rgba8_bytes().is_some_and(|bytes| bytes <= NAMED_F_BYTE_LIMIT)
+                && matches!(&payload.backdrop, crate::runs::GlassBackdrop::Named(named) if named.snapshot.is_some())
+                && payload.picture.is_none()
+                && payload.publication.is_none()
+                && payload.post_filter.is_none()
+                && payload.frost.filter.filters().is_empty()
+                && payload.frost.radius > 0.0)
+                .then_some(payload.frost.radius.to_bits());
             glasses.push(RunGlass {
                 identity,
                 pieces: pieces.clone(),
                 tiles,
                 version: digest,
-                exact_version: ExactVersion::new(None, Arc::<[u8]>::from([]), version.exact),
+                exact_version: ExactVersion {
+                    standalone_blur_radius,
+                    ..ExactVersion::new(None, Arc::<[u8]>::from([]), version.exact)
+                },
             });
             continue;
         }
@@ -2426,6 +2467,7 @@ struct RunKey {
     root: crate::TextureCacheId,
     glass: crate::TextureCacheId,
     excluded: IdentitySet,
+    standalone_blur_radius: Option<u32>,
 }
 
 impl RunKey {
@@ -2434,6 +2476,9 @@ impl RunKey {
             root,
             glass: scene.glasses[node.glass].identity,
             excluded: IdentitySet::of(scene, &node.excluded),
+            standalone_blur_radius: scene.glasses[node.glass]
+                .exact_version
+                .standalone_blur_radius,
         }
     }
 }

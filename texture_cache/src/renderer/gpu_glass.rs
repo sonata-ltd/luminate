@@ -2,6 +2,7 @@
 //! evaluate against the actual prefix after previous iced work completes.
 use super::{Affine, Rectangle, Size, WgpuCacheStore, WgpuRenderer};
 use crate::context_gpu::{FrozenSources, RootPrefix};
+use crate::glass_graph::gpu::ReaderFailure;
 use crate::glass_graph::{ReaderBudget, ResolveError, Tile};
 use iced_wgpu::wgpu;
 use num_traits::One as _;
@@ -9,6 +10,7 @@ use num_traits::One as _;
 #[path = "empty_reader.rs"]
 mod empty_reader;
 
+#[derive(Clone)]
 pub(super) struct DeferredGlass {
     run: crate::runs::Run,
     to_device: Affine,
@@ -19,45 +21,50 @@ pub(super) struct DeferredGlass {
     authored_scope: Option<crate::runs::AuthoredRunScope>,
 }
 
-type NamedGroup = (crate::TextureCacheId, Vec<usize>, i32);
+type NamedGroup = (crate::TextureCacheId, Vec<usize>);
 
-fn named_snapshot_groups(run: &crate::runs::Run) -> Option<Vec<NamedGroup>> {
-    let mut groups: Vec<(crate::TextureCacheId, Vec<usize>, Option<i32>)> = Vec::new();
+fn named_snapshot_groups(run: &crate::runs::Run) -> Vec<NamedGroup> {
+    let mut groups: Vec<NamedGroup> = Vec::new();
     for (piece, element) in run.elements.iter().enumerate() {
         let Some(glass) = &element.plane.glass else {
             continue;
         };
-        let crate::runs::GlassBackdrop::Named(named) = &glass.backdrop else {
+        if !matches!(glass.backdrop, crate::runs::GlassBackdrop::Named(_)) {
             continue;
-        };
-        let reach = if named.snapshot.is_some() {
-            Some(
-                crate::effect::FrostPlan::resolve(&glass.frost, named.filter_scale)
-                    .and_then(|plan| i32::try_from(plan.reach()).ok())?,
-            )
+        }
+        if let Some((_, pieces)) = groups.iter_mut().find(|(id, _)| *id == glass.identity) {
+            pieces.push(piece);
         } else {
-            None
-        };
-        match groups.iter_mut().find(|(id, _, _)| *id == glass.identity) {
-            Some((_, pieces, old_reach)) => {
-                if let Some(reach) = reach {
-                    if old_reach.is_some_and(|old_reach| old_reach != reach) {
-                        return None;
-                    }
-                    *old_reach = Some(reach);
-                }
-                pieces.push(piece);
-            }
-            None => groups.push((glass.identity, vec![piece], reach)),
+            groups.push((glass.identity, vec![piece]));
         }
     }
+    groups
+}
 
-    Some(
-        groups
-            .into_iter()
-            .filter_map(|(id, pieces, reach)| Some((id, pieces, reach?)))
-            .collect(),
-    )
+fn snapshot_reach(run: &crate::runs::Run, pieces: &[usize]) -> Result<Option<i32>, ResolveError> {
+    let mut reach = None;
+    for &piece in pieces {
+        let glass = run.elements[piece]
+            .plane
+            .glass
+            .as_ref()
+            .expect("named group");
+        let crate::runs::GlassBackdrop::Named(named) = &glass.backdrop else {
+            unreachable!()
+        };
+        if named.snapshot.is_some() {
+            let current = crate::effect::FrostPlan::resolve(&glass.frost, named.filter_scale)
+                .and_then(|plan| i32::try_from(plan.reach()).ok())
+                .ok_or(ResolveError::InvalidFilter)?;
+            if reach
+                .replace(current)
+                .is_some_and(|previous| previous != current)
+            {
+                return Err(ResolveError::InvalidFilter);
+            }
+        }
+    }
+    Ok(reach)
 }
 
 fn apply_snapshot_areas(
@@ -395,7 +402,7 @@ impl GlassRender<'_> {
         }
         Ok(())
     }
-    fn expand(&self) -> Result<ExpandedGlass, ResolveError> {
+    fn expand(&self) -> Result<ExpandedGlass, ReaderFailure> {
         let prepared = {
             let _span = crate::timing::cpu_span("GPU DeferredGlass prepare group planes");
             crate::glass_graph::prepare_group_planes(&self.deferred.run)?
@@ -405,8 +412,10 @@ impl GlassRender<'_> {
         let expand_span = crate::timing::cpu_span("GPU DeferredGlass expand retained roles");
         for (index, role) in prepared.roles.iter().enumerate() {
             let group = role.group.as_ref();
-            if group.is_some_and(|group| group.role == crate::coverage::run::GroupRole::Reader) {
-                self.expand_reader(index, role, &prepared, &canonical, &mut expanded)?;
+            let expanded_role = if group
+                .is_some_and(|group| group.role == crate::coverage::run::GroupRole::Reader)
+            {
+                self.expand_reader(index, role, &prepared, &canonical, &mut expanded)
             } else if group.is_some_and(|group| {
                 matches!(
                     group.mode,
@@ -414,13 +423,24 @@ impl GlassRender<'_> {
                         | crate::coverage::run::GroupMode::NamedFilteredGroup
                 ) && group.role == crate::coverage::run::GroupRole::Picture
             }) {
-                self.expand_picture(index, role, &prepared, &canonical, &mut expanded)?;
+                self.expand_picture(index, role, &prepared, &canonical, &mut expanded)
             } else {
                 expanded.planes.push(prepared.planes[index].clone());
                 expanded.roles.push(role.clone());
                 expanded.samples.push(canonical[index].clone());
                 expanded.areas.push(None);
-            }
+                continue;
+            };
+            expanded_role.map_err(|error| {
+                error.for_reader(
+                    self.deferred.run.elements[role.original]
+                        .plane
+                        .glass
+                        .as_ref()
+                        .expect("group payload")
+                        .identity,
+                )
+            })?;
         }
         drop(expand_span);
         Ok(expanded)
@@ -428,112 +448,138 @@ impl GlassRender<'_> {
 }
 
 impl WgpuRenderer {
-    fn prepare_named_snapshot_areas(
+    fn prepare_named_snapshot_areas(&mut self, run: &mut crate::runs::Run, to_device: Affine) {
+        let mut budget = ReaderBudget::default();
+        let mut rejected = std::collections::HashSet::new();
+        for (identity, pieces) in named_snapshot_groups(run) {
+            let mut candidate = budget;
+            match self.prepare_named_snapshot_group(
+                run,
+                to_device,
+                identity,
+                &pieces,
+                &mut candidate,
+            ) {
+                Ok(()) => budget = candidate,
+                Err(error) => {
+                    log::error!("omitting wgpu glass reader {identity}: {error}");
+                    rejected.insert(identity);
+                }
+            }
+        }
+        run.elements.retain(|element| {
+            element
+                .plane
+                .glass
+                .as_ref()
+                .is_none_or(|glass| !rejected.contains(&glass.identity))
+        });
+    }
+
+    fn prepare_named_snapshot_group(
         &mut self,
         run: &mut crate::runs::Run,
         to_device: Affine,
-    ) -> bool {
-        let Some(groups) = named_snapshot_groups(run) else {
-            return false;
+        identity: crate::TextureCacheId,
+        pieces: &[usize],
+        budget: &mut ReaderBudget,
+    ) -> Result<(), ResolveError> {
+        let Some(reach) = snapshot_reach(run, pieces)? else {
+            return Ok(());
         };
-        // AREA creates concrete GPU surfaces ahead of the graph. Charge
-        // these allocations even when later Readers share a logical grid.
-        let mut budget = ReaderBudget::default();
-        for (identity, pieces, reach) in groups {
-            let Ok(regions) =
-                crate::glass_graph::reader_piece_regions(run, &pieces, to_device, reach)
+        let regions = crate::glass_graph::reader_piece_regions(run, pieces, to_device, reach)?;
+        let active_readers = regions.len();
+        let mut jobs = Vec::with_capacity(active_readers);
+        for (piece, region) in regions {
+            let Some(crate::runs::GlassBackdrop::Named(named)) = run.elements[piece]
+                .plane
+                .glass
+                .as_mut()
+                .map(|glass| &mut glass.backdrop)
             else {
-                return false;
+                return Err(ResolveError::InvalidPicture { region, bytes: 0 });
             };
-            let active_readers = regions.len();
-            let mut jobs = Vec::with_capacity(active_readers);
-            for (piece, region) in regions {
-                let Some(crate::runs::GlassBackdrop::Named(named)) = run.elements[piece]
-                    .plane
-                    .glass
-                    .as_ref()
-                    .map(|glass| glass.backdrop.clone())
-                else {
-                    return false;
-                };
-                let Some(sampling) = named.snapshot.clone() else {
-                    continue;
-                };
-                let Ok(source) = crate::glass_graph::named_source_plane(&named) else {
-                    return false;
-                };
-                let Some(read) = crate::sampling::WindowRead::new(&source, to_device, named.size)
-                    .map(|read| read.read)
-                else {
-                    return false;
-                };
-                let (Ok(width), Ok(height)) = (
-                    u32::try_from(region.x1 - region.x0),
-                    u32::try_from(region.y1 - region.y0),
-                ) else {
-                    return false;
-                };
-                let size = Size::new(width, height);
-                if !self.store.fits(size) {
-                    return false;
+            let Some(sampling) = named.snapshot.clone() else {
+                continue;
+            };
+            let source = crate::glass_graph::named_source_plane(named)?;
+            let Some(read) = crate::sampling::WindowRead::new(&source, to_device, named.size)
+                .map(|read| read.read)
+            else {
+                return Err(ResolveError::InvalidPicture { region, bytes: 0 });
+            };
+            let size = Size::new(region.x1.abs_diff(region.x0), region.y1.abs_diff(region.y0));
+            let allocation = if self.store.fits(size) {
+                budget.snapshot_area(region, identity)
+            } else {
+                Err(ResolveError::Allocation { region, bytes: 0 })
+            };
+            if let Err(error) = allocation {
+                // With a constant homogeneous denominator the whole lattice has
+                // one footprint class and visibility. For a fully visible Point
+                // the secondary AREA texture is never sampled at any texel.
+                let point_only = read
+                    .area_input((i64::from(region.x0), i64::from(region.y0)), named.size)
+                    .filter(|input| input.h[6] == 0. && input.h[7] == 0.)
+                    .and_then(|input| crate::snapshot_stencil::classify(&input))
+                    == Some((crate::snapshot_stencil::Class::Point, 1.0));
+                if !point_only {
+                    return Err(error);
                 }
-                if let Err(error) = budget.snapshot_area(region, identity) {
-                    log::error!("deferred wgpu glass snapshot footprint: {error}");
-                    return false;
-                }
-                let uniform =
-                    crate::snapshot_mip::uniformly_minified(read, (region.x0, region.y0), size)
-                        == Some(true);
-                jobs.push((
-                    piece,
-                    region,
-                    sampling,
-                    read,
-                    size,
-                    uniform,
-                    source.filter,
-                    source.sample_family,
-                ));
+                named.snapshot = None;
+                continue;
             }
-            // Prepare the entire logical group before changing any piece.
-            // An allocation failure therefore cannot leave half a D83
-            // family on the point path and half on the area path.
-            let mut areas = Vec::with_capacity(jobs.len());
-            for (piece, region, sampling, read, size, uniform, quality, family) in jobs {
-                let key = crate::snapshot_mip::RasterKey {
-                    store: self.store.area_identity(),
-                    geometry: crate::snapshot_footprint_gpu::Key {
-                        read,
-                        mapping: bytemuck::Zeroable::zeroed(),
-                        origin: (region.x0, region.y0),
-                        size,
-                    },
-                    source_clip: sampling.source_clip,
-                    quality,
-                    family,
-                };
-                let Some(stored) = self.store.prepare_snapshot_result(&sampling, key, false) else {
-                    return false;
-                };
-                let target = crate::TextureCache::new();
-                if !self.store.store_snapshot_area(&target, size, stored) {
-                    return false;
-                }
-                areas.push((
-                    piece,
-                    crate::context::SnapshotArea {
-                        cache: target,
-                        origin: (region.x0, region.y0),
-                        size,
-                    },
-                    uniform,
-                ));
-            }
-            if !apply_snapshot_areas(run, areas, active_readers) {
-                return false;
-            }
+            let uniform =
+                crate::snapshot_mip::uniformly_minified(read, (region.x0, region.y0), size)
+                    == Some(true);
+            jobs.push((
+                piece,
+                region,
+                sampling,
+                read,
+                size,
+                uniform,
+                source.filter,
+                source.sample_family,
+            ));
         }
-        true
+        // Commit prepared surfaces together. On any failure the caller
+        // omits all pieces of this identity and rolls back its budget.
+        let mut areas = Vec::with_capacity(jobs.len());
+        for (piece, region, sampling, read, size, uniform, quality, family) in jobs {
+            let key = crate::snapshot_mip::RasterKey {
+                store: self.store.area_identity(),
+                geometry: crate::snapshot_footprint_gpu::Key {
+                    read,
+                    mapping: bytemuck::Zeroable::zeroed(),
+                    origin: (region.x0, region.y0),
+                    size,
+                },
+                source_clip: sampling.source_clip,
+                quality,
+                family,
+            };
+            let Some(stored) = self.store.prepare_snapshot_result(&sampling, key, false) else {
+                return Err(ResolveError::Allocation { region, bytes: 0 });
+            };
+            let target = crate::TextureCache::new();
+            if !self.store.store_snapshot_area(&target, size, stored) {
+                return Err(ResolveError::Allocation { region, bytes: 0 });
+            }
+            areas.push((
+                piece,
+                crate::context::SnapshotArea {
+                    cache: target,
+                    origin: (region.x0, region.y0),
+                    size,
+                },
+                uniform,
+            ));
+        }
+        if !apply_snapshot_areas(run, areas, active_readers) {
+            return Err(ResolveError::InvalidFilter);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -559,8 +605,8 @@ impl WgpuRenderer {
         };
         let named_keys =
             crate::glass_graph::gpu::named_cache::Keys::new(&self.store, &run, to_device);
-        if !self.prepare_named_snapshot_areas(&mut run, to_device) {
-            log::error!("deferred wgpu glass snapshot footprint could not be prepared");
+        self.prepare_named_snapshot_areas(&mut run, to_device);
+        if run.elements.is_empty() {
             return;
         }
         let mut frozen = FrozenSources::default();
@@ -739,8 +785,9 @@ impl DeferredGlass {
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
         pictures: &ResolvedPictures,
-    ) -> Result<(), ResolveError> {
+    ) -> Result<(), ReaderFailure> {
         let _span = crate::timing::cpu_span("GPU DeferredGlass publish pictures");
+        let mut publications = Vec::new();
         for (identity, picture, semantic_version) in pictures {
             let payload = self
                 .run
@@ -773,14 +820,16 @@ impl DeferredGlass {
                     return Err(ResolveError::InvalidPicture {
                         region: picture.stored.region,
                         bytes: 0,
-                    });
+                    }
+                    .for_reader(*identity));
                 };
                 let cache = crate::TextureCache::new();
                 if !store.store_glass_view(&cache, part.view.clone(), size) {
                     return Err(ResolveError::Allocation {
                         region: picture.stored.region,
                         bytes: 0,
-                    });
+                    }
+                    .for_reader(*identity));
                 }
                 parts.push(crate::runs::GlassPicturePart {
                     cache,
@@ -808,44 +857,40 @@ impl DeferredGlass {
                     (*semantic_version, 0)
                 }
             };
-            publication.publish(crate::runs::PublishedGlass {
-                reader_to_device: crate::read::Map64::from_affine(self.to_device)
-                    .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
-                picture: crate::runs::GlassPicture {
-                    parts,
-                    region: [
-                        picture.stored.region.x0,
-                        picture.stored.region.y0,
-                        picture.stored.region.x1,
-                        picture.stored.region.y1,
-                    ],
-                    post: Vec::new(),
+            publications.push((
+                publication,
+                crate::runs::PublishedGlass {
+                    reader_to_device: crate::read::Map64::from_affine(self.to_device)
+                        .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
+                    picture: crate::runs::GlassPicture {
+                        parts,
+                        region: [
+                            picture.stored.region.x0,
+                            picture.stored.region.y0,
+                            picture.stored.region.x1,
+                            picture.stored.region.y1,
+                        ],
+                        post: Vec::new(),
+                    },
+                    source_epoch,
+                    placement_epoch,
+                    semantic_version: *semantic_version,
                 },
-                source_epoch,
-                placement_epoch,
-                semantic_version: *semantic_version,
-            });
+            ));
+        }
+        for (publication, picture) in publications {
+            publication.publish(picture);
         }
         Ok(())
     }
 
-    fn resolve_and_publish(
+    fn prepare_frame(
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
         cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
         frame: u64,
-        target: &wgpu::TextureView,
-        retained_prefix: Option<RootPrefix>,
-    ) -> Result<(RootPrefix, Vec<ResolvedPicture>), ResolveError> {
-        let mut prefix = {
-            let _span = crate::timing::cpu_span("GPU DeferredGlass capture prefix");
-            retained_prefix.unwrap_or_else(|| RootPrefix::capture(store.gpu(), target, self.grid))
-        };
-        if prefix.history.is_none() {
-            prefix.authored_scope = self
-                .authored_scope
-                .and_then(crate::runs::AuthoredRunScope::first);
-        }
+        prefix: &RootPrefix,
+    ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
         let pictures = {
             let _span = crate::timing::cpu_span("GPU DeferredGlass evaluate run");
             crate::glass_graph::gpu::evaluate_run_with_named_keys(
@@ -854,12 +899,13 @@ impl DeferredGlass {
                 frame,
                 &self.run,
                 self.to_device,
-                &prefix,
+                prefix,
                 &self.frozen,
                 &self.named_keys,
             )
-            .inspect_err(|error| {
+            .inspect_err(|failure| {
                 if std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some() {
+                    let error = failure.error;
                     eprintln!(
                         "GPU graph admission error={error} root={:?} shown={:?} final_region={:?} prefix_size={:?} prefix_grid={:?}",
                         self.run.root.id(), self.shown, self.output_region(prefix.size),
@@ -871,8 +917,59 @@ impl DeferredGlass {
         // As on software, publication commits only after every graph root
         // has evaluated. The registered cache retains the exact GPU F view;
         // there is no readback or intermediate byte store.
+        let region = self.output_region(prefix.size);
+        let expanded = if region.x1 > region.x0 && region.y1 > region.y0 {
+            GlassRender {
+                deferred: self,
+                store,
+                pictures: &pictures,
+                region,
+                size: Size::new(region.x1.abs_diff(region.x0), region.y1.abs_diff(region.y0)),
+            }
+            .expand()?
+        } else {
+            ExpandedGlass::default()
+        };
         self.publish_pictures(store, &pictures)?;
-        Ok((prefix, pictures))
+        Ok((region, expanded))
+    }
+
+    fn admitted_frame(
+        &self,
+        store: &std::sync::Arc<WgpuCacheStore>,
+        cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
+        frame: u64,
+        prefix: &RootPrefix,
+    ) -> Result<Option<(Tile, ExpandedGlass)>, ResolveError> {
+        // Each failed attempt finishes before either target receives pixels.
+        // Rebuild dependencies and group ranks against the surviving run.
+        let mut remaining = std::borrow::Cow::Borrowed(self);
+        loop {
+            match remaining.prepare_frame(store, cache, frame, prefix) {
+                Ok(frame) => return Ok(Some(frame)),
+                Err(ReaderFailure {
+                    identity: failed,
+                    error,
+                }) => {
+                    log::error!("GPU glass run preparation failed for {failed:?}: {error}");
+                    let elements = &mut remaining.to_mut().run.elements;
+                    let count = elements.len();
+                    elements.retain(|element| {
+                        element
+                            .plane
+                            .glass
+                            .as_ref()
+                            .is_none_or(|glass| failed.is_some_and(|id| glass.identity != id))
+                    });
+                    if count == elements.len() {
+                        return Err(error);
+                    }
+                    if elements.is_empty() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn render(
@@ -885,31 +982,30 @@ impl DeferredGlass {
         scope_history: Option<ScopeDraw<'_, '_>>,
     ) -> Result<(), ResolveError> {
         let _render_span = crate::timing::cpu_span("GPU DeferredGlass render total");
-        let (prefix, pictures) =
-            self.resolve_and_publish(store, cache, frame, target, retained_prefix)?;
-        let region = self.output_region(prefix.size);
+        let mut prefix = {
+            let _span = crate::timing::cpu_span("GPU DeferredGlass capture prefix");
+            retained_prefix.unwrap_or_else(|| RootPrefix::capture(store.gpu(), target, self.grid))
+        };
+        if prefix.history.is_none() {
+            prefix.authored_scope = self
+                .authored_scope
+                .and_then(crate::runs::AuthoredRunScope::first);
+        }
+        let Some((
+            region,
+            ExpandedGlass {
+                planes,
+                roles,
+                samples,
+                areas: snapshot_areas,
+            },
+        )) = self.admitted_frame(store, cache, frame, &prefix)?
+        else {
+            return Ok(());
+        };
         if region.x1 <= region.x0 || region.y1 <= region.y0 {
             return Ok(());
         }
-        let area_size = Size::new(
-            u32::try_from(region.x1 - region.x0)
-                .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?,
-            u32::try_from(region.y1 - region.y0)
-                .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?,
-        );
-        let rendering = GlassRender {
-            deferred: self,
-            store,
-            pictures: &pictures,
-            region,
-            size: area_size,
-        };
-        let ExpandedGlass {
-            planes,
-            roles,
-            samples,
-            areas: snapshot_areas,
-        } = rendering.expand()?;
         let exact: Vec<_> = crate::context::exact_elements(&planes, self.to_device)
             .into_iter()
             .filter(|e| samples[e.plane].is_some())
@@ -1093,12 +1189,13 @@ mod tests {
         let identity = TextureCache::new();
         let owner = TextureCache::new();
         let mut run = mixed_named_reader_run(root, &identity, &owner, read);
-        let groups = named_snapshot_groups(&run).unwrap();
+        let groups = named_snapshot_groups(&run);
         assert_eq!(groups.len(), 1);
-        let (group, pieces, reach) = &groups[0];
+        let (group, pieces) = &groups[0];
+        let reach = super::snapshot_reach(&run, pieces).unwrap().unwrap();
         assert_eq!(*group, identity.id());
         let regions =
-            crate::glass_graph::reader_piece_regions(&run, pieces, Affine::IDENTITY, *reach)
+            crate::glass_graph::reader_piece_regions(&run, pieces, Affine::IDENTITY, reach)
                 .unwrap();
         assert_eq!(regions.len(), 2);
 

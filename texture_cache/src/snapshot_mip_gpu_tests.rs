@@ -1,5 +1,5 @@
 //! Public backend contract for D44 native-storage mip construction.
-use crate::{TextureCache, TextureRenderer};
+use crate::{SnapshotRenderer, TextureCache};
 use iced_core::{Font, Pixels, Size, renderer::Headless};
 
 fn cap(alpha: u8) -> u8 {

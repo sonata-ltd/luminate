@@ -449,8 +449,22 @@ struct SampleStore {
 fn fs_sample(in: SampleOut) -> SampleStore {
     let device = floor(in.position.xy) + in.shift;
     let centre = device + vec2<f32>(0.5);
+// @context if sample_identity
+    // The CPU proved every sampled centre lies on a native texel centre
+    // inside the original grid. All reconstruction filters take this tap.
+    let at = vec2<i32>(floor(read_point(centre).xy)) - vec2<i32>(plane.window.xy);
+    let read = textureLoad(plane_texture, clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(plane_texture)) - 1), 0);
+    let bytes = blend_bytes(read);
+    let linear = vec3<u32>(blend_linear(bytes.r), blend_linear(bytes.g), blend_linear(bytes.b));
+    let s = vec4<f32>(min(vec3<f32>(linear) / 16777216.0, vec3<f32>(read.a)), read.a);
+    sample_mask = 1.0;
+// @context else
     let s = plane_sample(centre);
+// @context end
     var out = vec4<u32>(blend_fixed(s.r), blend_fixed(s.g), blend_fixed(s.b), blend_fixed(s.a));
+// @context if sample_identity
+    {
+// @context else
     if (plane.extra.y > 0.5) {
         // D72: an identity plane (`runs::identity_element`: one texel per
         // device pixel on whole pixels, full opacity) also carries the
@@ -465,6 +479,7 @@ fn fs_sample(in: SampleOut) -> SampleStore {
         if (plane.extra.z == 0.0) {
             bytes = vec4<u32>(stored_byte(read.r), stored_byte(read.g), stored_byte(read.b), bytes.a);
         }
+// @context end
 // @context end
         let payload = (1u << 24u) | (bytes.r << 16u) | (bytes.g << 8u) | bytes.b;
         out = out | vec4<u32>(
@@ -508,7 +523,7 @@ struct Compose {
 @group(0) @binding(4) var plan_data: texture_2d<u32>;
 // Canonical f32 role masks, stored losslessly as raw bits by Stage S. They
 // are independent coverage operands, never colour or alpha.
-@group(0) @binding(7) var group_masks: texture_2d<u32>;
+@group(0) @binding(7) var masks_or_levels: texture_2d<u32>;
 @group(0) @binding(5) var<uniform> compose: Compose;
 // Undecided count, then (plan pixel index, original destination bytes).
 // The CPU reads these and only their samples before this frame continues.
@@ -536,7 +551,7 @@ fn sample_of(element: u32, rel: vec2<i32>) -> vec4<u32> {
 
 fn group_mask_of(element: u32, rel: vec2<i32>) -> u32 {
     let place = bitcast<vec4<i32>>(datum(compose.elements_at + 2u * element));
-    return textureLoad(group_masks, place.xy + rel - place.zw, 0).x;
+    return textureLoad(masks_or_levels, place.xy + rel - place.zw, 0).x;
 }
 
 // D72: the stored bytes of an identity element's texel at plan pixel `rel`
@@ -946,6 +961,28 @@ fn grouped(list: RoleList, rel: vec2<i32>, linear: vec3<u32>, alpha: u32) -> Val
     return fold_end(f, linear, alpha);
 }
 
+// @context if compose_single
+// One Over sample starts at unit transmittance. Thus its colour in
+// 2^-31 units is s << 7, and its remaining transmittance is k << 7.
+// In the alpha channel both products fit u32 before division by two.
+// Round the two terms independently, as in fold_add followed by fold_end.
+fn single_over(s: vec4<u32>, linear: vec3<u32>, alpha: u32) -> Value {
+    let k = 16777216u - s.a;
+    let a = 255u * s.a;
+    let b = alpha * k;
+    let lo_a = (a >> 1u) + (b >> 1u);
+    let lo = vec4<u32>(s.rgb << vec3<u32>(7u), lo_a);
+    var v = Value(lo, lo);
+    v.hi.a += (a & 1u) + (b & 1u);
+    for (var c = 0; c < 3; c++) {
+        let d = scale24(k << 7u, linear[c]);
+        v.lo[c] += d.x;
+        v.hi[c] += d.y;
+    }
+    return v;
+}
+// @context end
+
 // A pixel no boundary touches: each element covers it wholly or not at
 // all, in one order.
 fn whole(rel: vec2<i32>, d: vec2<i32>, tile: vec4<u32>, flags: u32, linear: vec3<u32>, alpha: u32) -> Value {
@@ -1218,6 +1255,79 @@ fn plan_pixel(position: vec4<f32>) -> vec3<i32> {
     return vec3<i32>(rel, select(0, 1, inside));
 }
 
+// @context if compose_single
+fn single_level(k: u32, row: u32) -> u32 {
+    return textureLoad(masks_or_levels, vec2<i32>(i32(k & 255u), i32(row + (k >> 8u))), 0).x;
+}
+
+fn single_encode(value: u32) -> u32 {
+    let base = single_level(min(value >> 12u, 4095u), 3u);
+    return base + u32(value >= single_level(base, 1u));
+}
+
+fn single_store(bytes: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>(vec3<f32>(f32(single_level(bytes.r, 0u)), f32(single_level(bytes.g, 0u)),
+        f32(single_level(bytes.b, 0u))) / 16777216.0, f32(bytes.a) / 255.0);
+}
+
+fn single_decide(v: Value) -> vec4<u32> {
+    let a = alpha_byte(v.lo.a);
+    if alpha_byte(v.hi.a) != a { return vec4<u32>(0u, 0u, 0u, 256u); }
+    let cap = single_level(a, 2u);
+    var bytes = vec4<u32>(0u, 0u, 0u, a);
+    for (var c = 0; c < 3; c++) {
+        let lo = min(cap, single_encode(v.lo[c] >> 7u));
+        if lo < cap && (v.hi[c] >> 7u) >= single_level(lo, 1u) {
+            return vec4<u32>(0u, 0u, 0u, 256u);
+        }
+        bytes[c] = lo;
+    }
+    return bytes;
+}
+
+// The covered area in 2^-31 units, the identity-copy certificate, and
+// the unsupported bit. A cut reads the same packed certificate as the
+// general region walk. Whole tiles still use their original fixed lines.
+fn single_coverage(rel: vec2<i32>) -> vec4<u32> {
+    let tile_xy = rel / TILE;
+    let d = rel - tile_xy * TILE;
+    let at = compose.tiles_at + 4u * (u32(tile_xy.y) * compose.tiles_x + u32(tile_xy.x));
+    let tile = datum(at);
+// @context if compose_cuts
+    let bit = u32(d.y * TILE + d.x);
+    let word = bit / 32u;
+    let mask = datum(at + 2u + word / 4u)[word % 4u];
+    if ((mask >> (bit % 32u)) & 1u) != 0u {
+        var rank = countOneBits(mask & ((1u << (bit % 32u)) - 1u));
+        for (var w = 0u; w < word; w++) {
+            rank += countOneBits(datum(at + 2u + w / 4u)[w % 4u]);
+        }
+        let record = datum(compose.records_at + tile.w + rank);
+        if (record.y == 0u) { return vec4<u32>(0u, min(ONE31, record.z), 0u, record.w & 1u); }
+        let span = datum(compose.regions_at + 2u * record.x + 1u);
+        return vec4<u32>(span.zw, record.w >> 1u, record.w & 1u);
+    }
+// @context end
+    if (tile.y == 0u) { return vec4<u32>(0u); }
+    if (datum(at + 1u).x & 1u) != 0u || covers(datum(compose.entries_at+tile.x), d) {
+        return vec4<u32>(ONE31, ONE31, 1u, 0u);
+    }
+    return vec4<u32>(0u);
+}
+
+// Monotone in each endpoint; increasing and decreasing channels take
+// opposite area endpoints. The product is rounded outwards exactly.
+fn single_mix(base:u32, endpoint:u32, area:vec2<u32>, upper:bool) -> u32 {
+    let rising = endpoint >= base;
+    let distance = select(base - endpoint, endpoint - base, rising);
+    let high = rising == upper;
+    let weight = select(area.x, area.y, high);
+    let scaled = shr(mul64(distance, weight), 31u);
+    let change = select(scaled.x, scaled.y, high);
+    return select(base - change, base + change, rising);
+}
+// @context end
+
 // The context over the target's stored bytes (a copy, `blend.rs`
 // `Destination`), stored once, every byte decided.
 @fragment
@@ -1228,6 +1338,46 @@ fn fs_compose_exact(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     }
     let target_pixel = vec2<i32>(floor(position.xy));
     let stored = blend_bytes(textureLoad(destination, target_pixel, 0));
+// @context if compose_single
+    let coverage = single_coverage(pixel.xy);
+    var bytes: vec4<u32>;
+    if (coverage.w != 0u) {
+        bytes = vec4<u32>(0u, 0u, 0u, 256u);
+    } else if coverage.x == ONE31 {
+        if (coverage.z != 0u && all(stored == vec4<u32>(0u))) {
+            let own = identity_bytes(0u, pixel.xy);
+            if (own.w != 256u) {
+                if (all(own == stored)) { discard; }
+                return single_store(own);
+            }
+        }
+        let s = sample_of(0u, pixel.xy);
+        let keep = 16777216u - s.a;
+        // For a whole pixel the exact colour in table units is
+        // s[c] + linear[c]*keep/2^24. All midpoint thresholds are integers,
+        // so taking the floor of the product loses no decision information.
+        let alpha = (s.a * 255u + stored.a * keep + 8388608u) >> 24u;
+        bytes.a = alpha;
+        for (var c = 0; c < 3; c++) {
+            let product = scale24(keep, single_level(stored[c], 0u));
+            bytes[c] = min(single_encode(s[c] + product.x), single_level(alpha, 2u));
+        }
+// @context if compose_cuts
+    } else if coverage.y != 0u {
+        let linear = vec3<u32>(single_level(stored.r, 0u), single_level(stored.g, 0u), single_level(stored.b, 0u));
+        let empty = vec4<u32>(linear << vec3<u32>(7u), stored.a << 23u);
+        let covered = single_over(sample_of(0u, pixel.xy), linear, stored.a);
+        var value: Value;
+        for (var c = 0; c < 4; c++) {
+            value.lo[c] = single_mix(empty[c], covered.lo[c], coverage.xy, false);
+            value.hi[c] = single_mix(empty[c], covered.hi[c], coverage.xy, true);
+        }
+        bytes = single_decide(value);
+// @context end
+    } else {
+        bytes = vec4<u32>(min(stored.rgb, vec3<u32>(single_level(stored.a, 2u))), stored.a);
+    }
+// @context else
     if (!has_marker() && !has_groups() && all(stored == vec4<u32>(0u))) {
         // D72: an identity element alone over the whole pixel, over nothing,
         // stores its texel's own bytes (`composite_entries.wgsl` `fs_exact`).
@@ -1259,6 +1409,7 @@ fn fs_compose_exact(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     let v = compose_pixel(pixel.xy,stored);
 // @context end
     var bytes = decide(v);
+// @context end
     if (bytes.w == 256u || (compose.flags & 2u) != 0u) {
         let index = atomicAdd(&report[0], 1u);
 // @context if compose_scope_history
@@ -1280,7 +1431,11 @@ fn fs_compose_exact(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     if (all(bytes == stored)) {
         discard;
     }
+// @context if compose_single
+    return single_store(bytes);
+// @context else
     return blend_store_srgb(bytes);
+// @context end
 }
 
 // `testing::fixed_function_blend` only (never a fallback, D70): the

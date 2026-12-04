@@ -12,7 +12,7 @@ use iced_core::{
 use crate::cached::PixelSnap;
 use crate::filter::FilterQuality;
 use crate::geometry::lerp;
-use crate::record::TextureRenderer;
+use crate::record::SnapshotRenderer;
 
 /// A horizontal row of pages that slides between them.
 ///
@@ -475,7 +475,7 @@ where
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Pager<'_, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -880,7 +880,7 @@ impl<'a, Message, Theme, Renderer> From<Pager<'a, Message, Theme, Renderer>>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(pager: Pager<'a, Message, Theme, Renderer>) -> Self {
         Self::new(pager.into_layers())
@@ -891,7 +891,7 @@ impl<'a, Message, Theme, Renderer> Pager<'a, Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     /// Each page as a [`Layer`](crate::Layer) of its own — drawn live at
     /// rest, from its texture while it slides — so that the layers inside a

@@ -926,34 +926,36 @@ fn named_run_piece(
     identity: crate::TextureCacheId,
     root: crate::TextureCacheId,
 ) -> crate::runs::RunElement {
-    use iced_animate::transform::Matrix3d;
-    use iced_core::Size;
+    let mut piece = run_piece(identity, root);
+    piece.plane.glass.as_mut().unwrap().backdrop =
+        crate::runs::GlassBackdrop::Named(named_glass_source(iced_core::Size::new(16, 16)));
+    piece
+}
 
-    let mut named_piece = run_piece(identity, root);
+fn named_glass_source(size: iced_core::Size<u32>) -> crate::node::NamedGlassSource {
+    use iced_animate::transform::Matrix3d;
     let selected = crate::TextureCache::new();
-    named_piece.plane.glass.as_mut().unwrap().backdrop =
-        crate::runs::GlassBackdrop::Named(crate::node::NamedGlassSource {
-            source: selected.id(),
-            cache: selected,
-            size: Size::new(16, 16),
-            source_scale: 1.0,
-            space: crate::node::NamedSourceSpace::Scope,
-            to_target: Matrix3d::IDENTITY,
-            filter: crate::FilterQuality::Bilinear,
-            filter_scale: 1.0,
-            lattice_shift: (0, 0),
-            window: None,
-            sample_family: 0,
-            sample_owned: None,
-            sample_read: None,
-            snapshot: None,
-            snapshot_area: None,
-            source_clip: None,
-            destination_clip: None,
-            epoch: 7,
-            placement_epoch: 11,
-        });
-    named_piece
+    crate::node::NamedGlassSource {
+        source: selected.id(),
+        cache: selected,
+        size,
+        source_scale: 1.0,
+        space: crate::node::NamedSourceSpace::Scope,
+        to_target: Matrix3d::IDENTITY,
+        filter: crate::FilterQuality::Bilinear,
+        filter_scale: 1.0,
+        lattice_shift: (0, 0),
+        window: None,
+        sample_family: 0,
+        sample_owned: None,
+        sample_read: None,
+        snapshot: None,
+        snapshot_area: None,
+        source_clip: None,
+        destination_clip: None,
+        epoch: 7,
+        placement_epoch: 11,
+    }
 }
 
 #[test]
@@ -1426,6 +1428,35 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         "reader-only Replace, P-over-F Replace, P-only Over, and neither; \
          each byte is independently derived in the test comment"
     );
+}
+
+#[test]
+fn named_window_at_unit_scale_uses_point_reconstruction() {
+    use iced_animate::transform::{Affine, Matrix3d};
+    use iced_core::{Size, Vector};
+
+    // Unit scale at a fractional translation uses point reconstruction. A
+    // rounded reciprocal of 94 moved the x scale over the AREA threshold.
+    // An actual one-ulp shrink must still select AREA.
+    let size = Size::new(94, 64);
+    for (placed_width, point) in [(94.0_f32, true), (94.0_f32.next_down(), false)] {
+        let mut source = named_glass_source(size);
+        source.window = Some([0.0, 0.0, 94.0, 64.0]);
+        source.to_target = Matrix3d::from(
+            Affine::with_translation(Vector::new(10.25, 8.5))
+                * Affine::with_scale(placed_width, 64.0),
+        );
+        let plane = named_source_plane(&source).unwrap();
+        let read = crate::sampling::WindowRead::new(&plane, Affine::IDENTITY, size).unwrap();
+        let input = read.read.area_input((73, 49), size).unwrap();
+        let (class, visible) = crate::snapshot_stencil::classify(&input).unwrap();
+        assert_eq!(visible, 1.0);
+        if point {
+            assert_eq!(class, crate::snapshot_stencil::Class::Point);
+        } else {
+            assert!(matches!(class, crate::snapshot_stencil::Class::Area(_)));
+        }
+    }
 }
 
 #[test]

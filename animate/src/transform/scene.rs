@@ -340,54 +340,68 @@ fn split(polygon: &Polygon, distances: &[(f64, f64)]) -> (Polygon, Polygon) {
     (front, back)
 }
 
-#[derive(Default)]
-struct Node {
-    splitter: Option<Splitter>,
-    /// Coplanar with the splitter, in painting order.
-    polygons: Vec<Polygon>,
-    front: Option<Box<Node>>,
-    back: Option<Box<Node>>,
-}
-
-impl Node {
-    fn insert(&mut self, polygon: Polygon) {
-        let Some(splitter) = self.splitter else {
-            self.splitter = Splitter::of(&polygon);
-            if self.splitter.is_some() {
-                self.polygons.push(polygon);
-            }
-            return;
-        };
-        match classify(&splitter, polygon) {
-            Side::Coplanar(p) => self.polygons.push(p),
-            Side::Front(p) => self.front.get_or_insert_with(Box::default).insert(p),
-            Side::Back(p) => self.back.get_or_insert_with(Box::default).insert(p),
-            Side::Spanning(f, b) => {
-                self.front.get_or_insert_with(Box::default).insert(f);
-                self.back.get_or_insert_with(Box::default).insert(b);
-            }
-        }
+/// Partition each batch with a BSP splitter and visit the partitions in
+/// painting order. A middle splitter halves a depth-sorted stack of parallel
+/// cards in either direction. Each partition preserves input order, including
+/// the polygons coincident with the splitter.
+fn order_polygons(polygons: Vec<Polygon>) -> Vec<Polygon> {
+    enum Work {
+        Partition(Vec<Polygon>),
+        Emit(Vec<Polygon>),
     }
-
-    /// Back to front for an eye at infinity along `+z`.
-    fn collect(&self, out: &mut Vec<Polygon>) {
-        let Some(splitter) = self.splitter else {
-            return;
+    let mut ordered = Vec::with_capacity(polygons.len());
+    let mut pending = vec![Work::Partition(polygons)];
+    while let Some(work) = pending.pop() {
+        let polygons = match work {
+            Work::Partition(polygons) => polygons,
+            Work::Emit(batch) => {
+                ordered.extend(batch);
+                continue;
+            }
         };
-        // The eye is on the front side when the normal points towards it.
-        let (far, near) = if splitter.normal[2] >= 0.0 {
-            (&self.back, &self.front)
+        if polygons.is_empty() {
+            continue;
+        }
+        // A very thin fragment can have no usable normal of its own.
+        let mid = (polygons.len() - 1) / 2;
+        let candidate = |i: usize| Splitter::of(&polygons[i]).map(|s| (i, s));
+        let Some((pivot, splitter)) =
+            candidate(mid).or_else(|| (0..polygons.len()).find_map(candidate))
+        else {
+            continue;
+        };
+        let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
+        let (front, back) = if splitter.normal[2] >= 0.0 {
+            (&mut near, &mut far)
         } else {
-            (&self.front, &self.back)
+            (&mut far, &mut near)
         };
-        if let Some(far) = far {
-            far.collect(out);
+        for (i, polygon) in polygons.into_iter().enumerate() {
+            if i == pivot {
+                same.push(polygon);
+                continue;
+            }
+            match classify(&splitter, polygon) {
+                Side::Coplanar(p) => same.push(p),
+                Side::Front(p) => front.push(p),
+                Side::Back(p) => back.push(p),
+                Side::Spanning(f, b) => {
+                    front.push(f);
+                    back.push(b);
+                }
+            }
         }
-        out.extend(self.polygons.iter().cloned());
-        if let Some(near) = near {
-            near.collect(out);
+        // Explicit work also keeps traversal and destruction off the call
+        // stack when a geometric partition is severely unbalanced.
+        if !near.is_empty() {
+            pending.push(Work::Partition(near));
+        }
+        pending.push(Work::Emit(same));
+        if !far.is_empty() {
+            pending.push(Work::Partition(far));
         }
     }
+    ordered
 }
 
 /// The box of `plane` cut at the eye's plane, in post-projective space.
@@ -445,7 +459,7 @@ fn polygon_of(index: usize, plane: &Plane) -> Option<Polygon> {
 /// and the pieces are convex.
 #[must_use]
 pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
-    let mut root = Node::default();
+    let mut polygons = Vec::with_capacity(planes.len());
     // Only planes that draw enter: one that does not would cut the others
     // along its line for nothing, and could leave them in pieces each too
     // thin to judge on its own.
@@ -454,12 +468,10 @@ pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
             continue;
         }
         if let Some(polygon) = polygon_of(index, plane).filter(|p| draws(p, scale_factor)) {
-            root.insert(polygon);
+            polygons.push(polygon);
         }
     }
-    let mut ordered = Vec::new();
-    root.collect(&mut ordered);
-    ordered
+    order_polygons(polygons)
         .into_iter()
         .map(|polygon| Fragment {
             plane: polygon.plane,
@@ -1101,6 +1113,31 @@ mod tests {
                 assert_eq!(hit, hit_alone, "scene {scene}, {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn long_parallel_stacks_keep_depth_and_tie_order_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const N: usize = 8_192;
+                for reversed in [false, true] {
+                    let depth = |i: usize| (if reversed { N - 1 - i } else { i }) / 2;
+                    // Tilted cards overlap in their z ranges as well as on screen.
+                    let tilt = Matrix3d::with_rotation_y(Degrees(25.0));
+                    let planes: Vec<_> = (0..N)
+                        .map(|i| card(Matrix3d::with_translation(0.0, 0.0, depth(i) as f32) * tilt))
+                        .collect();
+                    let fragments = order(&planes, 1.0);
+                    let mut expected: Vec<_> = (0..N).collect();
+                    expected.sort_by_key(|&i| depth(i));
+                    assert!(fragments.iter().map(|f| f.plane).eq(expected));
+                    assert!(fragments.iter().all(|f| f.edges == [Edge::Original; 4]));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

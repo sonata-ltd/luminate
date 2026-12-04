@@ -366,12 +366,10 @@ pub(crate) fn propagate_from_layer(
     propagated: &mut u64,
     source: &Source,
 ) -> bool {
-    let generation = cache.generation();
-    if generation == *propagated {
+    let Some(damage) = cache.damage_since(propagated) else {
         return false;
-    }
-    *propagated = generation;
-    invalidate_regions_outwards(true, cache.damage_regions(), source);
+    };
+    invalidate_regions_outwards(true, damage, source);
     true
 }
 

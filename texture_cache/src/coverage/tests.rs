@@ -1,11 +1,15 @@
 //! The core against the independent exact reference (`coverage_reference`).
 
-use num_traits::{ToPrimitive, Zero};
+#[cfg(workspace_reference_tests)]
+use num_traits::ToPrimitive;
+use num_traits::Zero;
 
 use super::Q;
 use super::geometry::{ClipInput, PlaneInput, footprint};
 use super::interval::Iv;
-use super::partition::{Visible, front_most};
+use super::partition::Visible;
+#[cfg(workspace_reference_tests)]
+use super::partition::front_most;
 use super::run::{ElementOp, RunElement, Space, evaluate_pixel};
 
 const I: [f32; 16] = [
@@ -1076,6 +1080,7 @@ fn persp(d: f32) -> [f32; 16] {
     m
 }
 
+#[cfg(workspace_reference_tests)]
 fn reference_plane(p: &PlaneInput) -> coverage_reference::Plane {
     coverage_reference::Plane {
         matrix: p.matrix,
@@ -1120,12 +1125,14 @@ fn random_plane(rng: &mut Rng, cx: f32, cy: f32, round: bool, perspective: bool)
     p
 }
 
+#[cfg(workspace_reference_tests)]
 fn f(q: &Q) -> f64 {
     q.to_f64().unwrap_or(f64::NAN)
 }
 
 /// Straight-edged planes: the core's area is the reference's EXACT area.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn straight_coverage_is_the_reference_exactly() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut edge = 0;
@@ -1166,6 +1173,7 @@ fn straight_coverage_is_the_reference_exactly() {
 /// Rounded planes: the core's certified enclosure meets the reference's,
 /// and is narrow.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn rounded_coverage_encloses_the_reference() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let mut arcs = 0;
@@ -1219,6 +1227,7 @@ fn sample(rng: &mut Rng) -> [f64; 4] {
 /// Runs of 1–3 planes (one 3D block, so depth crossings cut pixels), both
 /// spaces: the stored byte is the reference's wherever it decides.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn runs_store_the_reference_bytes() {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     let mut compared = 0;
@@ -1280,6 +1289,7 @@ fn runs_store_the_reference_bytes() {
 
 /// D78: the hit test is the reference's at random points.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn hits_agree_with_the_reference() {
     let mut rng = Rng(0x0dd_ba11_cafe_f00d);
     for case in 0..20 {
@@ -1370,6 +1380,7 @@ fn complementary_siblings_and_redundant_splits() {
 /// it meets the exact core's 2^-64 enclosure and the reference's), and the
 /// sandwich at the finest tolerance is narrow.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn the_fast_tier_encloses_the_exact_area() {
     let mut rng = Rng(0x5bd1_e995_7f4a_7c15);
     let (mut straight, mut arcs, mut refused) = (0, 0, 0);
@@ -1514,6 +1525,7 @@ fn the_fast_tier_stores_the_exact_bytes() {
 /// rounded part there: its area is B's, enclosed by the reference. B's arc
 /// was dropped as "coincident" and the intersection's boundary left open.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn different_quarters_of_one_circle_both_bound_their_regions() {
     let mut a = PlaneInput::plain(I, [0.0, 0.0, 40.0, 40.0]);
     a.radii = [[10.0, 10.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]];
@@ -1769,6 +1781,7 @@ fn many_partial_elements_in_one_pixel_are_decided_exactly() {
 /// (`Radii`), and the drawing dropped it. A 10 × 8 box with 6 px radii
 /// (scaled by 8/12) agrees with the reference on every arc pixel.
 #[test]
+#[cfg(workspace_reference_tests)]
 fn oversized_radii_are_fitted_as_css_fits_them() {
     let mut p = PlaneInput::plain(translate(2.0, 3.0, 0.0), [0.0, 0.0, 10.0, 8.0]);
     p.radii = [[6.0, 6.0]; 4];

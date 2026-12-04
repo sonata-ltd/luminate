@@ -58,7 +58,7 @@ mod snapshot_area_gpu_tests;
 #[cfg(feature = "wgpu")]
 mod snapshot_footprint_gpu;
 mod snapshot_mip;
-#[cfg(test)]
+#[cfg(all(test, workspace_reference_tests))]
 mod snapshot_quality_tests;
 #[cfg(all(test, feature = "wgpu"))]
 mod snapshot_raster_tests;
@@ -167,7 +167,7 @@ pub use gradient::{
     pipeline_wakes, wake_on_pipelines,
 };
 pub use node::SnapshotStore;
-pub use record::{Composite, Frost, Record, TextureRenderer};
+pub use record::{Composite, Frost, Record, SnapshotRenderer, TextureRenderer};
 #[doc(hidden)]
 pub use record::{FrostedSnapshotInput, FrostedSnapshotWindow, GroupedGlassInput};
 pub use renderer::{Backend, Renderer};

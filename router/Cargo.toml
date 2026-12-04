@@ -10,6 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+exclude = ["*.orig", "*.rej", "*~"]
 
 [lints]
 workspace = true

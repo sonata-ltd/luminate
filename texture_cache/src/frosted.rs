@@ -10,7 +10,7 @@ use iced_core::layout::{self, Layout};
 use iced_core::widget::{Tree, Widget, tree};
 use iced_core::{Element, Length, Rectangle, Size, border, mouse, renderer};
 
-use crate::record::TextureRenderer;
+use crate::record::SnapshotRenderer;
 use crate::texture_cache::TextureCache;
 
 /// The generic parameters `Frosted` is generic over but owns none of.
@@ -30,14 +30,20 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 /// drawn. It has no content and no children: it is a leaf that draws a
 /// backdrop.
 ///
+/// Generic views using this widget require [`SnapshotRenderer`].
+///
 /// # What costs what
 ///
-/// The blur runs once per immutable source snapshot version, into a picture
-/// at the source's own resolution (the shared filter kernel reduces only
-/// inside the blur, within its error bound), and is kept until the boundary
-/// publishes another version. Moving the pane, resizing it, clipping it and
-/// fading it cost no blur, only the composite — which is what makes a sidebar
-/// over a page affordable. Changing the radius or the filter is a re-blur.
+/// A settled pane reuses the blur of its published source snapshot. For
+/// a plain blur of a window-anchored source drawn directly in the window,
+/// the renderer keeps the whole blurred source and its spill when they fit
+/// its retention budget. Moving or resizing the pane within that area, or
+/// fading it, only recomposites the retained pixels. Changing the published
+/// source or selecting a new radius requires another blur.
+///
+/// Partitioned sources, larger derivatives, recordings, additional filter
+/// functions and mapped or cropped reads can use a pane-sized result.
+/// Changing the pane's sampling region can then require filtering again.
 ///
 /// # Past the source's edge
 ///
@@ -98,6 +104,11 @@ pub struct Frosted<Message, Theme = iced_core::Theme, Renderer = crate::Renderer
 struct State {
     identity: TextureCache,
     read: RefCell<crate::node::ReadInstance>,
+    bootstrap: Option<(
+        usize,
+        crate::TextureCacheId,
+        Option<crate::effect::Publisher>,
+    )>,
 }
 
 impl State {
@@ -105,6 +116,7 @@ impl State {
         Self {
             identity: TextureCache::new(),
             read: RefCell::new(crate::node::ReadInstance::default()),
+            bootstrap: None,
         }
     }
 }
@@ -149,6 +161,25 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             width: Length::Fill,
             height: Length::Fill,
             marker: PhantomData,
+        }
+    }
+
+    fn has_effect(&self) -> bool {
+        self.radius.is_finite()
+            && self.radius >= 0.0
+            && (self.radius > 0.0 || !self.filter.filters().is_empty())
+    }
+
+    fn visible_clip(
+        &self,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+        opacity: f32,
+    ) -> Option<Rectangle> {
+        if self.has_effect() && opacity > 0.0 {
+            bounds.intersection(viewport)
+        } else {
+            None
         }
     }
 
@@ -245,7 +276,7 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Frosted<Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -272,7 +303,7 @@ where
         // and every layer inside it, draws its content in full from now on,
         // for the blur reads past what is in view (`crate::discovery`).
         self.source.mark_glass_source();
-        if self.radius != 0.0 || !self.filter.filters().is_empty() {
+        if self.has_effect() {
             crate::layer_context::declare_reader(crate::node::ReaderDeclaration {
                 source: self.source.id(),
                 publisher: self.publisher,
@@ -287,31 +318,41 @@ where
         &mut self,
         tree: &mut Tree,
         event: &iced_core::Event,
-        _layout: Layout<'_>,
+        layout: Layout<'_>,
         _cursor: mouse::Cursor,
         renderer: &Renderer,
         _clipboard: &mut dyn iced_core::Clipboard,
         shell: &mut iced_core::Shell<'_, Message>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         if matches!(
             event,
             iced_core::Event::Window(iced_core::window::Event::RedrawRequested(_))
         ) {
             let state = tree.state.downcast_mut::<State>();
+            if self
+                .visible_clip(layout.bounds(), viewport, self.opacity.get())
+                .is_none()
+            {
+                state.bootstrap = None;
+                *state.read.get_mut() = crate::node::ReadInstance::default();
+                return;
+            }
             let read = crate::node::SourceRead::configured(
                 self.source.clone(),
                 self.publisher,
                 self.mapping,
             );
-            if read
-                .resolve(renderer, &mut state.read.borrow_mut())
-                .is_none()
-            {
-                // The first boundary can only publish a source a completed
-                // frame has drawn. Keep the first transparent read moving
-                // until that immutable publication exists.
-                shell.request_redraw();
+            if read.resolve(renderer, state.read.get_mut()).is_some() {
+                state.bootstrap = None;
+            } else {
+                // Give a source first drawn this frame a boundary to publish
+                // at. The retained publication interest and source updates
+                // handle later changes while a missing source stays idle.
+                let key = (renderer.frames_of(), self.source.id(), self.publisher);
+                if state.bootstrap.replace(key) != Some(key) {
+                    shell.request_redraw();
+                }
             }
         }
     }
@@ -327,12 +368,8 @@ where
         viewport: &Rectangle,
     ) {
         let opacity = self.opacity.get();
-        if opacity.is_nan() || opacity <= 0.0 {
-            return;
-        }
-
         let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
+        let Some(clip) = self.visible_clip(bounds, viewport, opacity) else {
             return;
         };
 
@@ -365,7 +402,7 @@ impl<'a, Message, Theme, Renderer> From<Frosted<Message, Theme, Renderer>>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(frosted: Frosted<Message, Theme, Renderer>) -> Self {
         Element::new(frosted)

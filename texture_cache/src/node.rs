@@ -23,7 +23,7 @@ use crate::clip::ClipPolygon;
 use crate::context::ContextPlane;
 use crate::filter::FilterQuality;
 use crate::geometry::{CompositeGeometry, Cut};
-use crate::record::{Composite, Record, TextureRenderer};
+use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 /// A node's [`Picture`], read and written whole as a `Cell` would be (it
@@ -486,7 +486,7 @@ thread_local! {
 /// under every map and clip around — and, if any is missing or stale, asks
 /// to be reached so that its own `draw` records them. Called with the same
 /// arguments as [`render`], just before it.
-pub(crate) fn plan<R: TextureRenderer>(node: &Rc<Node>, renderer: &mut R, viewport: Rectangle) {
+pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewport: Rectangle) {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
@@ -588,6 +588,9 @@ pub(crate) struct Node {
     /// Its tiles were let go of (see [`Node::release_unused`]): the next
     /// tiling starts over.
     pub(crate) tiles_released: Cell<bool>,
+    /// The last completed native parts of a tiled source whose viewport tiles can be evicted.
+    /// A returning reader can republish these without keeping a reader lease or mip pyramid.
+    dormant_source: RefCell<Option<Box<(usize, Previous)>>>,
     /// What of a tiled layer longer than one grid was last in view: the
     /// window of its grid it addresses lies around it (see [`addressed`]).
     pub(crate) grid_aim: Cell<Option<Rectangle>>,
@@ -692,6 +695,8 @@ pub(crate) struct Node {
     /// Direct widget readers declared in this node's current layout.
     /// IDs only: this does not retain source pixels or publication interest.
     pub(crate) reader_declarations: RefCell<Vec<ReaderDeclaration>>,
+    /// Publications whose pixels and placement the retained own plane reads.
+    reader_selections: RefCell<Vec<Option<(ImportedVersion, ResolvedPlacement)>>>,
     /// Bumped when the list is captured again: tiles older than it are
     /// recorded again.
     pub(crate) list_version: Cell<u64>,
@@ -789,6 +794,7 @@ impl Node {
             glass_used: Cell::new(false),
             dropped: Cell::new(false),
             tiles_released: Cell::new(false),
+            dormant_source: RefCell::new(None),
             grid_aim: Cell::new(None),
             surface_in_tiles: Cell::new(false),
             picture: PictureCell::default(),
@@ -821,6 +827,7 @@ impl Node {
             carried_moving: Cell::new(false),
             list: RefCell::new(None),
             reader_declarations: RefCell::new(Vec::new()),
+            reader_selections: RefCell::new(Vec::new()),
             list_version: Cell::new(0),
             list_recorded: Cell::new(None),
             surface_keeps: Cell::new(None),
@@ -930,7 +937,7 @@ impl Node {
     /// tiled no more), prefiltered levels and glass inputs, which are
     /// reused without recording, are dropped here when unused since the
     /// frame before.
-    pub(crate) fn release_unused<R: TextureRenderer>(&self, renderer: &mut R) {
+    pub(crate) fn release_unused<R: SnapshotRenderer>(&self, renderer: &mut R) {
         // A planning pass uses nothing: the drawing pass after it decides.
         if PLANNING.with(Cell::get) {
             return;
@@ -995,7 +1002,7 @@ impl Node {
     /// still read (by glass, say) stays while it is. The handles stay, and
     /// [`Node::forget_evicted`] lets go of those the store freed before
     /// anything reads them. See [`release_dropped`].
-    fn release_all<R: TextureRenderer>(&self, renderer: &mut R) {
+    fn release_all<R: SnapshotRenderer>(&self, renderer: &mut R) {
         self.dropped.set(true);
         self.set_derived_evictable(renderer, true);
         renderer.set_evictable(&self.own.borrow().clone(), true);
@@ -1029,7 +1036,7 @@ impl Node {
     }
 
     /// Its prefiltered levels, glass inputs and tiles, (not) evictable.
-    fn set_derived_evictable<R: TextureRenderer>(&self, renderer: &mut R, evictable: bool) {
+    fn set_derived_evictable<R: SnapshotRenderer>(&self, renderer: &mut R, evictable: bool) {
         for (cache, _) in self.mips.borrow().values() {
             renderer.set_evictable(cache, evictable);
         }
@@ -1045,7 +1052,7 @@ impl Node {
     /// handles whose textures the store freed (a tiling with a tile gone
     /// starts over), so that each is recorded again before it is read; and
     /// drawn again (`drawn`), it is dropped no more.
-    pub(crate) fn forget_evicted<R: TextureRenderer>(&self, renderer: &mut R, drawn: bool) {
+    pub(crate) fn forget_evicted<R: SnapshotRenderer>(&self, renderer: &mut R, drawn: bool) {
         if !self.dropped.get() {
             return;
         }
@@ -1265,6 +1272,28 @@ impl Node {
         })
     }
 
+    /// A retained list or texture holds the snapshot selected when its pane
+    /// last drew. Reach the widget again when planning sees a new boundary
+    /// selection, including a previously transparent read becoming available.
+    fn refresh_reader_selections<R: SnapshotRenderer>(self: &Rc<Self>, renderer: &R) {
+        let readers = self.reader_declarations.borrow();
+        let mut previous = self.reader_selections.borrow_mut();
+        let mut changed = readers.len() != previous.len();
+        previous.resize(readers.len(), None);
+        for (reader, slot) in readers.iter().zip(previous.iter_mut()) {
+            let selection = reader.selection(renderer);
+            if *slot != selection {
+                *slot = selection;
+                changed = true;
+            }
+        }
+        if changed {
+            self.own.borrow().invalidate_layer_recording();
+            self.untold.set(self.untold.get().wrapping_add(1));
+            self.mark_pending();
+        }
+    }
+
     /// Marks this node and every ancestor as having a member to reach.
     pub(crate) fn mark_pending(self: &Rc<Self>) {
         let mut parent = self.parent.borrow().upgrade();
@@ -1366,7 +1395,7 @@ fn then(a: Option<Matrix3d>, b: Matrix3d) -> Matrix3d {
 /// clips of every ancestor in the current space, and `viewport` the
 /// renderer's own clip rectangle there.
 #[allow(clippy::too_many_lines)] // one node, read top to bottom
-pub(crate) fn render<R: TextureRenderer>(
+pub(crate) fn render<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     map: Option<Matrix3d>,
@@ -1384,6 +1413,9 @@ pub(crate) fn render<R: TextureRenderer>(
     if picture.hidden {
         forget_context(node, renderer.frames_of());
         return;
+    }
+    if PLANNING.with(Cell::get) {
+        node.refresh_reader_selections(renderer);
     }
     // From the node's layout space's parent to the current space.
     let to_current = match (map, perspective) {
@@ -1483,7 +1515,7 @@ pub(crate) fn render<R: TextureRenderer>(
         forget_for_glass(&own, renderer.frames_of());
     }
 
-    // Every backdrop in a composition run records P (the layer and its
+    // Every backdrop in a composition run supplies P (the layer and its
     // members) alone. Its independent reader and picture footprints are
     // folded once at the operation's paint position by the deferred
     // evaluator. This deliberately includes a backdrop-only layer: backdrop
@@ -1572,10 +1604,22 @@ pub(crate) fn render<R: TextureRenderer>(
                 draw_surface_tiles(node, &picture, renderer, drawn, viewport);
                 return;
             }
-            if let Some(region) = drawn.as_ref().and_then(|drawn| {
-                build_surface(node, &picture, renderer, drawn, viewport, !run_group)
-            }) {
-                let _ = renderer.note_flattened(&own, Some(&node.surface()));
+            let prepared = drawn.as_ref().and_then(|drawn| {
+                // A backdrop-only leaf already has its complete P on the
+                // layer's own grid. Copying it would only duplicate the
+                // texture that the graph is about to read.
+                if run_group && !picture.grouped && members.is_empty() {
+                    let ready = PLANNING.with(Cell::get)
+                        || node.strategy.get() != Strategy::Live
+                        || record_list(node, &picture, renderer);
+                    return ready.then(|| (own.clone(), picture.geometry.cache_bounds));
+                }
+                let region = build_surface(node, &picture, renderer, drawn, viewport, !run_group)?;
+                let surface = node.surface();
+                let _ = renderer.note_flattened(&own, Some(&surface));
+                Some((surface, region))
+            });
+            if let Some((surface, region)) = prepared {
                 // What the surface shows: the content, and what of the
                 // members overflows it; a morph's crop as it is.
                 let (shown, reader_is_outer_content) =
@@ -1668,7 +1712,7 @@ pub(crate) fn render<R: TextureRenderer>(
                                 .expect("a grouped run prepared its backdrop read"),
                             &picture,
                             renderer,
-                            &node.surface(),
+                            &surface,
                             region,
                             shown,
                             viewport,
@@ -1677,13 +1721,8 @@ pub(crate) fn render<R: TextureRenderer>(
                             reader_is_outer_content,
                         );
                     } else {
-                        renderer.draw_cached_in_viewport(
-                            &node.surface(),
-                            region,
-                            shown,
-                            viewport,
-                            composite,
-                        );
+                        renderer
+                            .draw_cached_in_viewport(&surface, region, shown, viewport, composite);
                     }
                 }
                 return;
@@ -1842,7 +1881,7 @@ fn member_frame(
 /// `path[depth]`'s own plane — the root's without its own effects, which
 /// apply to what it shows, not to what lies behind its members — then its
 /// members up to the pane's branch, recursively, stopping at the pane.
-fn render_prefix<R: TextureRenderer>(
+fn render_prefix<R: SnapshotRenderer>(
     path: &[Rc<Node>],
     depth: usize,
     renderer: &mut R,
@@ -2104,7 +2143,7 @@ fn backdrop_stamp(node: &Node) -> u64 {
 /// composited under its own texture (`context_with_backdrops`), never drawn
 /// on its own as glass is.
 #[allow(clippy::too_many_lines)] // one backdrop, read top to bottom
-fn prepare_backdrop<R: TextureRenderer>(
+fn prepare_backdrop<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -2360,7 +2399,7 @@ enum Behind {
 /// in parts through each part's own share, so they meet without a seam.
 /// Placing nothing: a reader's sampling is no new placement of the
 /// snapshot, which glass finds where its source was drawn.
-fn draw_snapshot<R: TextureRenderer>(
+fn draw_snapshot<R: SnapshotRenderer>(
     renderer: &mut R,
     pixels: &std::sync::Arc<crate::snapshot_mip::Pixels>,
     held: &SourceHeld,
@@ -2416,7 +2455,7 @@ fn draw_snapshot<R: TextureRenderer>(
 }
 
 impl Behind {
-    fn draw<R: TextureRenderer>(&self, renderer: &mut R, viewport: Rectangle) {
+    fn draw<R: SnapshotRenderer>(&self, renderer: &mut R, viewport: Rectangle) {
         CAPTURING.with(|depth| depth.set(depth.get() + 1));
         match self {
             Self::Prefix(path, to_pane) => {
@@ -2468,7 +2507,7 @@ thread_local! {
 /// glass there would place the pane in the recording's texels and the
 /// source by the store's placement, two frames' worth
 /// (`tests/partition_lattice.rs` `reader_drawn_into_a_recording`).
-fn named_in_pane<R: TextureRenderer>(
+fn named_in_pane<R: SnapshotRenderer>(
     _node: &Node,
     picture: &Picture,
     drawn: &Composite,
@@ -2493,7 +2532,7 @@ fn named_in_pane<R: TextureRenderer>(
 
 /// Whether the renderer records into a texture an owner placed this frame
 /// ([`PLACEMENTS`]).
-fn in_placed_recording<R: TextureRenderer>(renderer: &R) -> bool {
+fn in_placed_recording<R: SnapshotRenderer>(renderer: &R) -> bool {
     renderer.recording().is_some_and(|(space, _)| {
         PLACEMENTS.with(|placements| placements.borrow().iter().any(|(id, _)| *id == space))
     })
@@ -2518,7 +2557,7 @@ fn is_rectangle(clip: &ClipPolygon) -> bool {
 /// logical pixels as its source was drawn, so the reader samples it through
 /// its own current transform, whatever the scale factor did since. `None`
 /// when the map collapses.
-fn pane_back<R: TextureRenderer>(renderer: &R, drawn: &Composite) -> Option<Homography> {
+fn pane_back<R: SnapshotRenderer>(renderer: &R, drawn: &Composite) -> Option<Homography> {
     to_window(renderer, drawn.transform.flatten())?.inverse()
 }
 
@@ -2541,7 +2580,7 @@ thread_local! {
 /// placement ([`PLACEMENTS`]); a recording no owner placed (or placed by
 /// earlier code) through where its texture was last composited
 /// ([`resolve`]). `None` when a map collapses or nothing placed it.
-fn to_window<R: TextureRenderer>(renderer: &R, map: Homography) -> Option<Homography> {
+fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> Option<Homography> {
     use iced_animate::transform::Affine;
     let here = Homography::from(Affine::from(renderer.transformation())) * map;
     let Some(space) = renderer.recording() else {
@@ -2591,7 +2630,7 @@ fn placing<T>(cache: &TextureCache, placed: Option<Homography>, f: impl FnOnce()
 /// [`record_window`]'s `placed`. Its bits, hashed, are what a recording
 /// holding a snapshot reader is kept by (`reads_placed`): moved, it is
 /// recorded again (Q-R2 (i)).
-fn owner_placement<R: TextureRenderer>(renderer: &R, drawn: &Composite) -> Option<Homography> {
+fn owner_placement<R: SnapshotRenderer>(renderer: &R, drawn: &Composite) -> Option<Homography> {
     to_window(renderer, drawn.transform.flatten())
 }
 
@@ -2629,7 +2668,7 @@ fn placed_stamp(node: &Node, placed: Option<Homography>) -> u64 {
 /// texture's whole-pixel place in that grid (`record_in_grid`), so that a
 /// map noted inside a window of a logical target is in that window's own
 /// pixels, as [`resolve`] reads it.
-fn in_own_pixels<R: TextureRenderer>(renderer: &R, to_grid: Homography) -> Homography {
+fn in_own_pixels<R: SnapshotRenderer>(renderer: &R, to_grid: Homography) -> Homography {
     let (x, y) = renderer.recording_grid();
     if (x, y) == (0, 0) {
         return to_grid;
@@ -2644,7 +2683,7 @@ fn in_own_pixels<R: TextureRenderer>(renderer: &R, to_grid: Homography) -> Homog
 /// Draws a named source's layer as a backdrop root is drawn behind its
 /// panes (`render_prefix`'s root): its own plane without its own effects,
 /// then all its members, in its parent's layout space carried by `map`.
-fn render_source<R: TextureRenderer>(
+fn render_source<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     map: Matrix3d,
@@ -3322,6 +3361,9 @@ pub(crate) struct Registry {
     id: usize,
     /// The snapshots, by their source's texture.
     snapshots: std::collections::HashMap<TextureCacheId, Snapshot>,
+    /// Largest version component of any evicted snapshot. A returning source
+    /// starts above this even if an older transfer is still in flight.
+    retired_version: u64,
     /// The frame the last boundary published for (`publish_feedback`).
     published: Option<u64>,
     late_record_epoch: Option<u64>,
@@ -3350,7 +3392,7 @@ type Shared = std::sync::Arc<std::sync::Mutex<Registry>>;
 /// The source snapshots (D19) of one renderer texture store (D22): what its
 /// frame boundaries take and its snapshot reads sample. A backend keeps one
 /// per store, created with [`SnapshotStore::new`], and hands it out from
-/// [`TextureRenderer::snapshots`]; renderers sharing the store share it, and
+/// [`SnapshotRenderer::snapshots`]; renderers sharing the store share it, and
 /// it is freed with the store. Its contents are this crate's.
 ///
 /// Its identity, [`id`](Self::id), is drawn from a process-wide count and
@@ -3402,6 +3444,7 @@ impl Drop for SnapshotStore {
     /// Its renderer's notings (`Noted`) go at the next boundary on each
     /// thread they were made on (`forget_dropped_stores`, D27).
     fn drop(&mut self) {
+        crate::publication::forget_reader(self.id);
         let _ = dropped_stores().insert(self.id);
     }
 }
@@ -3428,7 +3471,7 @@ fn shared_id(shared: &Shared) -> usize {
 }
 
 /// `renderer`'s registry.
-fn registry_of<R: TextureRenderer>(renderer: &R) -> Shared {
+fn registry_of<R: SnapshotRenderer>(renderer: &R) -> Shared {
     std::sync::Arc::clone(&renderer.snapshots().registry)
 }
 
@@ -3472,14 +3515,14 @@ fn note_foreign(store: usize, source: TextureCacheId) {
 }
 
 /// See `testing::snapshot_counts`.
-pub(crate) fn snapshot_counts<R: TextureRenderer>(renderer: &R) -> (usize, u64) {
+pub(crate) fn snapshot_counts<R: SnapshotRenderer>(renderer: &R) -> (usize, u64) {
     let registry = registry_of(renderer);
     let registry = lock(&registry);
     (registry.snapshots.len(), registry.records)
 }
 
 /// See `testing::snapshot_stats`.
-pub(crate) fn snapshot_stats<R: TextureRenderer>(renderer: &R) -> (u64, u64, u64, u64) {
+pub(crate) fn snapshot_stats<R: SnapshotRenderer>(renderer: &R) -> (u64, u64, u64, u64) {
     let registry = registry_of(renderer);
     let registry = lock(&registry);
     (
@@ -3492,7 +3535,7 @@ pub(crate) fn snapshot_stats<R: TextureRenderer>(renderer: &R) -> (u64, u64, u64
 
 /// The coherent `(generation, content, placement, source frame)` version of
 /// a source's current local publication (`testing::snapshot_version`).
-pub(crate) fn snapshot_version<R: TextureRenderer>(
+pub(crate) fn snapshot_version<R: SnapshotRenderer>(
     renderer: &R,
     source: TextureCacheId,
 ) -> Option<(u64, u64, u64, u64)> {
@@ -3524,7 +3567,7 @@ impl Probe {
 }
 
 /// See `testing::snapshot_probe`.
-pub(crate) fn snapshot_probe<R: TextureRenderer>(renderer: &R) -> Probe {
+pub(crate) fn snapshot_probe<R: SnapshotRenderer>(renderer: &R) -> Probe {
     Probe(std::sync::Arc::downgrade(&renderer.snapshots().registry))
 }
 
@@ -3562,11 +3605,14 @@ pub(crate) struct ReaderDeclaration {
 }
 
 impl ReaderDeclaration {
-    fn available<R: TextureRenderer>(&self, renderer: &R) -> bool {
+    fn selection<R: SnapshotRenderer>(
+        &self,
+        renderer: &R,
+    ) -> Option<(ImportedVersion, ResolvedPlacement)> {
         use crate::effect::SourceMapping;
         let opacity = self.opacity.get();
         if opacity.is_nan() || opacity <= 0.0 {
-            return false;
+            return None;
         }
         let valid = match self.mapping {
             SourceMapping::AsDrawn => true,
@@ -3581,20 +3627,29 @@ impl ReaderDeclaration {
             .all(|value| value.is_finite()),
         };
         if !valid {
-            return false;
+            return None;
         }
         let Ok(Some(transfer)) = renderer.source_transfer_at_boundary(self.source, self.publisher)
         else {
-            return false;
+            return None;
         };
         if transfer.store != renderer.frames_of() && matches!(self.mapping, SourceMapping::AsDrawn)
         {
-            return false;
+            return None;
         }
-        transfer.snapshot.held.as_ref().is_some_and(|held| {
-            !held.parts.is_empty()
-                && resolved_placement(self.mapping, held, renderer.scale_factor()).is_some()
-        })
+        let held = transfer.snapshot.held.as_ref()?;
+        if held.parts.is_empty() {
+            return None;
+        }
+        let placement = resolved_placement(self.mapping, held, renderer.scale_factor())?;
+        Some((
+            ImportedVersion::new(
+                self.source,
+                &transfer,
+                !matches!(self.mapping, SourceMapping::Explicit(_)),
+            ),
+            placement,
+        ))
     }
 }
 
@@ -3611,7 +3666,7 @@ impl SourceRead {
         }
     }
 
-    fn register_interest<R: TextureRenderer>(
+    fn register_interest<R: SnapshotRenderer>(
         &self,
         renderer: &R,
         instance: &mut ReadInstance,
@@ -3630,6 +3685,7 @@ impl SourceRead {
         };
         if !mapping_valid {
             instance.interest = None;
+            instance.binding = None;
             if !instance.invalid_mapping {
                 log::warn!(
                     "{}: invalid source mapping; the read is transparent",
@@ -3650,7 +3706,7 @@ impl SourceRead {
         true
     }
 
-    fn selected<R: TextureRenderer>(
+    fn selected<R: SnapshotRenderer>(
         &self,
         renderer: &R,
         instance: &mut ReadInstance,
@@ -3694,20 +3750,14 @@ impl SourceRead {
     /// Resolves the immutable source-owned version selected at this store's
     /// frame boundary. No publication yet is transparent; there is no live
     /// texture fallback.
-    pub(crate) fn resolve<R: TextureRenderer>(
+    pub(crate) fn resolve<R: SnapshotRenderer>(
         &self,
         renderer: &R,
         instance: &mut ReadInstance,
     ) -> Option<SourceSnapshot> {
         let transfer = self.selected(renderer, instance)?;
         let uses_placement = !matches!(self.mapping, crate::effect::SourceMapping::Explicit(_));
-        let key = ImportedVersion {
-            source: self.source.id(),
-            store: transfer.store,
-            store_generation: transfer.store_generation,
-            claim_generation: transfer.claim_generation,
-            version: reader_version(transfer.snapshot.version, uses_placement),
-        };
+        let key = ImportedVersion::new(self.source.id(), &transfer, uses_placement);
         if instance.binding.as_ref().map(|binding| binding.key) != Some(key) {
             let mut held = transfer.snapshot.held.clone()?;
             let reuse = instance
@@ -3769,7 +3819,7 @@ impl SourceRead {
 
 /// Whether one transfer texture fits the real receiver and any narrower
 /// receiver-only test limit.
-fn transfer_fits<R: TextureRenderer>(renderer: &R, size: Size<u32>) -> bool {
+fn transfer_fits<R: SnapshotRenderer>(renderer: &R, size: Size<u32>) -> bool {
     renderer.fits(size)
         && crate::diagnostics::settings()
             .transfer_texture_size
@@ -3781,7 +3831,7 @@ fn transfer_fits<R: TextureRenderer>(renderer: &R, size: Size<u32>) -> bool {
 /// split directly from its canonical transfer bytes. Children own a
 /// half-open partition of the same global texel lattice and retain the
 /// source snapshot gutter, so changing device limits changes no sample.
-fn import_snapshot<R: TextureRenderer>(
+fn import_snapshot<R: SnapshotRenderer>(
     renderer: &R,
     held: &SourceHeld,
     images: &[crate::TransferImage],
@@ -3819,7 +3869,7 @@ fn import_snapshot<R: TextureRenderer>(
 
 /// Receiver-side children of one source part. Ownership is split; stored
 /// texels overlap only by the sampling gutter required at each new edge.
-fn repartition_transfer<R: TextureRenderer>(
+fn repartition_transfer<R: SnapshotRenderer>(
     renderer: &R,
     held: &SourceHeld,
     part: Part,
@@ -3954,6 +4004,20 @@ struct ImportedVersion {
 }
 
 impl ImportedVersion {
+    fn new(
+        source: TextureCacheId,
+        transfer: &crate::ResolvedTransfer,
+        uses_placement: bool,
+    ) -> Self {
+        Self {
+            source,
+            store: transfer.store,
+            store_generation: transfer.store_generation,
+            claim_generation: transfer.claim_generation,
+            version: reader_version(transfer.snapshot.version, uses_placement),
+        }
+    }
+
     /// Whether two adopted pairs name the same immutable pixels. Placement
     /// (Vp) may change independently and must update `held`/mapping without
     /// uploading the unchanged foreign images again.
@@ -3986,13 +4050,13 @@ pub(crate) struct SourceSnapshot {
     placement: ResolvedPlacement,
 }
 
-/// One read instance's exact mapping from its anchor coordinates into the
-/// adopted source-local space S. It is placement state, never a shared
+/// One read instance's mapping from stored source coordinates into the
+/// reader's anchor space. It is placement state, never a shared
 /// derivative/cache key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ResolvedPlacement {
     pub(crate) anchor: crate::effect::Anchor,
-    pub(crate) reader_to_source: Homography,
+    pub(crate) source_to_anchor: Homography,
     pub(crate) source_clip: Option<Rectangle>,
     pub(crate) destination_clip: Option<Rectangle>,
 }
@@ -4006,7 +4070,7 @@ fn resolved_placement(
     match mapping {
         SourceMapping::AsDrawn => Some(ResolvedPlacement {
             anchor: Anchor::Window,
-            reader_to_source: held.to_root.inverse()?,
+            source_to_anchor: held.to_root,
             source_clip: None,
             destination_clip: None,
         }),
@@ -4016,9 +4080,9 @@ fn resolved_placement(
             // layout coordinates so overflow can extend before S(0, 0);
             // carry the authored result into those stored coordinates only
             // at this consumer boundary.
-            let to_stored = Homography::from(Affine::with_translation(Vector::new(
-                held.layout_origin.x,
-                held.layout_origin.y,
+            let from_stored = Homography::from(Affine::with_translation(Vector::new(
+                -held.layout_origin.x,
+                -held.layout_origin.y,
             )));
             let source_clip = mapping.source_clip().map(|clip| {
                 Rectangle::new(
@@ -4028,7 +4092,7 @@ fn resolved_placement(
             });
             Some(ResolvedPlacement {
                 anchor: mapping.anchor(),
-                reader_to_source: to_stored * mapping.reader_to_source(),
+                source_to_anchor: mapping.reader_to_source().inverse()? * from_stored,
                 source_clip,
                 destination_clip: mapping.destination_clip(),
             })
@@ -4037,17 +4101,21 @@ fn resolved_placement(
             if !reader_scale.is_finite() || reader_scale <= 0.0 || held.scale <= 0.0 {
                 return None;
             }
-            let source_window = Homography::from(Affine::new(
-                reader_scale / held.scale,
+            #[allow(clippy::cast_possible_truncation)]
+            // form the desktop offset before narrowing to layout coordinates
+            let reader_window = Homography::from(Affine::new(
+                held.scale / reader_scale,
                 0.0,
                 0.0,
-                reader_scale / held.scale,
-                (origins.reader.x - origins.source.x) / held.scale,
-                (origins.reader.y - origins.source.y) / held.scale,
+                held.scale / reader_scale,
+                ((f64::from(origins.source.x) - f64::from(origins.reader.x))
+                    / f64::from(reader_scale)) as f32,
+                ((f64::from(origins.source.y) - f64::from(origins.reader.y))
+                    / f64::from(reader_scale)) as f32,
             ));
             Some(ResolvedPlacement {
                 anchor: Anchor::Window,
-                reader_to_source: held.to_root.inverse()? * source_window,
+                source_to_anchor: reader_window * held.to_root,
                 source_clip: None,
                 destination_clip: None,
             })
@@ -4144,7 +4212,7 @@ impl SourceSnapshot {
 /// Asks for `source`'s snapshot on `renderer` (D19): the next boundaries
 /// take it while it is asked for, by every reader alike. The published
 /// snapshot, if there is one: its textures, and what they hold.
-fn demand_snapshot<R: TextureRenderer>(
+fn demand_snapshot<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
 ) -> Option<(
@@ -4196,7 +4264,7 @@ fn published_snapshot(node: &Node) -> Option<(Vec<TextureCache>, Held)> {
 /// Notes `node` as a snapshot reader of `source` and asks for the snapshot:
 /// on its draw, and on its update (`demand_backdrop`), so that a boundary
 /// before its first draw takes it.
-fn note_reader<R: TextureRenderer>(node: &Node, source: &TextureCache, renderer: &R) {
+fn note_reader<R: SnapshotRenderer>(node: &Node, source: &TextureCache, renderer: &R) {
     let store = std::sync::Arc::downgrade(&renderer.snapshots().registry);
     node.drawn_by.set(renderer.frames_of());
     let feedback = is_feedback(node, source.id());
@@ -4223,15 +4291,17 @@ fn note_reader<R: TextureRenderer>(node: &Node, source: &TextureCache, renderer:
 /// named source as a snapshot asks for it now, so the boundary takes it for
 /// the reader's first frame when the source was drawn before (D19, the
 /// first-read contract).
-pub(crate) fn demand_backdrop<R: TextureRenderer>(node: &Node, renderer: &R) {
+pub(crate) fn demand_backdrop<R: SnapshotRenderer>(node: &Node, renderer: &R) {
     node.drawn_by.set(renderer.frames_of());
-    let Some(picture) = node.picture.get() else {
-        return;
-    };
-    let Some((_, backdrop)) = &picture.backdrop else {
-        return;
-    };
-    let Some(named) = backdrop.source() else {
+    let picture = node.picture.get();
+    let named_backdrop = picture
+        .as_ref()
+        .and_then(|picture| picture.backdrop.as_ref())
+        .and_then(|(_, backdrop)| Some((backdrop, backdrop.source()?)));
+    let Some((backdrop, named)) = named_backdrop else {
+        // A cached widget can outlive its named backdrop. Release the tree's
+        // lease and imported textures as soon as the new picture drops it.
+        *node.source_read.borrow_mut() = ReadInstance::default();
         return;
     };
     note_reader(node, named, renderer);
@@ -4245,7 +4315,7 @@ pub(crate) fn demand_backdrop<R: TextureRenderer>(node: &Node, renderer: &R) {
 /// recorded again. Its readers adopt the change at the next frame's
 /// boundary, so that frame is asked for: an idle reader, or one updated
 /// before the source, cannot see the change itself.
-pub(crate) fn read_late_changed<R: TextureRenderer>(node: &Node, renderer: &R) -> bool {
+pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) -> bool {
     let id = node.own.borrow().id();
     let frame = renderer.frame();
     let registry = registry_of(renderer);
@@ -4359,7 +4429,7 @@ pub(crate) struct Part {
 /// the largest side (a power of two, at most 4 096) that fits with its
 /// gutter, on the extent's texel grid from its corner. `None` when not even
 /// the smallest part fits.
-fn snapshot_parts<R: TextureRenderer>(
+fn snapshot_parts<R: SnapshotRenderer>(
     renderer: &R,
     extent: Rectangle,
     scale: f32,
@@ -4708,6 +4778,7 @@ fn snapshot_work(
 
 /// The version a boundary takes a snapshot against: what it holds, its
 /// textures, and what it was taken from.
+#[derive(Debug)]
 struct Previous {
     holds: Option<Held>,
     published: Vec<TextureCache>,
@@ -4749,7 +4820,7 @@ enum Taken {
 /// pane inside it, drawn inside the capture, keeps the backdrop it was last
 /// drawn with (`prepare_backdrop`). A texture no layer draws is copied
 /// texel for texel. Also whether a layer drew it.
-fn take_snapshot<R: TextureRenderer>(
+fn take_snapshot<R: SnapshotRenderer>(
     renderer: &mut R,
     frame: u64,
     source: &TextureCache,
@@ -4788,16 +4859,35 @@ fn take_snapshot<R: TextureRenderer>(
         // it is still here (`CLOSING`, D31): taken as last drawn, it is
         // gone from the next boundary on.
         Some(entry) => match entry.node.upgrade() {
-            Some(node) => (
-                if restored {
+            Some(node) => {
+                let dormant = node.dormant_source.borrow_mut().take();
+                let dormant = dormant.filter(|prior| previous.holds.is_none() && prior.0 == store);
+                let previous = dormant.as_deref().map_or(previous, |(_, prior)| prior);
+                let outcome = if restored {
                     take_layer(renderer, &node, &entry, previous, spares)
                 } else {
                     as_last_drawn(&node, frame, || {
                         take_layer(renderer, &node, &entry, previous, spares)
                     })
-                },
-                true,
-            ),
+                };
+                // A new reader lifetime gets a new version, even when it can use
+                // exactly the native source parts the previous lifetime completed.
+                let outcome = match (outcome, dormant) {
+                    (Taken::Unchanged(held), Some(source)) => {
+                        let (_, prior) = *source;
+                        Taken::Anew {
+                            held,
+                            reused: prior.published.len() as u64,
+                            textures: prior.published,
+                            cacheable: true,
+                            elements: prior.elements.map(Box::new),
+                            policy: Some(prior.policy),
+                        }
+                    }
+                    (outcome, _) => outcome,
+                };
+                (outcome, true)
+            }
             None => (Taken::Nothing, true),
         },
         None if was_layer => (Taken::Nothing, true),
@@ -4933,7 +5023,7 @@ fn layer_snapshot_stamp(node: &Rc<Node>, picture: &Picture) -> u64 {
     hasher.finish()
 }
 
-fn trace_culling_snapshot<R: TextureRenderer>(
+fn trace_culling_snapshot<R: SnapshotRenderer>(
     renderer: &R,
     node: &Node,
     entry: &TiledSource,
@@ -4973,7 +5063,7 @@ fn trace_culling_snapshot<R: TextureRenderer>(
     }
 }
 
-fn take_layer<R: TextureRenderer>(
+fn take_layer<R: SnapshotRenderer>(
     renderer: &mut R,
     node: &Rc<Node>,
     entry: &TiledSource,
@@ -5148,7 +5238,7 @@ fn context_snapshot_content(
 /// root's logical pixels), placed from there to device pixels. `None` when
 /// `node` established no context.
 #[allow(clippy::too_many_lines)] // one context taken, top to bottom
-fn take_context<R: TextureRenderer>(
+fn take_context<R: SnapshotRenderer>(
     renderer: &mut R,
     node: &Rc<Node>,
     holds: Option<&Held>,
@@ -5308,7 +5398,7 @@ fn take_context<R: TextureRenderer>(
     })
 }
 
-fn take_texture<R: TextureRenderer>(
+fn take_texture<R: SnapshotRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     holds: Option<&Held>,
@@ -5402,7 +5492,7 @@ fn spare(spares: &mut Vec<TextureCache>) -> TextureCache {
 }
 
 /// See `testing::hold_snapshot`.
-pub(crate) fn hold_snapshot<R: TextureRenderer>(
+pub(crate) fn hold_snapshot<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
 ) -> Vec<TextureCache> {
@@ -5419,7 +5509,7 @@ pub(crate) fn hold_snapshot<R: TextureRenderer>(
 /// Retains the exact published native snapshot pixels, including lazily
 /// built mip levels. Diagnostics use this to prove that a publication held
 /// across later boundaries cannot be backed by a recycled source texture.
-pub(crate) fn hold_snapshot_state<R: TextureRenderer>(
+pub(crate) fn hold_snapshot_state<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
 ) -> Option<(std::sync::Arc<crate::snapshot_mip::Pixels>, SourceHeld)> {
@@ -5436,7 +5526,7 @@ pub(crate) fn hold_snapshot_state<R: TextureRenderer>(
 /// `renderer` was taken with, in paint order (`testing::snapshot_members`,
 /// D26); `None` when none is published or it was not taken from a layer's
 /// members (a texture, a 3D context).
-pub(crate) fn snapshot_members<R: TextureRenderer>(
+pub(crate) fn snapshot_members<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
 ) -> Option<Vec<TextureCacheId>> {
@@ -5458,7 +5548,7 @@ pub(crate) fn snapshot_members<R: TextureRenderer>(
 /// texture no published version holds), else a new texture: never into one
 /// being read. Also whether every part was recorded, and how many were
 /// kept.
-fn take_parts<R: TextureRenderer>(
+fn take_parts<R: SnapshotRenderer>(
     renderer: &mut R,
     held: &Held,
     spares: &mut Vec<TextureCache>,
@@ -5499,7 +5589,7 @@ fn take_parts<R: TextureRenderer>(
 /// so a pane of glass reads it (`draw_frosted`) — placed as `flatten_for_glass`
 /// places a flattened picture. Only outside any recording (a boundary
 /// before anything is drawn): whether it was noted.
-fn place_for_glass<R: TextureRenderer>(
+fn place_for_glass<R: SnapshotRenderer>(
     renderer: &mut R,
     texture: &TextureCache,
     held: &Held,
@@ -5538,7 +5628,7 @@ thread_local! {
 /// to be the same keeps the published texture. Snapshots no reader asked for
 /// are let go of.
 #[allow(clippy::too_many_lines)] // one boundary, read top to bottom
-pub(crate) fn publish_feedback<R: TextureRenderer>(renderer: &mut R) {
+pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
     let frame = renderer.frame();
     // Glass sources no layer draws, not read for a while: their nodes (and
     // the handles to the textures they hold) go (`texture_source`).
@@ -5585,9 +5675,35 @@ pub(crate) fn publish_feedback<R: TextureRenderer>(renderer: &mut R) {
         .collect();
     let keys: Vec<TextureCacheId> = {
         let mut registry = lock(&shared);
-        registry
-            .snapshots
-            .retain(|_, snapshot| snapshot.wanted.saturating_add(1) >= frame);
+        let Registry {
+            snapshots,
+            retired_version,
+            ..
+        } = &mut *registry;
+        snapshots.retain(|_, snapshot| {
+            let wanted = snapshot.wanted.saturating_add(1) >= frame;
+            if !wanted {
+                if let Some(node) =
+                    layer_entry(store, snapshot.source.id()).and_then(|entry| entry.node.upgrade())
+                    && node.strategy.get() == Strategy::Tiled
+                    && snapshot.holds.is_some()
+                {
+                    *node.dormant_source.borrow_mut() = Some(Box::new((
+                        store,
+                        Previous {
+                            holds: snapshot.holds.take(),
+                            published: std::mem::take(&mut snapshot.published),
+                            elements: snapshot.elements.take(),
+                            policy: snapshot.policy,
+                        },
+                    )));
+                }
+                *retired_version = (*retired_version)
+                    .max(snapshot.content_version)
+                    .max(snapshot.placement_version);
+            }
+            wanted
+        });
         registry.snapshots.keys().copied().collect()
     };
     // Gone layers' notings stand for their closure while some live
@@ -5685,7 +5801,7 @@ pub(crate) fn publish_feedback<R: TextureRenderer>(renderer: &mut R) {
 
 type TakenSnapshot = (TextureCacheId, Taken, bool, Option<u64>);
 
-fn capture_feedback<R: TextureRenderer>(
+fn capture_feedback<R: SnapshotRenderer>(
     renderer: &mut R,
     shared: &Shared,
     keys: &[TextureCacheId],
@@ -5761,7 +5877,7 @@ fn capture_feedback<R: TextureRenderer>(
     taken
 }
 
-fn adopt_feedback<R: TextureRenderer>(
+fn adopt_feedback<R: SnapshotRenderer>(
     renderer: &mut R,
     shared: &Shared,
     taken: Vec<TakenSnapshot>,
@@ -5800,10 +5916,21 @@ fn adopt_feedback<R: TextureRenderer>(
         if let Taken::Anew { reused, .. } = &outcome {
             lock(shared).reused += reused;
         }
-        let published = lock(shared)
-            .snapshots
-            .get_mut(&key)
-            .is_some_and(|snapshot| adopt(snapshot, outcome, same, layer, inputs, frame));
+        let published = {
+            let mut registry = lock(shared);
+            let retired_version = registry.retired_version;
+            registry.snapshots.get_mut(&key).is_some_and(|snapshot| {
+                adopt(
+                    snapshot,
+                    outcome,
+                    same,
+                    layer,
+                    inputs,
+                    frame,
+                    retired_version,
+                )
+            })
+        };
         if !published {
             continue;
         }
@@ -5828,7 +5955,7 @@ fn adopt_feedback<R: TextureRenderer>(
 }
 
 /// Only an explicit begin permits the later pre-draw local admission phase.
-pub(crate) fn begin_local_read_phase<R: TextureRenderer>(renderer: &R) {
+pub(crate) fn begin_local_read_phase<R: SnapshotRenderer>(renderer: &R) {
     lock(&registry_of(renderer)).late_record_epoch = Some(crate::record::next_epoch());
 }
 
@@ -5876,7 +6003,7 @@ fn prior_completed_layer(store: usize, source: TextureCacheId, frame: u64) -> Op
     prior(&node, store, frame).then_some(node)
 }
 
-pub(crate) fn publish_late_local_reads<R: TextureRenderer>(renderer: &mut R) {
+pub(crate) fn publish_late_local_reads<R: SnapshotRenderer>(renderer: &mut R) {
     let frame = renderer.frame();
     let store = renderer.frames_of();
     let shared = registry_of(renderer);
@@ -5885,43 +6012,48 @@ pub(crate) fn publish_late_local_reads<R: TextureRenderer>(renderer: &mut R) {
     }
     let demands = renderer.demanded_source_publications();
     let mut keys = Vec::new();
+    let mut captured = Vec::new();
     let mut prior_records = false;
     for demand in demands {
         let source = demand.source;
         let key = source.id();
+        let Some(frozen) = renderer.late_local_source_version(key) else {
+            continue;
+        };
         if lock(&shared)
             .snapshots
             .get(&key)
             .is_some_and(|snapshot| snapshot.attempted_frame == Some(frame))
         {
+            // Replacing the entire UI can release its last lease before
+            // begin_frame. The store still captured the preceding frame,
+            // even though no reader requested its metadata at the boundary.
+            if frozen.content == 0 {
+                captured.push(key);
+            }
             continue;
         }
         let Some(_) = prior_completed_layer(store, key, frame) else {
             continue;
         };
-        let Some(prior) = renderer.late_local_source_version(key) else {
-            continue;
-        };
         if !prior_records {
             let Some(epoch) = lock(&shared).late_record_epoch else {
-                return;
+                continue;
             };
             if !renderer.records_precede(epoch) {
-                return;
+                continue;
             }
             prior_records = true;
         }
         let _ = demand_snapshot(renderer, &source);
         {
-            let mut registry = lock(&shared);
-            let Some(snapshot) = registry.snapshots.get_mut(&key) else {
+            let registry = lock(&shared);
+            let Some(snapshot) = registry.snapshots.get(&key) else {
                 continue;
             };
             if snapshot.content_version != 0 || snapshot.holds.is_some() {
                 continue;
             }
-            snapshot.content_version = prior.content;
-            snapshot.placement_version = prior.placement;
         }
         keys.push(key);
     }
@@ -5931,6 +6063,7 @@ pub(crate) fn publish_late_local_reads<R: TextureRenderer>(renderer: &mut R) {
         let registry = lock(&shared);
         let generation = u64::try_from(registry.id).expect("snapshot store identity fits u64");
         keys.into_iter()
+            .chain(captured)
             .filter_map(|source| {
                 let snapshot = registry.snapshots.get(&source)?;
                 Some(crate::TransferSnapshot {
@@ -6023,6 +6156,7 @@ fn adopt(
     layer: bool,
     inputs: Option<u64>,
     frame: u64,
+    retired_version: u64,
 ) -> bool {
     let before = snapshot.holds.clone();
     snapshot.was_layer = layer;
@@ -6121,6 +6255,10 @@ fn adopt(
             };
             snapshot.holds = Some(held);
             snapshot.elements = elements;
+            if snapshot.content_version == 0 {
+                snapshot.content_version = retired_version;
+                snapshot.placement_version = retired_version;
+            }
             bump_snapshot_version(&mut snapshot.content_version, "content");
             bump_snapshot_version(&mut snapshot.placement_version, "placement");
             replace_snapshot_pixels(snapshot, old_pixels.as_ref());
@@ -6134,7 +6272,7 @@ fn adopt(
 /// texel's values, alpha included, their sizes, scales and formats (D12),
 /// exact, no hash. `Some(true)`: the same; `Some(false)`: not; `None`: left
 /// on the GPU, the answer to come under tags (`take_decided`).
-fn compare_parts<R: TextureRenderer>(
+fn compare_parts<R: SnapshotRenderer>(
     renderer: &mut R,
     shared: &Shared,
     key: TextureCacheId,
@@ -6174,7 +6312,7 @@ fn compare_parts<R: TextureRenderer>(
 /// Hands the comparisons the GPU has decided since the last boundary (D12)
 /// to the snapshots that asked for them, by tag: a boundary's result once
 /// all its parts are back.
-fn take_decided<R: TextureRenderer>(renderer: &mut R, shared: &Shared) {
+fn take_decided<R: SnapshotRenderer>(renderer: &mut R, shared: &Shared) {
     let decided = renderer.take_changes();
     if decided.is_empty() {
         return;
@@ -6357,7 +6495,7 @@ impl Node {
 /// `Surrounding`; and a layer whose backdrop and content would be one group
 /// (opacity below one with content, members, a filter), drawn as backdrop
 /// then content, each with the layer's opacity.
-fn draw_named_backdrop<R: TextureRenderer>(
+fn draw_named_backdrop<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
@@ -6562,7 +6700,7 @@ fn empty_group_reader(reader: &mut ContextPlane) {
 /// Emits a tiled picture-only surface as one logical glass operation. Tile
 /// boundaries select storage windows only; group opacity and the Reader are
 /// folded once at the shared painting position.
-fn draw_grouped_surface_tiles<R: TextureRenderer>(
+fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
     node: &Rc<Node>,
     read: GroupedGlassRead,
     picture: &Picture,
@@ -6671,7 +6809,7 @@ fn draw_grouped_surface_tiles<R: TextureRenderer>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn prepare_grouped_glass_read<R: TextureRenderer>(
+fn prepare_grouped_glass_read<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -6716,7 +6854,7 @@ fn prepare_grouped_glass_read<R: TextureRenderer>(
 /// selection here, exactly where the old standalone path does it; the
 /// renderer only resolves the selected cache's canonical placement.
 #[allow(clippy::too_many_arguments)]
-fn draw_grouped_backdrop<R: TextureRenderer>(
+fn draw_grouped_backdrop<R: SnapshotRenderer>(
     node: &Rc<Node>,
     read: GroupedGlassRead,
     picture: &Picture,
@@ -6761,8 +6899,10 @@ fn draw_grouped_backdrop<R: TextureRenderer>(
         if let Some(filter) = post_filter.cloned() {
             input = input.with_post_filter(filter);
         }
+        // A leaf can supply its own texture as P. Keep its authored glass
+        // identity stable if it later acquires members or switches to tiles.
         renderer.draw_grouped_glass(
-            surface.id(),
+            node.surface_peek().id(),
             input,
             surface,
             surface_bounds,
@@ -6815,7 +6955,7 @@ fn draw_grouped_backdrop<R: TextureRenderer>(
 /// composite: its corners cut it. Minified, it is reduced first (as a
 /// filtered picture is, `filtered_mip`), never read at full resolution,
 /// which aliases.
-fn draw_backdrop<R: TextureRenderer>(
+fn draw_backdrop<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
@@ -6886,7 +7026,7 @@ fn draw_backdrop<R: TextureRenderer>(
 /// it and its tiles show the same pixels, as a minified group is drawn in
 /// surface tiles ([`surface_minified`]); `tests/overflow_cut.rs`,
 /// `a_layer_minifies_alike_past_level_four`.
-fn minified_past_exact<R: TextureRenderer>(
+fn minified_past_exact<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &R,
@@ -6927,7 +7067,7 @@ pub(crate) fn tiled_past_exact(node: &Node) -> bool {
 /// reached when that changes what it is recorded as — one texture to tiles,
 /// or back once no draw of the plan needs it (a layer one texture holds is
 /// tiled for no other reason).
-fn note_past_exact<R: TextureRenderer>(
+fn note_past_exact<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &R,
@@ -6956,7 +7096,7 @@ fn note_past_exact<R: TextureRenderer>(
 
 /// Draws `node`'s own plane under `drawn` (its composite in the current
 /// space; `None`: nothing of it shows), by its strategy.
-fn draw_own_plane<R: TextureRenderer>(
+fn draw_own_plane<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -7045,7 +7185,7 @@ fn draw_own_plane<R: TextureRenderer>(
 /// Draws `node`'s members: `carried` is from the node's own layout space to
 /// the current space (`None` for the identity), `perspective` the node's,
 /// `clip` the clips around the node in the current space.
-pub(crate) fn render_members<R: TextureRenderer>(
+pub(crate) fn render_members<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     carried: Option<Matrix3d>,
@@ -7087,7 +7227,7 @@ pub(crate) fn render_members<R: TextureRenderer>(
 
 /// Draws a live node's list at its place, when iced can express the map it
 /// is drawn under and its clip is a rectangle there. Returns whether it did.
-fn draw_live<R: TextureRenderer>(
+fn draw_live<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
@@ -7169,7 +7309,7 @@ fn grid_offset(origin: Point, window: Point, scale: f32) -> Option<(i32, i32)> {
 /// what a reader inside is placed by (P2). `None`: through where the
 /// texture was last composited.
 #[allow(clippy::too_many_arguments)]
-fn record_window<R: TextureRenderer>(
+fn record_window<R: SnapshotRenderer>(
     renderer: &mut R,
     cache: &TextureCache,
     size: Size<u32>,
@@ -7199,7 +7339,7 @@ fn record_window<R: TextureRenderer>(
 /// [`grid_offset`]. Off that grid it is no window of the target: recorded
 /// from its own corner, a texture of its own (and placed alike).
 #[allow(clippy::too_many_arguments)]
-fn record_at<R: TextureRenderer>(
+fn record_at<R: SnapshotRenderer>(
     renderer: &mut R,
     cache: &TextureCache,
     size: Size<u32>,
@@ -7246,7 +7386,7 @@ fn recorded_grid(origin: Point, window: Point, scale: f32) -> crate::sampling::S
 
 /// Records a node's list into its own texture, if it is stale. Returns
 /// whether there is a texture to show.
-fn record_list<R: TextureRenderer>(node: &Node, picture: &Picture, renderer: &mut R) -> bool {
+fn record_list<R: SnapshotRenderer>(node: &Node, picture: &Picture, renderer: &mut R) -> bool {
     let Some(list) = node.list.borrow().clone() else {
         return false;
     };
@@ -7275,7 +7415,7 @@ fn record_list<R: TextureRenderer>(node: &Node, picture: &Picture, renderer: &mu
 /// ends a whole frame in which nothing used them, as a fresh window would
 /// never have recorded them; it records again if found again (drawing it
 /// marks its own texture kept). See [`Node::release_all`].
-pub(crate) fn release_dropped<R: TextureRenderer>(node: &Rc<Node>, renderer: &mut R) {
+pub(crate) fn release_dropped<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R) {
     node.release_all(renderer);
     node.released_in.set(None);
 }
@@ -7436,7 +7576,7 @@ thread_local! {
 
 /// Device pixels per unit of the renderer's current space: what a texel of
 /// a layer has to match to show every detail.
-fn device_scale<R: TextureRenderer>(renderer: &R) -> f32 {
+fn device_scale<R: SnapshotRenderer>(renderer: &R) -> f32 {
     PLAN_SCALE
         .with(Cell::get)
         .unwrap_or_else(|| renderer.scale_factor() * renderer.transformation().scale_factor())
@@ -7670,7 +7810,7 @@ pub(crate) struct TiledSource {
 /// that frame's device pixels; drawn inside a recording, `resolve` carries
 /// it through the recording's placement, which the store keeps in logical
 /// pixels already.
-fn to_root<R: TextureRenderer>(renderer: &R, entry: &TiledSource) -> Option<Homography> {
+fn to_root<R: SnapshotRenderer>(renderer: &R, entry: &TiledSource) -> Option<Homography> {
     use iced_animate::transform::Affine;
     if entry.space.is_none() {
         let scale = entry.device_scale.max(f32::MIN_POSITIVE);
@@ -7891,7 +8031,7 @@ fn release_closing_matching(matches: impl Fn(&Noted, &Rc<Node>) -> bool) {
 /// (`draw_frosted_tiled`), one with members through its flattened picture
 /// (`flatten_for_glass`); and forgets what no longer holds.
 #[allow(clippy::too_many_arguments)] // where and how it was drawn
-fn note_for_glass<R: TextureRenderer>(
+fn note_for_glass<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &R,
@@ -8073,7 +8213,7 @@ thread_local! {
 /// its surface over the device pixels they cover, one texel per pixel, and
 /// noted placed there. `false` if `source` is no context root.
 #[allow(clippy::too_many_lines)] // one read, top to bottom
-fn flatten_context_for_glass<R: TextureRenderer>(
+fn flatten_context_for_glass<R: SnapshotRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     pane: Rectangle,
@@ -8212,7 +8352,7 @@ fn flatten_context_for_glass<R: TextureRenderer>(
 /// The parts of a context as drawn last, in the space a pane is drawn in
 /// (`back` takes device pixels there): each part's planes carried from its
 /// own space, and the region the part shows there, as a polygon.
-fn context_pieces<R: TextureRenderer>(
+fn context_pieces<R: SnapshotRenderer>(
     node: &Node,
     renderer: &R,
     back: iced_animate::transform::Affine,
@@ -8256,7 +8396,7 @@ fn context_pieces<R: TextureRenderer>(
 /// at the read keeps glass right however the source is nested — a group's
 /// surface composited later, or elsewhere. `None` if the texture was never
 /// placed.
-fn resolve<R: TextureRenderer>(
+fn resolve<R: SnapshotRenderer>(
     renderer: &R,
     to_pixels: Homography,
     space: Option<(TextureCacheId, Size<u32>)>,
@@ -8275,7 +8415,7 @@ fn resolve<R: TextureRenderer>(
 /// The map from the layout space of the layer `flat` notes to the
 /// renderer's current space, as the layer was drawn: where a picture of it
 /// built for a pane of glass is placed (`note_placed`).
-fn glass_placement<R: TextureRenderer>(renderer: &R, flat: &TiledSource) -> Option<Transform> {
+fn glass_placement<R: SnapshotRenderer>(renderer: &R, flat: &TiledSource) -> Option<Transform> {
     let device_scale = renderer.scale_factor();
     let current = iced_animate::transform::Affine::with_scale(device_scale, device_scale)
         * iced_animate::transform::Affine::from(renderer.transformation());
@@ -8291,7 +8431,7 @@ fn glass_placement<R: TextureRenderer>(renderer: &R, flat: &TiledSource) -> Opti
 /// now and noted, placed as the layer is — so the pane reads the members
 /// on its first frame, not on the frame after its first read registered
 /// the demand (which, in an idle interface, may never come).
-pub(crate) fn flatten_for_glass<R: TextureRenderer>(
+pub(crate) fn flatten_for_glass<R: SnapshotRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     viewport: Rectangle,
@@ -8366,7 +8506,10 @@ pub(crate) fn flatten_for_glass<R: TextureRenderer>(
 /// The derived textures (prefiltered levels, glass inputs, tiles) of the
 /// tiled layer drawing into `id` the node keeps handles to, and how many of
 /// those the renderer's store holds a texture for. Diagnostics only.
-pub(crate) fn derived_held<R: TextureRenderer>(renderer: &R, id: TextureCacheId) -> (usize, usize) {
+pub(crate) fn derived_held<R: SnapshotRenderer>(
+    renderer: &R,
+    id: TextureCacheId,
+) -> (usize, usize) {
     let key = (renderer.frames_of(), id);
     let Some(node) = TILED.with(|tiled| tiled.borrow().get(&key).and_then(|s| s.node.upgrade()))
     else {
@@ -8402,7 +8545,7 @@ pub(crate) fn derived_held<R: TextureRenderer>(renderer: &R, id: TextureCacheId)
 /// and that is logged: drawing the derivative cut to the source would
 /// change the pane's edge semantics silently.
 #[allow(clippy::too_many_arguments)] // `draw_frosted`'s own
-pub(crate) fn draw_frosted_oversized<R: TextureRenderer>(
+pub(crate) fn draw_frosted_oversized<R: SnapshotRenderer>(
     renderer: &mut R,
     source: &TextureCache,
     read: crate::record::OversizedSource,
@@ -8457,7 +8600,7 @@ thread_local! {
 /// not read for `GLASS_KEEP` frames, or whose texture is gone, are let go
 /// of. `None` when the texture is not the one the store read (a flattened
 /// picture, which only a layer notes).
-fn texture_source<R: TextureRenderer>(
+fn texture_source<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
     read: crate::record::OversizedSource,
@@ -8612,7 +8755,7 @@ pub(crate) struct GlassInput {
 /// and composited like any source, clipped to its part. No texture holds more
 /// than a part, and inside each part the blur equals the blur of the whole.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn draw_frosted_tiled<R: TextureRenderer>(
+pub(crate) fn draw_frosted_tiled<R: SnapshotRenderer>(
     renderer: &mut R,
     source: &TiledSource,
     bounds: Rectangle,
@@ -9276,7 +9419,7 @@ fn glass_stamp(
 /// A layer's flattened picture over `region` of its layout space, in its
 /// own space: its own tiles copied texel for texel and its members
 /// composited over, as a group surface holds it.
-fn draw_flattened<R: TextureRenderer>(
+fn draw_flattened<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -9389,7 +9532,7 @@ fn owned_rect([left, top, right, bottom]: [f32; 4], bounds: Rectangle) -> Rectan
 /// of that level. `None` when it is not minified by two or more, nothing
 /// of it is in view, or what is in view reaches the eye's plane. The levels
 /// are kept per node and made again when its texture is recorded again.
-fn mip<R: TextureRenderer>(
+fn mip<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
@@ -9930,7 +10073,7 @@ fn children((level, x, y): TileKey) -> [TileKey; 4] {
 /// The tiles of a tiled node shown within `viewport`, each recorded texture
 /// with its tile. Planning, it notes them as wanted instead, and asks for
 /// the node to be reached if any is missing or stale.
-fn tiles<R: TextureRenderer>(
+fn tiles<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &R,
@@ -9951,7 +10094,7 @@ fn tiles<R: TextureRenderer>(
     recorded(node, visible)
 }
 
-fn directly_reads<R: TextureRenderer>(node: &Node, renderer: &R) -> bool {
+fn directly_reads<R: SnapshotRenderer>(node: &Node, renderer: &R) -> bool {
     node.list
         .borrow()
         .as_ref()
@@ -9960,7 +10103,7 @@ fn directly_reads<R: TextureRenderer>(node: &Node, renderer: &R) -> bool {
             .reader_declarations
             .borrow()
             .iter()
-            .any(|declaration| declaration.available(renderer))
+            .any(|declaration| declaration.selection(renderer).is_some())
 }
 
 /// A direct reader's native output is the R4 operand. Ordinary coarse
@@ -9998,7 +10141,7 @@ fn native_visible_tiles(
     tiles
 }
 
-fn reader_tile_sampling<R: TextureRenderer>(
+fn reader_tile_sampling<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &mut R,
     tiles: &[(TextureCache, Tile)],
@@ -10014,7 +10157,7 @@ fn reader_tile_sampling<R: TextureRenderer>(
     native_tile_sampling(picture, renderer, tiles)
 }
 
-fn native_tile_sampling<R: TextureRenderer>(
+fn native_tile_sampling<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &mut R,
     tiles: &[(TextureCache, Tile)],
@@ -10138,7 +10281,7 @@ const REBASE_TEXELS: f32 = 65_536.0;
 /// cut at the eye's plane and whose quad are the whole layer's), the
 /// layer's own arithmetic is kept, bit for bit.
 #[allow(clippy::too_many_arguments)]
-fn draw_tile<R: TextureRenderer>(
+fn draw_tile<R: SnapshotRenderer>(
     renderer: &mut R,
     texture: &TextureCache,
     picture: &Picture,
@@ -10292,7 +10435,7 @@ fn grid_rect(picture: &Picture, scale: f32) -> Rectangle {
 /// show instead.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)] // one surface, read top to bottom
-fn surface_tiles<R: TextureRenderer>(
+fn surface_tiles<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -10492,7 +10635,7 @@ fn surface_tiles<R: TextureRenderer>(
 /// once and composited with the group's opacity, which the tiles' partition
 /// applies once to every pixel; showing its content and its members'
 /// overflow.
-fn draw_surface_tiles<R: TextureRenderer>(
+fn draw_surface_tiles<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -10539,7 +10682,7 @@ fn draw_surface_tiles<R: TextureRenderer>(
 /// resolution, where it and its tiles show the same pixels. `keeps`: its
 /// members are planes of a 3D context of their own, and its surface is its
 /// own extent (as [`surface_tiles`] takes it).
-fn surface_minified<R: TextureRenderer>(
+fn surface_minified<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &R,
@@ -10871,7 +11014,7 @@ fn surface_window(
 /// The region [`build_surface`] records `node`'s group surface over: the
 /// whole layer and whatever of its members overflows it, on its texel
 /// grid; `None` past one texture.
-fn surface_region<R: TextureRenderer>(
+fn surface_region<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &R,
@@ -10885,7 +11028,7 @@ fn surface_region<R: TextureRenderer>(
     renderer.fits(physical).then_some(region)
 }
 
-fn build_surface<R: TextureRenderer>(
+fn build_surface<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -11030,7 +11173,7 @@ enum Filtered {
 /// texture, unless that already holds it: the one filtering both a layer
 /// drawn flat (`draw_filtered`) and a plane of a 3D context (`collect`)
 /// go through.
-fn filter_picture<R: TextureRenderer>(
+fn filter_picture<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &mut R,
@@ -11059,7 +11202,7 @@ struct Planned {
 
 impl Planned {
     /// Whether the filtered texture holds what it is planned to.
-    fn is_current<R: TextureRenderer>(&self, node: &Node, renderer: &R) -> bool {
+    fn is_current<R: SnapshotRenderer>(&self, node: &Node, renderer: &R) -> bool {
         node.filtered_stamp.get() == Some(self.stamp) && renderer.holds(&self.filtered)
     }
 
@@ -11073,7 +11216,7 @@ impl Planned {
 
 /// [`filter_picture`]'s plan, nothing run: `Err` with what to report when
 /// there is nothing to run.
-fn plan_filtered<R: TextureRenderer>(
+fn plan_filtered<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &R,
@@ -11110,7 +11253,7 @@ fn plan_filtered<R: TextureRenderer>(
 }
 
 /// Runs `planned` unless the filtered texture holds it already.
-fn run_planned<R: TextureRenderer>(
+fn run_planned<R: SnapshotRenderer>(
     node: &Node,
     renderer: &mut R,
     source: &TextureCache,
@@ -11155,7 +11298,7 @@ pub(crate) struct FilterRecipe {
 /// (the layer's layout space to the current one) — a minified layer
 /// composites its reduced level, never the picture glass reads. The layer
 /// then keeps and places it while glass reads it (`draw_filtered`).
-fn refilter_for_glass<R: TextureRenderer>(node: &Rc<Node>, renderer: &mut R, placed: Transform) {
+fn refilter_for_glass<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, placed: Transform) {
     let Some(recipe) = node.filter_recipe.borrow().clone() else {
         return;
     };
@@ -11207,7 +11350,7 @@ fn refilter_for_glass<R: TextureRenderer>(node: &Rc<Node>, renderer: &mut R, pla
 /// the corner mask: what `filter_picture` runs, and what a 3D plane's
 /// group with its backdrop is filtered by (`compose_plane`). `Err` with
 /// what to report when there is nothing to run.
-fn filter_job<R: TextureRenderer>(
+fn filter_job<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &R,
     region: Rectangle,
@@ -11279,7 +11422,7 @@ fn filter_job<R: TextureRenderer>(
 /// the filter changes. `false` when it cannot draw so (the caller then
 /// draws the layer unfiltered, which is logged).
 #[allow(clippy::too_many_lines)] // one filtered composite, read top to bottom
-fn draw_filtered<R: TextureRenderer>(
+fn draw_filtered<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -11537,7 +11680,7 @@ fn bounded_group_windows(
 /// performed in the source's global texel lattice: output gutters may
 /// overlap, but `owned` partitions G exactly and every job reads only the
 /// intersection of its mathematical reach with finite C support.
-fn bounded_group_filter<R: TextureRenderer>(
+fn bounded_group_filter<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &R,
     source_bounds: Rectangle,
@@ -11713,7 +11856,7 @@ impl LoadedSet {
 /// owns, reading its gutter across the seams. A chunk re-filters only when
 /// what it reads or the filter changes; one whose own tiles are not all
 /// recorded yet is drawn and filtered again next frame.
-fn draw_filtered_windowed<R: TextureRenderer>(
+fn draw_filtered_windowed<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -11757,7 +11900,7 @@ struct Chunks {
 impl Chunks {
     /// One immutable native owner for the logical filtered output. Flat
     /// composites and context planes must use the same producer grid.
-    fn reader_sampling<R: TextureRenderer>(&self, renderer: &R) -> Option<crate::ReaderSampling> {
+    fn reader_sampling<R: SnapshotRenderer>(&self, renderer: &R) -> Option<crate::ReaderSampling> {
         if !self
             .parts
             .iter()
@@ -11811,7 +11954,7 @@ struct Chunk {
 /// the caller returns when there is nothing to composite (`true`: done, a
 /// planning pass or nothing in view; `false`: draw it unfiltered, logged).
 #[allow(clippy::too_many_lines)] // one windowed filter, read top to bottom
-fn filtered_chunks<R: TextureRenderer>(
+fn filtered_chunks<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -12275,7 +12418,7 @@ fn filtered_chunks<R: TextureRenderer>(
 /// space): its backdrop, its own plane (its tiles there, or its texture),
 /// and, `grouped`, its members. `false` when some own tile there is not
 /// recorded yet.
-fn draw_window<R: TextureRenderer>(
+fn draw_window<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -12320,7 +12463,7 @@ fn draw_window<R: TextureRenderer>(
 /// texels per unit is drawn at under `composite`: the finest any point of
 /// `bounds` needs, its texels per unit and its size; `None` when it is not
 /// minified.
-fn mip_level<R: TextureRenderer>(
+fn mip_level<R: SnapshotRenderer>(
     renderer: &R,
     composite: &Composite,
     bounds: Rectangle,
@@ -12359,7 +12502,7 @@ fn mip_level<R: TextureRenderer>(
 /// The reduced level `slot` keeps, if it is `level` reduced from the
 /// filtered picture of `stamp` and still held: valid whether or not the
 /// full-resolution picture it was reduced from is (D88).
-fn kept_mip<R: TextureRenderer>(
+fn kept_mip<R: SnapshotRenderer>(
     slot: &RefCell<Option<(u32, u64, TextureCache)>>,
     renderer: &R,
     level: u32,
@@ -12375,7 +12518,7 @@ fn kept_mip<R: TextureRenderer>(
 /// picks one for a layer's own texture: the finest any point of `bounds`
 /// needs; `None` when it is not minified.
 #[allow(clippy::too_many_arguments)]
-fn filtered_mip<R: TextureRenderer>(
+fn filtered_mip<R: SnapshotRenderer>(
     slot: &RefCell<Option<(u32, u64, TextureCache)>>,
     renderer: &mut R,
     composite: &Composite,
@@ -12527,7 +12670,7 @@ fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
 /// the current space, and draws them.
-fn render_context<R: TextureRenderer>(
+fn render_context<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     to_current: Option<Matrix3d>,
@@ -12660,7 +12803,7 @@ fn context_group_reader(output: &ContextPlane, picture: &Picture) -> ContextPlan
 /// composition-run graph. The enclosing context remains one painting block;
 /// every role keeps the plane's support and nested-context provenance, so
 /// depth still selects the prefix independently at every partition region.
-fn context_grouped_backdrops<R: TextureRenderer>(
+fn context_grouped_backdrops<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
     planes: &mut Vec<ContextPlane>,
@@ -12826,7 +12969,7 @@ fn context_filter_outputs(
 /// roles live in the pane's local lattice; its G coverage is carried by the
 /// original context support/nested-order geometry, so no context surface is
 /// introduced merely to apply the filter.
-fn context_group_filter<R: TextureRenderer>(
+fn context_group_filter<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &R,
     planes: &[ContextPlane],
@@ -12981,7 +13124,7 @@ fn plane_composite(plane: &ContextPlane) -> Composite {
 /// the tiles of the layers painted before the context, or of a named
 /// source, as `prepare_backdrop` plans them. (The context's root plans its
 /// own in `render`.)
-fn plan_backdrops_3d<R: TextureRenderer>(
+fn plan_backdrops_3d<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
     planes: &[ContextPlane],
@@ -13044,7 +13187,7 @@ fn plan_backdrops_3d<R: TextureRenderer>(
 /// plane's filter applies to its backdrop and picture as one group
 /// (finding 7, `compose_plane`).
 #[allow(clippy::too_many_lines)] // one context, read top to bottom
-fn context_with_backdrops<R: TextureRenderer>(
+fn context_with_backdrops<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
     planes: &[ContextPlane],
@@ -13218,7 +13361,7 @@ enum Reads {
 /// picture (`compose_plane`). `None` when it cannot be made (logged where
 /// it is a limit).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn backdrop_3d<R: TextureRenderer>(
+fn backdrop_3d<R: SnapshotRenderer>(
     pane: &Rc<Node>,
     renderer: &mut R,
     planes: &[ContextPlane],
@@ -13446,7 +13589,7 @@ fn backdrop_3d<R: TextureRenderer>(
 /// the texture the filtered plane's geometry already describes. `None`
 /// when it cannot be made (logged where it is a limit).
 #[allow(clippy::too_many_lines)] // one plane's texture, read top to bottom
-fn compose_plane<R: TextureRenderer>(
+fn compose_plane<R: SnapshotRenderer>(
     pane: &Rc<Node>,
     renderer: &mut R,
     plane: &ContextPlane,
@@ -13606,7 +13749,7 @@ struct ContextOrder {
 /// effective matrix of the nearest ancestor from which every step down to
 /// here was in-plane.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn collect<R: TextureRenderer>(
+fn collect<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     to_current: Option<Matrix3d>,
@@ -14072,7 +14215,7 @@ fn collect<R: TextureRenderer>(
 /// Whether `build_flat_surface` fits its surface — the layer's extent and,
 /// unless it keeps its members in 3D, what of them overflows it — in one
 /// texture.
-fn flat_surface_fits<R: TextureRenderer>(
+fn flat_surface_fits<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
     renderer: &R,
@@ -14094,7 +14237,7 @@ fn flat_surface_fits<R: TextureRenderer>(
 /// composited, with its members composited flat over it, in its layout
 /// space. Returns whether there is one. (A tiled layer's is in tiles: see
 /// [`surface_tiles`].)
-fn build_flat_surface<R: TextureRenderer>(
+fn build_flat_surface<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
@@ -14248,8 +14391,8 @@ mod resolved_placement_tests {
         .unwrap();
         assert_eq!(placement.anchor, crate::effect::Anchor::Window);
         assert_eq!(
-            placement.reader_to_source.map_point(Point::new(1.0, 2.0)),
-            Some(Point::new(4.0, 7.0))
+            placement.source_to_anchor.map_point(Point::new(4.0, 7.0)),
+            Some(Point::new(1.0, 2.0))
         );
     }
 
@@ -14267,7 +14410,7 @@ mod resolved_placement_tests {
             1.0,
         )
         .unwrap();
-        assert_eq!(placement.reader_to_source, Homography::IDENTITY);
+        assert_eq!(placement.source_to_anchor, Homography::IDENTITY);
         assert_eq!(placement.source_clip, Some(source));
         assert_eq!(placement.destination_clip, Some(destination));
     }
@@ -14288,9 +14431,9 @@ mod resolved_placement_tests {
                 .unwrap();
 
         assert_eq!(
-            placement.reader_to_source.map_point(Point::new(2.0, 5.0)),
-            Some(Point::new(13.0, 18.0)),
-            "authored source-local coordinates are translated by the layout origin"
+            placement.source_to_anchor.map_point(Point::new(13.0, 18.0)),
+            Some(Point::new(2.0, 5.0)),
+            "stored coordinates are relative to the layout origin in source-local space"
         );
         assert_eq!(
             placement.source_clip,

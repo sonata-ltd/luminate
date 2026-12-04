@@ -24,6 +24,8 @@ iced_animate.workspace = true
 iced_texture_cache = { workspace = true, optional = true }
 
 [features]
+# The stock iced renderer used by iced_animate's examples and headless tests.
+stock-renderer = ["iced_animate/wgpu", "iced_animate/tiny-skia"]
 # The three compositor-tier cells (`demo::{translate, scale, opacity}`);
 # enabled by the `iced_texture_cache` and `iced_luminate` examples, not by
 # `iced_animate`'s.

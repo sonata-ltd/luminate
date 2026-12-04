@@ -746,6 +746,20 @@ CPU's IEEE quotient wherever it is normal.
 
     (Peak RSS of the probe process, `VmHWM`; llvmpipe's includes its own
     ~80 MB.)
+  - **Interactive Vulkan software rendering.** Mesa llvmpipe defers
+    expensive native compilation until a fragment variant first draws,
+    even when pipeline creation finishes in the background. On this
+    adapter a window keeps the complete CPU raster as its gradient source.
+    Paint, placement or visible-area changes produce a new raster. Unchanged
+    fills reuse their tiles and schedule no pipeline-readiness redraw.
+    This path retains the WGPU target's sRGB storage, dithering, rounded
+    coverage and linear-light blend. A small compute pass applies the
+    ordinary fixed-point source-over to the stored bytes. Its tables
+    precompute the destination contribution at each source alpha. The
+    color encoding lookup uses the upper 12 fixed-point bits and one exact
+    midpoint comparison. Targets without the required transfer usages use
+    the ordinary exact raster blit. Headless WGPU draws continue to render
+    the shader directly for deterministic single-frame captures.
   - **Pipelines built in the background (decision 4, 2026-12-01).** A
     window's renderer never compiles on the UI thread. A draw whose
     variant's pipeline is not built yet starts its build on a thread of

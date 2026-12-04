@@ -15,7 +15,7 @@ repository.workspace = true
 homepage.workspace = true
 # The examples depend on the workspace-only `luminate_examples_support` crate, which
 # cargo strips from the package; they live in the repository only.
-exclude = ["examples/**"]
+exclude = ["examples/**", "*.orig", "*.rej", "*~"]
 
 [lints]
 workspace = true

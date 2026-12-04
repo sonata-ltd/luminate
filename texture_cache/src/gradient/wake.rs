@@ -128,14 +128,7 @@ pub fn pipeline_wakes() -> Subscription<()> {
 /// }
 /// ```
 pub fn wake_on_pipelines<Message: Send + 'static>() -> Task<Message> {
-    after(finished())
-}
-
-/// Redraws every window once past `seen` builds, then waits for the next.
-fn after<Message: Send + 'static>(seen: u64) -> Task<Message> {
-    Task::future(Past { seen }).then(|now| {
-        task::effect::<Message>(Action::Window(window::Action::RedrawAll)).chain(after(now))
-    })
+    Task::stream(builds()).then(|()| task::effect(Action::Window(window::Action::RedrawAll)))
 }
 
 #[cfg(test)]
@@ -143,19 +136,29 @@ mod tests {
     use super::*;
     use iced_runtime::futures::futures::{StreamExt as _, executor::block_on};
 
-    /// A build finished after the stream is made gives an item; several
-    /// before it is polled give one.
     #[test]
-    fn builds_wake_the_stream_once_each_batch() {
-        let mut stream = Box::pin(builds());
-        notify();
-        notify();
-        assert_eq!(block_on(stream.next()), Some(()));
-        // Nothing more is pending: the next item needs another build.
-        let waker = iced_runtime::futures::futures::task::noop_waker();
-        let mut context = Context::from_waker(&waker);
-        assert!(stream.as_mut().poll_next(&mut context).is_pending());
-        notify();
-        assert_eq!(block_on(stream.next()), Some(()));
+    fn wake_task_redraws_for_each_batch_on_a_bounded_stack() {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut stream = task::into_stream(wake_on_pipelines::<()>()).unwrap();
+                for _ in 0..10_000 {
+                    notify();
+                    notify();
+                    let revision = finished();
+                    assert!(matches!(
+                        block_on(stream.next()),
+                        Some(Action::Window(window::Action::RedrawAll))
+                    ));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let pending = stream.as_mut().poll_next(&mut cx).is_pending();
+                    // Other tests can finish a process-wide build between polls.
+                    assert!(pending || finished() != revision);
+                }
+                drop(stream);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

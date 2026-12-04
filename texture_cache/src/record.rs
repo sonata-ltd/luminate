@@ -452,6 +452,9 @@ impl Composite {
 /// wgpu and `tiny_skia` today and is `#[non_exhaustive]` so a variant for
 /// other backends can be added later.
 ///
+/// Widgets that compose retained layers or sample immutable sources additionally
+/// require [`SnapshotRenderer`].
+///
 /// Before 1.0 this trait is extended in minor versions when a new widget
 /// needs a new render-to-texture operation — [`draw_frosted`](Self::draw_frosted)
 /// arrived this way. That is a breaking change for a third-party
@@ -718,68 +721,6 @@ pub trait TextureRenderer: iced_core::Renderer {
         self.draw_frosted(source, bounds, clip, transform, opacity, frost);
     }
 
-    /// Enqueues a source-owned immutable snapshot as one logical pane of
-    /// glass, including every window of a multipart snapshot. Implementors
-    /// must filter the coherent source once and fold the pane once; drawing
-    /// windows independently changes overlap, edge and opacity semantics.
-    ///
-    /// This hidden protocol is retained in display lists. The default fails
-    /// explicitly rather than substituting a partial or live source.
-    #[doc(hidden)]
-    fn draw_frosted_snapshot(
-        &mut self,
-        _input: &FrostedSnapshotInput,
-        _bounds: Rectangle,
-        _clip: Rectangle,
-        _transform: Transform,
-        _opacity: f32,
-        _frost: Frost,
-    ) {
-        panic!("this renderer does not support immutable multipart frosted snapshots");
-    }
-
-    /// Resolves a coherent multipart snapshot into this renderer's current
-    /// target without copying it into a synthetic whole texture. Grouped
-    /// named readers use the same D20/D21 placement as standalone Frosted.
-    #[doc(hidden)]
-    fn resolve_frosted_snapshot_sources(
-        &self,
-        _input: &FrostedSnapshotInput,
-        _pane: Rectangle,
-        _transform: Transform,
-    ) -> Option<Vec<crate::node::NamedGlassSource>> {
-        None
-    }
-
-    /// Enqueues one grouped layer whose backdrop is glass without first
-    /// baking that backdrop into the group's cached picture. `picture` is
-    /// only the layer and its members; `pane_bounds` is the independent
-    /// reader box. `source == None` reads the accumulated backdrop root.
-    /// A named source has already undergone the retained scene's D19/D20
-    /// live-or-published selection.
-    ///
-    /// Returns `false` only when a selected named source is unavailable in
-    /// this target. The caller then draws the picture ordinarily: that is
-    /// the specified first/closed-source transparent-backdrop lifecycle,
-    /// not a substitute for an available glass operation.
-    #[doc(hidden)]
-    #[allow(private_interfaces, clippy::too_many_arguments)]
-    fn draw_grouped_glass(
-        &mut self,
-        _identity: Id,
-        _input: GroupedGlassInput,
-        _picture: &TextureCache,
-        _picture_bounds: Rectangle,
-        _picture_content: Rectangle,
-        _pane_bounds: Rectangle,
-        _clip: Rectangle,
-        _composite: Composite,
-        _frost: Frost,
-        _mirror: bool,
-    ) -> bool {
-        false
-    }
-
     /// Opens a passive authored backdrop root around actual painting.
     #[doc(hidden)]
     fn begin_authored_root(&mut self, _scope: Id) -> bool {
@@ -961,22 +902,6 @@ pub trait TextureRenderer: iced_core::Renderer {
         gate: Option<&TextureCache>,
     ) -> bool;
 
-    /// D44 R2-F: like [`reduce`](Self::reduce), but averages the backend's
-    /// native encoded storage bytes. This is snapshot/read-pipeline mip
-    /// construction, never ordinary linear-light layer LOD.
-    #[allow(clippy::too_many_arguments)]
-    fn snapshot_reduce(
-        &mut self,
-        _source: &TextureCache,
-        _target: &TextureCache,
-        _levels: u32,
-        _offset: (i32, i32),
-        _size: Size<u32>,
-        _scale_factor: f32,
-    ) -> bool {
-        false
-    }
-
     /// Runs a CSS filter ([`Layer::filter`](crate::Layer::filter)) on the
     /// texture of `source` into `target`: `target` becomes a texture of
     /// [`job.size()`](crate::effect::FilterJob::size) texels at the job's
@@ -1129,13 +1054,128 @@ pub trait TextureRenderer: iced_core::Renderer {
         0
     }
 
+    /// Runs `f`, keeping what it draws in a [`DisplayList`](crate::DisplayList)
+    /// instead of drawing it: every call, layers and transformations
+    /// included, in order. Records made inside `f` still record. A
+    /// [`Layer`](crate::Layer) keeps its content this way, to draw it again
+    /// — live, or into the tiles of content too large for one texture —
+    /// without visiting the widget.
+    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList;
+
+    /// Draws `list` again, as captured, in the current space. Returns
+    /// whether it could: `false` for a list another backend captured, or
+    /// one holding a call that could not be kept (a text editor's buffer, a
+    /// canvas's geometry), which then draws nothing.
+    fn replay(&mut self, list: &crate::DisplayList) -> bool;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Texture renderer with immutable source publication and sampling.
+///
+/// Use this bound for generic widgets that draw a [`Layer`](crate::Layer)
+/// or [`Frosted`](crate::Frosted). The crate's wgpu and tiny-skia renderers
+/// and their fallback implement it. The capability is sealed because capture,
+/// frame-boundary publication, transfer, and replay share private store state.
+/// Custom renderers can implement [`TextureRenderer`] for ordinary texture
+/// operations and reporting containers.
+///
+/// ```
+/// use iced_core::{Element, Theme};
+/// use iced_texture_cache::{SnapshotRenderer, TextureCache, frosted};
+///
+/// fn pane<R: SnapshotRenderer + 'static>() -> Element<'static, (), Theme, R> {
+///     frosted(TextureCache::new()).radius(4.0).into()
+/// }
+/// ```
+///
+/// The compiler checks the capability when a pane is converted to an element.
+///
+/// ```compile_fail,E0277
+/// use iced_core::{Element, Theme};
+/// use iced_texture_cache::{TextureCache, TextureRenderer, frosted};
+///
+/// fn pane<R: TextureRenderer + 'static>() -> Element<'static, (), Theme, R> {
+///     frosted(TextureCache::new()).radius(4.0).into()
+/// }
+/// ```
+pub trait SnapshotRenderer: TextureRenderer + sealed::Sealed {
+    /// Enqueues a source-owned immutable snapshot as one logical pane of
+    /// glass, including every window of a multipart snapshot. Implementors
+    /// must filter the coherent source once and fold the pane once; drawing
+    /// windows independently changes overlap, edge and opacity semantics.
+    #[doc(hidden)]
+    fn draw_frosted_snapshot(
+        &mut self,
+        input: &FrostedSnapshotInput,
+        bounds: Rectangle,
+        clip: Rectangle,
+        transform: Transform,
+        opacity: f32,
+        frost: Frost,
+    );
+
+    /// Resolves a coherent multipart snapshot into this renderer's current
+    /// target without copying it into a synthetic whole texture. Grouped
+    /// named readers use the same D20/D21 placement as standalone Frosted.
+    #[doc(hidden)]
+    fn resolve_frosted_snapshot_sources(
+        &self,
+        input: &FrostedSnapshotInput,
+        pane: Rectangle,
+        transform: Transform,
+    ) -> Option<Vec<crate::node::NamedGlassSource>>;
+
+    /// Enqueues one grouped layer whose backdrop is glass without first
+    /// baking that backdrop into the group's cached picture. `picture` is
+    /// only the layer and its members; `pane_bounds` is the independent
+    /// reader box. `source == None` reads the accumulated backdrop root.
+    /// A named source has already undergone the retained scene's D19/D20
+    /// live-or-published selection.
+    ///
+    /// Returns `false` only when a selected named source is unavailable in
+    /// this target. The caller then draws the picture ordinarily: that is
+    /// the specified first/closed-source transparent-backdrop lifecycle,
+    /// not a substitute for an available glass operation.
+    #[doc(hidden)]
+    #[allow(private_interfaces, clippy::too_many_arguments)]
+    fn draw_grouped_glass(
+        &mut self,
+        identity: Id,
+        input: GroupedGlassInput,
+        picture: &TextureCache,
+        picture_bounds: Rectangle,
+        picture_content: Rectangle,
+        pane_bounds: Rectangle,
+        clip: Rectangle,
+        composite: Composite,
+        frost: Frost,
+        mirror: bool,
+    ) -> bool;
+
+    /// D44 R2-F: like [`reduce`](TextureRenderer::reduce), but averages the backend's
+    /// native encoded storage bytes. This is snapshot/read-pipeline mip
+    /// construction, never ordinary linear-light layer LOD.
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_reduce(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+    ) -> bool;
+
     /// The source snapshots (D19) this renderer's frame boundaries take and
     /// its snapshot reads sample, kept with its texture store (D22):
     /// renderers sharing one store share them, and they are freed with the
     /// store. A backend keeps one [`SnapshotStore`](crate::SnapshotStore)
     /// per store and answers it here; its
     /// [`id`](crate::SnapshotStore::id) is what
-    /// [`frames_of`](Self::frames_of) answers.
+    /// [`frames_of`](TextureRenderer::frames_of) answers.
     fn snapshots(&self) -> &crate::SnapshotStore;
 
     /// Refreshes one reader tree's exact publication interest. The lease is
@@ -1144,81 +1184,64 @@ pub trait TextureRenderer: iced_core::Renderer {
     #[doc(hidden)]
     fn refresh_source_publication_interest(
         &self,
-        _source: &TextureCache,
-        _publisher: Option<crate::effect::Publisher>,
-        _uses_placement: bool,
-        _interest: &mut Option<crate::PublicationInterest>,
-    ) {
-    }
+        source: &TextureCache,
+        publisher: Option<crate::effect::Publisher>,
+        uses_placement: bool,
+        interest: &mut Option<crate::PublicationInterest>,
+    );
 
     /// Sources this renderer must capture for foreign readers. Requests are
     /// coalesced by source identity; they do not themselves make a partial
     /// publication eligible.
     #[doc(hidden)]
-    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand> {
-        Vec::new()
-    }
+    fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand>;
 
     /// Publishes one complete immutable payload after every image and its
     /// coherent content/placement metadata are available.
     #[doc(hidden)]
-    fn publish_source_transfer(&self, _transfer: crate::TransferSnapshot) -> bool {
-        false
-    }
+    fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool;
 
     /// Whether this version still needs an export/completion attempt.
     #[doc(hidden)]
-    fn source_transfer_needed(&self, _source: Id, _version: crate::node::SnapshotVersion) -> bool {
-        true
-    }
+    fn source_transfer_needed(&self, source: Id, version: crate::node::SnapshotVersion) -> bool;
 
     /// The complete payload selected at this renderer's frozen frame
     /// boundary. `Err(n)` is an explicit `n`-candidate ambiguity.
     #[doc(hidden)]
     fn source_transfer_at_boundary(
         &self,
-        _source: Id,
-        _publisher: Option<crate::effect::Publisher>,
-    ) -> Result<Option<crate::ResolvedTransfer>, usize> {
-        Ok(None)
-    }
+        source: Id,
+        publisher: Option<crate::effect::Publisher>,
+    ) -> Result<Option<crate::ResolvedTransfer>, usize>;
 
     /// Whether a new local read can be admitted at the pre-draw reset using
     /// only this frame's frozen publisher eligibility. The zero version is
     /// an eligible source that has never had a local publication.
     #[doc(hidden)]
-    fn late_local_source_version(&self, _source: Id) -> Option<crate::node::SnapshotVersion> {
-        None
-    }
+    fn late_local_source_version(&self, source: Id) -> Option<crate::node::SnapshotVersion>;
 
     /// Adds one previously unavailable local source to this reader boundary.
     /// Foreign completions and publisher registrations remain frozen.
     #[doc(hidden)]
-    fn publish_late_local_source(&self, _transfer: crate::TransferSnapshot) -> bool {
-        false
-    }
+    fn publish_late_local_source(&self, transfer: crate::TransferSnapshot) -> bool;
 
     /// Freezes every complete publication and claim generation for the
     /// reader frame after this store has adopted/exported its prior frame.
     #[doc(hidden)]
-    fn freeze_source_publication_boundary(&self) {}
+    fn freeze_source_publication_boundary(&self);
 
     /// Exports one immutable cache texture into the backend-independent
     /// premultiplied encoded-RGBA transport representation.
     #[doc(hidden)]
-    fn export_transfer_image(&self, _texture: &TextureCache) -> Option<crate::TransferImage> {
-        None
-    }
+    fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage>;
 
     /// Imports a canonical transport image into this renderer's private
     /// cache namespace without changing its bytes or scale.
     #[doc(hidden)]
-    fn import_transfer_image(&self, _image: &crate::TransferImage) -> Option<TextureCache> {
-        None
-    }
+    fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache>;
 
     /// Completes and publishes one coherent source snapshot. The default is
-    /// synchronous for CPU/custom renderers. GPU renderers override this to
+    /// synchronous for CPU renderers. GPU renderers override this to
     /// stage every image asynchronously and publish only after all maps
     /// complete.
     #[doc(hidden)]
@@ -1237,21 +1260,16 @@ pub trait TextureRenderer: iced_core::Renderer {
         transfer.images = std::sync::Arc::from(images);
         self.publish_source_transfer(transfer)
     }
-
-    /// Runs `f`, keeping what it draws in a [`DisplayList`](crate::DisplayList)
-    /// instead of drawing it: every call, layers and transformations
-    /// included, in order. Records made inside `f` still record. A
-    /// [`Layer`](crate::Layer) keeps its content this way, to draw it again
-    /// — live, or into the tiles of content too large for one texture —
-    /// without visiting the widget.
-    fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList;
-
-    /// Draws `list` again, as captured, in the current space. Returns
-    /// whether it could: `false` for a list another backend captured, or
-    /// one holding a call that could not be kept (a text editor's buffer, a
-    /// canvas's geometry), which then draws nothing.
-    fn replay(&mut self, list: &crate::DisplayList) -> bool;
 }
+
+#[cfg(feature = "wgpu")]
+impl sealed::Sealed for crate::WgpuRenderer {}
+
+#[cfg(feature = "tiny-skia")]
+impl sealed::Sealed for crate::TinySkiaRenderer {}
+
+#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+impl sealed::Sealed for crate::Renderer {}
 
 /// Software textures are capped per side and in bytes: rasterizing more
 /// than this per record is a mistake, and `tiny_skia::Pixmap::new` aborts
@@ -2180,12 +2198,16 @@ mod gpu {
         pub frame_format: wgpu::TextureFormat,
         /// `max_texture_dimension_2d` of `device`; bounds cache sizes.
         pub max_texture_dimension: u32,
+        /// Software Vulkan adapter with LLVM rasterization.
+        pub is_lavapipe: bool,
         /// The tier this adapter gets when the app sets no override.
         pub filter_quality: FilterQuality,
     }
 
     /// A cache recorded on wgpu.
     pub(super) struct WgpuTexture {
+        /// Cache generation captured before native recording, zero for other producers.
+        recorded_generation: u64,
         /// Owns only a source-version lease, never an additional raster/store.
         _gradient_recording: Option<Arc<crate::gradient::gpu::RecordingOwner>>,
         /// The view keeps its texture alive; the composite pipeline keys its
@@ -2312,9 +2334,9 @@ mod gpu {
         versions: AtomicU64,
         /// The versions so kept, watched until released.
         retained: Mutex<Vec<crate::stored_view::WeakStoredView>>,
-        /// Latest source version scheduled for nonblocking transport. The
-        /// map is shared with completion callbacks so a failed current job
-        /// can be retried without reviving an older one.
+        /// Latest in-flight readback per source. Completion releases its
+        /// reservation. Completed versions are owned by the publication
+        /// domain for as long as readers need them.
         transfer_versions: Arc<Mutex<HashMap<Id, crate::node::SnapshotVersion>>>,
         /// One completion driver for every asynchronous publication this
         /// store schedules. Requests coalesce through the channel; changing
@@ -2360,7 +2382,7 @@ mod gpu {
     fn fail_pending_transfer(pending: &Mutex<PendingTransfer>, why: &str) {
         let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.failed = true;
-        if let Some(transfer) = &pending.transfer {
+        if let Some(transfer) = pending.transfer.take() {
             let mut versions = pending
                 .versions
                 .lock()
@@ -2399,7 +2421,11 @@ mod gpu {
             if pending.remaining != 0 {
                 return;
             }
-            let mut transfer = pending.transfer.take().unwrap();
+            // A cancelled worker already released this job's reservation.
+            // Its callbacks must leave a same-version retry alone.
+            let Some(mut transfer) = pending.transfer.take() else {
+                return;
+            };
             let version = transfer.version;
             let source = transfer.source;
             if pending.failed {
@@ -2429,14 +2455,12 @@ mod gpu {
             }
         };
         if let Some((publication, store, transfer, versions)) = completed {
-            let wanted = crate::publication::wanted(&publication, store, transfer.source);
-            if wanted {
-                let _ = crate::publication::publish(&publication, store, transfer);
-            } else {
-                let mut versions = versions.lock().unwrap_or_else(PoisonError::into_inner);
-                if versions.get(&transfer.source) == Some(&transfer.version) {
-                    let _ = versions.remove(&transfer.source);
-                }
+            let source = transfer.source;
+            let version = transfer.version;
+            let _ = crate::publication::complete_readback(&publication, store, transfer);
+            let mut versions = versions.lock().unwrap_or_else(PoisonError::into_inner);
+            if versions.get(&source) == Some(&version) {
+                versions.remove(&source);
             }
         }
     }
@@ -2788,6 +2812,7 @@ mod gpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored: view,
                     size,
                     scale_factor,
@@ -2869,6 +2894,7 @@ mod gpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored,
                     size,
                     scale_factor,
@@ -3075,6 +3101,7 @@ mod gpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored,
                     size,
                     scale_factor: 1.0,
@@ -3103,7 +3130,7 @@ mod gpu {
         ) -> Record {
             let _span = crate::timing::cpu_span("GPU native store record");
             let size = clamp_size(size);
-            let invalidated = cache.take_invalidated();
+            let (generation, invalidated) = cache.take_generation();
 
             if !fits(size, self.gpu.max_texture_dimension) {
                 self.entries.mark_uncacheable(
@@ -3120,8 +3147,12 @@ mod gpu {
             let view = {
                 let _span = crate::timing::cpu_span("GPU record choose or create target");
                 let entries = self.entries.lock();
-                let existing = Entries::recorded(&entries, cache.id());
-
+                let existing = match entries.get(&cache.id()) {
+                    Some(Entry::Recorded(texture)) if texture.recorded_generation == generation => {
+                        Some(texture.recorded())
+                    }
+                    _ => None,
+                };
                 if !needs_record(existing, size, scale_factor, invalidated) {
                     return Record::Reused;
                 }
@@ -3180,6 +3211,7 @@ mod gpu {
             let _ = entries.insert(
                 cache.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: generation,
                     stored: view,
                     size,
                     scale_factor,
@@ -3336,6 +3368,13 @@ mod gpu {
             transfer: crate::TransferSnapshot,
             textures: &[TextureCache],
         ) -> bool {
+            if textures.is_empty() {
+                return crate::publication::publish(
+                    &self.publication,
+                    self.snapshots().id(),
+                    transfer,
+                );
+            }
             {
                 let mut versions = self
                     .transfer_versions
@@ -3348,13 +3387,6 @@ mod gpu {
                     return false;
                 }
                 let _ = versions.insert(transfer.source, transfer.version);
-            }
-            if textures.is_empty() {
-                return crate::publication::publish(
-                    &self.publication,
-                    self.snapshots().id(),
-                    transfer,
-                );
             }
             let recorded: Vec<_> = {
                 let entries = self.entries.lock();
@@ -3371,10 +3403,13 @@ mod gpu {
                     })
                     .collect::<Option<Vec<_>>>()
                 else {
-                    self.transfer_versions
+                    let mut versions = self
+                        .transfer_versions
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&transfer.source);
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if versions.get(&transfer.source) == Some(&transfer.version) {
+                        versions.remove(&transfer.source);
+                    }
                     return false;
                 };
                 recorded
@@ -3509,6 +3544,7 @@ mod gpu {
             let old = self.entries.lock().insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored: view,
                     size: image.size,
                     scale_factor: image.scale,
@@ -3619,6 +3655,7 @@ mod gpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored: view,
                     size,
                     scale_factor: 1.0,
@@ -3994,21 +4031,46 @@ mod gpu {
                 };
                 (texture.stored.read(), texture.size, existing)
             };
-            let pipelines = self.filters.get_or_init(|| {
-                crate::effect::gpu::FilterPipelines::new(
+            let view = if self.gpu.is_lavapipe
+                && !self.headless()
+                && crate::effect::fits_native_image(source_size, job)
+            {
+                // This adapter executes both sides in host memory. Synchronize
+                // the recorded source once per filter miss, then upload into
+                // the normal retained target before its first draw.
+                let _span = crate::timing::cpu_span("lavapipe layer filter");
+                let (source, _) = source_view.into_parts();
+                let pixels = crate::renderer::read_back(&self.gpu, &source, source_size);
+                let bytes = crate::effect::run_native_image(&pixels, source_size, job);
+                let target = existing.unwrap_or_else(|| self.create_view(size));
+                self.gpu.queue.write_texture(
+                    target.render().texture().as_image_copy(),
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width * 4),
+                        rows_per_image: None,
+                    },
+                    target.render().texture().size(),
+                );
+                target
+            } else {
+                let pipelines = self.filters.get_or_init(|| {
+                    crate::effect::gpu::FilterPipelines::new(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        crate::CACHE_FORMAT,
+                    )
+                });
+                pipelines.run_stored_read(
                     &self.gpu.device,
                     &self.gpu.queue,
-                    crate::CACHE_FORMAT,
+                    source_view,
+                    source_size,
+                    job,
+                    existing,
                 )
-            });
-            let view = pipelines.run_stored_read(
-                &self.gpu.device,
-                &self.gpu.queue,
-                source_view,
-                source_size,
-                job,
-                existing,
-            );
+            };
             let mut entries = self.entries.lock();
             let placement = match entries.get(&target.id()) {
                 Some(Entry::Recorded(texture)) => texture.placement,
@@ -4017,6 +4079,7 @@ mod gpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(WgpuTexture {
+                    recorded_generation: 0,
                     stored: view,
                     size,
                     scale_factor: job.scale(),
@@ -4155,6 +4218,7 @@ mod gpu {
                     grid: (1, 0),
                 },
             ];
+            let versions = Arc::new(Mutex::new(HashMap::from([(source.id(), version(1))])));
             let pending = Arc::new(Mutex::new(PendingTransfer {
                 transfer: Some(crate::TransferSnapshot {
                     source: source.id(),
@@ -4175,8 +4239,11 @@ mod gpu {
                 failed: false,
                 publication: Arc::clone(&domain),
                 store: publisher_store,
-                versions: Arc::new(Mutex::new(HashMap::new())),
+                versions: Arc::clone(&versions),
             }));
+
+            let announcement = pending.lock().unwrap().transfer.clone().unwrap();
+            assert!(domain.publish_transfer(publisher_store, announcement));
 
             // Complete the second part first. Nothing is eligible until the
             // first part also completes.
@@ -4190,6 +4257,7 @@ mod gpu {
             );
             finish_transfer_part(&pending, 0, Some(image(0x11)));
             domain.start_boundary(reader_store);
+            assert!(versions.lock().unwrap().is_empty());
             let complete = domain
                 .resolved_transfer_at_boundary(reader_store, source.id(), Some(publisher))
                 .unwrap()
@@ -4253,6 +4321,8 @@ mod cpu {
 
     /// A cache recorded on `tiny_skia`.
     pub(super) struct TinySkiaTexture {
+        /// Cache generation captured before native recording, zero for other producers.
+        recorded_generation: u64,
         /// Straight-alpha RGBA of the last record; a new handle per record so
         /// iced's raster cache reloads it.
         handle: image::Handle,
@@ -4655,7 +4725,7 @@ mod cpu {
             run: impl FnOnce(iced_tiny_skia::Renderer, &Viewport) -> iced_tiny_skia::Renderer,
         ) -> Record {
             let size = clamp_size(size);
-            let invalidated = cache.take_invalidated();
+            let (generation, invalidated) = cache.take_generation();
 
             if !fits_cpu(size) {
                 self.entries.mark_uncacheable(
@@ -4671,8 +4741,12 @@ mod cpu {
 
             let scratch = {
                 let mut entries = self.entries.lock();
-                let existing = Entries::recorded(&entries, cache.id());
-
+                let existing = match entries.get(&cache.id()) {
+                    Some(Entry::Recorded(texture)) if texture.recorded_generation == generation => {
+                        Some(texture.recorded())
+                    }
+                    _ => None,
+                };
                 if !needs_record(existing, size, scale_factor, invalidated) {
                     return Record::Reused;
                 }
@@ -4724,6 +4798,7 @@ mod cpu {
 
             match entry {
                 Entry::Recorded(texture) => {
+                    texture.recorded_generation = generation;
                     texture.handle = handle;
                     texture.resampled = None;
                     texture.scratch = Some((pixmap, mask));
@@ -4736,6 +4811,7 @@ mod cpu {
                 }
                 Entry::Uncacheable { .. } => {
                     *entry = Entry::Recorded(TinySkiaTexture {
+                        recorded_generation: generation,
                         handle,
                         resampled: None,
                         scratch: Some((pixmap, mask)),
@@ -4807,6 +4883,7 @@ mod cpu {
                 let mask = tiny_skia::Mask::new(size.width, size.height)
                     .expect("size fits the software texture limit");
                 *entry = Entry::Recorded(TinySkiaTexture {
+                    recorded_generation: 0,
                     handle: image::Handle::from_rgba(1, 1, vec![0; 4]),
                     resampled: None,
                     scratch: Some((pixmap, mask)),
@@ -4846,6 +4923,7 @@ mod cpu {
             }
             texture.resampled = None;
             texture.scale_factor = scale_factor;
+            texture.recorded_generation = 0;
             texture.epoch = super::next_epoch();
             drop(entries);
             target.note_record();
@@ -4895,6 +4973,7 @@ mod cpu {
                 let mask = tiny_skia::Mask::new(size.width, size.height)
                     .expect("size fits the software texture limit");
                 *entry = Entry::Recorded(TinySkiaTexture {
+                    recorded_generation: 0,
                     handle: image::Handle::from_rgba(1, 1, vec![0; 4]),
                     resampled: None,
                     scratch: Some((pixmap, mask)),
@@ -4933,6 +5012,7 @@ mod cpu {
             }
             texture.resampled = None;
             texture.scale_factor = scale_factor;
+            texture.recorded_generation = 0;
             texture.epoch = super::next_epoch();
             drop(entries);
             target.note_record();
@@ -4981,6 +5061,7 @@ mod cpu {
                 let mask = tiny_skia::Mask::new(size.width, size.height)
                     .expect("size fits the software texture limit");
                 *entry = Entry::Recorded(TinySkiaTexture {
+                    recorded_generation: 0,
                     handle: image::Handle::from_rgba(1, 1, vec![0; 4]),
                     resampled: None,
                     scratch: Some((pixmap, mask)),
@@ -5004,6 +5085,7 @@ mod cpu {
             }
             texture.resampled = None;
             texture.scale_factor = job.scale();
+            texture.recorded_generation = 0;
             texture.epoch = super::next_epoch();
             drop(entries);
             self.entries.set_reader(target.id(), reader);
@@ -5187,6 +5269,7 @@ mod cpu {
             let _ = entries.insert(
                 target.id(),
                 Entry::Recorded(TinySkiaTexture {
+                    recorded_generation: 0,
                     handle,
                     resampled: None,
                     scratch: Some((pixmap, mask)),
@@ -5360,6 +5443,7 @@ mod cpu {
                     liveness: target.liveness(),
                 });
             *entry = Entry::Recorded(TinySkiaTexture {
+                recorded_generation: 0,
                 handle,
                 resampled: None,
                 scratch: Some((pixmap, mask)),
@@ -5757,6 +5841,7 @@ mod cpu {
             let old = self.entries.lock().insert(
                 target.id(),
                 Entry::Recorded(TinySkiaTexture {
+                    recorded_generation: 0,
                     handle,
                     resampled: None,
                     scratch: Some((pixmap, mask)),

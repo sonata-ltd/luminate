@@ -335,7 +335,7 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
 
 /// A retained child F wider than the adapter limit remains one logical
 /// lattice when a later glass node reads it. The parent's narrow Reader is
-/// placed on a red/green boundary and blurred, so its two output texels
+/// placed beside a red/green boundary and blurred, so its two output texels
 /// require child samples outside the visible parent rectangle. Matching the
 /// unconstrained frame is therefore not enough by itself: the branch counter
 /// also proves the production graph expanded the child F windows.
@@ -356,6 +356,10 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
             pixel(&expected, 40, 0, 0),
             pixel(&expected, 40, 2, 0),
             "{name}: the parent boundary must make its offscreen blur reach observable",
+        );
+        assert!(
+            pixel(&expected, 40, 0, 0)[1] > 0,
+            "{name}: green beyond the two red reader texels must reach the parent",
         );
 
         iced_texture_cache::testing::force_surface_tiles(Some(8));
@@ -406,10 +410,10 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
             "{name}: cap-16 minimum owned window + halo must use counted exact slow path \
              (fallbacks={input_fallbacks}, host_readbacks={host_readbacks})"
         );
+        // The first sample after each transfer also counts as a cache hit.
         assert!(
-            host_readbacks < 132,
-            "{name}: streamed part cache did not reduce the fail-first repeated-transfer count: \
-             {host_readbacks}"
+            cache_hits > 2 * host_readbacks,
+            "{name}: streamed sampling must reuse cached parts more often than it reads them back"
         );
         assert_eq!(
             executor_fallbacks, 0,
@@ -429,9 +433,9 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
 
 fn multipart_nested_scene(parent: Color) -> El<'static> {
     let child = layer(row![
-        shape().width(1.0).height(1.0).fill(RED),
+        shape().width(2.0).height(1.0).fill(RED),
         shape()
-            .width(39.0)
+            .width(38.0)
             .height(1.0)
             .fill(Color::from_rgb8(0, 255, 0)),
     ])
@@ -441,7 +445,7 @@ fn multipart_nested_scene(parent: Color) -> El<'static> {
         .backdrop_filter(FilterList::new([Filter::Blur(
             iced_animate::values::Length::px(4.0),
         )]))
-        .backdrop(Backdrop::root());
+        .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding));
     stack![
         shape()
             .width(40.0)
@@ -576,6 +580,9 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
     let window = Size::new(16.0, 2.0);
     let scene = |source: TextureCache| {
         stack![
+            iced::widget::space()
+                .width(window.width)
+                .height(window.height),
             cached(
                 source.clone(),
                 shape()
@@ -583,7 +590,8 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
                     .height(2.0)
                     .fill(Color::from_rgb8(32, 96, 160)),
             ),
-            layer(shape().width(4.0).height(2.0).fill(Color::TRANSPARENT))
+            // The 10-texel reader spans more than one forced 8-texel graph window.
+            layer(shape().width(10.0).height(2.0).fill(Color::TRANSPARENT))
                 .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
                 .backdrop(Backdrop::of(source).with_edge(BackdropEdge::Mirror))
                 .translate(iced::Vector::new(6.0, 0.0)),

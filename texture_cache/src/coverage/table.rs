@@ -70,8 +70,11 @@ mod tests {
     fn the_committed_table_is_the_generated_and_the_exact_one() {
         assert_eq!(TABLE_VERSION, 1);
         assert_eq!(generate(), (LINEAR, MIDPOINT));
-        let (lin, mid) = coverage_reference::table_v1();
-        assert_eq!((*lin, *mid), (LINEAR, MIDPOINT));
+        #[cfg(workspace_reference_tests)]
+        {
+            let (lin, mid) = coverage_reference::table_v1();
+            assert_eq!((*lin, *mid), (LINEAR, MIDPOINT));
+        }
         assert_eq!(
             (LINEAR[0], LINEAR[255], MIDPOINT[0], MIDPOINT[254]),
             (0, 1 << 24, 2547, 16_702_478)

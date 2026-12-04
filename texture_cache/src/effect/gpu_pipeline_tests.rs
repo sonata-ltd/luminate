@@ -58,16 +58,69 @@ fn unused_filter_passes_are_not_constructed() {
     pipelines.pipeline(&gpu.device, 7);
     assert_eq!(pipelines.constructed(), 2);
     assert!(
-        pipelines.passes[1..]
+        pipelines.passes[1..7]
             .iter()
             .all(|pass| pass.get().is_none())
     );
     pipelines.pipeline(&gpu.device, 1);
     assert_eq!(pipelines.constructed(), 3);
-    assert!(pipelines.native_load.get().is_none());
+    assert!(pipelines.passes[8].get().is_none());
     let native = pipelines.pipeline(&gpu.device, 8);
     assert_eq!(pipelines.constructed(), 4);
     assert!(std::ptr::eq(native, pipelines.pipeline(&gpu.device, 8)));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn short_direct_taps_match_every_tail_and_the_general_boundary() {
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let source = pipelines.intermediate(&gpu.device, TexelRect::new(0, 0, 33, 1));
+    let mut random = 0x4a38_117d_u32;
+    let mut next = || {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((random >> 16) as u16) / f32::from(u16::MAX)
+    };
+    let pixels: [[f32; 4]; 33] = std::array::from_fn(|_| std::array::from_fn(|_| next()));
+    let weights: [f32; 33] = std::array::from_fn(|_| next());
+    gpu.queue.write_texture(
+        source.texture.as_image_copy(),
+        bytemuck::cast_slice(&pixels),
+        wgpu::TexelCopyBufferLayout::default(),
+        source.texture.size(),
+    );
+    let mut expected = iced_animate::filter::Pairwise::new();
+    for count in 0..=SHORT_TAP_LIMIT + 1 {
+        let n = count as usize;
+        if n > 0 {
+            expected.push(pixels[n - 1].map(|v| weights[n - 1] * v));
+        }
+        let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "direct tap tails");
+        let out = run.tex(TexelRect::new(0, 0, 1, 1));
+        run.draw(
+            2,
+            &out,
+            &source.view,
+            None,
+            &weights[..n],
+            Params {
+                count,
+                ..Params::default()
+            },
+        );
+        let (actual, _) = run.read_back(&out);
+        assert_eq!(
+            actual[0].map(f32::to_bits),
+            expected.total().map(f32::to_bits),
+            "{count} terms"
+        );
+    }
+    assert!(pipelines.passes[SHORT_TAPS].get().is_some());
+    assert!(pipelines.passes[2].get().is_some());
 }
 
 #[test]
@@ -88,6 +141,11 @@ fn selected_filter_passes_match_general_and_executor_exactly() {
     let blur = |sigma| Filter::Blur(Length::px(sigma));
     let cases = [
         (vec![], false),
+        // Source alpha 1 lands immediately below, at, and above the first
+        // half-byte threshold, including unmasked interior pixels.
+        (vec![Filter::Opacity(0.5_f32.next_down())], false),
+        (vec![Filter::Opacity(0.5)], false),
+        (vec![Filter::Opacity(0.5_f32.next_up())], false),
         (
             vec![Filter::HueRotate(Degrees(90.)), Filter::Saturate(3.)],
             false,
@@ -104,6 +162,7 @@ fn selected_filter_passes_match_general_and_executor_exactly() {
             false,
         ),
         (vec![blur(4.)], true),
+        (vec![blur(10.)], true),
         (vec![blur(25.)], true),
         (vec![blur(300.)], true),
     ];
@@ -249,10 +308,17 @@ fn selected_filter_passes_match_general_and_executor_exactly() {
                 a.iter().zip(&b).position(|(a, b)| a != b)
             );
             assert_eq!(native, b, "native/general format={format:?} case={case}");
+            if format == crate::CACHE_FORMAT && !mirrored {
+                assert_eq!(
+                    super::super::run_native_image(&bytes, source_size, &job),
+                    b,
+                    "lavapipe cache filter case={case}",
+                );
+            }
         }
         assert_eq!(
             selected.constructed(),
-            if format.is_srgb() { 9 } else { 8 },
+            if format.is_srgb() { 11 } else { 10 },
             "all pass kinds must have been exercised"
         );
         assert_eq!(general.constructed(), 8);
@@ -330,6 +396,13 @@ fn native_filter_load_matches_every_byte_alpha_and_bounded_fallback() {
             1.,
             None,
         );
+        if format == crate::CACHE_FORMAT {
+            assert_eq!(
+                super::super::run_native_image(&bytes, job.size(), &job),
+                expected,
+                "all native cache bytes at every alpha"
+            );
+        }
         let rect = TexelRect::new(0, 0, 256, 256);
         let mut reference = Run::new(
             &general,
@@ -420,4 +493,61 @@ fn native_filter_load_matches_every_byte_alpha_and_bounded_fallback() {
             "bounded fallback {format:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn interactive_layer_preserves_stored_alpha_and_inflight_versions() {
+    use iced_animate::filter::{Filter, FilterList};
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let store = crate::record::WgpuCacheStore::new(gpu.clone(), Font::DEFAULT, Pixels(16.));
+    let size = Size::new(4, 1);
+    let source = store
+        .import_transfer_image(&crate::TransferImage {
+            size,
+            scale: 1.,
+            encoding: crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,
+            bytes: Arc::from([0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 17, 0, 0, 0, 255]),
+        })
+        .unwrap();
+    let target = crate::TextureCache::new();
+    let opacity_job = |amount| {
+        FilterJob::new(
+            Arc::new(FilterList::new([Filter::Opacity(amount)]).plan(1.)),
+            (0, 0),
+            size,
+            1.,
+            None,
+        )
+    };
+    let readbacks = crate::testing::synchronous_readbacks();
+    assert!(store.filter(&source, &target, &opacity_job(0.5_f32.next_down())));
+    assert_eq!(
+        crate::testing::synchronous_readbacks() - readbacks,
+        u64::from(gpu.is_lavapipe)
+    );
+    let first = store.view(target.id()).unwrap();
+    assert!(store.filter(&source, &target, &opacity_job(0.5)));
+    let second = store.view(target.id()).unwrap();
+    let alphas = |view| {
+        crate::renderer::read_back(gpu, view, size)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(alphas(&first)[0], 0);
+    assert_eq!(alphas(&second), [1, 2, 9, 128]);
+    // A second stored layer reads the rounded alpha from the first layer.
+    let final_target = crate::TextureCache::new();
+    assert!(store.filter(&target, &final_target, &opacity_job(0.5)));
+    assert_eq!(
+        alphas(&store.view(final_target.id()).unwrap()),
+        [1, 1, 5, 64]
+    );
 }

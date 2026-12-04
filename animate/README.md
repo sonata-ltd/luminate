@@ -266,11 +266,14 @@ assert!(fill.get().as_single().is_some());
 
 ## Feature flags
 
-- `geometry` — the `path()` widget (draws through `iced_graphics::geometry`).
+The animation engine and path math build with no features or renderer backend.
+
+- `geometry` — the `path()` widget for compatible renderers, including custom renderers.
 - `svg-path` — `PathData::parse` for SVG path data.
-- `wgpu`, `tiny-skia` — name iced's backend crates so the `path()` widget
-  knows which one draws meshes (`widget::MeshSupport`); enable the ones your
-  application's iced uses. With `wgpu`, a path seen through a moving
+- `wgpu`, `tiny-skia` — enable the same backends here as in your iced
+  application when using `sized()` or `path()` with iced's renderer. These
+  features supply the `DeviceGrid` and (with `geometry`) `widget::MeshSupport`
+  implementations. With `wgpu`, a path seen through a moving
   `.perspective(...)` is tessellated once in the flat and only its vertices
   are projected per frame.
 - `x11`, `wayland` — pass-throughs to `iced_tiny_skia`, which on Linux does

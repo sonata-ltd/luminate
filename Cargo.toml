@@ -39,6 +39,8 @@ coverage_reference = { path = "coverage_reference" }
 # Every crate opts in with `[lints] workspace = true`; CI runs clippy with
 # `-D warnings` on top of this table.
 [workspace.lints.rust]
+# The texture cache's checkout-only build script enables its reference tests.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(workspace_reference_tests)'] }
 missing_docs = "deny"
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

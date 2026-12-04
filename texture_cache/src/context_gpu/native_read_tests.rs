@@ -15,10 +15,7 @@ fn native_identity_copy_preserves_valid_storage_bytes() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let alphas = [
-        0u8, 1, 2, 3, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 254, 255,
-    ];
-    let size = Size::new(256, alphas.len() as u32);
+    let size = Size::new(256, 256);
     let bounds = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
     for format in [
         wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -42,7 +39,7 @@ fn native_identity_copy_preserves_valid_storage_bytes() {
             },
         );
         let mut bytes = Vec::new();
-        for alpha in alphas {
+        for alpha in 0u8..=255 {
             // Independent D85-valid input construction: decoded RGB <= alpha.
             let cap = (0u8..=255)
                 .take_while(|b| {
@@ -125,6 +122,43 @@ fn native_identity_copy_preserves_valid_storage_bytes() {
                 "actual untransformed composite identity"
             );
             let mut pipeline = ContextPipeline::new(&gpu.device, &gpu.queue, format);
+            if encoded {
+                let mut general = ContextPipeline::new(&gpu.device, &gpu.queue, format);
+                for (prefix, grid) in [
+                    ([0, 0, 0, 0], Vector::ZERO),
+                    ([21, 16, 0, 3], Vector::ZERO),
+                    ([37, 13, 124, 128], Vector::new(19., 3.)),
+                    ([121, 82, 235, 255], Vector::new(-7., -2.)),
+                ] {
+                    let primitive = ContextPrimitive::new(&prepared, samples.clone()).in_grid(grid);
+                    let selected = super::feature_tests::render_with_initial(
+                        &mut pipeline,
+                        &primitive,
+                        false,
+                        gpu,
+                        &target,
+                        size,
+                        bounds,
+                        prefix,
+                    );
+                    assert!(pipeline.identity.is_some(), "whole native texel path");
+                    let reference = super::feature_tests::render_with_initial(
+                        &mut general,
+                        &primitive,
+                        true,
+                        gpu,
+                        &target,
+                        size,
+                        bounds,
+                        prefix,
+                    );
+                    assert!(
+                        selected == reference,
+                        "{format:?}, prefix={prefix:?}, first mismatch={:?}",
+                        selected.iter().zip(reference).position(|(s, r)| *s != r)
+                    );
+                }
+            }
             for forced in [false, true] {
                 let mut primitive = ContextPrimitive::new(&prepared, samples.clone());
                 primitive.force_cpu = forced;

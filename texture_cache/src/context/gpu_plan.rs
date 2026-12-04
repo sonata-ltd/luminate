@@ -108,6 +108,9 @@ pub(crate) struct GpuPlan {
     /// Whether any captured tile has exact depth lines (tile flag2).
     #[cfg(feature = "wgpu")]
     pub(crate) has_depth: bool,
+    /// Every pixel has precisely one whole covering element.
+    #[cfg(feature = "wgpu")]
+    pub(crate) full_single: bool,
     /// How many pixels are cut on the CPU.
     pub(crate) cut: usize,
     /// How many of them have no certified regions (reported).
@@ -772,7 +775,30 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
                     cut += 1;
                     let (px, py) = (origin[0] + x as i32, origin[1] + y as i32);
                     if let Some(r) = pixel_regions(context, &rects, px, py) {
-                        records.push([regions.len() as u32 / 2, r.list.len() as u32, r.slack, 0]);
+                        let first = regions.len();
+                        // For a single plane, coalescing in add_region leaves
+                        // at most one covered set. Pack its certified area in
+                        // the spans' spare words. Bit 1 is the exact
+                        // whole-area identity certificate used by sole_element.
+                        let (coverage, flags) = if context.elements.len() == 1 {
+                            let area = r
+                                .list
+                                .iter()
+                                .find(|(_, m)| !m.is_empty())
+                                .map_or([0; 2], |(area, _)| *area);
+                            let one = 1_u64 << 31;
+                            let lo = (area[0] >> 31).min(one) as u32;
+                            let hi = (area[1].div_ceil(one) + u64::from(r.slack)).min(one) as u32;
+                            (
+                                [lo, hi],
+                                u32::from(
+                                    r.list.len() == 1 && area == [1_u64 << 62; 2] && r.slack == 0,
+                                ) << 1,
+                            )
+                        } else {
+                            ([0; 2], 0)
+                        };
+                        records.push([first as u32 / 2, r.list.len() as u32, r.slack, flags]);
                         for ([lo, hi], m) in r.list {
                             regions.push([
                                 (lo >> 32) as u32,
@@ -780,7 +806,12 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
                                 (hi >> 32) as u32,
                                 hi as u32,
                             ]);
-                            regions.push([members.len() as u32, m.len() as u32, 0, 0]);
+                            regions.push([
+                                members.len() as u32,
+                                m.len() as u32,
+                                coverage[0],
+                                coverage[1],
+                            ]);
                             members.extend(m);
                         }
                     } else {
@@ -809,6 +840,15 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
             .collect()
     };
     let mut texels = Vec::new();
+    // A simple tile has no cuts or lines to test. If every tile holds the
+    // same lone element, scissoring to the plan covers only whole pixels.
+    #[cfg(feature = "wgpu")]
+    let full_single = context.elements.len() == 1
+        && tiles
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|tile| tile[0][1] == 1 && tile[1][0] & 1 != 0);
     #[cfg(feature = "wgpu")]
     let has_depth = tiles
         .as_chunks::<4>()
@@ -859,6 +899,8 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
         sections,
         #[cfg(feature = "wgpu")]
         has_depth,
+        #[cfg(feature = "wgpu")]
+        full_single,
         cut,
         unsupported,
     }

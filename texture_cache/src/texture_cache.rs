@@ -1,5 +1,6 @@
 //! Caller-owned invalidation handle for a cached texture.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -33,24 +34,20 @@ impl std::fmt::Display for TextureCacheId {
     }
 }
 
-// Orderings are `Relaxed` throughout: the whole record/composite pipeline is
-// single-threaded by design, and the flag guards no other memory. An
-// `invalidate()` issued from another thread (a subscription) is still
-// observed by the next frame because atomics are coherent, just not ordered
-// against anything else.
 #[derive(Debug)]
 pub(crate) struct Inner {
-    invalidated: AtomicBool,
-    /// Bumped by every `invalidate`; widgets compare it against the value
-    /// they last propagated to their ancestors.
+    /// Generation last observed by any recording (the public invalidation flag).
+    observed: AtomicU64,
     generation: AtomicU64,
     records: AtomicU64,
-    /// What changed since the damage was last taken: `None` for everything
-    /// (or nothing, when the flag is clear), else the rectangles given to
-    /// [`TextureCache::invalidate_region`].
-    damage: std::sync::Mutex<Option<Vec<iced_core::Rectangle>>>,
+    /// Consecutive regional invalidations ending at `generation`. A whole
+    /// invalidation clears the history. An observer older than the retained
+    /// suffix redraws everything. Reads and generation changes share this lock.
+    damage: std::sync::Mutex<VecDeque<iced_core::Rectangle>>,
     /// Whether a pane of glass ever read this cache: a layer under it, or
     /// inside it, then draws its content in full (see `crate::discovery`).
+    /// A returning reader can sample an offscreen repaint from the last
+    /// completed frame, before the source draws again with renewed demand.
     glass_source: AtomicBool,
 }
 
@@ -159,6 +156,8 @@ pub(crate) struct Inner {
 pub struct TextureCache {
     id: TextureCacheId,
     inner: Arc<Inner>,
+    /// A widget tree tracks its own draw even when another window draws first.
+    observed: Option<Arc<AtomicU64>>,
 }
 
 impl TextureCache {
@@ -168,12 +167,13 @@ impl TextureCache {
         Self {
             id: TextureCacheId(advance(&NEXT_ID, "identity")),
             inner: Arc::new(Inner {
-                invalidated: AtomicBool::new(true),
+                observed: AtomicU64::new(0),
                 generation: AtomicU64::new(1),
                 records: AtomicU64::new(0),
-                damage: std::sync::Mutex::new(None),
+                damage: std::sync::Mutex::default(),
                 glass_source: AtomicBool::new(false),
             }),
+            observed: None,
         }
     }
 
@@ -201,15 +201,9 @@ impl TextureCache {
 
     /// Marks the cached content stale; the next draw re-records it.
     pub fn invalidate(&self) {
-        // The damage and the flag change together, under the damage's lock:
-        // see `take_damage`. The generation is read on its own (by
-        // `ancestors::propagate`), so its order is never observed.
-        {
-            let mut damage = self.damage();
-            *damage = None;
-            self.inner.invalidated.store(true, Ordering::Relaxed);
-        }
+        let mut damage = self.damage();
         let _ = advance(&self.inner.generation, "generation");
+        damage.clear();
     }
 
     /// Marks only `rect` of the cached content stale, in the layout space of
@@ -220,40 +214,80 @@ impl TextureCache {
     /// before the next record add up; an `invalidate` in between makes it
     /// everything again.
     pub fn invalidate_region(&self, rect: iced_core::Rectangle) {
-        {
-            let mut damage = self.damage();
-            let whole = self.inner.invalidated.load(Ordering::Relaxed) && damage.is_none();
-            if !whole {
-                let regions = damage.get_or_insert_with(Vec::new);
-                regions.push(rect);
-                // Never taken (a surface never recorded) or many: everything.
-                if regions.len() > MAX_REGIONS {
-                    *damage = None;
-                }
-            }
-            self.inner.invalidated.store(true, Ordering::Relaxed);
-        }
+        let mut damage = self.damage();
         let _ = advance(&self.inner.generation, "generation");
+        if damage.len() == MAX_REGIONS {
+            damage.pop_front();
+        }
+        damage.push_back(rect);
     }
 
-    fn damage(&self) -> std::sync::MutexGuard<'_, Option<Vec<iced_core::Rectangle>>> {
+    fn damage(&self) -> std::sync::MutexGuard<'_, VecDeque<iced_core::Rectangle>> {
         self.inner
             .damage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// What changed since the last record, without taking it: `None` for
-    /// everything, `Some(rects)` for those regions.
-    pub(crate) fn damage_regions(&self) -> Option<Vec<iced_core::Rectangle>> {
-        self.damage().clone()
+    /// Another widget tree drawing this cache, with its own observation cursor.
+    pub(crate) fn for_layer(&self) -> Self {
+        Self {
+            observed: Some(Arc::new(AtomicU64::new(0))),
+            ..self.clone()
+        }
     }
 
-    /// Takes what changed since the last record: `None` if nothing did,
-    /// `Some(None)` if everything may have, `Some(Some(rects))` if only those
-    /// regions did. Clears the invalidation flag, as
-    /// [`take_invalidated`](Self::take_invalidated) does.
-    #[allow(clippy::option_option)] // nothing, everything, or these regions
+    /// Re-record this layer after a renderer-local input changed. Generation
+    /// zero predates the initial whole invalidation, so a tiled layer also
+    /// treats its entire recording as stale. Other trees retain their cursors.
+    pub(crate) fn invalidate_layer_recording(&self) {
+        self.observed().store(0, Ordering::Relaxed);
+    }
+
+    fn observed(&self) -> &AtomicU64 {
+        self.observed.as_deref().unwrap_or(&self.inner.observed)
+    }
+
+    fn observe(&self, generation: u64) -> u64 {
+        let previous = self.observed().swap(generation, Ordering::Relaxed);
+        if self.observed.is_some() {
+            self.inner.observed.store(generation, Ordering::Relaxed);
+        }
+        previous
+    }
+
+    fn regions_since(
+        damage: &VecDeque<iced_core::Rectangle>,
+        elapsed: u64,
+    ) -> Option<Vec<iced_core::Rectangle>> {
+        let count = usize::try_from(elapsed).ok()?;
+        let start = damage.len().checked_sub(count)?;
+        Some(damage.range(start..).copied().collect())
+    }
+
+    /// Changes since this ancestor last propagated them, even if another
+    /// window already propagated or recorded the same changes.
+    #[allow(clippy::option_option)]
+    pub(crate) fn damage_since(&self, seen: &mut u64) -> Option<Option<Vec<iced_core::Rectangle>>> {
+        if *seen == self.generation() {
+            return None;
+        }
+        let damage = self.damage();
+        let generation = self.generation();
+        let elapsed = generation - std::mem::replace(seen, generation);
+        Some(Self::regions_since(&damage, elapsed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn damage_regions(&self) -> Option<Vec<iced_core::Rectangle>> {
+        let damage = self.damage();
+        Self::regions_since(
+            &damage,
+            self.generation() - self.observed().load(Ordering::Relaxed),
+        )
+    }
+
+    #[allow(clippy::option_option)]
     pub(crate) fn take_damage(&self) -> Option<Option<Vec<iced_core::Rectangle>>> {
         #[cfg(test)]
         TAKE_HOOK.with(|hook| {
@@ -261,22 +295,21 @@ impl TextureCache {
                 hook();
             }
         });
-        // One transition under the lock every writer takes: a whole
-        // invalidation from another thread lands wholly before (and is
-        // taken) or wholly after (and stays for the next take).
-        let mut damage = self.damage();
-        let was = self.inner.invalidated.swap(false, Ordering::Relaxed);
-        let taken = damage.take();
-        was.then_some(taken)
+        let damage = self.damage();
+        let generation = self.generation();
+        let previous = self.observe(generation);
+        (previous != generation).then(|| Self::regions_since(&damage, generation - previous))
     }
 
-    /// Whether the cache is waiting to be re-recorded.
+    /// Whether an invalidation is pending. On an application-owned handle a
+    /// record in any window clears this flag. Each store also checks the
+    /// generation of its own texture before reuse.
     #[must_use]
     pub fn is_invalidated(&self) -> bool {
-        self.inner.invalidated.load(Ordering::Relaxed)
+        self.observed().load(Ordering::Relaxed) != self.generation()
     }
 
-    /// Number of times [`invalidate`](Self::invalidate) has been called,
+    /// Number of whole or regional invalidations,
     /// plus one for the initial invalidation. Never decreases; consuming the
     /// flag by recording does not change it. Nested caches use it to
     /// propagate an invalidation to their ancestors exactly once.
@@ -296,14 +329,20 @@ impl TextureCache {
     /// For implementors of [`TextureRenderer`](crate::TextureRenderer):
     /// call it once per `record`, before deciding whether to re-record, so
     /// an invalidation is consumed even when the request is uncacheable.
+    /// When the same cache can be used with multiple stores, read
+    /// [`generation`](Self::generation) before taking the flag and compare
+    /// it with the generation saved with this store's last successful record.
     #[must_use]
     pub fn take_invalidated(&self) -> bool {
-        let mut damage = self.damage();
-        let was = self.inner.invalidated.swap(false, Ordering::Relaxed);
-        if was {
-            *damage = None;
-        }
-        was
+        self.take_generation().1
+    }
+
+    /// Snapshot the generation before recording. Each store commits this
+    /// value with its pixels, so an invalidation during draw stays pending.
+    pub(crate) fn take_generation(&self) -> (u64, bool) {
+        let _damage = self.damage();
+        let generation = self.generation();
+        (generation, self.observe(generation) != generation)
     }
 
     /// Counts one rasterization (see [`record_count`](Self::record_count)).
@@ -325,6 +364,7 @@ impl TextureCache {
         Some(Self {
             id,
             inner: inner.upgrade()?,
+            observed: None,
         })
     }
 }
@@ -376,6 +416,58 @@ mod tests {
             first == Some(None) || second == Some(None),
             "the whole invalidation was lost: {first:?} then {second:?}"
         );
+    }
+
+    #[test]
+    fn each_layer_observes_its_own_pending_regions() {
+        let cache = TextureCache::new();
+        let fast = cache.for_layer();
+        let slow = cache.for_layer();
+        assert_eq!(fast.take_damage(), Some(None));
+        assert_eq!(slow.take_damage(), Some(None));
+        for n in 0..=MAX_REGIONS {
+            let rect = iced_core::Rectangle::new(
+                iced_core::Point::new(n as f32, 0.),
+                iced_core::Size::UNIT,
+            );
+            cache.invalidate_region(rect);
+            assert_eq!(fast.take_damage(), Some(Some(vec![rect])));
+        }
+        assert_eq!(
+            slow.take_damage(),
+            Some(None),
+            "older than the regional history"
+        );
+        cache.invalidate();
+        let rect = iced_core::Rectangle::with_size(iced_core::Size::UNIT);
+        assert_eq!(fast.take_damage(), Some(None));
+        cache.invalidate_region(rect);
+        assert_eq!(fast.take_damage(), Some(Some(vec![rect])));
+        assert_eq!(
+            slow.take_damage(),
+            Some(None),
+            "a later region cannot hide the whole invalidation"
+        );
+        drop(cache);
+        assert_eq!(slow.take_damage(), None);
+    }
+
+    #[test]
+    fn a_changed_reader_input_only_stales_its_own_recording() {
+        let cache = TextureCache::new();
+        let reader = cache.for_layer();
+        let other = cache.for_layer();
+        assert_eq!(reader.take_damage(), Some(None));
+        assert_eq!(other.take_damage(), Some(None));
+        let rect = iced_core::Rectangle::with_size(iced_core::Size::UNIT);
+        cache.invalidate_region(rect);
+
+        let generation = cache.generation();
+        reader.invalidate_layer_recording();
+        assert_eq!(cache.generation(), generation);
+        assert_eq!(reader.take_damage(), Some(None));
+        assert_eq!(other.take_damage(), Some(Some(vec![rect])));
+        assert_eq!(reader.take_damage(), None);
     }
 
     #[test]

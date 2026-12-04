@@ -723,6 +723,36 @@ fn single_nonidentity_over_reuses_the_exact_cut_pipeline() {
                 assert_ne!(actual, identity_bytes, "nonidentity samples are visible");
             }
         }
+        // A fractional cut mixes the original translucent destination with
+        // the exact Over. Check both directions of the colour interpolation
+        // against the same-frame CPU decision at the actual cut pixels.
+        for input in [&identity, &motion] {
+            let mut forced = input.clone();
+            forced.force_cpu = true;
+            for prefix in [[0, 0, 0, 0], [10, 1, 16, 3], [150, 10, 145, 128]] {
+                let actual = render_with_initial(
+                    &mut selected,
+                    input,
+                    false,
+                    gpu,
+                    &view,
+                    target_size,
+                    clip,
+                    prefix,
+                );
+                let expected = render_with_initial(
+                    &mut general,
+                    &forced,
+                    true,
+                    gpu,
+                    &view,
+                    target_size,
+                    clip,
+                    prefix,
+                );
+                assert_eq!(actual, expected, "{format:?}, prefix={prefix:?}");
+            }
+        }
         assert_eq!(motion.pipeline_features().1, 24, "{format:?}");
         assert_eq!(selected.compose_features_built, [24], "{format:?}");
     }
@@ -907,7 +937,7 @@ pub(super) fn render(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_with_initial(
+pub(super) fn render_with_initial(
     pipeline: &mut ContextPipeline,
     primitive: &ContextPrimitive,
     general: bool,
@@ -929,22 +959,23 @@ fn render_with_initial(
         },
         target.texture().size(),
     );
-    primitive.prepare(
-        pipeline,
-        &gpu.device,
-        &gpu.queue,
-        &clip,
-        &Viewport::with_physical_size(size, 1.),
-    );
     let mut index = 0;
     loop {
         ACTIVE_BAND.with(|active| {
             active.borrow_mut().push(ActiveBand {
                 index,
+                transferable: identity::transferable(target.texture()),
                 total: 0,
                 pending: Vec::new(),
             });
         });
+        primitive.prepare(
+            pipeline,
+            &gpu.device,
+            &gpu.queue,
+            &clip,
+            &Viewport::with_physical_size(size, 1.),
+        );
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

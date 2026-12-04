@@ -45,6 +45,7 @@ const SHADER: &str = concat!(
 
 mod correction;
 mod glass;
+mod identity;
 mod owner_rows;
 pub(crate) mod shader_source;
 pub(crate) use glass::{FrozenSources, NativeFrameTiles, RootPrefix, RootStorage};
@@ -130,6 +131,7 @@ struct Pending {
 }
 
 struct ActiveBand {
+    transferable: bool,
     index: usize,
     total: usize,
     pending: Vec<Pending>,
@@ -156,6 +158,7 @@ pub(crate) fn present_segment(
         ACTIVE_BAND.with(|active| {
             active.borrow_mut().push(ActiveBand {
                 index,
+                transferable: identity::transferable(target.texture()),
                 total: 0,
                 pending: Vec::new(),
             });
@@ -214,6 +217,27 @@ pub(crate) struct PlaneParams {
 }
 
 impl PlaneParams {
+    /// At unit scale the `ReadMap` copy flag certifies identity rows and integer
+    /// anchors. All three reconstruction filters select the texel if its
+    /// centre is inside the shading box and f32 retains the half pixel.
+    fn contains_identity_centres(&self, plan: &GpuPlan) -> bool {
+        self.w[3] == 2.0
+            && (0..2).all(|axis| {
+                let origin = i64::from(plan.origin[axis]);
+                let end = origin + i64::from(plan.size[axis]);
+                let anchor = [self.u[3], self.v[3]][axis] as i64;
+                let local = origin - anchor;
+                let limit = end - anchor;
+                let first = local + self.bounds[axis] as i64;
+                let stop = limit + self.bounds[axis] as i64;
+                [origin, end, local, limit, first, stop]
+                    .into_iter()
+                    .all(|v| (-(1 << 22)..(1 << 22)).contains(&v))
+                    && first >= self.per_unit[axis + 2] as i64
+                    && stop <= (self.per_unit[axis + 2] + self.window[axis + 2]) as i64
+            })
+    }
+
     pub(crate) fn enable_snapshot_geometry(&mut self) {
         self.snapshot_area[2] = -1.0;
     }
@@ -1093,6 +1117,15 @@ impl ContextPrimitive {
                 sample_features |= 2;
             }
         }
+        if sample_features == 0
+            && let [Some((_, p))] = self.planes.as_slice()
+            && self.backdrops.iter().all(Option::is_none)
+            && p.extra[0] == 1.0
+            && p.extra[1] == 1.0
+            && p.contains_identity_centres(&self.plan)
+        {
+            sample_features = shader_source::SAMPLE_IDENTITY;
+        }
         // These bits describe only branches reachable in this captured
         // primitive. Tile flag2 is written from exact depth comparisons by
         // gpu_plan::build; no camera/adapter/scene heuristic is involved.
@@ -1272,6 +1305,7 @@ struct Band {
 /// What one context drew this frame.
 #[derive(Clone)]
 struct Drawn {
+    sample_features: usize,
     atlas: wgpu::TextureView,
     mask: wgpu::TextureView,
     mask_texture: wgpu::Texture,
@@ -1317,6 +1351,9 @@ pub(crate) struct ContextPipeline {
     stride: u64,
     compose_stride: u64,
     drawn: HashMap<u64, Drawn>,
+    identity: Option<identity::Pipeline>,
+    single_levels: Option<wgpu::TextureView>,
+    identity_draws: HashMap<u64, identity::Draw>,
     /// Atlases and plan textures of earlier frames, reused: allocating
     /// (and zeroing) tens of megabytes a frame dominated the context's cost.
     atlas_pool: Vec<wgpu::Texture>,
@@ -1487,6 +1524,9 @@ impl Pipeline for ContextPipeline {
             stride: alignment.max(PARAMS_SIZE).next_multiple_of(alignment),
             compose_stride: alignment.max(COMPOSE_SIZE).next_multiple_of(alignment),
             drawn: HashMap::new(),
+            identity: None,
+            single_levels: None,
+            identity_draws: HashMap::new(),
             atlas_pool: Vec::new(),
             mask_pool: Vec::new(),
             data_pool: Vec::new(),
@@ -1502,6 +1542,7 @@ impl Pipeline for ContextPipeline {
     }
 
     fn trim(&mut self) {
+        self.identity_draws.clear();
         for (_, drawn) in self.drawn.drain() {
             self.atlas_pool.push(drawn.atlas_texture);
             self.mask_pool.push(drawn.mask_texture);
@@ -1759,6 +1800,7 @@ impl Primitive for ContextPrimitive {
         use wgpu::util::DeviceExt as _;
 
         let _span = crate::timing::cpu_span("context prepare resources upload");
+        pipeline.identity_draws.remove(&self.id);
         if crate::timing::cpu_enabled() && std::env::var_os("LUMINATE_BENCH_DETAIL").is_some() {
             eprintln!(
                 "overview captured context: format={:?} features={:?} elements={} planes={} replace={} backdrops={} groups={} identity_samples={} marker={:?} plan={}x{}",
@@ -1811,6 +1853,56 @@ impl Primitive for ContextPrimitive {
             return;
         }
         let (sample_features, features) = self.pipeline_features();
+        let shown = Rectangle {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        };
+        let budget = if self.budget == 0 {
+            ATLAS_BUDGET
+        } else {
+            self.budget
+        };
+        if sample_features == shader_source::SAMPLE_IDENTITY
+            && features == 16
+            && plan.full_single
+            && !self.fixed
+            && !self.force_cpu
+            && ACTIVE_BAND
+                .with(|active| active.borrow().last().is_some_and(|band| band.transferable))
+            && let Some(pitch) = identity::pitch(device, shown, budget)
+        {
+            let (source, p) = self.planes[0].as_ref().expect("single identity source");
+            let source_origin = [
+                i64::from(x0) + self.grid.x as i64 + p.bounds[0] as i64
+                    - p.u[3] as i64
+                    - p.window[0] as i64,
+                i64::from(y0) + self.grid.y as i64 + p.bounds[1] as i64
+                    - p.v[3] as i64
+                    - p.window[1] as i64,
+            ]
+            .map(|v| v as i32);
+            let direct = pipeline
+                .identity
+                .get_or_insert_with(|| identity::Pipeline::new(device, pipeline.format));
+            pipeline.identity_draws.insert(
+                self.id,
+                direct.prepare(device, source, source_origin, shown, pitch),
+            );
+            return;
+        }
+        // The affine sampler already returns the same texel on this grid.
+        // Reuse it when warm rather than compiling a second first-use
+        // program solely for an identity draw.
+        let sample_features = if sample_features == shader_source::SAMPLE_IDENTITY
+            && pipeline.sample_pipeline[sample_features].is_none()
+            && pipeline.sample_pipeline[0].is_some()
+        {
+            0
+        } else {
+            sample_features
+        };
         pipeline.ensure_sample(device, sample_features);
         pipeline.ensure_compose(device, self.fixed, features);
 
@@ -2230,6 +2322,15 @@ impl Primitive for ContextPrimitive {
                 }],
             })
         });
+        // Single Over has no group masks. Reuse that binding for the
+        // compact colour/threshold texture in its exact fragment program.
+        let mask_or_levels = if features & 16 != 0 && !self.fixed {
+            pipeline
+                .single_levels
+                .get_or_insert_with(|| crate::blend::Tables::new().single_levels(device, queue))
+        } else {
+            &mask
+        };
         let bands = layout
             .iter()
             .zip(band_draws)
@@ -2264,7 +2365,7 @@ impl Primitive for ContextPrimitive {
                         },
                         wgpu::BindGroupEntry {
                             binding: 7,
-                            resource: wgpu::BindingResource::TextureView(&mask),
+                            resource: wgpu::BindingResource::TextureView(mask_or_levels),
                         },
                     ],
                 }),
@@ -2282,6 +2383,7 @@ impl Primitive for ContextPrimitive {
         let _ = pipeline.drawn.insert(
             self.id,
             Drawn {
+                sample_features,
                 atlas,
                 atlas_texture,
                 mask,
@@ -2317,7 +2419,28 @@ impl Primitive for ContextPrimitive {
         clip_bounds: &Rectangle<u32>,
     ) {
         let _span = crate::timing::cpu_span("context encode");
-        let (sample_features, features) = self.pipeline_features();
+        if let Some(draw) = pipeline.identity_draws.get(&self.id) {
+            let shown = draw.shown;
+            let x = shown.x.max(clip_bounds.x);
+            let y = shown.y.max(clip_bounds.y);
+            let right = (shown.x + shown.width).min(clip_bounds.x + clip_bounds.width);
+            let bottom = (shown.y + shown.height).min(clip_bounds.y + clip_bounds.height);
+            if x < right && y < bottom {
+                let clip = Rectangle {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                };
+                pipeline
+                    .identity
+                    .as_ref()
+                    .expect("prepared identity")
+                    .render(draw, target, clip, encoder, pipeline.timer.as_ref());
+            }
+            return;
+        }
+        let (_, features) = self.pipeline_features();
         let Some(drawn) = pipeline.drawn.get(&self.id) else {
             return;
         };
@@ -2399,7 +2522,7 @@ impl Primitive for ContextPrimitive {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(
-                    pipeline.sample_pipeline[sample_features]
+                    pipeline.sample_pipeline[drawn.sample_features]
                         .as_ref()
                         .expect("sample pipeline prepared"),
                 );

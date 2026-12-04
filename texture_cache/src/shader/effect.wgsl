@@ -58,7 +58,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 // always 0): what keeps a product from being contracted into a fused
 // multiply-add with the sum it enters, and a sum from being reassociated,
 // so every sum rounds as the executor's (`pairwise.wgsl`).
-// @filter for taps,halve,reconstruct,shadow,line
+// @filter for taps,halve,reconstruct,shadow,line,short_taps
 fn guard(x: vec4<f32>) -> vec4<f32> {
     return bitcast<vec4<f32>>(bitcast<vec4<u32>>(x) ^ vec4<u32>(params.key));
 }
@@ -323,9 +323,11 @@ fn wrapped(i: i32) -> i32 {
 
 // The input `step` texels along the axis from `start`, through `wrapped`.
 // @filter for taps,halve
+override MAY_WRAP: bool = true;
+
 fn read_along(start: vec2<i32>, step: i32) -> vec4<f32> {
     var p = along(start, step);
-    if (params.wrap != 0u) {
+    if (MAY_WRAP && params.wrap != 0u) {
         if (params.axis == 0u) {
             p.x = wrapped(p.x);
         } else {
@@ -336,7 +338,7 @@ fn read_along(start: vec2<i32>, step: i32) -> vec4<f32> {
 }
 // @filter end
 
-// @filter for taps,reconstruct,line
+// @filter for taps,reconstruct,line,short_taps
 fn finish(sum: vec4<f32>) -> vec4<f32> {
     if (params.clamp_out == 1u) {
         return clamp(sum, vec4<f32>(0.0), vec4<f32>(1.0));
@@ -359,18 +361,45 @@ fn fs_taps(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 }
 // @filter end
 
+// For at most 32 directly addressed leaves, five registers hold all
+// completed left subtrees. The last leaf folds in each occupied level,
+// low to high, exactly as pairwise_total carries an odd tail upwards.
+// @filter for short_taps
+@fragment
+fn fs_short_taps(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let start = out_texel(position) + params.rel;
+    let along = select(vec2<i32>(1, 0), vec2<i32>(0, 1), params.axis == 1u);
+    var partial: array<vec4<f32>, 5>;
+    for (var i = 0u; i < params.count; i++) {
+        var carry = guard(data[i] * texel_of(input, start + i32(i) * along));
+        let last = i + 1u == params.count;
+        for (var level = 0u; level < 5u; level++) {
+            if ((i & (1u << level)) != 0u) {
+                carry = guard(partial[level] + carry);
+            } else if (!last) {
+                partial[level] = carry;
+                break;
+            }
+        }
+        if (last) {
+            return finish(carry);
+        }
+    }
+    return vec4<f32>(0.0);
+}
+// @filter end
+
 // One halving along the axis: sample j reads 2j − 1 … 2j + 2 (`rel` holds
 // the texel of 2·0 − 1 for output texel 0).
 // @filter for halve
 @fragment
 fn fs_halve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let start = scaled(out_texel(position), 2) + params.rel;
-    let weights = array<f32, 4>(0.125, 0.375, 0.375, 0.125);
-    var sum: Pairwise;
-    for (var i = 0; i < 4; i++) {
-        pairwise_push(&sum, guard(weights[i] * read_along(start, i)));
-    }
-    return pairwise_total(&sum);
+    // Four leaves have a fixed balanced tree. Guard each rounding point
+    // just as the variable-length accumulator does.
+    let left = guard(guard(0.125 * read_along(start, 0)) + guard(0.375 * read_along(start, 1)));
+    let right = guard(guard(0.375 * read_along(start, 2)) + guard(0.125 * read_along(start, 3)));
+    return guard(left + right);
 }
 // @filter end
 
@@ -383,19 +412,13 @@ fn fs_reconstruct(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
     let at = out_texel(position);
     let entry = u32(index_on_axis(at)) * 5u;
     let first = i32(data[entry]);
-    var base = vec2<i32>(at.x, at.y + params.rel.y);
-    if (params.axis == 1u) {
-        base = vec2<i32>(at.x + params.rel.x, at.y);
-    }
-    var sum: Pairwise;
-    for (var i = 0; i < 4; i++) {
-        var p = vec2<i32>(first + i, base.y);
-        if (params.axis == 1u) {
-            p = vec2<i32>(base.x, first + i);
-        }
-        pairwise_push(&sum, guard(data[entry + 1u + u32(i)] * texel_of(input, p)));
-    }
-    return finish(pairwise_total(&sum));
+    let along = select(vec2<i32>(1, 0), vec2<i32>(0, 1), params.axis == 1u);
+    let origin = select(vec2<i32>(first, at.y + params.rel.y), vec2<i32>(at.x + params.rel.x, first), params.axis == 1u);
+    let a = guard(data[entry + 1u] * texel_of(input, origin));
+    let b = guard(data[entry + 2u] * texel_of(input, origin + along));
+    let c = guard(data[entry + 3u] * texel_of(input, origin + 2 * along));
+    let d = guard(data[entry + 4u] * texel_of(input, origin + 3 * along));
+    return finish(guard(guard(a + b) + guard(c + d)));
 }
 // @filter end
 
@@ -442,7 +465,11 @@ fn fs_shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn byte_of(v: f32) -> f32 {
     // The product guarded: a fused `v·255 + 0.5` could round a near tie
     // the other way than the executor's `(v·255).round()`.
-    return floor(guard1(clamp(v, 0.0, 1.0) * 255.0) + 0.5);
+    // Adding 0.5 first rounds the predecessor of 0.5 up to 1. Compare
+    // the fraction directly so that this working value still stores zero.
+    let steps = guard1(clamp(v, 0.0, 1.0) * 255.0);
+    let whole = floor(steps);
+    return whole + select(0.0, 1.0, steps - whole >= 0.5);
 }
 // @filter end
 

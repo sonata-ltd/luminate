@@ -812,6 +812,10 @@ impl Window {
     }
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
+        self.frame_over(root, Color::WHITE)
+    }
+
+    fn frame_over(&mut self, root: El<'_>, clear: Color) -> Vec<u8> {
         self.now += Duration::from_millis(16);
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -843,7 +847,7 @@ impl Window {
         crate::digest::note(self.renderer.screenshot(
             Size::new(SIZE.width as u32, SIZE.height as u32),
             1.0,
-            Color::WHITE,
+            clear,
         ))
     }
 }
@@ -1739,13 +1743,20 @@ fn a_backdrop_pane_in_a_tiled_group_follows_the_tiles_behind_it() {
 }
 
 /// A named source's content: an opaque block with a translucent patch over
-/// it and transparent space around both (transparent source regions).
+/// it and transparent space around both. Keep the patch farther than the
+/// blur reach from the transparent edge, so the filtered alpha over the
+/// patch is one and only the block colour lies under the fading edge.
 fn source_content(colour: Color) -> El<'static> {
     stack![
         space().width(90.0).height(60.0),
         solid(colour, 64.0, 42.0),
-        layer(solid(Color::from_rgba(0.1, 0.8, 0.2, 0.4), 22.0, 15.0))
-            .translate(Vector::new(30.0, 20.0)),
+        // Record the patch with the block so Root and the publication have
+        // the same stored input before the fractional translation.
+        at(
+            solid(Color::from_rgba(0.1, 0.8, 0.2, 0.4), 22.0, 15.0),
+            30.0,
+            16.0
+        ),
     ]
     .into()
 }
@@ -1754,7 +1765,7 @@ fn source_content(colour: Color) -> El<'static> {
 /// a translucent group with a member; turned, on a fractional place,
 /// blurred and inverted.
 fn reference_pane(
-    backdrop: iced_texture_cache::effect::Backdrop,
+    backdrop: Option<iced_texture_cache::effect::Backdrop>,
     group: bool,
     at: Vector,
 ) -> El<'static> {
@@ -1770,29 +1781,28 @@ fn reference_pane(
     } else {
         solid(Color::TRANSPARENT, 34.0, 22.0)
     };
-    layer(content)
-        .backdrop_filter(FilterList::new([
-            Filter::Blur(Length::px(2.5)),
-            Filter::Invert(0.7),
-        ]))
-        .backdrop(backdrop)
-        .opacity(if group { 0.6 } else { 1.0 })
+    let mut pane = layer(content);
+    if let Some(backdrop) = backdrop {
+        pane = pane
+            .backdrop_filter(FilterList::new([
+                Filter::Blur(Length::px(2.5)),
+                Filter::Invert(0.7),
+            ]))
+            .backdrop(backdrop);
+    }
+    pane.opacity(if group { 0.6 } else { 1.0 })
         .transform(TransformList::new().rotate(Degrees(13.0)))
         .translate(at)
         .into()
 }
 
-/// D5 and D6: a pane reading a named source (`Backdrop::of`, mirrored at
-/// the pane) draws what the same pane reading its backdrop root draws when
-/// the root holds the same picture behind it — a path that renders the
-/// root's paint-order prefix through the scene's own maps
-/// (`render_prefix`), not the named source through where it was drawn.
-/// The source is moved by a fractional offset, holds transparent and
-/// translucent regions, and is drawn in one texture or in tiles; the pane
-/// is turned, plain or a translucent group with a member (D6: backdrop and
-/// content one group, its opacity once); the named source in the pane's
-/// scene (its maps) or in another (where each was drawn; read as the
-/// source's snapshot, D19, so from the window's second frame).
+/// D5/D6: the mirrored filter sees the same picture from the Root's
+/// paint-order prefix and from a published named snapshot. Root replaces
+/// the reader's share of its prefix. Named composites its filtered picture
+/// over the actual destination, keeping it through translucent F.
+/// On a clear matching the block colour those operations agree everywhere:
+/// where F is translucent the painted block over the clear is still the
+/// clear colour. On white their different retention is visible.
 fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
     use iced_texture_cache::effect::{Backdrop, BackdropEdge};
     let colour = Color::from_rgb(0.85, 0.75, 0.2);
@@ -1802,20 +1812,28 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
     for tiles in [false, true] {
         force_tiles(tiles);
         for group in [false, true] {
-            for same_scene in [false, true] {
-                let source = TextureCache::new();
-                let root_scene = cached(
-                    source.clone(),
+            let root_scene = || {
+                cached(
+                    TextureCache::new(),
                     stack(vec![
                         source_content(colour),
-                        reference_pane(Backdrop::root(), group, inner),
+                        reference_pane(Some(Backdrop::root()), group, inner),
                     ]),
                 )
-                .translate(place);
-                let want = Window::new(renderer()).frame(root_scene.into());
+                .translate(place)
+                .into()
+            };
+            let published = Window::new(renderer()).frame_over(root_scene(), colour);
+            let white_root = Window::new(renderer()).frame(root_scene());
+            // (73,49) is inside the opaque block and the turned pane. Its
+            // blur reads transparent neighbours, so its F is translucent.
+            // The named destination here is the block on either clear.
+            let probe = (49 * SIZE.width as usize + 73) * 4;
+            let probe = probe..probe + 4;
+            assert_ne!(published[probe.clone()], white_root[probe.clone()]);
+            for same_scene in [false, true] {
                 let named = TextureCache::new();
-                let named_scene = |reads: &TextureCache| -> El<'static> {
-                    let backdrop = Backdrop::of(reads.clone()).with_edge(BackdropEdge::Mirror);
+                let named_scene = |backdrop| -> El<'static> {
                     let members: Vec<El<'static>> = vec![
                         cached(named.clone(), source_content(colour))
                             .translate(place)
@@ -1828,20 +1846,14 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
                         iced::widget::stack(members).into()
                     }
                 };
-                // In another scene the pane reads the source's snapshot
-                // (D19): on the window's first frame none is taken yet, so
-                // it draws as over a source never drawn (a transparent
-                // backdrop, its content still drawn); from the second frame,
-                // the root's picture.
-                let unread = Window::new(renderer()).frame(named_scene(&TextureCache::new()));
+                // D19: before the first publication the reader draws just
+                // its own content, for either scene arrangement.
+                let unread = Window::new(renderer()).frame_over(named_scene(None), colour);
+                assert_ne!(worst(&unread, &published).0, 0);
+                let read = || Some(Backdrop::of(named.clone()).with_edge(BackdropEdge::Mirror));
                 let mut window = Window::new(renderer());
-                for frame in 0..2 {
-                    let got = window.frame(named_scene(&named));
-                    let want = if same_scene || frame > 0 {
-                        &want
-                    } else {
-                        &unread
-                    };
+                for (frame, want) in [&unread, &published].into_iter().enumerate() {
+                    let got = window.frame_over(named_scene(read()), colour);
                     let (difference, pixels) = worst(&got, want);
                     println!(
                         "named mirror: tiles {tiles}, group {group}, same scene {same_scene}, \
@@ -1854,6 +1866,8 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
                         ));
                     }
                 }
+                let white_named = window.frame(named_scene(read()));
+                assert_eq!(white_named[probe.clone()], published[probe.clone()]);
             }
         }
     }
@@ -2214,6 +2228,49 @@ mod gpu {
             ))
         })
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn grouped_root_composites_the_picture_over_the_filtered_prefix() {
+        use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+
+        let colour = Color::from_rgb(0.85, 0.75, 0.2);
+        let place = Vector::new(10.25, 8.5);
+        let inner = Vector::new(40.5, 24.75);
+        let named = TextureCache::new();
+        let named_scene = || {
+            iced::widget::stack![
+                cached(named.clone(), source_content(colour)).translate(place),
+                reference_pane(
+                    Some(Backdrop::of(named.clone()).with_edge(BackdropEdge::Mirror)),
+                    true,
+                    place + inner,
+                ),
+            ]
+            .into()
+        };
+        let mut window = Window::new(headless_wgpu());
+        let _ = window.frame_over(named_scene(), colour);
+        let published = window.frame_over(named_scene(), colour);
+        let root_scene = cached(
+            TextureCache::new(),
+            stack(vec![
+                source_content(colour),
+                reference_pane(Some(Backdrop::root()), true, inner),
+            ]),
+        )
+        .translate(place)
+        .into();
+        let root = Window::new(headless_wgpu()).frame_over(root_scene, colour);
+        let pixel = (40 * SIZE.width as usize + 65) * 4;
+        // This pixel lies wholly inside the pane with an opaque filtered
+        // backdrop F=[92,102,158] and destination D=[217,191,51]. The
+        // premultiplied picture is stored as P=[168,35,15,128]. Decoding
+        // RGB to linear light, 0.6*(P + (1-128/255)*F) + 0.4*D encodes
+        // to the same bytes for Root and Named.
+        assert_eq!(&published[pixel..pixel + 4], &[195, 139, 97, 255]);
+        assert_eq!(&root[pixel..pixel + 4], &[195, 139, 97, 255]);
     }
 
     #[test]

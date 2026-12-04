@@ -511,7 +511,7 @@ impl TryFrom<BigInt> for u8 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, workspace_reference_tests))]
 impl Q {
     /// One-way import from the independent reference. No production escape.
     pub(crate) fn from_reference(v: num_rational::BigRational) -> Self {

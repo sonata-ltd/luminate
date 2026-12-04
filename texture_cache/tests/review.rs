@@ -1725,12 +1725,13 @@ impl canvas::Program<(), iced::Theme, Renderer> for Stripes {
     }
 }
 
-fn snapped_in_a_context(renderer: Renderer) -> Vec<u8> {
+fn snapped_in_a_context(renderer: Renderer, pixel_snap: iced_texture_cache::PixelSnap) -> Vec<u8> {
     let size = Size::new(80.0, 40.0);
     let scene = || -> El<'static> {
         layer(stack![
             solid(Color::WHITE, 80.0, 40.0),
             layer(canvas(Stripes).width(40.0).height(20.0))
+                .pixel_snap(pixel_snap)
                 .filter_quality(iced_texture_cache::FilterQuality::Snap)
                 .transform(TransformList::new().translate(2.25, 0.0).translate_z(1.0)),
         ])
@@ -1742,64 +1743,32 @@ fn snapped_in_a_context(renderer: Renderer) -> Vec<u8> {
     window.frame(scene())
 }
 
-/// The independent reference for [`snapped_in_a_context`] on a backend
-/// blending in `space` (D62): the plane covers `[2.25, 42.25) × [0, 20)`;
-/// each of a pixel's four samples (the standard 4× positions) it covers
-/// shows the stripe texel nearest the pixel's centre (`Snap`: one texel, no
-/// blend; black at even texels, transparent past the texture), the others
-/// the white page; the resolve averages the four in the backend's space,
-/// stored either way. Every pixel, exactly.
+/// The painted stripes occupy [0, 40) × [0, 20) inside the recording's
+/// transparent padding. Their edges are texel boundaries. A pixel whose
+/// centre selects a black texel lies fully inside the projected plane, so
+/// geometric coverage leaves that texel opaque. White and padding both
+/// show white over this page.
 fn assert_snapped_in_a_context(renderer: fn() -> Renderer) {
-    const SAMPLES: [(f64, f64); 4] = [
-        (0.375, 0.125),
-        (0.875, 0.375),
-        (0.125, 0.625),
-        (0.625, 0.875),
-    ];
+    use iced_texture_cache::PixelSnap;
     set_up();
-    let space = blending::Space::of(&renderer());
-    let shot = snapped_in_a_context(renderer());
-    let mut bad = Vec::new();
-    for y in 0..40_u32 {
-        for x in 0..80_u32 {
-            let (fx, fy) = (f64::from(x), f64::from(y));
-            let texel = (fx + 0.5 - 2.25).floor();
-            let shown = if (0.0..40.0).contains(&texel) && texel.rem_euclid(2.0) < 1.0 {
-                0
-            } else {
-                255
-            };
-            let samples: Vec<u8> = SAMPLES
-                .iter()
-                .map(|(sx, sy)| {
-                    let (px, py) = (fx + sx, fy + sy);
-                    if (2.25..42.25).contains(&px) && (0.0..20.0).contains(&py) {
-                        shown
-                    } else {
-                        255
-                    }
-                })
-                .collect();
-            let want = space.average(&samples);
-            let at = ((y * 80 + x) * 4) as usize;
-            for c in 0..3 {
-                if !blending::holds(shot[at + c], want) {
-                    bad.push(format!("({x}, {y}) c{c}: {} want {want:.2}", shot[at + c]));
-                }
+    for policy in [PixelSnap::Auto, PixelSnap::Never] {
+        let shot = snapped_in_a_context(renderer(), policy);
+        for y in 0..40 {
+            for x in 0..80 {
+                let texel_x = (f64::from(x) + 0.5 - 2.25).floor() as i32;
+                let black = y < 20 && (0..40).contains(&texel_x) && texel_x % 2 == 0;
+                let want = if black { 0 } else { 255 };
+                let at = ((y * 80 + x) * 4) as usize;
+                assert_eq!(
+                    shot[at..at + 4],
+                    [want, want, want, 255],
+                    "{policy:?} at ({x}, {y})"
+                );
             }
         }
     }
-    assert!(
-        bad.is_empty(),
-        "{space:?}: {} values off the reference, first: {}",
-        bad.len(),
-        bad[..bad.len().min(6)].join("; ")
-    );
 }
 
-// Takeover 35: was `snap_in_a_context_reads_alike_on_both_backends`, CPU vs
-// GPU within 8; the edge pixel's resolve differs by 73 between the spaces
-// (D62), so each backend is checked against its own reference.
 #[test]
 fn snap_in_a_context_matches_the_reference() {
     assert_snapped_in_a_context(headless_tiny_skia);

@@ -30,9 +30,14 @@ const SHADER: &str = concat!(
     include_str!("../shader/effect.wgsl")
 );
 
-/// Terms `pairwise.wgsl`'s 17 levels hold: a sum is over taps, a halving's
-/// four or one texture's line, each far below it.
+/// Capacity of the general tap and line accumulator in `pairwise.wgsl`.
 const PAIRWISE_TERMS: u32 = 1 << 17;
+// An unwrapped filter of at most 32 taps needs only five partial sums.
+const SHORT_TAPS: usize = 9;
+const SHORT_TAP_LIMIT: u32 = 32;
+// Same four-term halving shader, with periodic addressing folded out.
+const DIRECT_HALVE: usize = shader_source::ENTRIES.len();
+const PIPELINE_COUNT: usize = DIRECT_HALVE + 1;
 const INTERMEDIATE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// The WGSL `Params`.
@@ -76,9 +81,7 @@ struct Tex {
 pub(crate) struct FilterPipelines {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    passes: [OnceLock<wgpu::RenderPipeline>; 7],
-    store: OnceLock<wgpu::RenderPipeline>,
-    native_load: OnceLock<wgpu::RenderPipeline>,
+    passes: [OnceLock<wgpu::RenderPipeline>; PIPELINE_COUNT],
     #[cfg(test)]
     general: bool,
     table: wgpu::Buffer,
@@ -273,18 +276,16 @@ fn reduced_axis_extra(halvings: bool) -> i64 {
 }
 
 impl FilterPipelines {
-    /// Construct only a pass that this store actually requests. Each pass
-    /// keeps the identical bind layout, target format and literal arithmetic.
+    /// Construct only a pass that this store actually requests.
     fn pipeline(&self, device: &wgpu::Device, entry: usize) -> &wgpu::RenderPipeline {
-        let slot = match entry {
-            7 => &self.store,
-            8 => &self.native_load,
-            _ => &self.passes[entry],
-        };
-        slot.get_or_init(|| {
+        self.passes[entry].get_or_init(|| {
             let started = std::env::var_os("LUMINATE_BENCH_PIPELINES")
                 .is_some()
                 .then(std::time::Instant::now);
+            let (entry, constants): (_, &[(&str, f64)]) = match entry {
+                DIRECT_HALVE => (3, &[("MAY_WRAP", 0.)]),
+                _ => (entry, &[]),
+            };
             let source = shader_source::source(entry);
             #[cfg(test)]
             let source = if self.general {
@@ -320,7 +321,10 @@ impl FilterPipelines {
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some(entry_point),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target,
                         blend: None,
@@ -347,8 +351,6 @@ impl FilterPipelines {
     #[cfg(test)]
     fn constructed(&self) -> usize {
         self.passes.iter().filter(|p| p.get().is_some()).count()
-            + usize::from(self.store.get().is_some())
-            + usize::from(self.native_load.get().is_some())
     }
 
     /// Builds the pipelines for a store of textures of `format`.
@@ -414,8 +416,6 @@ impl FilterPipelines {
             layout,
             pipeline_layout,
             passes: std::array::from_fn(|_| OnceLock::new()),
-            store: OnceLock::new(),
-            native_load: OnceLock::new(),
             #[cfg(test)]
             general: false,
             table,
@@ -977,6 +977,7 @@ impl FilterPipelines {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        run.flush_draws();
         run.encoder.copy_texture_to_buffer(
             last.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1148,7 +1149,8 @@ impl Run<'_> {
 
     /// Submits the commands, then returns the intermediates and buffers to
     /// the pools.
-    fn submit(self) {
+    fn submit(mut self) {
+        self.flush_draws();
         let Run {
             pipelines,
             queue,
@@ -1180,7 +1182,17 @@ fn rel(out: TexelRect, input: TexelRect) -> Option<[i32; 2]> {
     Some([offset(out.x0 - input.x0)?, offset(out.y0 - input.y0)?])
 }
 
+/// A draw awaiting its pipeline or a preceding draw in the same run.
+struct PendingDraw {
+    entry: usize,
+    target: wgpu::TextureView,
+    bindings: wgpu::BindGroup,
+    draw: bool,
+    label: &'static str,
+}
+
 struct Run<'a> {
+    pending: Vec<PendingDraw>,
     pipelines: &'a FilterPipelines,
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
@@ -1225,6 +1237,7 @@ impl Run<'_> {
         label: &'static str,
     ) -> Run<'a> {
         Run {
+            pending: Vec::new(),
             pipelines,
             device,
             queue,
@@ -1297,6 +1310,7 @@ impl Run<'_> {
         });
         let device = self.device;
         let mut run = self;
+        run.flush_draws();
         run.encoder.copy_texture_to_buffer(
             tex.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1336,9 +1350,8 @@ impl Run<'_> {
             gamma: u32::from(self.pipelines.format.is_srgb()),
             ..Params::default()
         };
-        let store = self.pipelines.pipeline(self.device, 7);
         self.draw_into(
-            store,
+            7,
             target,
             &current.view,
             None,
@@ -1459,6 +1472,7 @@ impl Run<'_> {
 
     /// Clears `tex` to transparent.
     fn clear(&mut self, tex: &Tex) {
+        self.flush_draws();
         let _ = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_texture_cache filter clear"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1516,7 +1530,17 @@ impl Run<'_> {
             "a sum of {} terms past the pairwise tree's levels",
             params.count
         );
-        let pipeline = self.pipelines.pipeline(self.device, entry);
+        let pipeline = match (entry, params.wrap) {
+            (2, 0) if params.count <= SHORT_TAP_LIMIT => SHORT_TAPS,
+            (3, 0) => DIRECT_HALVE,
+            _ => entry,
+        };
+        #[cfg(test)]
+        let pipeline = if self.pipelines.general {
+            entry
+        } else {
+            pipeline
+        };
         self.draw_into(
             pipeline,
             &out.view,
@@ -1542,7 +1566,7 @@ impl Run<'_> {
     #[allow(clippy::too_many_arguments)]
     fn draw_into(
         &mut self,
-        pipeline: &wgpu::RenderPipeline,
+        entry: usize,
         out: &wgpu::TextureView,
         input: &wgpu::TextureView,
         second: Option<&wgpu::TextureView>,
@@ -1610,6 +1634,64 @@ impl Run<'_> {
                 },
             ],
         });
+        // Compile independent first-use pipelines together once the draws
+        // are known. Already-built pipelines take the immediate encoding path.
+        if self.pending.is_empty() && self.pipelines.passes[entry].get().is_some() {
+            self.encode_draw(entry, out, &bind_group, draw, label);
+        } else {
+            self.pending.push(PendingDraw {
+                entry,
+                target: out.clone(),
+                bindings: bind_group,
+                draw,
+                label,
+            });
+        }
+    }
+
+    fn flush_draws(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            let mut needed = [false; PIPELINE_COUNT];
+            for pass in &self.pending {
+                needed[pass.entry] = self.pipelines.passes[pass.entry].get().is_none();
+            }
+            if needed.iter().filter(|&&missing| missing).count() > 1 {
+                let (pipelines, device) = (self.pipelines, self.device);
+                needed
+                    .into_par_iter()
+                    .enumerate()
+                    .for_each(|(entry, missing)| {
+                        if missing {
+                            pipelines.pipeline(device, entry);
+                        }
+                    });
+            }
+        }
+        for pass in std::mem::take(&mut self.pending) {
+            self.encode_draw(
+                pass.entry,
+                &pass.target,
+                &pass.bindings,
+                pass.draw,
+                pass.label,
+            );
+        }
+    }
+
+    fn encode_draw(
+        &mut self,
+        entry: usize,
+        out: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+        draw: bool,
+        label: &'static str,
+    ) {
+        let pipeline = self.pipelines.pipeline(self.device, entry);
         let timer = crate::timing::begin_on(self.device, self.queue, label);
         let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iced_texture_cache filter pass"),
@@ -1628,7 +1710,7 @@ impl Run<'_> {
         });
         if draw {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         drop(pass);

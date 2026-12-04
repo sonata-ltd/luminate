@@ -257,8 +257,12 @@ impl Function {
         }
     }
 
+    fn rests(&self, reader: &dyn Reader) -> bool {
+        self.leaves().iter().all(|leaf| reader.rests(*leaf))
+    }
+
     fn read(&self, reader: &dyn Reader) -> Filter {
-        if self.leaves().iter().all(|leaf| reader.rests(*leaf)) {
+        if self.rests(reader) {
             return self.target;
         }
         used(match &self.leaves {
@@ -372,25 +376,27 @@ impl Live {
         }
     }
 
-    /// Removes, from the end, functions past the target that rest at their
-    /// identities.
-    fn prune(&mut self, leaves: &mut Leaves<'_>) {
-        while self.functions.len() > self.target_len {
-            let last = self.functions.last().expect("past the target");
-            let rests = last
-                .leaves()
+    /// Keep the declared list and enough padding to include every outgoing
+    /// function that is still moving.
+    fn visible_len(&self, reader: &dyn Reader) -> usize {
+        let padding = &self.functions[self.target_len..];
+        self.target_len
+            + padding
                 .iter()
-                .all(|leaf| leaves.rests_at(*leaf, leaves.target(*leaf)));
-            if !rests {
-                break;
-            }
-            let last = self.functions.pop().expect("past the target");
-            last.release(leaves);
+                .rposition(|f| !f.rests(reader))
+                .map_or(0, |i| i + 1)
+    }
+
+    fn prune(&mut self, leaves: &mut Leaves<'_>) {
+        let keep = self.visible_len(&Now(leaves));
+        for function in self.functions.drain(keep..) {
+            function.release(leaves);
         }
     }
 
     fn read(&self, reader: &dyn Reader) -> FilterList {
-        FilterList::from_used(self.functions.iter().map(|f| f.read(reader)).collect())
+        let visible = &self.functions[..self.visible_len(reader)];
+        FilterList::from_used(visible.iter().map(|f| f.read(reader)).collect())
     }
 }
 

@@ -31,7 +31,7 @@ use crate::morph::Morph;
 use crate::morph::{MorphFrame, MorphPath};
 use crate::node::{self as scene_node, Node, Picture};
 use crate::reaction::{Activity, observe};
-use crate::record::{Composite, Record, TextureRenderer};
+use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::renderer::Backend;
 use crate::report;
 use crate::texture_cache::{TextureCache, TextureCacheId};
@@ -251,7 +251,7 @@ pub enum PixelSnap {
 /// ```
 pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     content: Element<'a, Message, Theme, Renderer>,
     /// The texture of the layer's own plane: the one given to
@@ -312,7 +312,7 @@ where
 
 impl<Message, Theme, Renderer> std::fmt::Debug for Layer<'_, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Layer")
@@ -352,7 +352,7 @@ pub fn layer<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Layer<'a, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     let mut layer = Layer::new(TextureCache::new(), content);
     layer.explicit = false;
@@ -367,14 +367,14 @@ pub fn cached<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Layer<'a, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     Layer::new(cache, content)
 }
 
 impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     /// Caches the rasterization of `content` under `cache`.
     #[must_use]
@@ -2265,7 +2265,7 @@ where
     }
 
     /// Records the content into the texture if it is stale, at the place
-    /// and scale `composite` gives it; see [`TextureRenderer::record`].
+    /// and scale `composite` gives it; see [`crate::TextureRenderer::record`].
     #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
@@ -2700,15 +2700,15 @@ struct State {
 impl State {
     fn new(cache: &TextureCache, explicit: bool) -> Self {
         let own = if explicit {
-            cache.clone()
+            cache.for_layer()
         } else {
             TextureCache::new()
         };
         Self {
             cache_id: own.id(),
             explicit,
+            node: Node::new(own.clone()),
             own,
-            node: Node::new(cache.clone()),
             member: Cell::new(false),
             recorded: Cell::new(None),
             listed: Cell::new(None),
@@ -2809,7 +2809,7 @@ fn content_hash(shape: Option<u64>, layout: Layout<'_>) -> u64 {
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Layer<'_, Message, Theme, Renderer>
 where
-    Renderer: renderer::Renderer + TextureRenderer,
+    Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -2853,11 +2853,8 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        // A layer without a cache of its own draws with the one its state
-        // keeps; every rebuilt widget is laid out before it is drawn.
-        if !self.explicit {
-            self.cache = tree.state.downcast_ref::<State>().own.clone();
-        }
+        // Every rebuild uses this tree's invalidation cursor for the cache.
+        self.cache = tree.state.downcast_ref::<State>().own.clone();
         // A new layer's shape, for the next diff to compare with.
         if tree.state.downcast_ref::<State>().shape.is_none() {
             let shape = content_shape(&tree.children[0]);
@@ -3089,7 +3086,7 @@ where
         // changes — layout, structure, a scroll offset, a report's
         // generation — the members a culled pass found are found again.
         if redraw_now.is_some() && self.culled_discovery && discovery::enabled() {
-            let found = discovery::discover(bounds, |operation| {
+            let found = discovery::discover(renderer, bounds, |operation| {
                 self.content
                     .as_widget_mut()
                     .operate(content_tree, layout, renderer, operation);
@@ -3395,7 +3392,7 @@ impl<'a, Message, Theme, Renderer> From<Layer<'a, Message, Theme, Renderer>>
 where
     Message: 'a,
     Theme: 'a,
-    Renderer: renderer::Renderer + TextureRenderer + 'a,
+    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(cached: Layer<'a, Message, Theme, Renderer>) -> Self {
         Element::new(cached)

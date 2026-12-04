@@ -1098,6 +1098,7 @@ mod tests {
     /// rounding), and the ramps' bytes differ somewhere (fail-first: the
     /// same test with the switch off fails the equality).
     #[test]
+    #[cfg(workspace_reference_tests)]
     fn exact_coverage_stores_the_reference_bytes() {
         struct Restore(bool);
         impl Drop for Restore {

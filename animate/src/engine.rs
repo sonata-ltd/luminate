@@ -168,13 +168,24 @@ fn report_reuse(key: MotionKey, mismatch: Mismatch) {
     log::error!("{key:?} {message}; it is given a fresh track");
 }
 
+/// Per-key state shared by all handles, so retargets reach earlier handles.
+enum SegmentState {
+    Ends(Arc<dyn Any + Send + Sync>),
+    Structured(Arc<dyn Source>),
+}
+
+impl SegmentState {
+    fn erased(&self) -> Arc<dyn Any + Send + Sync> {
+        match self {
+            Self::Ends(ends) => Arc::clone(ends),
+            Self::Structured(group) => group.clone(),
+        }
+    }
+}
+
 struct Engine {
     tracks: Mutex<HashMap<MotionKey, Arc<Track>>>,
-    /// The two ends of each [`Motion::transition`], by key: an
-    /// `Arc<ArcSwap<Segment<T>>>` with its `T` erased. Every handle on the
-    /// key shares it, so a retarget reaches handles made before it. Dropped
-    /// with the key's track.
-    segments: Mutex<HashMap<MotionKey, Arc<dyn Any + Send + Sync>>>,
+    segments: Mutex<HashMap<MotionKey, SegmentState>>,
     /// Counts `view()` builds. This is the garbage collector's clock. See
     /// [`GC_IDLE_BUILDS`].
     build: AtomicU64,
@@ -453,7 +464,7 @@ impl Motion {
         let existing = (!created)
             .then(|| segments.get(&key))
             .flatten()
-            .and_then(|erased| Arc::clone(erased).downcast::<Shared<T>>().ok());
+            .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
         let build = self.0.build.load(Ordering::Relaxed);
         let shared = if let Some(shared) = existing {
             let mut working = crate::structured::lock(&shared);
@@ -510,8 +521,7 @@ impl Motion {
                 anchor: Arc::clone(&anchor),
                 clock: Arc::clone(&self.0.clock),
             });
-            let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&shared) as _;
-            let _ = segments.insert(key, erased);
+            let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
             shared
         };
         drop(segments);
@@ -797,7 +807,7 @@ impl Motion {
         let existing = (!created)
             .then(|| segments.get(&key))
             .flatten()
-            .map(|erased| Arc::clone(erased).downcast::<ArcSwap<S>>());
+            .map(|state| state.erased().downcast::<ArcSwap<S>>());
 
         let segment = match existing {
             // `track_in` hands back an existing track only when its ends are
@@ -823,8 +833,7 @@ impl Motion {
             }
             None => {
                 let segment = Arc::new(ArcSwap::from_pointee(fresh(track.run())));
-                let erased: Arc<dyn Any + Send + Sync> = Arc::clone(&segment) as _;
-                let _ = segments.insert(key, erased);
+                let _ = segments.insert(key, SegmentState::Ends(segment.clone()));
                 segment
             }
         };
@@ -1153,22 +1162,32 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // A track is collectable only when nobody but this map holds it, it
-        // has stopped, and no build has touched it for a while. The handle
-        // count is what makes a stored `Anim` a real reference.
-        tracks.retain(|_, track| {
-            Arc::strong_count(track) > 1
-                || (!track.is_settled() && !track.is_forever())
-                || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
-        });
-
-        // A transition's ends go with its track. Lock order: tracks, then
-        // segments, as nowhere takes them the other way round.
-        self.0
+        let mut segments = self
+            .0
             .segments
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|key, _| tracks.contains_key(key));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_or_recent = |track: &Track| {
+            (!track.is_settled() && !track.is_forever())
+                || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
+        };
+        let keep_track =
+            |track: &Arc<Track>| Arc::strong_count(track) > 1 || active_or_recent(track);
+
+        // A group owns its anchor and leaves. Release it before counting
+        // track references, once no handle owns it and all its tracks can go.
+        segments.retain(|key, state| match state {
+            SegmentState::Ends(_) => tracks.get(key).is_some_and(keep_track),
+            SegmentState::Structured(group) => {
+                if Arc::strong_count(group) > 1 {
+                    return true;
+                }
+                let mut keep = false;
+                group.for_each(&mut |track| keep |= active_or_recent(track));
+                keep
+            }
+        });
+        tracks.retain(|_, track| keep_track(track));
     }
 
     /// Runs [`collect`](Self::collect) once per view build rather than once

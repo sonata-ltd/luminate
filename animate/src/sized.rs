@@ -12,10 +12,13 @@
 //!
 //! Its renderer must implement [`DeviceGrid`]. A renderer that knows its
 //! window's current scale returns it, keeping differently scaled windows on
-//! independent grids. Raw iced renderers use `None` and retain the legacy
-//! process-wide [`scale_factor`] fallback.
+//! independent grids. The examples use iced's stock renderer. Enable the
+//! matching `wgpu` and/or `tiny-skia` features for its [`DeviceGrid`]
+//! implementation, which uses the process-wide [`scale_factor`] fallback.
 //!
 //! ```
+//! # #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+//! # {
 //! use iced::widget::text;
 //! use iced::Padding;
 //! use iced_animate::widget::sized;
@@ -38,6 +41,7 @@
 //!     .height(s.row_height)
 //!     .padding(s.row_pad)
 //!     .into();
+//! # }
 //! ```
 //!
 //! The child needs to know nothing about animation.
@@ -251,6 +255,8 @@ where
     /// one.
     ///
     /// ```
+    /// # #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    /// # {
     /// use iced::Vector;
     /// use iced::widget::text;
     /// use iced_animate::widget::sized;
@@ -264,6 +270,7 @@ where
     /// let drop_in = m.to(key!(), QUICK, target);
     ///
     /// let _: iced::Element<'_, ()> = sized(text("label")).offset(drop_in).into();
+    /// # }
     /// ```
     #[must_use]
     pub fn offset(mut self, offset: impl Into<Anim<Vector>>) -> Self {
@@ -316,6 +323,8 @@ where
     /// finished.
     ///
     /// ```
+    /// # #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    /// # {
     /// use iced::widget::text;
     /// use iced_animate::widget::sized;
     /// use iced_animate::{curves::FADE, key, Motion};
@@ -326,6 +335,7 @@ where
     /// let leaving = m.retire(key!(), FADE, 0.0_f32);
     ///
     /// let _: iced::Element<'_, ()> = sized(text("row")).collapse(leaving).into();
+    /// # }
     /// ```
     #[must_use]
     pub fn collapse(mut self, factor: impl Into<Anim<f32>>) -> Self {
@@ -361,6 +371,8 @@ where
     /// its text behind, and snapping it only makes the motion coarser.
     ///
     /// ```
+    /// # #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    /// # {
     /// use iced::widget::text;
     /// use iced_animate::widget::sized;
     /// use iced_animate::{curves::SMOOTH, key, Motion};
@@ -374,6 +386,7 @@ where
     ///     .height(height)
     ///     .pixel_snap(true)
     ///     .into();
+    /// # }
     /// ```
     #[must_use]
     pub fn pixel_snap(mut self, snap: bool) -> Self {
@@ -1301,7 +1314,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "wgpu", feature = "tiny-skia"))]
 /// Tests that drive the widget through `iced_test`.
 mod simulator_tests {
     use std::time::Duration;

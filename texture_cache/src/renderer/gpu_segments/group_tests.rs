@@ -92,13 +92,13 @@ fn compositor_gpu_windows_isolate_the_same_cache_in_both_draw_orders() {
         iced_core::Color::from_rgba8(37, 149, 233, 0.37),
     );
     let original = first.stored_texture_bytes(source.id()).unwrap();
-    let image = crate::TextureRenderer::export_transfer_image(&first, &source).unwrap();
+    let image = crate::SnapshotRenderer::export_transfer_image(&first, &source).unwrap();
     assert_eq!(
         image.encoding,
         crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8
     );
     assert_eq!(&*image.bytes, original.1.as_slice());
-    let imported = crate::TextureRenderer::import_transfer_image(&second, &image).unwrap();
+    let imported = crate::SnapshotRenderer::import_transfer_image(&second, &image).unwrap();
     assert_eq!(second.stored_texture_bytes(imported.id()), Some(original));
 }
 
@@ -491,6 +491,7 @@ fn production_post_filter_graph_stores_c_then_folds_g_regionally() {
         for forced in [false, true] {
             renderer.reset(logical);
             let primary = primary_mut(&mut renderer);
+            primary.wgpu_segments.cache = crate::glass_graph::RunCache::default();
             primary.enqueue_gpu_glass(candidate.clone(), Affine::IDENTITY);
             let actual = with_forced_cpu_decisions(forced, || {
                 Headless::screenshot(&mut renderer, physical, 1., background)
@@ -524,6 +525,8 @@ fn production_post_filter_graph_stores_c_then_folds_g_regionally() {
     for forced in [false, true] {
         renderer.reset(logical);
         let primary = primary_mut(&mut renderer);
+        // Each correction mode must construct its own bounded filter output.
+        primary.wgpu_segments.cache = crate::glass_graph::RunCache::default();
         primary.enqueue_gpu_glass(streamed_run.clone(), Affine::IDENTITY);
         let actual = with_forced_cpu_decisions(forced, || {
             Headless::screenshot(&mut renderer, physical, 1., background)
@@ -542,7 +545,7 @@ fn production_post_filter_graph_stores_c_then_folds_g_regionally() {
     // The output side is independently bounded. Keep the authored visible G
     // role at three texels, but ask the exact filter job to retain a
     // forty-texel logical G store under a sixteen-texel limit. Only storage
-    // changes: the first three output texels and the final fold must remain
+    // changes: the three visible output texels and the final fold must remain
     // identical, while the dedicated counter proves no singular G texture
     // was hidden behind the public graph path.
     let mut oversized_g_run = run.clone();
@@ -558,31 +561,42 @@ fn production_post_filter_graph_stores_c_then_folds_g_regionally() {
     );
     let oversized_job = crate::effect::FilterJob::new(
         Arc::new(oversized_filter.filter.plan(1.0)),
-        (0, 0),
+        (-11, 0),
         Size::new(40, 1),
         1.0,
         None,
     );
+    // Place the visible texels at store indices 11..14, across the 12-texel
+    // ownership boundary. The padded store still uses one texel per unit.
+    let mut padded_output = oversized_filter.output_planes[0].clone();
+    padded_output.bounds.x = oversized_job.offset().0 as f32;
+    padded_output.bounds.width = oversized_job.size().width as f32;
+    oversized_filter.parts[0].output = padded_output.clone();
+    oversized_filter.output_planes[0] = padded_output;
     oversized_filter.parts[0].job = oversized_job;
-    let before_multipart = crate::testing::multipart_gpu_filter_outputs();
-    crate::testing::simulate_max_texture_size(Some(16));
-    for forced in [false, true] {
-        renderer.reset(logical);
-        let primary = primary_mut(&mut renderer);
-        primary.enqueue_gpu_glass(oversized_g_run.clone(), Affine::IDENTITY);
-        let actual = with_forced_cpu_decisions(forced, || {
-            Headless::screenshot(&mut renderer, physical, 1., background)
-        });
-        assert_eq!(
-            actual, expected,
-            "multipart logical G; forced correction={forced}",
-        );
+    for limit in [None, Some(16)] {
+        crate::testing::simulate_max_texture_size(limit);
+        for forced in [false, true] {
+            let before_multipart = crate::testing::multipart_gpu_filter_outputs();
+            renderer.reset(logical);
+            let primary = primary_mut(&mut renderer);
+            primary.wgpu_segments.cache = crate::glass_graph::RunCache::default();
+            primary.enqueue_gpu_glass(oversized_g_run.clone(), Affine::IDENTITY);
+            let actual = with_forced_cpu_decisions(forced, || {
+                Headless::screenshot(&mut renderer, physical, 1., background)
+            });
+            assert_eq!(
+                actual, expected,
+                "oversized logical G; limit={limit:?}, forced correction={forced}",
+            );
+            assert_eq!(
+                crate::testing::multipart_gpu_filter_outputs() - before_multipart,
+                u64::from(limit.is_some()),
+                "oversized G storage partition; limit={limit:?}, forced correction={forced}",
+            );
+        }
     }
     crate::testing::simulate_max_texture_size(None);
-    assert!(
-        crate::testing::multipart_gpu_filter_outputs() >= before_multipart + 2,
-        "both normal and forced-correction runs retained bounded G windows",
-    );
 
     // Exercise the production C→G filter stage's empty-output case too.
     // Opacity zero leaves a transparent G allocation, but Reader coverage
@@ -1971,6 +1985,112 @@ fn bounded_authored_history_restores_every_native_byte_in_both_stores() {
             crate::renderer::read_back(gpu, &view, output_size),
             subregion,
             "{format:?} exact crossing of a native tile seam"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_reader_budget_keeps_ordinary_planes_and_other_readers() {
+    use crate::runs::GlassBackdrop;
+    use iced_core::Renderer as _;
+
+    let mut renderer = headless();
+    let source = TextureCache::new();
+    let size = Size::new(2, 1);
+    assert!(crate::testing::write_texture_bytes(
+        &mut renderer,
+        &source,
+        size,
+        &[255, 0, 0, 255].repeat(2)
+    ));
+    let root = primary(&renderer).root.clone();
+    let bounds = Rectangle::with_size(Size::new(4., 1.));
+    let wide = Rectangle::with_size(Size::new(256., 1.));
+    let sampling =
+        crate::snapshot_mip::Sampling::filtered(size, vec![(source.clone(), (0, 0), size)])
+            .unwrap();
+    let draw = |renderer: &mut crate::Renderer, run| {
+        renderer.reset(bounds);
+        primary_mut(renderer).enqueue_gpu_glass(run, Affine::IDENTITY);
+        renderer.screenshot(Size::new(4, 1), 1., Color::from_rgb8(0, 0, 255))
+    };
+    let good = clear_prefix_run(&root, &TextureCache::new(), &source, bounds);
+    let expected = draw(&mut renderer, good.clone());
+    assert_eq!(
+        expected,
+        [
+            [0, 255, 255, 255],
+            [0, 255, 255, 255],
+            [255, 255, 0, 255],
+            [255, 255, 0, 255]
+        ]
+        .concat()
+    );
+    for (snapshot, point_only) in [(true, false), (true, true), (false, false)] {
+        let mut run = good.clone();
+        let mut extra = clear_prefix_run(&root, &TextureCache::new(), &source, wide)
+            .elements
+            .pop()
+            .unwrap();
+        let glass = extra.plane.glass.as_mut().unwrap();
+        glass.backdrop = GlassBackdrop::Named(crate::node::NamedGlassSource {
+            source: source.id(),
+            cache: source.clone(),
+            size,
+            source_scale: 1.,
+            space: crate::node::NamedSourceSpace::Target,
+            to_target: if snapshot && !point_only {
+                Matrix3d::with_scale(1., 0.5, 1.)
+            } else {
+                Matrix3d::with_scale(256., 1., 1.)
+            },
+            filter: crate::FilterQuality::Bilinear,
+            filter_scale: 1.,
+            lattice_shift: (0, 0),
+            window: None,
+            sample_family: 0,
+            sample_owned: None,
+            sample_read: None,
+            snapshot: snapshot.then(|| sampling.clone()),
+            snapshot_area: None,
+            source_clip: None,
+            destination_clip: None,
+            epoch: 1,
+            placement_epoch: 1,
+        });
+        // The later root must replan its behind operands when the wide reader
+        // is rejected. A partial old graph would invert the wrong pixels.
+        run.elements[1].block = 2;
+        run.elements.insert(1, extra);
+        let admitted = draw(&mut renderer, run.clone());
+        assert_ne!(
+            admitted, expected,
+            "wide reader was visible, snapshot={snapshot}"
+        );
+        // Force a fresh evaluation even for the byte-identical point case.
+        let GlassBackdrop::Named(named) =
+            &mut run.elements[1].plane.glass.as_mut().unwrap().backdrop
+        else {
+            unreachable!()
+        };
+        named.epoch += 1;
+        let limit = &crate::glass_graph::TEST_READER_BUDGET;
+        renderer.reset(bounds);
+        let previous = limit.get();
+        if snapshot {
+            limit.set(1024);
+        }
+        primary_mut(&mut renderer).enqueue_gpu_glass(run, Affine::IDENTITY);
+        // Constrain just the stage under test. A skipped enqueue check must
+        // not pass by triggering the independent deferred planning limit.
+        limit.set(if snapshot { previous } else { 1024 });
+        let actual = renderer.screenshot(Size::new(4, 1), 1., Color::from_rgb8(0, 0, 255));
+        limit.set(previous);
+        assert_eq!(
+            actual,
+            if point_only { &admitted } else { &expected }.as_slice(),
+            "snapshot={snapshot} point_only={point_only}"
         );
     }
 }

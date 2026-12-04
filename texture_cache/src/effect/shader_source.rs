@@ -1,6 +1,6 @@
 //! Closed, per-pass filter source selection. Arithmetic stays literal WGSL.
 
-pub(super) const ENTRIES: [&str; 9] = [
+pub(super) const ENTRIES: [&str; 10] = [
     "fs_load_units",
     "fs_matrix",
     "fs_taps",
@@ -10,12 +10,13 @@ pub(super) const ENTRIES: [&str; 9] = [
     "fs_line",
     "fs_store",
     "fs_load_native",
+    "fs_short_taps",
 ];
 
 pub(super) fn source(entry: usize) -> String {
     assert!(entry < ENTRIES.len(), "invalid filter shader entry");
     let mut out = String::new();
-    if matches!(entry, 2 | 3 | 4 | 6) {
+    if matches!(entry, 2 | 6) {
         out.push_str(include_str!("../shader/pairwise.wgsl"));
     }
     if entry == 1 {
@@ -43,6 +44,7 @@ fn sections(source: &str, entry: usize) -> String {
                     "load_native" => 8,
                     "matrix" => 1,
                     "taps" => 2,
+                    "short_taps" => 9,
                     "halve" => 3,
                     "reconstruct" => 4,
                     "shadow" => 5,
@@ -115,7 +117,7 @@ mod tests {
                     .any(|(_, f)| f.name.as_deref() == Some(name))
             };
             assert_eq!(has("divide"), entry == 1);
-            assert_eq!(has("pairwise_push"), matches!(entry, 2 | 3 | 4 | 6));
+            assert_eq!(has("pairwise_push"), matches!(entry, 2 | 6));
             assert_eq!(has("stored"), entry == 0);
             assert_eq!(has("mask"), matches!(entry, 0 | 8));
             assert_eq!(has("to_working_units"), matches!(entry, 0 | 8));
