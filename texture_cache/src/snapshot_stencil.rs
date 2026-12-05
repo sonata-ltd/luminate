@@ -808,7 +808,7 @@ pub(crate) fn mapped_class(
         let rows = rows::<N>(&input)?;
         let total = measure(&points, None)?;
         if total.sign()? != Ordering::Greater {
-            return None;
+            return Some(Class::Point);
         }
         if visible == 1. && points.len() == 4 {
             let shape = Geometry {
@@ -931,7 +931,15 @@ pub(crate) fn boundary_plan(
         let rows = rows::<N>(input)?;
         let total = measure(&polygon, Some(&rows[2]))?;
         if total.sign()? != Ordering::Greater {
-            return None;
+            // Edge extension can clamp the entire destination cell to a
+            // line or a point. Its area mean has no denominator, so retain
+            // the primary sampler for this pixel.
+            return Some(Plan {
+                class: Class::Point,
+                visible,
+                first: vec![],
+                second: vec![],
+            });
         }
         let rectangle = axis_rectangle(&polygon);
         let shape = Geometry {

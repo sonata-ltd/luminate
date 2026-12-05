@@ -7,14 +7,11 @@
 //! `n·step`, a polygon of up to `4n` edges — five squares at 18°, ten at
 //! 9°, past the 16 vertices a clip used to keep. The expected frame is
 //! computed here from those squares alone: their intersection, in `f64`,
-//! and each device pixel covered by the product, over its edges, of
-//! `clamp(0.5 + d, 0, 1)` (`d` the pixel centre's signed distance to the
-//! edge), the rule `clip.rs` states (`space::clip`). The member is white,
-//! larger than every square, over black.
-//!
-//! Each backend is held EXACTLY to that coverage in its own blending space
-//! (D62: linear light on wgpu, encoded bytes on tiny-skia), every 8-bit
-//! store either byte around its exact value (`space::composite`).
+//! and the covered fraction of each device pixel. Composition runs integrate
+//! the pixel area and use a 32 × 32 stratified sample for dense arrangements.
+//! Separate GPU composites multiply the edges' signed-distance ramps.
+//! The member is white, larger than every square, over black. Each backend
+//! blends in its own space (linear light on wgpu, encoded bytes on tiny-skia).
 //!
 //! The counters and settings are the drawing thread's (see `testing`), so
 //! the tests run in parallel.
@@ -179,9 +176,31 @@ fn nest_polygon(depth: usize, step: f32, side: f32, centre: (f64, f64)) -> clip:
     polygon.expect("a nest is at least one deep")
 }
 
-/// [`nest_polygon`] as half-planes.
-fn nest_planes(depth: usize, step: f32, side: f32, centre: (f64, f64)) -> Vec<(f64, f64, f64)> {
-    clip::half_planes(&nest_polygon(depth, step, side, centre))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipPath {
+    CompositionRun,
+    PlaneStorage,
+}
+
+/// Independent dense-coverage reference. Only edges crossing the pixel can
+/// affect its strata; the caller has already found a partial intersection.
+fn stratified_area(planes: &[(f64, f64, f64)], x: u32, y: u32) -> f64 {
+    let edges: Vec<_> = planes
+        .iter()
+        .filter_map(|&(a, b, c)| {
+            let origin = a * f64::from(x) + b * f64::from(y) + c;
+            (origin + a.min(0.0) + b.min(0.0) < 0.0).then_some((a, b, origin))
+        })
+        .collect();
+    let mut hits = 0;
+    for row in 0..32 {
+        for col in 0..32 {
+            let u = (f64::from(32 * col + (13 * row) % 32) + 0.5) / 1024.0;
+            let v = (f64::from(32 * row + (19 * col) % 32) + 0.5) / 1024.0;
+            hits += i32::from(edges.iter().all(|&(a, b, c)| a * u + b * v + c >= 0.0));
+        }
+    }
+    f64::from(hits) / 1024.0
 }
 
 /// The bytes each pixel of the grid may hold in `space` (every channel
@@ -189,15 +208,16 @@ fn nest_planes(depth: usize, step: f32, side: f32, centre: (f64, f64)) -> Vec<(f
 /// nest's clip over black — and, in a group at `opacity`, that stored in
 /// the group's surface, then composited at `opacity` over the window's
 /// white.
-fn expected(
-    space: Space,
-    columns: usize,
-    rows: usize,
-    depth: usize,
-    step: f32,
-    side: f32,
-    opacity: f32,
-) -> Vec<(u8, u8)> {
+fn expected(space: Space, case: &Case, path: ClipPath) -> Vec<[(u8, u8); 2]> {
+    let Case {
+        columns,
+        rows,
+        depth,
+        step,
+        side,
+        opacity,
+        ..
+    } = *case;
     let (width, height) = (
         (columns as f32 * side) as usize,
         (rows as f32 * side) as usize,
@@ -212,22 +232,37 @@ fn expected(
             nest_polygon(depth, step, side, centre)
         })
         .collect();
-    let mut out = vec![(0, 0); width * height];
+    let planes: Vec<_> = nests.iter().map(|nest| clip::half_planes(nest)).collect();
+    let mut out = Vec::with_capacity(width * height);
     for y in 0..height {
         for x in 0..width {
             let (column, row) = (x / side as usize, y / side as usize);
-            // Finish pass RUNSON (D77/D93, runs on): the exact area of the
-            // pixel the nest covers; the model was the centre ramps.
-            let covered = clip::area(&nests[row * columns + column], x as u32, y as u32);
-            let (lo, hi) = opaque_over(space, 255, covered, 0);
-            out[y * width + x] = if opacity < 1.0 {
-                // Each byte the surface may hold, composited at `opacity`.
-                (lo..=hi)
-                    .map(|t| opaque_over(space, t, f64::from(opacity), 255))
-                    .fold((u8::MAX, u8::MIN), |(a, b), (c, d)| (a.min(c), b.max(d)))
-            } else {
-                (lo, hi)
+            let nest = row * columns + column;
+            let covered = match path {
+                ClipPath::CompositionRun => clip::area(&nests[nest], x as u32, y as u32),
+                ClipPath::PlaneStorage => clip::coverage(&planes[nest], x as u32, y as u32),
             };
+            let analytic = opaque_over(space, 255, covered, 0);
+            // A run may cross the arrangement budget where several layers
+            // inherit the same edge. Only the independently rounded sample
+            // is an alternative to the analytic store. Intermediate bytes
+            // need not be valid stores of either coverage.
+            let sampled = if path == ClipPath::CompositionRun && covered > 0.0 && covered < 1.0 {
+                let fraction = stratified_area(&planes[nest], x as u32, y as u32);
+                let byte = space.over(255, fraction, 0).round() as u8;
+                (byte, byte)
+            } else {
+                analytic
+            };
+            out.push([analytic, sampled].map(|(lo, hi)| {
+                if opacity < 1.0 {
+                    (lo..=hi)
+                        .map(|t| opaque_over(space, t, f64::from(opacity), 255))
+                        .fold((u8::MAX, u8::MIN), |(a, b), (c, d)| (a.min(c), b.max(d)))
+                } else {
+                    (lo, hi)
+                }
+            }));
         }
     }
     out
@@ -235,16 +270,23 @@ fn expected(
 
 /// The pixels of `shot` (`width` wide) whose colour channels are not in
 /// their `expected` range: how many, and the first few.
-fn misses(shot: &[u8], expected: &[(u8, u8)], width: usize) -> (usize, Vec<String>) {
+fn misses<const N: usize>(
+    shot: &[u8],
+    expected: impl IntoIterator<Item = [(u8, u8); N]>,
+    width: usize,
+) -> (usize, Vec<String>) {
     let (mut count, mut first) = (0, Vec::new());
-    for (index, &(lo, hi)) in expected.iter().enumerate() {
+    for (index, ranges) in expected.into_iter().enumerate() {
         let at = index * 4;
         let got = &shot[at..at + 3];
-        if got.iter().any(|g| !(lo..=hi).contains(g)) {
+        if !ranges
+            .iter()
+            .any(|&(lo, hi)| got.iter().all(|g| (lo..=hi).contains(g)))
+        {
             count += 1;
             if first.len() < 6 {
                 first.push(format!(
-                    "({}, {}) {got:?} want {lo}..={hi}",
+                    "({}, {}) {got:?} want one of {ranges:?}",
                     index % width,
                     index / width
                 ));
@@ -319,12 +361,19 @@ const CASES: [Case; 4] = [
 
 /// Every case, four frames each in one window: each frame exactly the
 /// geometry in the backend's own space (see [`expected`]), and the same as
-/// the first (composition runs on: the exact-area contract) — the retained
+/// the first — the retained
 /// scene (and the group's retained surface)
 /// survive; at rest, no clip is allocated again. Returns the last frame of
 /// each case.
-fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
-    iced_texture_cache::testing::composition_runs(true);
+fn assert_deep_clips_are_exact(renderer: fn() -> Renderer, path: ClipPath) -> Vec<Vec<u8>> {
+    struct RestoreRuns(bool);
+    impl Drop for RestoreRuns {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::composition_runs(self.0);
+        }
+    }
+    let _restore = RestoreRuns(iced_texture_cache::testing::composition_runs_enabled());
+    iced_texture_cache::testing::composition_runs(path == ClipPath::CompositionRun);
     let mut shots = Vec::new();
     for case in &CASES {
         let Case {
@@ -339,9 +388,9 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
         let size = Size::new(columns as f32 * side, rows as f32 * side);
         let mut window = Window::new(renderer(), size);
         let space = Space::of(&window.renderer);
-        let want = expected(space, columns, rows, depth, step, side, opacity);
+        let want = expected(space, case, path);
         let first = window.frame(scene(columns, rows, depth, step, side, opacity));
-        let (count, at) = misses(&first, &want, size.width as usize);
+        let (count, at) = misses(&first, want, size.width as usize);
         assert!(
             count == 0,
             "{name} ({space:?}): {count} pixels off the geometry, first {at:?}"
@@ -367,7 +416,7 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
 
 #[test]
 fn deep_clips_are_exact() {
-    let _ = assert_deep_clips_are_exact(headless_tiny_skia);
+    let _ = assert_deep_clips_are_exact(headless_tiny_skia, ClipPath::CompositionRun);
 }
 
 mod gpu {
@@ -387,7 +436,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn deep_clips_are_exact() {
-        let _ = assert_deep_clips_are_exact(headless_wgpu);
+        let _ = assert_deep_clips_are_exact(headless_wgpu, ClipPath::CompositionRun);
     }
 
     /// Clip storage past the device's limit: a frame with more planes than
@@ -407,12 +456,12 @@ mod gpu {
             }
         }
         let _reset = Reset;
-        let unlimited = assert_deep_clips_are_exact(headless_wgpu);
+        let unlimited = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
         for (texture, limit) in [(false, 64), (true, 1024)] {
             iced_texture_cache::testing::force_clip_texture(texture);
             iced_texture_cache::testing::simulate_clip_plane_limit(Some(limit));
             let pages = iced_texture_cache::testing::clip_pages();
-            let limited = assert_deep_clips_are_exact(headless_wgpu);
+            let limited = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
             assert!(
                 iced_texture_cache::testing::clip_pages() > pages,
                 "texture {texture}: the frame took more than one page"
@@ -435,7 +484,7 @@ mod gpu {
             iced_texture_cache::testing::simulate_clip_plane_limit(Some(8));
             iced_texture_cache::testing::simulate_clip_mask_tile(tile);
             let made = iced_texture_cache::testing::clip_masks_made();
-            let masked = assert_deep_clips_are_exact(headless_wgpu);
+            let masked = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
             assert!(
                 iced_texture_cache::testing::clip_masks_made() > made,
                 "the masks were made"
@@ -458,22 +507,24 @@ mod gpu {
 
     /// Overlapping clipped composites (two nests, one over the other, the
     /// upper at 0.7) and moving clips (the nest turned further each
-    /// frame): drawn from coverage masks under an 8-plane store, as with
-    /// the planes, frame after frame; and the planes on wgpu and the CPU
-    /// each exactly the geometry in its own space (D62; until takeover 38
-    /// the CPU's frames were compared with the masks' within a step, which
-    /// the two spaces part by up to 74).
+    /// frame). An 8-plane store forces tiled masks. Check their reuse at
+    /// rest, their replacement on movement, and all three renderings
+    /// against the geometry in each backend's blending space.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn masked_clips_overlap_and_move_as_planes_do() {
-        struct Reset;
+        struct Reset(bool);
         impl Drop for Reset {
             fn drop(&mut self) {
+                iced_texture_cache::testing::composition_runs(self.0);
                 iced_texture_cache::testing::simulate_clip_plane_limit(None);
                 iced_texture_cache::testing::simulate_clip_mask_tile(None);
             }
         }
-        let _reset = Reset;
+        let _reset = Reset(iced_texture_cache::testing::composition_runs_enabled());
+        // Composition runs integrate these clips directly. Exercise the
+        // separate composite that reads planes or samples a mask tile.
+        iced_texture_cache::testing::composition_runs(false);
         let size = Size::new(160.0, 160.0);
         let overlapping = |step: f32| -> El<'static> {
             stack![
@@ -487,22 +538,38 @@ mod gpu {
             ]
             .into()
         };
-        let run = |renderer: Renderer, limited: bool| -> Vec<Vec<u8>> {
+        let run = |renderer: fn() -> Renderer, limited: bool| -> Vec<Vec<u8>> {
+            use iced_texture_cache::testing::clip_masks_made;
             iced_texture_cache::testing::simulate_clip_plane_limit(limited.then_some(8));
             iced_texture_cache::testing::simulate_clip_mask_tile(limited.then_some(48));
-            let mut window = Window::new(renderer, size);
+            let mut window = Window::new(renderer(), size);
             (0..4)
-                .map(|frame| window.frame(overlapping(12.0 + 4.5 * frame as f32)))
+                .map(|frame| {
+                    let step = 12.0 + 4.5 * frame as f32;
+                    let before = clip_masks_made();
+                    let shot = window.frame(overlapping(step));
+                    let made = clip_masks_made();
+                    if limited {
+                        assert!(made > before, "frame {frame}: changed clips need new masks");
+                        assert!(
+                            window.frame(overlapping(step)) == shot,
+                            "frame {frame}: unchanged clips drew differently"
+                        );
+                        assert_eq!(
+                            clip_masks_made(),
+                            made,
+                            "frame {frame}: unchanged masks were rebuilt"
+                        );
+                    } else {
+                        assert_eq!(made, before, "frame {frame}: unlimited clips used a mask");
+                    }
+                    shot
+                })
                 .collect()
         };
-        let planes = run(headless_wgpu(), false);
-        let made = iced_texture_cache::testing::clip_masks_made();
-        let masked = run(headless_wgpu(), true);
-        assert!(
-            iced_texture_cache::testing::clip_masks_made() > made,
-            "the masks were made"
-        );
-        let cpu = run(headless_tiny_skia(), false);
+        let planes = run(headless_wgpu, false);
+        let masked = run(headless_wgpu, true);
+        let cpu = run(headless_tiny_skia, false);
         for frame in 0..4 {
             let (most, count) = differ(&planes[frame], &masked[frame]);
             assert!(
@@ -510,19 +577,24 @@ mod gpu {
                 "frame {frame}: mask against planes {most}, {count} bytes"
             );
             let step = 12.0 + 4.5 * frame as f32;
-            for (space, shot) in [
-                (Space::Linear, &planes[frame]),
-                (Space::Encoded, &cpu[frame]),
+            let gpu_want = overlapping_expected(Space::Linear, step);
+            let cpu_want = overlapping_expected(Space::Encoded, step);
+            for (path, shot, want) in [
+                ("planes", &planes[frame], &gpu_want),
+                ("masks", &masked[frame], &gpu_want),
+                ("software", &cpu[frame], &cpu_want),
             ] {
-                let want = overlapping_expected(space, step);
-                let (count, at) = misses(shot, &want, 160);
+                let (count, at) = misses(shot, want.iter().map(|&range| [range]), 160);
                 assert!(
                     count == 0,
-                    "frame {frame} ({space:?}): {count} pixels off the geometry, first {at:?}"
+                    "frame {frame} ({path}): {count} pixels off the geometry, first {at:?}"
                 );
             }
         }
-        assert!(planes[0] != planes[3], "the clips moved");
+        assert!(
+            planes.windows(2).all(|pair| pair[0] != pair[1]),
+            "the clips moved on every step"
+        );
     }
 
     /// The bytes each pixel of `masked_clips_overlap_and_move_as_planes_do`'s
@@ -531,13 +603,22 @@ mod gpu {
     /// stored in the group's transparent surface (`space::into_transparent`),
     /// composited at 0.7.
     fn overlapping_expected(space: Space, step: f32) -> Vec<(u8, u8)> {
-        let lower = nest_planes(5, step, 120.0, (64.0, 64.0));
-        let upper = nest_planes(6, step * 0.8, 120.0, (96.0, 90.0));
+        // Separate GPU composites multiply plane ramps. The software
+        // composite integrates the polygon over each pixel.
+        let coverage = |polygon: clip::Polygon| {
+            let planes = clip::half_planes(&polygon);
+            move |x, y| match space {
+                Space::Linear => clip::coverage(&planes, x, y),
+                Space::Encoded => clip::area(&polygon, x, y),
+            }
+        };
+        let lower = coverage(nest_polygon(5, step, 120.0, (64.0, 64.0)));
+        let upper = coverage(nest_polygon(6, step * 0.8, 120.0, (96.0, 90.0)));
         let mut out = Vec::with_capacity(160 * 160);
         for y in 0..160 {
             for x in 0..160 {
-                let (lo, hi) = opaque_over(space, 255, clip::coverage(&lower, x, y), 0);
-                let texels = into_transparent(space, 255, clip::coverage(&upper, x, y));
+                let (lo, hi) = opaque_over(space, 255, lower(x, y), 0);
+                let texels = into_transparent(space, 255, upper(x, y));
                 out.push(
                     (lo..=hi)
                         .flat_map(|under| {
@@ -559,7 +640,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn clips_in_a_texture_draw_as_clips_in_a_buffer() {
-        let in_buffer = assert_deep_clips_are_exact(headless_wgpu);
+        let in_buffer = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
         let allocations = iced_texture_cache::testing::clip_storage_allocations();
         let in_texture = {
             // Reset even if the frames fail, for the tests after.
@@ -571,7 +652,7 @@ mod gpu {
             }
             let _forced = Forced;
             iced_texture_cache::testing::force_clip_texture(true);
-            assert_deep_clips_are_exact(headless_wgpu)
+            assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage)
         };
         // A new pipeline per renderer, and storage grown for the many.
         assert!(

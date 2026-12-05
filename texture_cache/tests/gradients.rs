@@ -259,6 +259,8 @@ enum AfterMove {
     Repaint,
     /// The fill moves again.
     Retarget,
+    /// The fill moves outside the viewport.
+    Offscreen,
 }
 
 /// Review finding 2 and its class: inside a tiled layer that does not
@@ -344,6 +346,7 @@ fn a_move_then(renderer: &mut Renderer, after: AfterMove) -> [[u8; 2]; 3] {
         AfterMove::Remove => element(None, black),
         AfterMove::Repaint => element(Some(1100.0), Color::from_rgb(1.0, 0.0, 0.0)),
         AfterMove::Retarget => element(Some(1200.0), black),
+        AfterMove::Offscreen => element(Some(1350.0), black),
     };
     frame(renderer, next)
 }
@@ -357,6 +360,7 @@ fn check_a_move_then(renderer: &mut Renderer) {
         (AfterMove::Remove, [white, white, white]),
         (AfterMove::Repaint, [white, red, white]),
         (AfterMove::Retarget, [white, white, black]),
+        (AfterMove::Offscreen, [white, white, white]),
     ] {
         let got = a_move_then(renderer, after);
         if got != expected {
@@ -480,6 +484,89 @@ fn stripes() -> Gradient {
         .stop_at(Color::WHITE, LineOffset::amount(1.0))
         .stop_at(Color::WHITE, LineOffset::amount(2.0))
         .with_repeating(true)
+}
+
+/// A hidden one-pixel box, or one only seen by update, must not become
+/// the raster stretched across the first visible 64-pixel draw.
+fn check_first_visible_snapshot(renderer: &mut Renderer) {
+    use iced::advanced::{Layout, Shell, layout, widget::Tree};
+
+    let size = Size::new(64.0, 2.0);
+    let viewport = Rectangle::with_size(size);
+    let physical = Size::new(64, 2);
+    let fill = GradientMix::frozen([(1.0, stripes())]);
+    let widget = |width, opacity| -> El<'static> {
+        gradient(fill.clone())
+            .dither(false)
+            .opacity(opacity)
+            .gradient_box(Rectangle::with_size(Size::new(width, size.height)))
+            .into()
+    };
+    let clipped = Rectangle {
+        x: 1.0,
+        width: 63.0,
+        ..viewport
+    };
+    let layout_node = layout::Node::new(size);
+    let layout = Layout::new(&layout_node);
+    let style = renderer::Style {
+        text_color: Color::BLACK,
+    };
+    let target = iced_texture_cache::FrameTarget::new(physical, 1.0).unwrap();
+    for (opacity, clip, draw_first) in [
+        (0.0, viewport, true),
+        (1.0, clipped, true),
+        (1.0, viewport, false),
+    ] {
+        let mut small = widget(1.0, opacity);
+        let mut tree = Tree::new(&small);
+        small.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            layout,
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &clip,
+        );
+        renderer.reset(viewport);
+        iced_texture_cache::TextureRenderer::begin_frame(renderer, target).unwrap();
+        if draw_first {
+            small.as_widget().draw(
+                &tree,
+                renderer,
+                &iced::Theme::Light,
+                &style,
+                layout,
+                mouse::Cursor::Unavailable,
+                &clip,
+            );
+        }
+        let wide = widget(64.0, 1.0);
+        wide.as_widget().draw(
+            &tree,
+            renderer,
+            &iced::Theme::Light,
+            &style,
+            layout,
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let pixels = renderer.screenshot(physical, 1.0, Color::BLACK);
+        for (x, pixel) in pixels[..64 * 4].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if x % 2 == 0 { 0 } else { 255 };
+            assert!(
+                pixel[0].abs_diff(expected) <= 1,
+                "x={x}, opacity={opacity}, clip={clip:?}, draw={draw_first}, pixel={pixel:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_freezes_on_its_first_visible_draw() {
+    check_first_visible_snapshot(&mut headless_tiny_skia());
 }
 
 /// A wide strip of `fill` in a scrollable `visible` wide, scrolled to
@@ -1068,6 +1155,12 @@ fn deferred_drawing_adopts_the_target_scale() {
 mod gpu {
     use super::*;
     use iced_texture_cache::iced_animate::gradient::MixTerm;
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_snapshot_freezes_on_its_first_visible_draw() {
+        check_first_visible_snapshot(&mut headless_wgpu());
+    }
 
     fn headless_wgpu() -> Renderer {
         iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 160, || {

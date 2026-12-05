@@ -548,8 +548,15 @@ impl Interpolate for FilterList {
     /// identities), otherwise discrete: `self` before `t = 0.5`, `to` from
     /// it. Shadow colours blend premultiplied in gamma-encoded sRGB
     /// (CSS Color 4's default for two legacy colours). The result holds
-    /// used values: an overshoot clamps.
+    /// used values: an overshoot clamps. At exactly 0 or 1 it preserves the
+    /// authored endpoint, including its list length.
     fn interpolate(&self, to: &Self, t: f32) -> Self {
+        if t == 0.0 {
+            return self.clone();
+        }
+        if t == 1.0 {
+            return to.clone();
+        }
         let (from, end) = (self.filters(), to.filters());
         if !corresponds(from, end) {
             return if t < 0.5 { self.clone() } else { to.clone() };

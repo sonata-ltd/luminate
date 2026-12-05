@@ -7,6 +7,7 @@
 //! texture; a cubic B-spline's weights are computed here, per output
 //! column or row, as the executor computes them.
 
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use iced_animate::filter::Pass;
@@ -35,9 +36,13 @@ const PAIRWISE_TERMS: u32 = 1 << 17;
 // An unwrapped filter of at most 32 taps needs only five partial sums.
 const SHORT_TAPS: usize = 9;
 const SHORT_TAP_LIMIT: u32 = 32;
+const BROADCAST: usize = 10;
 // Same four-term halving shader, with periodic addressing folded out.
 const DIRECT_HALVE: usize = shader_source::ENTRIES.len();
 const PIPELINE_COUNT: usize = DIRECT_HALVE + 1;
+// Queue writes need separate parameter buffers for each unsubmitted draw.
+const BATCH_DRAWS: usize = 64;
+const BATCH_BUFFER_BYTES: u64 = 8 << 20;
 const INTERMEDIATE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 /// The WGSL `Params`.
@@ -69,8 +74,9 @@ const WRAP_MIRROR: u32 = 1;
 const WRAP_PERIODIC: u32 = 2;
 
 /// A pass's texture and the indices it holds.
+#[derive(Clone)]
 struct Tex {
-    texture: wgpu::Texture,
+    texture: Rc<wgpu::Texture>,
     view: wgpu::TextureView,
     rect: TexelRect,
 }
@@ -473,7 +479,7 @@ impl FilterPipelines {
         });
         Tex {
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
-            texture,
+            texture: Rc::new(texture),
             rect,
         }
     }
@@ -481,10 +487,10 @@ impl FilterPipelines {
     /// Back to the pools, once the run's commands are submitted (wgpu orders
     /// them before any later run's) or abandoned, then trimmed to the
     /// budget.
-    fn release(&self, textures: Vec<wgpu::Texture>, buffers: Vec<(bool, u64, wgpu::Buffer)>) {
+    fn release(&self, textures: Vec<Rc<wgpu::Texture>>, buffers: Vec<(bool, u64, wgpu::Buffer)>) {
         let mut pools = self.pools();
         for texture in textures {
-            pools.put_texture(texture);
+            pools.put_texture(Rc::unwrap_or_clone(texture));
         }
         for (uniform, class, buffer) in buffers {
             pools.put_buffer(uniform, class, buffer);
@@ -961,7 +967,7 @@ impl FilterPipelines {
         );
         let current = Tex {
             view: upload.create_view(&wgpu::TextureViewDescriptor::default()),
-            texture: upload,
+            texture: Rc::new(upload),
             rect: first,
         };
         let last = run.passes(plan, &needed, mirror.is_some(), current);
@@ -1042,6 +1048,14 @@ fn tiles(rect: TexelRect, limit: i64) -> Vec<TexelRect> {
     out
 }
 
+/// Spatial passes in the native mirrored executor use the whole mirror box
+/// for every output window.
+pub(crate) fn has_spatial_pass(plan: &iced_animate::filter::Plan) -> bool {
+    plan.passes()
+        .iter()
+        .any(|pass| !matches!(pass, Pass::Matrix(_)))
+}
+
 /// Each pass's domain for a plan drawing `target` from input within
 /// `source`: index `i` is what pass `i` reads (the last, what the plan
 /// draws), cut to where its input can be non-zero. Mirrored spatial
@@ -1057,12 +1071,7 @@ fn domains(
         // A chain of pointwise matrices reads and writes only this texel.
         // Keep its whole load, mask and store lattice; when every output
         // is inside the mirror, no neighbouring texel can affect it.
-        if intersect(target, mirror) == target
-            && plan
-                .passes()
-                .iter()
-                .all(|pass| matches!(pass, Pass::Matrix(_)))
-        {
+        if intersect(target, mirror) == target && !has_spatial_pass(plan) {
             return vec![target; n + 1];
         }
         return vec![mirror; n + 1];
@@ -1117,10 +1126,10 @@ impl Run<'_> {
                     }
                     out
                 }
-                Pass::Blur(blur) if mirrored => run.mirrored(&current, blur.x(), blur.y()),
-                Pass::Blur(blur) => run.separable(&current, blur.x(), blur.y(), rect),
+                Pass::Blur(blur) if mirrored => run.mirrored(current, blur.x(), blur.y()),
+                Pass::Blur(blur) => run.separable(current, blur.x(), blur.y(), rect),
                 Pass::Shadow(shadow) => {
-                    let blurred = run.separable(&current, shadow.x(), shadow.y(), rect);
+                    let blurred = run.separable(current.clone(), shadow.x(), shadow.y(), rect);
                     let out = run.tex(rect);
                     if let (Some(r1), Some(r2)) = (rel(rect, current.rect), rel(rect, blurred.rect))
                     {
@@ -1163,9 +1172,31 @@ impl Run<'_> {
         pipelines.release(used, used_buffers);
     }
 
-    /// Drops the commands unsubmitted (an intermediate past the device's
-    /// limit was asked for: see [`tex`](Self::tex)), returning the
-    /// intermediates and buffers taken, none of them written.
+    /// Draw buffers are filled with queue writes, which precede the entire
+    /// submit. Reuse them only across submissions. Textures with future
+    /// readers stay private to this run across the batch boundary.
+    fn finish_batch(&mut self, wait: bool) {
+        self.flush_draws();
+        let next = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("iced_texture_cache filter continuation"),
+            });
+        let encoder = std::mem::replace(&mut self.encoder, next);
+        let submission = self.queue.submit(Some(encoder.finish()));
+        if wait {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            });
+        }
+        self.pipelines
+            .release(Vec::new(), std::mem::take(&mut self.used_buffers));
+        self.buffer_bytes = 0;
+    }
+
+    /// Drops the remaining commands unsubmitted (an intermediate past the device's
+    /// limit was requested). Earlier batches only touched private scratch.
     fn abandon(self) {
         let Run {
             pipelines,
@@ -1198,9 +1229,19 @@ struct Run<'a> {
     queue: &'a wgpu::Queue,
     encoder: wgpu::CommandEncoder,
     /// The intermediates taken, returned to the pool after the submit.
-    used: Vec<wgpu::Texture>,
+    // Only logical Tex values share these Rc handles. Recorded bind groups
+    // and attachments retain their own wgpu handles. A sole owner here
+    // means all reads have been scheduled, even on the deferred draw path.
+    used: Vec<Rc<wgpu::Texture>>,
+    // On a size miss, retain at most the budget or the textures required by
+    // the current draw (its two inputs and output), whichever is larger.
+    texture_bytes: u64,
+    texture_budget: u64,
+    #[cfg(test)]
+    peak_texture_bytes: u64,
     /// And the buffers: (uniform, size class, buffer).
     used_buffers: Vec<(bool, u64, wgpu::Buffer)>,
+    buffer_bytes: u64,
     /// The largest texture side an intermediate may have: the device's,
     /// or a simulated smaller one (`testing::simulate_max_texture_size`).
     limit: i64,
@@ -1244,7 +1285,12 @@ impl Run<'_> {
             encoder: device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }),
             used: Vec::new(),
+            texture_bytes: 0,
+            texture_budget: POOL_BUDGET,
+            #[cfg(test)]
+            peak_texture_bytes: 0,
             used_buffers: Vec::new(),
+            buffer_bytes: 0,
             limit: side_limit(device),
             oversize: false,
         }
@@ -1457,7 +1503,39 @@ impl Run<'_> {
             self.oversize = true;
             TexelRect::new(0, 0, 0, 0)
         };
+        let (w, h) = (width(rect).max(1), height(rect).max(1));
+        if let Some(texture) = self
+            .used
+            .iter()
+            .find(|t| Rc::strong_count(t) == 1 && t.width() == w && t.height() == h)
+        {
+            return Tex {
+                view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                texture: Rc::clone(texture),
+                rect,
+            };
+        }
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        if self.texture_bytes + bytes > self.texture_budget
+            && self.used.iter().any(|t| Rc::strong_count(t) == 1)
+        {
+            // Different-sized dead textures still belong to the encoder.
+            // Finish their GPU work before replacing them under pressure.
+            self.finish_batch(true);
+            self.used.retain(|texture| {
+                if Rc::strong_count(texture) > 1 {
+                    return true;
+                }
+                self.texture_bytes -= u64::from(texture.width()) * u64::from(texture.height()) * 16;
+                false
+            });
+        }
         let tex = self.pipelines.intermediate(self.device, rect);
+        self.texture_bytes += bytes;
+        #[cfg(test)]
+        {
+            self.peak_texture_bytes = self.peak_texture_bytes.max(self.texture_bytes);
+        }
         self.used.push(tex.texture.clone());
         tex
     }
@@ -1511,6 +1589,7 @@ impl Run<'_> {
                 mapped_at_creation: false,
             })
         });
+        self.buffer_bytes += class;
         self.used_buffers.push((uniform, class, buffer.clone()));
         buffer
     }
@@ -1559,6 +1638,8 @@ impl Run<'_> {
                 "filter line",
                 "filter store",
                 "filter load",
+                "filter short taps",
+                "filter broadcast",
             ][entry],
         );
     }
@@ -1597,6 +1678,13 @@ impl Run<'_> {
             data.to_vec()
         };
         let data_size = (data.len() * 4) as u64;
+        if self.used_buffers.len() >= 2 * BATCH_DRAWS
+            || (!self.used_buffers.is_empty()
+                && self.buffer_bytes + data_size.next_power_of_two().max(256) + 256
+                    > BATCH_BUFFER_BYTES)
+        {
+            self.finish_batch(false);
+        }
         let storage = self.buffer(false, data_size);
         self.queue
             .write_buffer(&storage, 0, bytemuck::cast_slice(&data));
@@ -1721,12 +1809,28 @@ impl Run<'_> {
     /// ends — the box mean where `Axis::mirrored_mean` allows, otherwise the
     /// box read through its reflection and blurred (`periodic_axis`) — then
     /// clamped.
-    fn mirrored(&mut self, source: &Tex, x: &Axis, y: &Axis) -> Tex {
+    fn mirrored(&mut self, source: Tex, x: &Axis, y: &Axis) -> Tex {
+        let bounds = source.rect;
         let horizontal = self.mirrored_axis(source, 0, x, false);
-        self.mirrored_axis(&horizontal, 1, y, true)
+        // After a horizontal mean every column is identical. Even a
+        // periodic vertical pass only needs to filter the retained column.
+        let vertical = self.mirrored_axis(horizontal, 1, y, true);
+        if vertical.rect == bounds {
+            return vertical;
+        }
+        let out = self.tex(bounds);
+        self.draw(
+            BROADCAST,
+            &out,
+            &vertical.view,
+            None,
+            &[],
+            Params::default(),
+        );
+        out
     }
 
-    fn mirrored_axis(&mut self, source: &Tex, along: u32, axis: &Axis, clamp: bool) -> Tex {
+    fn mirrored_axis(&mut self, source: Tex, along: u32, axis: &Axis, clamp: bool) -> Tex {
         let b = source.rect;
         let (lo, hi) = if along == 0 {
             (b.x0, b.x1)
@@ -1738,7 +1842,17 @@ impl Run<'_> {
             return self.blank(b);
         }
         if axis.mirrored_mean(n.unsigned_abs()) {
-            let out = self.tex(b);
+            // One fragment per distinct line. Preserve the perpendicular
+            // lattice coordinates for the following axis's reconstruction.
+            let line = if along == 0 {
+                TexelRect::new(b.x0, b.y0, b.x0 + 1, b.y1)
+            } else {
+                TexelRect::new(b.x0, b.y0, b.x1, b.y0 + 1)
+            };
+            // The general shader control retains the original full-box draws.
+            #[cfg(test)]
+            let line = if self.pipelines.general { b } else { line };
+            let out = self.tex(line);
             let weight = (1.0 / n as f64) as f32;
             let weights = vec![weight; usize::try_from(n).unwrap_or(0)];
             self.draw(
@@ -1774,15 +1888,15 @@ impl Run<'_> {
     /// results agree bit for bit. Offsets arrive reduced modulo the period,
     /// so the shader's `%` sees no negative operand (SPIR-V's signed
     /// remainder of a negative differs between drivers).
-    fn periodic_axis(&mut self, source: &Tex, along: u32, axis: &Axis, n: i64, clamp: bool) -> Tex {
+    fn periodic_axis(&mut self, source: Tex, along: u32, axis: &Axis, n: i64, clamp: bool) -> Tex {
         let b = source.rect;
         let lo = if along == 0 { b.x0 } else { b.y0 };
-        let (wrap_rect, place) = (
-            |r: TexelRect, len: i64| {
+        let (axis_rect, place) = (
+            |start, end| {
                 if along == 0 {
-                    TexelRect::new(0, r.y0, len, r.y1)
+                    TexelRect::new(start, b.y0, end, b.y1)
                 } else {
-                    TexelRect::new(r.x0, 0, r.x1, len)
+                    TexelRect::new(b.x0, start, b.x1, end)
                 }
             },
             |v: i64| {
@@ -1793,8 +1907,8 @@ impl Run<'_> {
         let period_of = |p: i64| u32::try_from(p).unwrap_or(0);
         let taps = axis.taps();
         let count = u32::try_from(taps.weights().len()).unwrap_or(0);
-        let output = self.tex(b);
         if axis.halvings() == 0 {
+            let output = self.tex(b);
             // Output index u (texel lo + u) reads box index u + first + i,
             // mirrored.
             self.draw(
@@ -1818,7 +1932,7 @@ impl Run<'_> {
         // The first halving, from the mirrored box: texel t is sample j ≡ t
         // (mod n), which reads absolute indices 2j − 1 … 2j + 2.
         let mut period = n;
-        let mut level = self.tex(wrap_rect(b, period));
+        let mut level = self.tex(axis_rect(0, period));
         self.draw(
             3,
             &level,
@@ -1833,9 +1947,10 @@ impl Run<'_> {
                 ..Params::default()
             },
         );
+        drop(source);
         for _ in 1..axis.halvings() {
             let next_period = if period % 2 == 0 { period / 2 } else { period };
-            let next = self.tex(wrap_rect(b, next_period));
+            let next = self.tex(axis_rect(0, next_period));
             self.draw(
                 3,
                 &next,
@@ -1858,12 +1973,7 @@ impl Run<'_> {
         let hi = lo + n;
         let (m_lo, _) = axis.reconstruction(lo).expect("reduced");
         let (m_hi, _) = axis.reconstruction(hi - 1).expect("reduced");
-        let b_rect = if along == 0 {
-            TexelRect::new(m_lo, b.y0, m_hi.saturating_add(4), b.y1)
-        } else {
-            TexelRect::new(b.x0, m_lo, b.x1, m_hi.saturating_add(4))
-        };
-        let blurred = self.tex(b_rect);
+        let blurred = self.tex(axis_rect(m_lo, m_hi.saturating_add(4)));
         self.draw(
             2,
             &blurred,
@@ -1879,13 +1989,15 @@ impl Run<'_> {
                 ..Params::default()
             },
         );
+        drop(level);
+        let output = self.tex(b);
         self.reconstruct(axis, &blurred, &output, along, (lo, hi), m_lo, clamp);
         output
     }
 
     /// The executor's `separable`: the x axis over every source row into the
     /// output's columns, then the y axis into the output's rows, clamped.
-    fn separable(&mut self, source: &Tex, x: &Axis, y: &Axis, rect: TexelRect) -> Tex {
+    fn separable(&mut self, source: Tex, x: &Axis, y: &Axis, rect: TexelRect) -> Tex {
         let s = source.rect;
         if s.is_empty() || rect.is_empty() {
             // Nothing to read, or nothing to draw: transparent, not the
@@ -1899,13 +2011,13 @@ impl Run<'_> {
             TexelRect::new(rect.x0, s.y0, rect.x1, s.y1),
             false,
         );
-        self.axis(&horizontal, 1, y, rect, true)
+        self.axis(horizontal, 1, y, rect, true)
     }
 
     /// One axis (`along` 0: x, 1: y) of `source` into the indices of `out`
     /// along it (the other axis's indices are the source's).
     #[allow(clippy::too_many_lines)] // the executor's `axis`, step for step
-    fn axis(&mut self, source: &Tex, along: u32, axis: &Axis, out: TexelRect, clamp: bool) -> Tex {
+    fn axis(&mut self, source: Tex, along: u32, axis: &Axis, out: TexelRect, clamp: bool) -> Tex {
         let span = |r: TexelRect| {
             if along == 0 {
                 (r.x0, r.x1)
@@ -1923,8 +2035,8 @@ impl Run<'_> {
         let place = |v: i32| if along == 0 { [v, 0] } else { [0, v] };
         let taps = axis.taps();
         let (out_lo, out_hi) = span(out);
-        let output = self.tex(out);
         if axis.halvings() == 0 {
+            let output = self.tex(out);
             let (src_lo, _) = span(source.rect);
             if let Some(rel) = offset(out_lo + taps.first() - src_lo) {
                 self.draw(
@@ -1948,20 +2060,20 @@ impl Run<'_> {
             return output;
         }
         // Halvings: level j reads 2j − 1 … 2j + 2 of the level before.
-        let mut level_tex: Option<Tex> = None;
-        let (mut start, mut end) = span(source.rect);
+        let source_rect = source.rect;
+        let mut level = source;
+        let (mut start, mut end) = span(source_rect);
         for _ in 0..axis.halvings() {
             let last = end - 1;
             let next_lo = (start - 2).div_euclid(2) + i64::from((start - 2).rem_euclid(2) != 0);
             let next_hi = (last + 1).div_euclid(2);
-            let rect = with(source.rect, next_lo, next_hi + 1);
+            let rect = with(source_rect, next_lo, next_hi + 1);
             let tex = self.tex(rect);
-            let input = level_tex.as_ref().map_or(&source.view, |t| &t.view);
             if let Some(rel) = offset(2 * next_lo - 1 - start) {
                 self.draw(
                     3,
                     &tex,
-                    input,
+                    &level.view,
                     None,
                     &[],
                     Params {
@@ -1973,15 +2085,14 @@ impl Run<'_> {
             } else {
                 self.clear(&tex);
             }
-            level_tex = Some(tex);
+            level = tex;
             start = next_lo;
             end = next_hi + 1;
         }
-        let level = level_tex.expect("a reduced axis halves");
         // The reduced Gaussian over the samples the outputs reconstruct from.
         let (m_lo, _) = axis.reconstruction(out_lo).expect("reduced");
         let (m_hi, _) = axis.reconstruction(out_hi - 1).expect("reduced");
-        let b_rect = with(source.rect, m_lo, m_hi.saturating_add(4));
+        let b_rect = with(source_rect, m_lo, m_hi.saturating_add(4));
         let blurred = self.tex(b_rect);
         if let Some(rel) = offset(m_lo + taps.first() - start) {
             self.draw(
@@ -2000,6 +2111,8 @@ impl Run<'_> {
         } else {
             self.clear(&blurred);
         }
+        drop(level);
+        let output = self.tex(out);
         self.reconstruct(
             axis,
             &blurred,

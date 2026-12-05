@@ -15,6 +15,40 @@ fn pct(v: f32) -> LineOffset {
     LineOffset::fraction(v / 100.0)
 }
 
+#[test]
+fn appending_to_a_clone_preserves_the_shared_stop_list() {
+    let base = Gradient::linear(Side::Right).stop(RED);
+    let branch = base.clone();
+    assert!(Arc::ptr_eq(&base.items, &branch.items));
+
+    let branch = branch.hint(px(1.0)).stop_between(BLUE, 2.0, 3.0);
+    let stop = |color: Color, at| Item::Stop {
+        color: color.into(),
+        at,
+    };
+    let expected = [
+        stop(RED, None),
+        Item::Hint(px(1.0)),
+        stop(BLUE, Some(px(2.0))),
+        stop(BLUE, Some(px(3.0))),
+    ];
+    assert_eq!(base.items(), &expected[..1]);
+    assert_eq!(branch.items(), &expected);
+    assert_eq!(branch, base.with_items(expected));
+}
+
+#[test]
+fn unique_appends_reuse_the_stop_buffer() {
+    let mut gradient = Gradient::linear(Side::Right).stop(RED);
+    Arc::get_mut(&mut gradient.items).unwrap().reserve(128);
+    let buffer = gradient.items().as_ptr();
+    for i in 0..128_u16 {
+        gradient = gradient.stop_at(BLUE, f32::from(i));
+        assert_eq!(gradient.items().as_ptr(), buffer);
+    }
+    assert_eq!(gradient.items().len(), 129);
+}
+
 fn positions(gradient: &Gradient, length: f32) -> Vec<f32> {
     // A linear gradient `to bottom` over a box `length` tall: the line is
     // exactly `length` long. Segments are measured from the first stop;
@@ -945,6 +979,18 @@ pub(super) fn field_t(field: Field, x: [f64; 2]) -> f64 {
             (x[0] - f64::from(origin[0])) * f64::from(direction[0])
                 + (x[1] - f64::from(origin[1])) * f64::from(direction[1])
         }
+        Field::RadialWindow {
+            origin,
+            normal,
+            inverse_radius,
+            ratio,
+        } => {
+            let radius = f64::from(inverse_radius).recip();
+            let dx = x[0] - f64::from(origin[0]);
+            let dy = (x[1] - f64::from(origin[1])) * f64::from(ratio);
+            (radius * f64::from(normal[0]) + dx).hypot(radius * f64::from(normal[1]) + dy)
+                - radius * f64::from(normal[0]).hypot(f64::from(normal[1]))
+        }
         Field::Radial { centre, ratio } => {
             let (dx, dy) = (
                 x[0] - f64::from(centre[0]),
@@ -1005,6 +1051,7 @@ pub(super) fn t_range(field: Field, polygon: &[[f64; 2]]) -> Option<(f64, f64)> 
     match field {
         Field::Solid => None,
         Field::Linear { .. } => Some(span(&mut polygon.iter().map(|x| field_t(field, *x)))),
+        Field::RadialWindow { .. } => unreachable!("cubature uses the original radial field"),
         Field::ZeroWidth { centre } => {
             let (lo, hi) = span(&mut polygon.iter().map(|x| x[0] - f64::from(centre)));
             Some(if lo <= 0.0 && hi >= 0.0 {
@@ -2328,6 +2375,64 @@ fn a_linear_field_is_measured_from_its_first_stop() {
             assert_eq!(start, near.sample(-1.0), "{name} {offset}");
         }
     }
+}
+
+#[test]
+fn distant_ellipse_preserves_the_change_in_radius_across_a_tile() {
+    let centre = [-1e9_f32, 3e8];
+    let gradient = Gradient::radial(
+        RadialShape::ellipse(EllipseSize::Radii(73.0.into(), 19.0.into()))
+            .with_center(Position::new(centre[0], centre[1])),
+    )
+    .stop_at(BLACK, px(0.0))
+    .stop_at(WHITE, px(4.0))
+    .with_repeating(true)
+    .resolve(Size::new(640.0, 480.0))
+    .unwrap();
+    let origin = [128.0, 128.0];
+    let local = gradient.measured_for_pixels(origin, 1.0).unwrap();
+    let radius = |x: f64, y: f64| {
+        (x - f64::from(centre[0])).hypot((y - f64::from(centre[1])) * (73.0 / 19.0))
+    };
+    for x in [-127.5_f32, 0.5, 127.5] {
+        for y in [-127.5_f32, 0.5, 127.5] {
+            let expected = radius(origin[0] + f64::from(x), origin[1] + f64::from(y));
+            assert!(
+                (local.origin_t() + f64::from(local.field().t_at([x, y])) - expected).abs()
+                    < 0.0001
+            );
+        }
+    }
+}
+
+#[test]
+fn distant_calc_hint_keeps_its_position_between_stops() {
+    use crate::values::Offset;
+    let at = |px| LengthPercentage::affine(Offset::new(px, 0.5));
+    let gradient = Gradient::linear(Side::Right)
+        .stop_at(BLACK, LineOffset(at(0.0)))
+        .hint(LineOffset(LengthPercentage::max([at(3.0), at(4.0)])))
+        .stop_at(WHITE, LineOffset(at(16.0)))
+        .resolve(Size::new(1e9, 2.0))
+        .unwrap()
+        .measured_from([5e8, 1.0])
+        .unwrap();
+    assert!((gradient.sample(4.0)[0] - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn diagonal_calc_hard_edge_keeps_its_offset_from_the_box_centre() {
+    use crate::values::Offset;
+    let size = Size::new(1e9, 1e9);
+    let at = LineOffset(LengthPercentage::affine(Offset::new(10.0, 0.5)));
+    let local = Gradient::linear(Degrees(135.0))
+        .stop_at(BLACK, at.clone())
+        .stop_at(WHITE, at)
+        .resolve(size)
+        .unwrap()
+        .measured_from([5e8, 5e8])
+        .unwrap();
+    assert!((local.segments()[0].start - 10.0).abs() < 1e-4);
 }
 
 /// Round 7, decision 2, repeating (round 8: by measuring afresh): a

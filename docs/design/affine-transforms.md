@@ -84,7 +84,15 @@ instead of a bound, and `Derived` projections are handed the track itself.
   (on the software backend nearest is chosen on the same test over the
   device map); live drawing only when iced can express the map to within the
   tolerance, under that transformation, with the pointer mapped through what
-  is drawn. Native overlays follow the projected layer origin. A singular map
+  is drawn. Native overlays receive the projected layout position of the widget
+  that owns them, including offsets inside ordinary rows, columns and scrollables.
+  iced uses the native control and popup sizes to choose the menu side and fit
+  it into the window. A partially clipped control can anchor to its visible
+  edge. iced exposes a layout and a translation to overlay factories. Custom
+  factories that use private coordinates (such as a saved cursor) or clamp a
+  hidden anchor into view control that placement themselves. Custom containers
+  that move children must expose the scroll offset or a draw report and traverse
+  those layout nodes in `operate` for their offsets to be projected. A singular map
   draws nothing. `effective_transform` keeps a `Cached::scale` a hair off one
   as a scale. Exactly-axis-aligned stays exact where over-approximating is
   free: `composite_clip` grows the clip for any slant at all. Content too large for a texture is drawn in place under

@@ -37,6 +37,7 @@ type El<'a> = iced_texture_cache::Element<'a, Message>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Message {
     Pressed,
+    OtherPressed,
 }
 
 struct Harness {
@@ -945,6 +946,132 @@ fn assert_the_pointer_goes_through_perspective(renderer: Renderer) {
     );
 }
 
+/// An ordinary flat layer projects its members into its plane, while an
+/// opacity group or a backdrop root with a reader paints them together.
+/// The button receives input in each case.
+fn assert_click_reaches_button_through_flat_layer(make: impl Fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    for (opacity, isolate) in [(1.0, false), (0.5, false), (1.0, true)] {
+        let [root, middle, leaf] = std::array::from_fn(|_| TextureCache::new());
+        let view = || {
+            let button = button(bar(32.0, 24.0, RED))
+                .padding(0)
+                .on_press(Message::Pressed);
+            let pane = cached(leaf.clone(), button);
+            let pane = if isolate {
+                pane.backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+            } else {
+                pane
+            };
+            let middle = cached(middle.clone(), pane)
+                .opacity(opacity)
+                .transform(TransformList::new().translate(40.0, 20.0));
+            let middle = if isolate {
+                middle.filter(FilterList::new([Filter::Invert(0.0)]))
+            } else {
+                middle
+            };
+            cached(root.clone(), middle)
+                .transform_style(TransformStyle::Preserve3d)
+                .into()
+        };
+        let mut harness = Harness::new(make());
+        let shot = harness.frame(view());
+        assert!(!is_white(pixel(&shot, 56, 32)), "opacity={opacity}");
+        assert_eq!(
+            harness.click(view, Point::new(56.0, 32.0)),
+            [Message::Pressed],
+            "opacity={opacity}"
+        );
+        assert_eq!(harness.click(view, Point::new(16.0, 12.0)), []);
+    }
+}
+
+#[test]
+fn click_reaches_button_through_flat_layer() {
+    assert_click_reaches_button_through_flat_layer(headless_tiny_skia);
+}
+
+fn assert_filtered_plane_keeps_rounded_hits(renderer: Renderer) {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let [root, lower, upper] = std::array::from_fn(|_| TextureCache::new());
+    let view = |radius, filter, lower_width| {
+        let button =
+            |width, color, message| button(bar(width, 40., color)).padding(0).on_press(message);
+        cached(
+            root.clone(),
+            iced_texture_cache::stack![
+                cached(lower.clone(), button(lower_width, RED, Message::Pressed)),
+                cached(upper.clone(), button(40., BLUE, Message::OtherPressed))
+                    .transform(TransformList::new().translate_z(1.))
+                    .border_radius(radius)
+                    .filter(FilterList::new([filter])),
+            ],
+        )
+        .transform_style(TransformStyle::Preserve3d)
+        .into()
+    };
+    let mut harness = Harness::new(renderer);
+    let corner = Point::new(2., 2.);
+    for (radius, invert, at, expected) in [
+        (20., 0., corner, Message::Pressed),
+        (20., 1., corner, Message::Pressed),
+        (20., 1., Point::new(20., 20.), Message::OtherPressed),
+        (0., 1., corner, Message::OtherPressed),
+        (20., 1., corner, Message::Pressed),
+    ] {
+        assert_eq!(
+            harness.click(|| view(radius, Filter::Invert(invert), 40.), at),
+            [expected]
+        );
+    }
+    let shadow = || Filter::DropShadow(DropShadow::new(iced::Vector::new(12., 0.), BLUE));
+    assert_eq!(
+        harness.click(|| view(20., shadow(), 60.), Point::new(46., 20.)),
+        [Message::Pressed]
+    );
+}
+
+#[test]
+fn filtered_plane_keeps_rounded_hits() {
+    assert_filtered_plane_keeps_rounded_hits(headless_tiny_skia());
+}
+
+#[test]
+fn repeated_clicks_follow_the_latest_depth_and_position() {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let [root, back, moving] = std::array::from_fn(|_| TextureCache::new());
+    let view = |x, z| {
+        let button = |color, message| button(bar(12., 12., color)).padding(0).on_press(message);
+        cached(
+            root.clone(),
+            iced_texture_cache::stack![
+                cached(back.clone(), button(RED, Message::Pressed)),
+                cached(moving.clone(), button(BLUE, Message::OtherPressed))
+                    .transform(TransformList::new().translate(x, 0.).translate_z(z)),
+            ],
+        )
+        .transform_style(TransformStyle::Preserve3d)
+        .into()
+    };
+    let mut harness = Harness::new(headless_tiny_skia());
+    let at = Point::new(6., 6.);
+    for (x, z, at, expected) in [
+        (0., 1., at, Message::OtherPressed),
+        (0., 1., at, Message::OtherPressed),
+        (0., -1., at, Message::Pressed),
+        (20., 1., at, Message::Pressed),
+        (20., 1., Point::new(26., 6.), Message::OtherPressed),
+    ] {
+        assert_eq!(harness.click(|| view(x, z), at), [expected]);
+    }
+}
+
 /// `rotateX(60deg)` without perspective draws as an affine map: the same
 /// picture as `scale(1, 0.5)`, through the 2D path.
 fn assert_a_turn_without_perspective_is_affine(renderer: Renderer) {
@@ -995,6 +1122,63 @@ fn turned_parent(
         .transform_style(style)
         .filter_quality(FilterQuality::Bilinear),
     )
+}
+
+/// Two exact opposite quarter turns compose to identity in a 3D context.
+/// The parent's blue plane remains edge-on while its red child faces us.
+fn assert_edge_on_parent_preserves_visible_child(renderer: fn() -> Renderer) {
+    use iced_texture_cache::transform::{Matrix3d, scene::TransformStyle};
+
+    let turn = Matrix3d::new([
+        0.0, 0.0, -1.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ]);
+    let shot = |style, opacity, matrix| {
+        // Both turns use the same center. The extra width leaves room to
+        // see any blue that leaks from the parent's own plane.
+        let child = cached(
+            TextureCache::new(),
+            container(bar(40.0, 30.0, RED)).width(60),
+        )
+        .transform(TransformList::new().matrix_3d(turn.inverse().unwrap()));
+        let parent = cached(
+            TextureCache::new(),
+            iced_texture_cache::stack![bar(60.0, 30.0, BLUE), child],
+        )
+        .transform_style(style)
+        .opacity(opacity)
+        .transform(TransformList::new().matrix_3d(matrix));
+        Harness::new(renderer()).frame(at_20(parent))
+    };
+    let expected = Harness::new(renderer()).frame(at_20(bar(40.0, 30.0, RED)));
+    assert!(is_red(pixel(&expected, 40, 35)));
+    let visible = shot(TransformStyle::Preserve3d, 1.0, turn);
+    let differing = visible
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
+        .filter(|(actual, expected)| actual != expected)
+        .count();
+    assert_eq!(differing, 0, "the child's two turns must cancel");
+    for hidden in [
+        shot(TransformStyle::Flat, 1.0, turn),
+        shot(TransformStyle::Preserve3d, 0.5, turn),
+        shot(
+            TransformStyle::Preserve3d,
+            1.0,
+            Matrix3d::with_scale(0.0, 1.0, 2.0),
+        ),
+    ] {
+        assert!(hidden.iter().all(|&byte| byte == 255));
+    }
+}
+
+#[test]
+fn edge_on_parent_preserves_visible_child() {
+    assert_edge_on_parent_preserves_visible_child(headless_tiny_skia);
 }
 
 /// The `Matrix3d::flattened` investigation (D21 v2, a prerequisite for
@@ -1572,6 +1756,24 @@ fn a_context_in_a_flat_parent_is_ordered_then_flattened() {
 mod gpu {
     use super::*;
     use iced::Pixels;
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn filtered_plane_keeps_rounded_hits() {
+        assert_filtered_plane_keeps_rounded_hits(headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn edge_on_parent_preserves_visible_child() {
+        assert_edge_on_parent_preserves_visible_child(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn click_reaches_button_through_flat_layer() {
+        assert_click_reaches_button_through_flat_layer(headless_wgpu);
+    }
 
     fn headless_wgpu() -> Renderer {
         iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(

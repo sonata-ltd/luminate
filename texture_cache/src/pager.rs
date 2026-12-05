@@ -85,7 +85,9 @@ use crate::record::SnapshotRenderer;
 /// ```
 pub struct Pager<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     id: Option<Id>,
-    children: Vec<Element<'a, Message, Theme, Renderer>>,
+    /// Every page owns its layer as soon as it is pushed, including when
+    /// the pager is used directly as a widget.
+    children: Vec<crate::Layer<'a, Message, Theme, Renderer>>,
     width: Length,
     max_height: f32,
     lock_height: bool,
@@ -146,6 +148,7 @@ struct Switch {
 
 #[derive(Debug)]
 struct State {
+    contacts: crate::pointer::ClipContacts,
     switch: Switch,
     /// Identity of this pager's slide track: it has the lifetime of this
     /// `tree::State`, not an application-level identity.
@@ -226,6 +229,7 @@ fn visible_pages(
 impl State {
     fn new(motion: Option<&Motion>, curve: Curve, page_count: usize, current: usize) -> Self {
         let mut state = Self {
+            contacts: crate::pointer::ClipContacts::default(),
             switch: Switch {
                 current: current.min(page_count.saturating_sub(1)),
                 pending: None,
@@ -343,6 +347,9 @@ where
     #[must_use]
     pub fn pixel_snap(mut self, mode: PixelSnap) -> Self {
         self.pixel_snap = mode;
+        for page in &mut self.children {
+            page.configure_page(self.filter, mode);
+        }
         self
     }
 
@@ -366,6 +373,9 @@ where
     #[must_use]
     pub fn filter_quality(mut self, quality: FilterQuality) -> Self {
         self.filter = Some(quality);
+        for page in &mut self.children {
+            page.configure_page(self.filter, self.pixel_snap);
+        }
         self
     }
 
@@ -398,7 +408,11 @@ where
     /// including zero-sized ones.
     #[must_use]
     pub fn push(mut self, child: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
-        self.children.push(child.into());
+        self.children.push(crate::cached::page_layer(
+            child.into(),
+            self.filter,
+            self.pixel_snap,
+        ));
         self
     }
 
@@ -491,11 +505,18 @@ where
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.children.iter().map(Tree::new).collect()
+        self.children
+            .iter()
+            .map(|page| Tree::new(page as &dyn Widget<Message, Theme, Renderer>))
+            .collect()
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.children);
+        tree.diff_children_custom(
+            &self.children,
+            |tree, page| page.diff(tree),
+            |page| Tree::new(page as &dyn Widget<Message, Theme, Renderer>),
+        );
 
         let state = tree.state.downcast_mut::<State>();
 
@@ -562,11 +583,7 @@ where
                 );
                 let mut widest: f32 = 0.0;
                 for (slot, i) in nodes.iter_mut().zip(laid_out_indices(&visible)) {
-                    let node = self.children[i].as_widget_mut().layout(
-                        &mut tree.children[i],
-                        renderer,
-                        &measure,
-                    );
+                    let node = self.children[i].layout(&mut tree.children[i], renderer, &measure);
                     let page_width = node.size().width;
                     if page_width.is_finite() {
                         widest = widest.max(page_width);
@@ -601,11 +618,7 @@ where
             if !reusable {
                 *slot = Some((
                     i,
-                    self.children[i].as_widget_mut().layout(
-                        &mut tree.children[i],
-                        renderer,
-                        &child_limits,
-                    ),
+                    self.children[i].layout(&mut tree.children[i], renderer, &child_limits),
                 ));
             }
         }
@@ -690,12 +703,7 @@ where
         operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             for (i, child_layout) in visible_pages(visible, layout) {
-                self.children[i].as_widget_mut().operate(
-                    &mut tree.children[i],
-                    child_layout,
-                    renderer,
-                    operation,
-                );
+                self.children[i].operate(&mut tree.children[i], child_layout, renderer, operation);
             }
         });
     }
@@ -722,6 +730,7 @@ where
             ..
         } = tree;
         let State {
+            contacts,
             switch,
             slide,
             visible,
@@ -740,9 +749,12 @@ where
             shell.request_redraw();
         }
 
+        let clip = layout.bounds().intersection(viewport).unwrap_or_default();
+        let (event, cursor) = contacts.route(event, cursor, clip);
+
         // Each page is a layer and keeps its own texture fresh.
         for (i, child_layout) in visible_pages(*visible, layout) {
-            self.children[i].as_widget_mut().update(
+            self.children[i].update(
                 &mut trees[i],
                 event,
                 child_layout,
@@ -750,7 +762,7 @@ where
                 renderer,
                 clipboard,
                 shell,
-                viewport,
+                &clip,
             );
         }
     }
@@ -763,15 +775,19 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        let clip = layout.bounds().intersection(viewport).unwrap_or_default();
+        if !cursor.is_over(clip) {
+            return mouse::Interaction::None;
+        }
         let visible = tree.state.downcast_ref::<State>().visible;
 
         visible_pages(visible, layout)
             .map(|(i, child_layout)| {
-                self.children[i].as_widget().mouse_interaction(
+                self.children[i].mouse_interaction(
                     &tree.children[i],
                     child_layout,
                     cursor,
-                    viewport,
+                    &clip,
                     renderer,
                 )
             })
@@ -805,12 +821,13 @@ where
         let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
+        let cursor = crate::pointer::clipped_cursor(cursor, clip);
         renderer.with_layer(clip, |renderer| {
             for (i, child_layout) in visible_pages(state.visible, layout) {
                 if !child_layout.bounds().intersects(&bounds) {
                     continue;
                 }
-                self.children[i].as_widget().draw(
+                self.children[i].draw(
                     &tree.children[i],
                     renderer,
                     theme,
@@ -856,13 +873,9 @@ where
                 continue;
             }
 
-            if let Some(overlay) = child.as_widget_mut().overlay(
-                child_tree,
-                child_layout,
-                renderer,
-                viewport,
-                translation,
-            ) {
+            if let Some(overlay) =
+                child.overlay(child_tree, child_layout, renderer, viewport, translation)
+            {
                 overlays.push(overlay);
             }
         }
@@ -883,35 +896,7 @@ where
     Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(pager: Pager<'a, Message, Theme, Renderer>) -> Self {
-        Self::new(pager.into_layers())
-    }
-}
-
-impl<'a, Message, Theme, Renderer> Pager<'a, Message, Theme, Renderer>
-where
-    Message: 'a,
-    Theme: 'a,
-    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
-{
-    /// Each page as a [`Layer`](crate::Layer) of its own — drawn live at
-    /// rest, from its texture while it slides — so that the layers inside a
-    /// page are members of the page's layer: they move, turn and fade
-    /// without the page being recorded again, whatever the slide does.
-    fn into_layers(mut self) -> Self {
-        let (filter, snap) = (self.filter, self.pixel_snap);
-        self.children = self
-            .children
-            .into_iter()
-            .map(|child| {
-                let page = crate::layer(child).pixel_snap(snap).live_at_rest(true);
-                let page = match filter {
-                    Some(filter) => page.filter_quality(filter),
-                    None => page,
-                };
-                Element::from(page)
-            })
-            .collect();
-        self
+        Self::new(pager)
     }
 }
 
@@ -1066,10 +1051,7 @@ mod tests {
     fn the_slide_track_survives_idle_rebuilds() {
         let motion = Motion::new();
         let build = |current: usize| -> TestPager<'_> {
-            Pager::new(pages(2))
-                .current(current)
-                .motion(motion.clone())
-                .into_layers()
+            Pager::new(pages(2)).current(current).motion(motion.clone())
         };
 
         let mut tree = tree_of(&build(0));
@@ -1169,10 +1151,7 @@ mod tests {
     fn arriving_invalidates_the_layout_once() {
         let motion = Motion::new();
         let build = |current: usize| -> TestPager<'_> {
-            Pager::new(pages(2))
-                .current(current)
-                .motion(motion.clone())
-                .into_layers()
+            Pager::new(pages(2)).current(current).motion(motion.clone())
         };
         let renderer = crate::testing::headless_tiny_skia();
         let mut tree = tree_of(&build(0));
@@ -1238,10 +1217,7 @@ mod tests {
     fn a_slide_records_each_visible_page_once() {
         let motion = Motion::new();
         let build = |current: usize| -> TestPager<'_> {
-            Pager::new(pages(2))
-                .current(current)
-                .motion(motion.clone())
-                .into_layers()
+            Pager::new(pages(2)).current(current).motion(motion.clone())
         };
         let mut renderer = crate::testing::headless_tiny_skia();
         let mut tree = tree_of(&build(0));

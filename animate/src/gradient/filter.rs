@@ -1887,12 +1887,73 @@ impl Resolved {
         Some(out.map(|c| c / mass))
     }
 
+    // For a distant ellipse the tangent usually covers the pixel to much
+    // better than a stored level. Across a very eccentric ellipse the
+    // curvature can still matter. Subdivide until the quadratic remainder
+    // (transverse extent squared / radius) is small against the spread.
+    fn radial_window_grid(&self, p: [f32; 2], jacobian: [[f32; 2]; 2]) -> u32 {
+        let Field::RadialWindow {
+            ratio,
+            inverse_radius,
+            normal,
+            ..
+        } = self.field
+        else {
+            return 1;
+        };
+        if inverse_radius == 0.0 {
+            return 1;
+        }
+        let inverse_radius = f64::from(inverse_radius);
+        let ratio = f64::from(ratio);
+        let radial = [
+            f64::from(normal[0]) + f64::from(p[0]) * inverse_radius,
+            f64::from(normal[1]) + f64::from(p[1]) * ratio * inverse_radius,
+        ];
+        let length = radial[0].hypot(radial[1]);
+        if length == 0.0 {
+            return 32;
+        }
+        let mut along = 0.0;
+        let mut across = 0.0;
+        for [dx, dy] in jacobian {
+            let dx = f64::from(dx);
+            let dy = f64::from(dy) * ratio;
+            along += (dx * radial[0] + dy * radial[1]).abs();
+            across += (dx * radial[1] - dy * radial[0]).abs();
+        }
+        if across == 0.0 {
+            return 1;
+        }
+        let error = across * across * inverse_radius / (length * length * along);
+        if error <= 1.0 / 4096.0 {
+            1
+        } else {
+            (error * 4096.0).sqrt().ceil().clamp(2.0, 32.0) as u32
+        }
+    }
+
+    // Direct box-coordinate sampling (renderers amortise this over a tile).
+    fn distant_pixel(&self, p: [f32; 2], jacobian: [[f32; 2]; 2]) -> Option<Self> {
+        if !matches!(self.field, Field::Radial { .. } | Field::ZeroWidth { .. }) {
+            return None;
+        }
+        let step = jacobian.map(|[x, y]| f64::from(x).hypot(f64::from(y)));
+        self.measured_for_pixels(
+            p.map(f64::from),
+            step[0].max(step[1]).max(f64::MIN_POSITIVE),
+        )
+    }
+
     /// The colour of a destination pixel whose centre is at `p` in the
     /// gradient box, `jacobian` the box displacement per device pixel along
     /// each device axis (`[∂p/∂x, ∂p/∂y]`): the gradient box-filtered over
     /// the pixel, premultiplied, in the storage encoding.
     #[must_use]
     pub fn pixel(&self, p: [f32; 2], jacobian: [[f32; 2]; 2]) -> [f32; 4] {
+        if let Some(window) = self.distant_pixel(p, jacobian) {
+            return window.pixel_local([0.0; 2], jacobian);
+        }
         self.pixel_local(self.field.relative(p), jacobian)
     }
 
@@ -1963,7 +2024,7 @@ impl Resolved {
             _ if self.field.is_conic() => {
                 conic_split(p, jacobian[0], jacobian[1], reach).unwrap_or([1, 1])
             }
-            _ => [1, 1],
+            _ => [self.radial_window_grid(p, jacobian); 2],
         };
         if split == [1, 1] {
             return self.affine_pixel(p, jacobian);
@@ -2016,6 +2077,7 @@ impl Resolved {
             .is_some_and(|d| reach * 16.0 > d);
         match self.field {
             Field::ZeroWidth { .. } | Field::Linear { .. } | Field::Solid => false,
+            Field::RadialWindow { .. } => near || self.radial_window_grid(p, jacobian) > 1,
             Field::Conic { .. } => near || self.jumps_in_pixel(p, jacobian),
             Field::Radial { ratio, .. } => {
                 near || curves_across(
@@ -2033,6 +2095,9 @@ impl Resolved {
     /// `false` near a radial or conic centre and across a period's end.
     #[must_use]
     pub fn is_flat(&self, p: [f32; 2], jacobian: [[f32; 2]; 2]) -> bool {
+        if let Some(window) = self.distant_pixel(p, jacobian) {
+            return window.is_flat_local([0.0; 2], jacobian);
+        }
         self.is_flat_local(self.field.relative(p), jacobian)
     }
 
@@ -2053,6 +2118,9 @@ impl Resolved {
             && let Some(d) = self.field.singular_distance_at(p)
             && reach * 16.0 > d
         {
+            return false;
+        }
+        if self.radial_window_grid(p, jacobian) > 1 {
             return false;
         }
         // Nor where the circles bow across the footprint (see

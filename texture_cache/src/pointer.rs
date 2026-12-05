@@ -1,7 +1,7 @@
 //! Positions embedded in input events. A batch of events can share a cursor,
 //! and a captured drag can still receive moves while the cursor is unavailable.
 
-use iced_core::{Event, Point, Vector, mouse, touch, window};
+use iced_core::{Event, Point, Rectangle, Vector, mouse, touch, window};
 
 use crate::texture_cache::TextureCacheId;
 
@@ -62,22 +62,81 @@ pub(crate) enum Contact {
     Touch(touch::Finger),
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Captures(Vec<(Contact, TextureCacheId)>);
+/// The cursor presented to a child for hover and drawing.
+pub(crate) fn clipped_cursor(cursor: mouse::Cursor, clip: Rectangle) -> mouse::Cursor {
+    if cursor.land().is_over(clip) {
+        cursor
+    } else {
+        mouse::Cursor::Unavailable
+    }
+}
 
-impl Captures {
-    pub(crate) fn claim(&mut self, contact: Contact, owner: TextureCacheId) {
+/// Contacts that started inside a container's paint clip. Their positional
+/// samples must keep reaching children when a drag crosses the clip edge.
+#[derive(Debug, Default)]
+pub(crate) struct ClipContacts(Captures<()>);
+
+impl ClipContacts {
+    pub(crate) fn route<'e>(
+        &mut self,
+        event: &'e Event,
+        cursor: mouse::Cursor,
+        clip: Rectangle,
+    ) -> (&'e Event, mouse::Cursor) {
+        let (press, active) = self.0.route(event);
+        let hovered = clipped_cursor(cursor, clip);
+        let inside = match event {
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => clip.contains(*position),
+            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. }) => {
+                cursor.is_over(clip)
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position })
+            | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                if active.is_some() {
+                    return (event, cursor);
+                }
+                clip.contains(*position)
+            }
+            // Deliver releases, cancellations, keyboard input and frame events
+            // even when the clip is empty. Hover still follows the paint clip.
+            _ => return (event, hovered),
+        };
+        if inside {
+            if let Some(press) = press {
+                self.0.claim(press, ());
+            }
+            (event, hovered)
+        } else {
+            (
+                &Event::Mouse(mouse::Event::CursorLeft),
+                mouse::Cursor::Unavailable,
+            )
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Captures<Owner = TextureCacheId>(Vec<(Contact, Owner)>);
+
+impl<Owner> Default for Captures<Owner> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<Owner: Copy> Captures<Owner> {
+    pub(crate) fn claim(&mut self, contact: Contact, owner: Owner) {
         self.0.retain(|(key, _)| *key != contact);
         self.0.push((contact, owner));
     }
 
-    fn take(&mut self, contact: Contact) -> Option<TextureCacheId> {
+    fn take(&mut self, contact: Contact) -> Option<Owner> {
         let index = self.0.iter().position(|(key, _)| *key == contact)?;
         Some(self.0.remove(index).1)
     }
 
     /// Hit-test a new press. Moves and the final sample follow its owner.
-    pub(crate) fn route(&mut self, event: &Event) -> (Option<Contact>, Option<TextureCacheId>) {
+    pub(crate) fn route(&mut self, event: &Event) -> (Option<Contact>, Option<Owner>) {
         let press = match *event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => Contact::Mouse(button),
             Event::Touch(touch::Event::FingerPressed { id, .. }) => Contact::Touch(id),

@@ -221,6 +221,8 @@ struct State {
     local_payloads: PayloadMap,
     /// Latest fully transported payload visible to foreign stores.
     payloads: PayloadMap,
+    /// Identity of uninterrupted foreign demand for an open source generation.
+    readback_epochs: HashMap<SourceKey, u64>,
     /// Source handles requested by readers, keyed by the eligible publisher
     /// store. Keeping the request separate from completion is what lets an
     /// idle publisher capture a source that had no local snapshot reader.
@@ -335,9 +337,12 @@ impl State {
         if interest.is_none() && self.local_payloads.contains_key(&key) {
             Arc::make_mut(&mut self.local_payloads).remove(&key);
         }
-        if !self.wants_transfer(key) && self.payloads.contains_key(&key) {
-            Arc::make_mut(&mut self.payloads).remove(&key);
-            Arc::make_mut(&mut self.complete).remove(&key);
+        if !self.wants_transfer(key) {
+            self.readback_epochs.remove(&key);
+            if self.payloads.contains_key(&key) {
+                Arc::make_mut(&mut self.payloads).remove(&key);
+                Arc::make_mut(&mut self.complete).remove(&key);
+            }
         }
         // In-progress draws keep their immutable view until the frame ends.
         self.reader_keys.retain(|&reader, keys| {
@@ -376,6 +381,17 @@ fn transfer_is_complete(snapshot: &TransferSnapshot) -> bool {
         .held
         .as_ref()
         .is_none_or(|held| held.parts.len() == snapshot.images.len())
+}
+
+fn images_match(pixels: &TransferSnapshot, metadata: &TransferSnapshot) -> bool {
+    pixels.version.generation == metadata.version.generation
+        && pixels.version.content == metadata.version.content
+        && metadata.held.as_ref().is_some_and(|held| {
+            pixels.images.len() == held.parts.len()
+                && pixels.images.iter().zip(&held.parts).all(|(image, part)| {
+                    image.size == part.size && image.scale.to_bits() == held.scale.to_bits()
+                })
+        })
 }
 
 struct RegistrationState {
@@ -615,10 +631,6 @@ impl Domain {
     }
 
     pub(crate) fn publish_transfer(&self, store: usize, transfer: TransferSnapshot) -> bool {
-        self.adopt_transfer(store, transfer, false)
-    }
-
-    fn adopt_transfer(&self, store: usize, transfer: TransferSnapshot, callback: bool) -> bool {
         let mut state = lock(&self.state);
         let key = (store, transfer.source);
         if !state.stores.contains_key(&store)
@@ -637,32 +649,15 @@ impl Domain {
             transfer.version = prior.version;
             transfer.held.clone_from(&prior.held);
         }
-        // A callback may outlive its claim or the final lease. Compare against
-        // this domain's current announcement under the same lock as adoption.
-        if callback
-            && (!export
-                || state
-                    .local_payloads
-                    .get(&key)
-                    .is_none_or(|current| current.version != transfer.version))
-        {
-            return false;
-        }
         if !transfer_is_complete(&transfer) {
             // Vp may advance while Vc and the immutable pixels do not. A
             // previously transported Vc can be paired with the new coherent
             // placement metadata without another readback or upload.
-            if let Some(prior) = state.payloads.get(&key).filter(|prior| {
-                prior.version.generation == transfer.version.generation
-                    && prior.version.content == transfer.version.content
-                    && prior.images.len()
-                        == transfer.held.as_ref().map_or(0, |held| held.parts.len())
-                    && transfer.held.as_ref().is_some_and(|held| {
-                        prior.images.iter().zip(&held.parts).all(|(image, part)| {
-                            image.size == part.size && image.scale.to_bits() == held.scale.to_bits()
-                        })
-                    })
-            }) {
+            if let Some(prior) = state
+                .payloads
+                .get(&key)
+                .filter(|prior| images_match(prior, &transfer))
+            {
                 transfer.images = Arc::clone(&prior.images);
             }
         }
@@ -683,6 +678,14 @@ impl Domain {
             return false;
         }
         if local_changed {
+            if transfer.held.is_none()
+                || state
+                    .local_payloads
+                    .get(&key)
+                    .is_some_and(|prior| prior.version.generation != transfer.version.generation)
+            {
+                state.readback_epochs.remove(&key);
+            }
             // Native readers already own their pixels. Keeping metadata separate lets
             // the last foreign reader release host images while a native lease lives.
             let local = TransferSnapshot {
@@ -1213,6 +1216,9 @@ impl Drop for StoreRegistration {
             Arc::make_mut(&mut state.local_payloads).retain(|(store, _), _| *store != self.store);
             Arc::make_mut(&mut state.payloads).retain(|(store, _), _| *store != self.store);
             state.demands.retain(|(store, _), _| *store != self.store);
+            state
+                .readback_epochs
+                .retain(|(store, _), _| *store != self.store);
             let closing: Vec<_> = state
                 .interests
                 .keys()
@@ -1481,24 +1487,6 @@ pub(crate) fn demands(default: &Arc<Domain>, store: usize) -> Vec<PublicationDem
 }
 
 pub(crate) fn publish(default: &Arc<Domain>, store: usize, transfer: TransferSnapshot) -> bool {
-    broadcast(default, store, transfer, false)
-}
-
-#[cfg(any(feature = "wgpu", test))]
-pub(crate) fn complete_readback(
-    default: &Arc<Domain>,
-    store: usize,
-    transfer: TransferSnapshot,
-) -> bool {
-    broadcast(default, store, transfer, true)
-}
-
-fn broadcast(
-    default: &Arc<Domain>,
-    store: usize,
-    transfer: TransferSnapshot,
-    callback: bool,
-) -> bool {
     let domains = store_domains(default, store);
     let Some((last, preceding)) = domains.split_last() else {
         return false;
@@ -1507,16 +1495,109 @@ fn broadcast(
     for domain in preceding {
         // Every domain must receive the transfer, including those after a
         // changed domain. A short-circuiting `any` would omit readers.
-        changed |= domain.adopt_transfer(store, transfer.clone(), callback);
+        changed |= domain.publish_transfer(store, transfer.clone());
     }
-    last.adopt_transfer(store, transfer, callback) || changed
+    last.publish_transfer(store, transfer) || changed
+}
+
+/// The domain and demand lifetimes for which a GPU readback was staged.
+/// A later lease may request identical pixels under the same version.
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) struct Readback {
+    key: SourceKey,
+    version: crate::node::SnapshotVersion,
+    recipients: Vec<(Weak<Domain>, u64)>,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl Readback {
+    pub(crate) fn begin(
+        default: &Arc<Domain>,
+        store: usize,
+        transfer: &TransferSnapshot,
+    ) -> Option<Arc<Self>> {
+        static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = (store, transfer.source);
+        let recipients: Vec<_> = store_domains(default, store)
+            .into_iter()
+            .filter_map(|domain| {
+                let mut state = lock(&domain.state);
+                if !state.wants_transfer(key)
+                    || !state.local_payloads.get(&key).is_some_and(|local| {
+                        local.held.is_some() && satisfies_version(local.version, transfer.version)
+                    })
+                {
+                    return None;
+                }
+                let epoch = *state
+                    .readback_epochs
+                    .entry(key)
+                    .or_insert_with(|| next_id(&NEXT_EPOCH));
+                drop(state);
+                Some((Arc::downgrade(&domain), epoch))
+            })
+            .collect();
+        (!recipients.is_empty()).then(|| {
+            Arc::new(Self {
+                key,
+                version: transfer.version,
+                recipients,
+            })
+        })
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn covers(&self, next: &Self) -> bool {
+        self.version >= next.version
+            && next
+                .recipients
+                .iter()
+                .all(|(_, epoch)| self.recipients.iter().any(|(_, prior)| prior == epoch))
+    }
+
+    pub(crate) fn complete(&self, transfer: &TransferSnapshot) -> bool {
+        if self.key.1 != transfer.source
+            || self.version != transfer.version
+            || !transfer_is_complete(transfer)
+        {
+            return false;
+        }
+        let mut changed = false;
+        for (domain, epoch) in &self.recipients {
+            let Some(domain) = domain.upgrade() else {
+                continue;
+            };
+            let mut state = lock(&domain.state);
+            if state.readback_epochs.get(&self.key) != Some(epoch) {
+                continue;
+            }
+            // Native publications can run ahead. Advance the transported timeline
+            // independently, retaining native metadata for same-store readers.
+            let mut payload = transfer.clone();
+            let local = &state.local_payloads[&self.key];
+            if local.version != payload.version && images_match(&payload, local) {
+                payload.version = local.version;
+                payload.held.clone_from(&local.held);
+            }
+            if state
+                .complete
+                .get(&self.key)
+                .is_some_and(|prior| *prior >= payload.version)
+            {
+                continue;
+            }
+            Arc::make_mut(&mut state.complete).insert(self.key, payload.version);
+            Arc::make_mut(&mut state.payloads).insert(self.key, Arc::new(payload));
+            drop(state);
+            domain.notify();
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// Whether any publication domain associated with `store` still has a live
-/// reader for `source`. Completion callbacks start from the store's default
-/// domain, but an explicitly scoped application interest can live in another
-/// associated domain; cancellation is valid only when all of them released
-/// the read.
+/// reader for `source`.
 #[cfg(test)]
 pub(crate) fn wanted(default: &Arc<Domain>, store: usize, source: crate::TextureCacheId) -> bool {
     store_domains(default, store)
@@ -2041,6 +2122,10 @@ mod tests {
         );
         let recreated = domain.claim(7, a);
         assert_ne!(recreated.registration().serial, first_serial);
+    }
+
+    fn complete_readback(domain: &Arc<Domain>, store: usize, transfer: &TransferSnapshot) -> bool {
+        Readback::begin(domain, store, transfer).is_some_and(|job| job.complete(transfer))
     }
 
     fn version(content: u64, placement: u64) -> crate::node::SnapshotVersion {
@@ -2723,6 +2808,130 @@ mod tests {
     }
 
     #[test]
+    fn foreign_reader_tracks_completed_frames_while_local_publication_runs_ahead() {
+        let domain = Domain::new();
+        let store = 10501;
+        let reader = 10502;
+        let _store = domain.register_store(store);
+        let _reader = domain.register_store(reader);
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(store, publisher);
+        let source = crate::TextureCache::new();
+        let _lease = domain.acquire_interest(store, &source, 1, reader, Some(publisher), true);
+        let frame = |v, full| one_part_transfer(source.id(), version(v, v), full);
+        let selected = |target| {
+            domain
+                .resolved_transfer_at_boundary(target, source.id(), Some(publisher))
+                .unwrap()
+                .unwrap()
+                .snapshot
+        };
+        assert!(domain.publish_transfer(store, frame(1, true)));
+        let mut previous = Readback::begin(&domain, store, &frame(1, false)).unwrap();
+        for v in 2..=16 {
+            domain.start_boundary(reader);
+            let frozen = selected(reader);
+            assert!(domain.publish_transfer(store, frame(v, false)));
+            assert_eq!(previous.complete(&frame(v - 1, true)), v > 2);
+            assert!(Arc::ptr_eq(&frozen, &selected(reader)));
+            domain.start_boundary(store);
+            assert_eq!(selected(store).version, version(v, v));
+            domain.start_boundary(reader);
+            assert_eq!(selected(reader).version, version(v - 1, v - 1));
+            assert_eq!(selected(reader).images.len(), 1);
+            previous = Readback::begin(&domain, store, &frame(v, false)).unwrap();
+        }
+        assert!(domain.publish_transfer(store, frame(17, true)));
+        assert!(!previous.complete(&frame(16, true)));
+        domain.start_boundary(reader);
+        assert_eq!(selected(reader).version, version(17, 17));
+    }
+
+    #[test]
+    fn readbacks_expire_on_last_foreign_lease_claim_store_close_and_generation_change() {
+        let domain = Domain::new();
+        let store = 10503;
+        let reader = 10504;
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let registration = domain.register_store(store);
+        let claim = domain.claim(store, publisher);
+        let source = crate::TextureCache::new();
+        let lease =
+            |serial| domain.acquire_interest(store, &source, serial, reader, Some(publisher), true);
+        let local = domain.acquire_interest(store, &source, 7, store, None, false);
+        let frame = |v, full| one_part_transfer(source.id(), v, full);
+        let begin = |v| {
+            let metadata = frame(v, false);
+            domain.publish_transfer(store, metadata.clone());
+            Readback::begin(&domain, store, &metadata).unwrap()
+        };
+        let first = version(1, 1);
+        let original = lease(1);
+        let stale = begin(first);
+        drop(original);
+        let restored = lease(2);
+        let current = begin(first);
+        #[cfg(feature = "wgpu")]
+        assert!(!stale.covers(&current));
+        assert!(!stale.complete(&frame(first, true)));
+        drop(claim);
+        let new_claim = domain.claim(store, publisher);
+        let reclaimed = lease(3);
+        let reclaimed_job = begin(first);
+        assert!(!current.complete(&frame(first, true)));
+
+        drop((local, restored, reclaimed, new_claim, registration));
+        let _reopened = domain.claim(store, publisher);
+        let _lease = lease(4);
+        let before_close = begin(first);
+        assert!(!reclaimed_job.complete(&frame(first, true)));
+        assert!(domain.publish_transfer(store, closed_transfer(source.id(), version(2, 1))));
+        let before_generation = begin(version(3, 1));
+        assert!(!before_close.complete(&frame(first, true)));
+        let later = crate::node::SnapshotVersion {
+            generation: 2,
+            ..first
+        };
+        let latest = begin(later);
+        assert!(!before_generation.complete(&frame(version(3, 1), true)));
+        assert!(latest.complete(&frame(later, true)));
+    }
+
+    #[test]
+    fn readback_only_reaches_domains_that_requested_it_at_staging() {
+        let first = Domain::new();
+        let later = Domain::new();
+        let store = 10505;
+        let reader = 10506;
+        let _first = first.register_store(store);
+        let _later = later.register_store(store);
+        let source = crate::TextureCache::new();
+        let _lease = first.acquire_interest(store, &source, 1, reader, None, true);
+        let metadata = one_part_transfer(source.id(), version(1, 1), false);
+        let pixels = one_part_transfer(source.id(), metadata.version, true);
+        assert!(publish(&first, store, metadata.clone()));
+        let pending = Readback::begin(&first, store, &metadata).unwrap();
+        let _lease = later.acquire_interest(store, &source, 2, reader, None, true);
+        assert!(publish(&first, store, metadata.clone()));
+        let both = Readback::begin(&first, store, &metadata).unwrap();
+        #[cfg(feature = "wgpu")]
+        assert!(!pending.covers(&both));
+        let placed = version(1, 2);
+        assert!(first.publish_transfer(store, one_part_transfer(source.id(), placed, false)));
+        assert!(pending.complete(&pixels));
+        assert_eq!(
+            lock(&first.state).payloads[&(store, source.id())].version,
+            placed
+        );
+        assert!(lock(&later.state).payloads.is_empty());
+        assert!(both.complete(&pixels));
+        assert_eq!(
+            lock(&later.state).payloads[&(store, source.id())].version,
+            metadata.version
+        );
+    }
+
+    #[test]
     fn local_only_demand_releases_host_pixels_and_callbacks_require_a_current_announcement() {
         let domain = Domain::new();
         let store = 10200;
@@ -2738,7 +2947,7 @@ mod tests {
         drop(foreign);
         assert_eq!(image.strong_count(), 0);
         let stale = || one_part_transfer(source.id(), version(1, 1), true);
-        assert!(!complete_readback(&domain, store, stale()));
+        assert!(!complete_readback(&domain, store, &stale()));
         assert!(
             domain
                 .resolved_transfer_at_boundary(store, source.id(), None)
@@ -2746,17 +2955,17 @@ mod tests {
                 .is_some()
         );
         drop(local);
-        assert!(!complete_readback(&domain, store, stale()));
+        assert!(!complete_readback(&domain, store, &stale()));
         let _again = domain.acquire_interest(store, &source, 3, store + 1, None, false);
-        assert!(!complete_readback(&domain, store, stale()));
+        assert!(!complete_readback(&domain, store, &stale()));
         assert!(
             domain.publish_transfer(store, one_part_transfer(source.id(), version(2, 1), false))
         );
-        assert!(!complete_readback(&domain, store, stale()));
+        assert!(!complete_readback(&domain, store, &stale()));
         assert!(complete_readback(
             &domain,
             store,
-            one_part_transfer(source.id(), version(2, 1), true)
+            &one_part_transfer(source.id(), version(2, 1), true)
         ));
     }
 
@@ -2778,7 +2987,7 @@ mod tests {
         assert!(complete_readback(
             &domain,
             store,
-            one_part_transfer(source.id(), fixed, true)
+            &one_part_transfer(source.id(), fixed, true)
         ));
         assert!(!transfer_needed(&domain, store, source.id(), fixed));
         assert_eq!(

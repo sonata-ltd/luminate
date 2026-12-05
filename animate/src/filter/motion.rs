@@ -28,7 +28,8 @@
 //! - **Hues** in degrees are never normalised: `hue-rotate(10deg)` to
 //!   `hue-rotate(1turn)` passes 185°.
 //! - **Exact rest.** A function that reaches its declared target shows it
-//!   exactly, as authored.
+//!   exactly, as authored. An alternating run that returns to its origin
+//!   restores the starting list length, including an empty `none`.
 
 use iced_core::{Color, Vector};
 
@@ -137,7 +138,18 @@ struct Live {
     /// How many functions the target has: those past it head for their
     /// identities and go once they rest.
     target_len: usize,
+    /// A length change has progress even if every added function is an identity.
+    length_change: Option<LengthChange>,
     options: FilterAnimation,
+}
+
+#[derive(Debug, Clone)]
+struct LengthChange {
+    from: FilterList,
+    /// Leaf samples at the start, including padding. Premultiplied colour
+    /// leaves can lose authored RGB at zero alpha.
+    samples: FilterList,
+    progress: Leaf,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +346,7 @@ impl Live {
                 .map(|f| Function::rest(*f, options, leaves))
                 .collect(),
             target_len: list.filters().len(),
+            length_change: None,
             options,
         }
     }
@@ -347,13 +360,20 @@ impl Live {
         leaves: &mut Leaves<'_>,
     ) -> bool {
         let target = list.filters();
-        let corresponds = self
-            .functions
+        let from = self.visible_len(&Now(leaves));
+        let corresponds = self.functions[..from]
             .iter()
             .zip(target)
             .all(|(f, t)| f.kind == t.kind());
         if !corresponds {
             return false;
+        }
+        // The interrupted list has only its visible prefix. A new declaration
+        // supersedes even a hidden leg of an alternating run.
+        let origin = (from != target.len()).then(|| self.read(&Now(leaves)));
+        self.truncate(from, leaves);
+        if let Some(change) = self.length_change.take() {
+            leaves.release(change.progress);
         }
         self.options = options;
         for (i, function) in self.functions.iter_mut().enumerate() {
@@ -368,37 +388,100 @@ impl Live {
             entering.retarget(*to, options, leaves);
             self.functions.push(entering);
         }
+        self.length_change = origin.map(|from| LengthChange {
+            from,
+            samples: FilterList::from_used(
+                self.functions
+                    .iter()
+                    .map(|f| f.read(&Now(leaves)))
+                    .collect(),
+            ),
+            progress: leaves.enter(0.0, 1.0),
+        });
         self.target_len = target.len();
         true
     }
 
     fn release(&self, leaves: &mut Leaves<'_>) {
+        if let Some(change) = &self.length_change {
+            leaves.release(change.progress);
+        }
         for function in &self.functions {
             function.release(leaves);
         }
     }
 
-    /// Keep the declared list and enough padding to include every outgoing
-    /// function that is still moving.
     fn visible_len(&self, reader: &dyn Reader) -> usize {
-        let padding = &self.functions[self.target_len..];
-        self.target_len
-            + padding
+        let Some(change) = &self.length_change else {
+            return self.functions.len();
+        };
+        let progress = reader.at(change.progress);
+        let endpoint = match progress {
+            0.0 => change.from.filters().len(),
+            1.0 => self.target_len,
+            _ => return self.functions.len(),
+        };
+        // Springs settle leaf by leaf. Keep any suffix whose values have
+        // yet to reach identity after the length track arrives.
+        let at_declaration = reader.at_declaration(change.progress);
+        endpoint
+            + self.functions[endpoint..]
                 .iter()
-                .rposition(|f| !f.at_declaration(reader))
+                .enumerate()
+                .rposition(|(i, f)| {
+                    if progress == 0.0 {
+                        f.read(reader) != change.samples.filters()[endpoint + i]
+                    } else if at_declaration {
+                        !f.at_declaration(reader)
+                    } else {
+                        f.read(reader) != f.kind.identity()
+                    }
+                })
                 .map_or(0, |i| i + 1)
     }
 
-    fn prune(&mut self, leaves: &mut Leaves<'_>) {
-        let keep = self.visible_len(&Now(leaves));
+    fn truncate(&mut self, keep: usize, leaves: &mut Leaves<'_>) {
         for function in self.functions.drain(keep..) {
             function.release(leaves);
         }
     }
 
+    fn prune(&mut self, leaves: &mut Leaves<'_>) {
+        if let Some(change) = &self.length_change
+            && leaves.rests_at(change.progress, 1.0)
+            && self.functions[self.target_len..]
+                .iter()
+                .all(|f| f.at_declaration(&Now(leaves)))
+        {
+            leaves.release(change.progress);
+            self.length_change = None;
+            self.truncate(self.target_len, leaves);
+        }
+    }
+
     fn read(&self, reader: &dyn Reader) -> FilterList {
         let visible = &self.functions[..self.visible_len(reader)];
-        FilterList::from_used(visible.iter().map(|f| f.read(reader)).collect())
+        let origin = self
+            .length_change
+            .as_ref()
+            .filter(|change| reader.at(change.progress) == 0.0);
+        FilterList::from_used(
+            visible
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let sample = f.read(reader);
+                    if let Some(change) = origin
+                        && let Some(authored) = change.from.filters().get(i)
+                        && sample == change.samples.filters()[i]
+                    {
+                        *authored
+                    } else {
+                        sample
+                    }
+                })
+                .collect(),
+        )
     }
 }
 

@@ -1763,14 +1763,17 @@ impl Viewport {
     }
 
     /// Returns the [`RelativeOffset`] of the current [`Viewport`].
+    /// An axis whose content fits in the viewport has an offset of zero.
     #[must_use]
     pub fn relative_offset(&self) -> RelativeOffset {
         let AbsoluteOffset { x, y } = self.absolute_offset();
 
-        let x = x / (self.content_bounds.width - self.bounds.width);
-        let y = y / (self.content_bounds.height - self.bounds.height);
+        let relative = |offset, range| if range > 0.0 { offset / range } else { 0.0 };
 
-        RelativeOffset { x, y }
+        RelativeOffset {
+            x: relative(x, self.content_bounds.width - self.bounds.width),
+            y: relative(y, self.content_bounds.height - self.bounds.height),
+        }
     }
 
     /// Returns the bounds of the current [`Viewport`].

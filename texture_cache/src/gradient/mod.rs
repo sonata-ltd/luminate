@@ -96,7 +96,7 @@ impl From<f32> for Corners {
 }
 
 /// One gradient fill, ready for a [`GradientRenderer`]: a resolved gradient
-/// painted over a rounded rectangle.
+/// or a resolved cross-fade painted over a rounded rectangle.
 ///
 /// The **shape** is what is painted (CSS's background-clip area); the
 /// **gradient box** is the image's own box (CSS's background positioning
@@ -196,6 +196,58 @@ impl GradientPaint {
         match &*self.terms {
             [(_, PaintTerm::Gradient(resolved))] => Some(resolved),
             _ => None,
+        }
+    }
+
+    /// Rasterizes the fill, including cross-fades and frozen snapshots. The
+    /// logical-to-device map is `device = logical * scale + offset`. Supply
+    /// the current device clip intersected with the target bounds, as
+    /// `[left, top, right, bottom)`. The paint's visible hint also limits the
+    /// output. Clipping preserves the positions of the gradient and dither.
+    ///
+    /// `write` receives each non-overlapping tile's device rectangle and its
+    /// RGBA8 pixels in row-major order. Composite them source-over at 1:1.
+    /// Coverage and opacity are already applied. RGB is premultiplied in
+    /// the paint's blending space ([`GradientRenderer::gradient_encoding`]).
+    /// Use [`paint::Storage::AsComputed`] to store those values directly, or
+    /// [`paint::Storage::Srgb`] to sRGB-encode premultiplied linear RGB.
+    /// Empty draws produce no tiles. Rasterization needs no backend cache.
+    pub fn rasterize(
+        &self,
+        scale: f32,
+        offset: [f32; 2],
+        clip: [i32; 4],
+        storage: paint::Storage,
+        mut write: impl FnMut([i32; 4], &[[u8; 4]]),
+    ) {
+        let Some(mut device) = self.device(scale, offset) else {
+            return;
+        };
+        let Some(mut pixels) = intersect(device.pixels, clip) else {
+            return;
+        };
+        if let Some(visible) = self.visible {
+            if !(visible.width > 0.0 && visible.height > 0.0) {
+                return;
+            }
+            let Some(clipped) = intersect(pixels, device_rect(visible, scale, offset)) else {
+                return;
+            };
+            pixels = clipped;
+        }
+        device.storage = storage;
+        // Bound temporary memory even when the destination is very large.
+        let mut top = pixels[1];
+        while top < pixels[3] {
+            let bottom = top.saturating_add(256).min(pixels[3]);
+            let mut left = pixels[0];
+            while left < pixels[2] {
+                let right = left.saturating_add(256).min(pixels[2]);
+                let rect = [left, top, right, bottom];
+                write(rect, &device.shade_rect(&self.terms, rect));
+                left = right;
+            }
+            top = bottom;
         }
     }
 
@@ -358,9 +410,9 @@ impl Device {
     /// gradient's positions measured from it agree exactly. Positions are
     /// subtracted in `f64` before they are narrowed: the stops near what is
     /// drawn keep `f32`'s precision however far the line's other stops,
-    /// its start or the box's corner are. A gradient whose origin cannot
-    /// move (radial, conic: their centre) is measured from its own field
-    /// origin, placed on the device in `f64` (review round 6, finding 3).
+    /// its start or the box's corner are. Distant radial fields use the
+    /// change in radius from this point. Nearby radial fields and conics
+    /// use the centre, placed on the device in `f64`.
     /// The shader is handed the same points and gradients.
     pub(crate) fn localise(&self, terms: &[(f32, PaintTerm)], near: [f64; 2]) -> Local {
         // Saturating: a point past `f32` measures nothing anyway (the
@@ -376,14 +428,15 @@ impl Device {
         };
         for (weight, term) in terms {
             let (term, origin) = match term {
-                PaintTerm::Gradient(resolved) => match resolved.measured_from(in_box) {
-                    Some(measured) => (PaintTerm::Gradient(Arc::new(measured)), point),
-                    None => (
-                        PaintTerm::Gradient(Arc::clone(resolved)),
-                        self.device_point(resolved.field().origin())
-                            .map(|v| v as f32),
-                    ),
-                },
+                PaintTerm::Gradient(resolved) => {
+                    match resolved.measured_for_pixels(in_box, 1.0 / f64::from(self.scale)) {
+                        Some(measured) => (PaintTerm::Gradient(Arc::new(measured)), point),
+                        None => (
+                            PaintTerm::Gradient(Arc::clone(resolved)),
+                            self.device_point(resolved.field_origin()).map(|v| v as f32),
+                        ),
+                    }
+                }
                 PaintTerm::Snapshot(raster) => (PaintTerm::Snapshot(Arc::clone(raster)), [0.0; 2]),
             };
             local.terms.push((*weight, term));
@@ -435,12 +488,7 @@ impl Device {
 
     /// The device position of the point `o` of the box (logical, from its
     /// corner), in `f64`.
-    fn device_point(&self, o: [f32; 2]) -> [f64; 2] {
-        self.device_point_f64(o.map(f64::from))
-    }
-
-    /// [`device_point`](Self::device_point) of a point given in `f64`.
-    fn device_point_f64(&self, o: [f64; 2]) -> [f64; 2] {
+    fn device_point(&self, o: [f64; 2]) -> [f64; 2] {
         [0, 1].map(|i| {
             (f64::from(self.box_logical[i]) + o[i]) * f64::from(self.scale)
                 + f64::from(self.offset[i])
@@ -1056,7 +1104,8 @@ pub trait GradientRenderer: renderer::Renderer {
 
     /// Draws `paint`, under the renderer's current clip and transformation.
     /// `cache` belongs to the drawing widget (or the display list that
-    /// captured it) and may retain a software raster.
+    /// captured it) and may retain a software raster. Backends can draw every
+    /// paint with [`GradientPaint::rasterize`].
     fn draw_gradient(&mut self, paint: &GradientPaint, cache: &GradientCache);
 
     /// While drawing into a layer's texture, the map from the current space
@@ -1215,8 +1264,17 @@ impl GradientLayer {
         self
     }
 
-    fn paint(&self, state: &State, bounds: Rectangle, encoding: Encoding) -> Option<GradientPaint> {
-        let gradient = self.gradient.get();
+    fn paint(
+        &self,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+        encoding: Encoding,
+    ) -> Option<PaintInputs> {
+        let opacity = self.opacity.get();
+        if !opacity.is_finite() || opacity <= 0.0 || !drawable_bounds(bounds) {
+            return None;
+        }
+        let visible = bounds.intersection(viewport)?;
         let local = self
             .gradient_box
             .unwrap_or(Rectangle::with_size(bounds.size()));
@@ -1225,19 +1283,42 @@ impl GradientLayer {
             y: bounds.y + local.y,
             ..local
         };
-        // Resolving a snapshot fixes its logical size for all later draws.
-        if !drawable_bounds(bounds) || !drawable_bounds(gradient_box) {
+        if !drawable_bounds(gradient_box) || visible.intersection(&gradient_box).is_none() {
             return None;
         }
-        let terms = state.resolve(&gradient, gradient_box.size(), encoding)?;
-        let opacity = self.opacity.get();
-        if !opacity.is_finite() || opacity <= 0.0 {
-            return None;
-        }
-        let paint = GradientPaint::mixed(terms, bounds)
+        let gradient = self.gradient.get();
+        (!gradient.terms().is_empty()).then_some(PaintInputs {
+            gradient,
+            bounds,
+            gradient_box,
+            corners: self.corners,
+            opacity: opacity.min(1.0),
+            dither: self.dither,
+            encoding,
+        })
+    }
+}
+
+/// Update compares the inputs without resolving them. Only a draw may fix a
+/// snapshot's logical size, since the box can change between update and draw.
+#[derive(Debug, PartialEq)]
+struct PaintInputs {
+    gradient: GradientMix,
+    bounds: Rectangle,
+    gradient_box: Rectangle,
+    corners: Corners,
+    opacity: f32,
+    dither: bool,
+    encoding: Encoding,
+}
+
+impl PaintInputs {
+    fn resolve(&self, state: &State) -> Option<GradientPaint> {
+        let terms = state.resolve(&self.gradient, self.gradient_box.size(), self.encoding)?;
+        let paint = GradientPaint::mixed(terms, self.bounds)
             .with_corners(self.corners)
-            .with_gradient_box(gradient_box)
-            .with_opacity(opacity.min(1.0))
+            .with_gradient_box(self.gradient_box)
+            .with_opacity(self.opacity)
             .with_dither(self.dither);
         paint.drawable().then_some(paint)
     }
@@ -1267,7 +1348,7 @@ struct State {
     /// `None` before the first update; then the paint, or `None` when
     /// nothing is painted.
     #[allow(clippy::option_option)]
-    paint: Option<Option<GradientPaint>>,
+    paint: Option<Option<PaintInputs>>,
     cache: GradientCache,
 }
 
@@ -1383,7 +1464,9 @@ impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer
     ) {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
-        let paint = self.paint(state, bounds, renderer.gradient_encoding());
+        // A retained layer may have drawn more than the update viewport.
+        // Track changes across the whole fill so those pixels are invalidated.
+        let paint = self.paint(bounds, &bounds, renderer.gradient_encoding());
         // Drawn from the CPU's raster while its pipeline was built in the
         // background, now built: drawn again through it (decision 4), as a
         // change of paint is.
@@ -1425,11 +1508,11 @@ impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if bounds.intersection(viewport).is_none() {
-            return;
-        }
         let state = tree.state.downcast_ref::<State>();
-        if let Some(paint) = self.paint(state, bounds, renderer.gradient_encoding()) {
+        if let Some(paint) = self
+            .paint(bounds, viewport, renderer.gradient_encoding())
+            .and_then(|inputs| inputs.resolve(state))
+        {
             renderer.draw_gradient(&paint.with_visible(*viewport), &state.cache);
             state
                 .drawn

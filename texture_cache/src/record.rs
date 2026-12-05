@@ -2352,7 +2352,7 @@ mod gpu {
         /// Latest in-flight readback per source. Completion releases its
         /// reservation. Completed versions are owned by the publication
         /// domain for as long as readers need them.
-        transfer_versions: Arc<Mutex<HashMap<Id, crate::node::SnapshotVersion>>>,
+        transfer_versions: ReadbackReservations,
         /// One completion driver for every asynchronous publication this
         /// store schedules. Requests coalesce through the channel; changing
         /// many sources never creates one blocking thread per source.
@@ -2363,14 +2363,29 @@ mod gpu {
         permit: Option<crate::gpu_permit::GpuPermit>,
     }
 
+    type ReadbackReservations = Arc<Mutex<HashMap<Id, Arc<crate::publication::Readback>>>>;
+
+    fn release_readback(
+        versions: &ReadbackReservations,
+        source: Id,
+        job: &Arc<crate::publication::Readback>,
+    ) {
+        let mut versions = versions.lock().unwrap_or_else(PoisonError::into_inner);
+        if versions
+            .get(&source)
+            .is_some_and(|current| Arc::ptr_eq(current, job))
+        {
+            versions.remove(&source);
+        }
+    }
+
     struct PendingTransfer {
         transfer: Option<crate::TransferSnapshot>,
         images: Vec<Option<crate::TransferImage>>,
         remaining: usize,
         failed: bool,
-        publication: Arc<crate::publication::Domain>,
-        store: usize,
-        versions: Arc<Mutex<HashMap<Id, crate::node::SnapshotVersion>>>,
+        job: Arc<crate::publication::Readback>,
+        versions: ReadbackReservations,
     }
 
     struct TransferPoller {
@@ -2398,13 +2413,7 @@ mod gpu {
         let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.failed = true;
         if let Some(transfer) = pending.transfer.take() {
-            let mut versions = pending
-                .versions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if versions.get(&transfer.source) == Some(&transfer.version) {
-                let _ = versions.remove(&transfer.source);
-            }
+            release_readback(&pending.versions, transfer.source, &pending.job);
             log::error!(
                 "{}: source publication transfer failed: {why}",
                 transfer.source
@@ -2441,16 +2450,8 @@ mod gpu {
             let Some(mut transfer) = pending.transfer.take() else {
                 return;
             };
-            let version = transfer.version;
-            let source = transfer.source;
             if pending.failed {
-                let mut versions = pending
-                    .versions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if versions.get(&source) == Some(&version) {
-                    let _ = versions.remove(&source);
-                }
+                release_readback(&pending.versions, transfer.source, &pending.job);
                 None
             } else {
                 transfer.images = Arc::from(
@@ -2462,21 +2463,15 @@ mod gpu {
                         .unwrap(),
                 );
                 Some((
-                    Arc::clone(&pending.publication),
-                    pending.store,
+                    Arc::clone(&pending.job),
                     transfer,
                     Arc::clone(&pending.versions),
                 ))
             }
         };
-        if let Some((publication, store, transfer, versions)) = completed {
-            let source = transfer.source;
-            let version = transfer.version;
-            let _ = crate::publication::complete_readback(&publication, store, transfer);
-            let mut versions = versions.lock().unwrap_or_else(PoisonError::into_inner);
-            if versions.get(&source) == Some(&version) {
-                versions.remove(&source);
-            }
+        if let Some((job, transfer, versions)) = completed {
+            let _ = job.complete(&transfer);
+            release_readback(&versions, transfer.source, &job);
         }
     }
 
@@ -3388,6 +3383,20 @@ mod gpu {
                     transfer,
                 );
             }
+            // Bind this readback to each domain that announced these pixels and
+            // still has a foreign reader, before any GPU callbacks can run.
+            let _ = crate::publication::publish(
+                &self.publication,
+                self.snapshots().id(),
+                transfer.clone(),
+            );
+            let Some(job) = crate::publication::Readback::begin(
+                &self.publication,
+                self.snapshots().id(),
+                &transfer,
+            ) else {
+                return false;
+            };
             {
                 let mut versions = self
                     .transfer_versions
@@ -3395,11 +3404,11 @@ mod gpu {
                     .unwrap_or_else(PoisonError::into_inner);
                 if versions
                     .get(&transfer.source)
-                    .is_some_and(|current| *current >= transfer.version)
+                    .is_some_and(|current| current.covers(&job))
                 {
                     return false;
                 }
-                let _ = versions.insert(transfer.source, transfer.version);
+                let _ = versions.insert(transfer.source, Arc::clone(&job));
             }
             let recorded: Vec<_> = {
                 let entries = self.entries.lock();
@@ -3416,36 +3425,17 @@ mod gpu {
                     })
                     .collect::<Option<Vec<_>>>()
                 else {
-                    let mut versions = self
-                        .transfer_versions
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if versions.get(&transfer.source) == Some(&transfer.version) {
-                        versions.remove(&transfer.source);
-                    }
+                    release_readback(&self.transfer_versions, transfer.source, &job);
                     return false;
                 };
                 recorded
             };
-            // Publish coherent metadata before starting the asynchronous
-            // host transfer. A reader in this same store can bind the
-            // already-immutable local textures at its boundary; a foreign
-            // reader still rejects the payload until every image arrives.
-            // The completion publication below uses the same version and
-            // wakes readers when the payload changes from metadata-only to
-            // complete.
-            let _ = crate::publication::publish(
-                &self.publication,
-                self.snapshots().id(),
-                transfer.clone(),
-            );
             let pending = Arc::new(Mutex::new(PendingTransfer {
                 transfer: Some(transfer),
                 images: vec![None; recorded.len()],
                 remaining: recorded.len(),
                 failed: false,
-                publication: Arc::clone(&self.publication),
-                store: self.snapshots().id(),
+                job,
                 versions: Arc::clone(&self.transfer_versions),
             }));
             let mut encoder =
@@ -4231,33 +4221,33 @@ mod gpu {
                     grid: (1, 0),
                 },
             ];
-            let versions = Arc::new(Mutex::new(HashMap::from([(source.id(), version(1))])));
-            let pending = Arc::new(Mutex::new(PendingTransfer {
-                transfer: Some(crate::TransferSnapshot {
-                    source: source.id(),
-                    version: version(1),
-                    held: Some(crate::node::SourceHeld {
-                        extent: Rectangle::new(Point::ORIGIN, Size::new(2.0, 1.0)),
-                        layout_origin: Point::ORIGIN,
-                        scale: 1.0,
-                        window_scale: 1.0,
-                        parts: parts.clone(),
-                        to_root: Homography::IDENTITY,
-                        placed: true,
-                        source_frame: 7,
-                    }),
-                    images: Arc::from([]),
+            let announcement = crate::TransferSnapshot {
+                source: source.id(),
+                version: version(1),
+                held: Some(crate::node::SourceHeld {
+                    extent: Rectangle::new(Point::ORIGIN, Size::new(2.0, 1.0)),
+                    layout_origin: Point::ORIGIN,
+                    scale: 1.0,
+                    window_scale: 1.0,
+                    parts: parts.clone(),
+                    to_root: Homography::IDENTITY,
+                    placed: true,
+                    source_frame: 7,
                 }),
+                images: Arc::from([]),
+            };
+            assert!(domain.publish_transfer(publisher_store, announcement.clone()));
+            let job = crate::publication::Readback::begin(&domain, publisher_store, &announcement)
+                .unwrap();
+            let versions = Arc::new(Mutex::new(HashMap::from([(source.id(), Arc::clone(&job))])));
+            let pending = Arc::new(Mutex::new(PendingTransfer {
+                job,
+                transfer: Some(announcement.clone()),
                 images: vec![None, None],
                 remaining: 2,
                 failed: false,
-                publication: Arc::clone(&domain),
-                store: publisher_store,
                 versions: Arc::clone(&versions),
             }));
-
-            let announcement = pending.lock().unwrap().transfer.clone().unwrap();
-            assert!(domain.publish_transfer(publisher_store, announcement));
 
             // Complete the second part first. Nothing is eligible until the
             // first part also completes.
@@ -4269,6 +4259,11 @@ mod gpu {
                     .unwrap()
                     .is_none()
             );
+            let next = crate::TransferSnapshot {
+                version: version(2),
+                ..announcement
+            };
+            assert!(domain.publish_transfer(publisher_store, next.clone()));
             finish_transfer_part(&pending, 0, Some(image(0x11)));
             domain.start_boundary(reader_store);
             assert!(versions.lock().unwrap().is_empty());
@@ -4282,34 +4277,23 @@ mod gpu {
 
             // One failed/cancelled part makes the whole next version
             // ineligible; the previously complete pair remains selected.
-            let failed_source = crate::TextureCache::new();
+            let job = crate::publication::Readback::begin(&domain, publisher_store, &next).unwrap();
             let failed = Arc::new(Mutex::new(PendingTransfer {
-                transfer: Some(crate::TransferSnapshot {
-                    source: failed_source.id(),
-                    version: version(2),
-                    held: None,
-                    images: Arc::from([]),
-                }),
+                transfer: Some(next),
                 images: vec![None, None],
                 remaining: 2,
                 failed: false,
-                publication: Arc::clone(&domain),
-                store: publisher_store,
+                job,
                 versions: Arc::new(Mutex::new(HashMap::new())),
             }));
             finish_transfer_part(&failed, 1, None);
             finish_transfer_part(&failed, 0, Some(image(0x33)));
             domain.start_boundary(reader_store);
-            assert!(
-                domain
-                    .resolved_transfer_at_boundary(
-                        reader_store,
-                        failed_source.id(),
-                        Some(publisher),
-                    )
-                    .unwrap()
-                    .is_none()
-            );
+            let selected = domain
+                .resolved_transfer_at_boundary(reader_store, source.id(), Some(publisher))
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&complete.snapshot, &selected.snapshot));
         }
     }
 }

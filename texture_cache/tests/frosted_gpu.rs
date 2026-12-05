@@ -128,12 +128,8 @@ impl Drop for RestoreD4 {
     }
 }
 
-/// A red/white strip under a pane of glass — the same shape
-/// `tests/frosted.rs::glass_over_split` uses, and for the same reason: the
-/// square's own outer edge is clamped to the source's recorded footprint
-/// (content plus the fixed 2px `BLEED` from `cached.rs`), so a profile
-/// measured there is an edge artefact, not the kernel. The seam sits deep
-/// inside the recorded texture, 80px from either outer edge.
+/// The red/white seam is 80 pixels from the strip's outer edges, so
+/// horizontal sampling across it measures the kernel inside the source.
 fn glass_over_split(source: &TextureCache, radius: f32) -> El<'_> {
     let content = row![
         shape().width(80.0).height(40.0).fill(RED),
@@ -159,29 +155,20 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     ]
 }
 
-/// The brightness profile across the red/white seam, on the green channel:
-/// 0 on the red side, 255 on the white side.
-///
-/// Mirrors `tests/frosted.rs::edge_profile` exactly (same window, same
-/// channel, same row) so the two measurements are directly comparable;
-/// duplicated rather than shared because integration test binaries do not
-/// share modules with one another.
+/// Green-channel brightness across the middle of the strip. The unfiltered
+/// seam at x = 80 divides the 50 samples into equal red and white halves.
 fn edge_profile(rgba: &[u8]) -> Vec<f64> {
     (55..105)
         .map(|x| f64::from(pixel(rgba, WINDOW.width as u32, x, 20)[1]) / 255.0)
         .collect()
 }
 
-/// Duplicates `blur::cpu`'s private `measured_sigma`. The derivative of a
-/// step edge's profile is the kernel itself, so its second moment is the
-/// variance actually delivered — measuring it, rather than comparing the
-/// profile to a Gaussian point by point, is what pins a calibration down.
-/// The disagreement between this backend's measurement and the software
-/// one is exactly the subject of this test; see `blur::gpu`'s "Colour
-/// space" section for the source of it in a gamma-corrected build.
+/// The derivative of the green-channel step is the blur kernel. Its second
+/// central moment measures the variance delivered at the seam.
 fn measured_sigma(profile: &[f64]) -> f64 {
     let derivative: Vec<f64> = profile.windows(2).map(|w| w[1] - w[0]).collect();
     let mass: f64 = derivative.iter().sum();
+    assert!(mass > 0.0, "expected a rising edge, measured mass {mass}");
     let mean: f64 = derivative
         .iter()
         .enumerate()
@@ -201,40 +188,19 @@ fn measured_sigma(profile: &[f64]) -> f64 {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn the_gpu_chain_delivers_the_sigma_it_was_asked_for() {
-    let mut renderer = headless_wgpu();
+    let mut harness = Harness::new(WINDOW);
     let source = TextureCache::new();
     let sigma = 6.0_f32;
 
-    let cache = user_interface::Cache::default();
-    let mut ui: UserInterface<'_, (), iced::Theme, Renderer> = UserInterface::build(
-        glass_over_split(&source, sigma),
-        WINDOW,
-        cache,
-        &mut renderer,
-    );
-    let now = Instant::now();
-    let _ = ui.update(
-        &[Event::Window(window::Event::RedrawRequested(now))],
-        mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut Vec::new(),
-    );
-    renderer.reset(Rectangle::with_size(WINDOW));
-    ui.draw(
-        &mut renderer,
-        &iced::Theme::Light,
-        &renderer::Style {
-            text_color: Color::BLACK,
-        },
-        mouse::Cursor::Unavailable,
-    );
+    // The named source is first published at the frame boundary. The
+    // publishing frame shows the unfiltered strip beneath the empty pane.
+    let input = edge_profile(&harness.frame(glass_over_split(&source, sigma)));
+    assert!(input[..25].iter().all(|&v| v == 0.0));
+    assert!(input[25..].iter().all(|&v| v == 1.0));
 
-    let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
-    let rgba = renderer.screenshot(physical, 1.0, Color::WHITE);
-
-    let profile = edge_profile(&rgba);
+    let profile = edge_profile(&harness.frame(glass_over_split(&source, sigma)));
     let measured = measured_sigma(&profile);
+    eprintln!("requested sigma {sigma}, measured {measured}");
 
     // The 15% tolerance from before the shared kernel, when it made room
     // for two different kernels. The shared kernel is held far tighter by
@@ -331,6 +297,48 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
         "bounded source windows form a working set instead of one synchronous readback per sample: {windows}",
     );
     assert_eq!(actual_ordinary, expected_ordinary);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn oversized_mirrored_blur_streams_bounded_windows() {
+    let _restore = RestoreD4::new();
+    iced_texture_cache::testing::composition_runs(true);
+    let window = Size::new(36.0, 10.0);
+    let scene = |pane_width: f32| {
+        stack![
+            row![
+                shape().width(28.0).height(10.0).fill(RED),
+                shape().width(4.0).height(10.0).fill(Color::WHITE),
+                shape().width(1.0).height(10.0).fill(RED),
+                shape().width(3.0).height(10.0).fill(Color::BLACK),
+            ],
+            layer(
+                shape()
+                    .width(pane_width)
+                    .height(10.0)
+                    .fill(Color::TRANSPARENT)
+            )
+            .backdrop_filter(FilterList::new([Filter::Blur(
+                iced_animate::values::Length::px(1.0),
+            )]))
+            .backdrop(Backdrop::root()),
+        ]
+    };
+
+    for (width, expected_fallbacks) in [(33.0, 2), (32.0, 0)] {
+        iced_texture_cache::testing::simulate_max_texture_size(None);
+        let expected = Harness::new(window).frame(scene(width));
+        let green = pixel(&expected, 36, 27, 5)[1];
+        assert!((1..255).contains(&green), "blur must cross the output seam");
+
+        iced_texture_cache::testing::simulate_max_texture_size(Some(32));
+        let before = multipart_gpu_filter_input_fallbacks();
+        let actual = Harness::new(window).frame(scene(width));
+        let fallbacks = multipart_gpu_filter_input_fallbacks() - before;
+        assert_eq!(fallbacks, expected_fallbacks, "width {width}");
+        assert_eq!(actual, expected, "width {width}");
+    }
 }
 
 /// A retained child F wider than the adapter limit remains one logical

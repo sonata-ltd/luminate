@@ -56,8 +56,10 @@ pub(crate) struct PrefixValues {
     pub(crate) operands: Vec<LengthPercentage>,
     summaries: Vec<(bool, bool, bool, usize)>,
     bound: bool,
-    resolved: Mutex<Option<(u32, Vec<f32>)>>,
+    resolved: Mutex<Option<PrefixCache>>,
 }
+
+type PrefixCache = ((u64, bool), Vec<f64>);
 
 impl PrefixValues {
     pub(crate) fn bound(operands: Vec<LengthPercentage>) -> Arc<Self> {
@@ -102,24 +104,24 @@ impl PrefixValues {
         })))
     }
 
-    fn resolve(&self, index: usize, reference: f32) -> f32 {
+    fn resolve<const WIDE: bool>(&self, index: usize, reference: f64) -> f64 {
         let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((key, values)) = &*cache
-            && *key == reference.to_bits()
+            && *key == (reference.to_bits(), WIDE)
         {
             return values[index];
         }
-        let mut largest = f32::NEG_INFINITY;
+        let mut largest = f64::NEG_INFINITY;
         let values: Vec<_> = self
             .operands
             .iter()
             .map(|at| {
-                largest = largest.max(at.resolve(reference));
+                largest = largest.max(at.evaluate::<WIDE>(reference));
                 largest
             })
             .collect();
         let value = values[index];
-        *cache = Some((reference.to_bits(), values));
+        *cache = Some(((reference.to_bits(), WIDE), values));
         value
     }
 }
@@ -142,22 +144,25 @@ impl PartialEq for Prefix {
 }
 
 impl Node {
-    fn resolve(&self, reference: f32) -> f32 {
+    fn resolve<const WIDE: bool>(&self, reference: f64) -> f64 {
         match self {
-            Self::Prefix(prefix) => prefix.values.resolve(prefix.index, reference),
+            Self::Prefix(prefix) => prefix.values.resolve::<WIDE>(prefix.index, reference),
             Self::Min(items) => items
                 .iter()
-                .map(|item| item.resolve(reference))
-                .fold(f32::INFINITY, f32::min),
+                .map(|item| item.evaluate::<WIDE>(reference))
+                .fold(f64::INFINITY, f64::min),
             Self::Max(items) => items
                 .iter()
-                .map(|item| item.resolve(reference))
-                .fold(f32::NEG_INFINITY, f32::max),
+                .map(|item| item.evaluate::<WIDE>(reference))
+                .fold(f64::NEG_INFINITY, f64::max),
             // CSS: max(MIN, min(VAL, MAX)); MIN wins when they cross.
             Self::Clamp(items) => {
                 let [low, value, high] = &**items;
-                low.resolve(reference)
-                    .max(value.resolve(reference).min(high.resolve(reference)))
+                low.evaluate::<WIDE>(reference).max(
+                    value
+                        .evaluate::<WIDE>(reference)
+                        .min(high.evaluate::<WIDE>(reference)),
+                )
             }
         }
     }
@@ -229,14 +234,37 @@ impl LengthPercentage {
     /// The value in logical pixels, its percentages of `reference`.
     #[must_use]
     pub fn resolve(&self, reference: f32) -> f32 {
+        self.evaluate::<false>(f64::from(reference)) as f32
+    }
+
+    /// Keeps both terms of a gradient position until it is measured from
+    /// the shown region, including comparisons and animated prefix maxima.
+    pub(crate) fn resolve_wide(&self, reference: f64) -> f64 {
+        self.evaluate::<true>(reference)
+    }
+
+    fn evaluate<const WIDE: bool>(&self, reference: f64) -> f64 {
+        let affine = |offset: Offset| {
+            if WIDE {
+                f64::from(offset.fraction).mul_add(reference, f64::from(offset.px))
+            } else {
+                f64::from(offset.resolve(reference as f32))
+            }
+        };
         match &self.0 {
-            Repr::Affine(offset) => offset.resolve(reference),
-            Repr::Calc(calc) => calc
-                .terms
-                .iter()
-                .fold(calc.affine.resolve(reference), |sum, (weight, node)| {
-                    sum + weight * node.resolve(reference)
-                }),
+            Repr::Affine(offset) => affine(*offset),
+            Repr::Calc(calc) => {
+                calc.terms
+                    .iter()
+                    .fold(affine(calc.affine), |sum, (weight, node)| {
+                        let value = node.resolve::<WIDE>(reference);
+                        if WIDE {
+                            f64::from(*weight).mul_add(value, sum)
+                        } else {
+                            f64::from(sum as f32 + *weight * value as f32)
+                        }
+                    })
+            }
         }
     }
 

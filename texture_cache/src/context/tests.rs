@@ -18,6 +18,80 @@ use crate::resample::Texels;
 use iced_animate::transform::Matrix3d;
 use iced_core::Degrees;
 
+fn front_most(
+    planes: &[ContextPlane],
+    scale: f32,
+    point: Point,
+    hits: impl Fn(usize, Point) -> bool,
+) -> Option<(usize, Point)> {
+    let elements = exact_elements(planes, Affine::with_scale(scale, scale));
+    super::front_most(&elements, planes, scale, point, hits)
+}
+
+#[test]
+fn retained_hit_geometry_tracks_the_last_placement() {
+    let bounds = Rectangle::with_size(Size::new(4., 4.));
+    let mut planes = [
+        plane(bounds, Matrix3d::IDENTITY),
+        plane(bounds, Matrix3d::with_translation(0., 0., 1.)),
+    ];
+    let mut ids = planes.each_ref().map(|p| p.cache.id());
+    let at = Point::new(2., 2.);
+    let mut context = LastContext::default();
+    context.update(1., &planes, &ids);
+    assert!(context.elements.get().is_none());
+    assert_eq!(context.hit(at), Some((ids[1], at)));
+    let prepared = context.elements.get().unwrap().as_ptr();
+
+    // A new owner and narrower input box share the same painted geometry.
+    ids[1] = TextureCache::new().id();
+    planes[1].hit = Some(Rectangle::with_size(Size::new(1., 1.)));
+    context.update(1., &planes, &ids);
+    assert_eq!(context.elements.get().unwrap().as_ptr(), prepared);
+    assert_eq!(context.hit(at), Some((ids[0], at)));
+    assert_eq!(context.hit(Point::ORIGIN), Some((ids[1], Point::ORIGIN)));
+
+    planes[1].hit = None;
+    planes[1].clip = crate::clip::ClipPolygon::rect(Rectangle::with_size(Size::new(1., 1.)));
+    context.update(1., &planes, &ids);
+    assert!(context.elements.get().is_none());
+    assert_eq!(context.hit(at), Some((ids[0], at)));
+
+    context.update(2., &planes, &ids);
+    assert!(context.elements.get().is_none());
+    assert_eq!(context.hit(Point::ORIGIN), Some((ids[1], Point::ORIGIN)));
+
+    planes.swap(0, 1);
+    ids.swap(0, 1);
+    context.update(2., &planes, &ids);
+    assert_eq!(context.hit(Point::ORIGIN), Some((ids[0], Point::ORIGIN)));
+    planes[1].block = 1;
+    context.update(2., &planes, &ids);
+    assert_eq!(context.hit(Point::ORIGIN), Some((ids[1], Point::ORIGIN)));
+}
+
+#[test]
+fn hit_bounds_include_closed_edges_and_points_beyond_the_raster_lattice() {
+    let bounds = Rectangle::with_size(Size::new(256., 256.));
+    for x in [-1_073_741_824., 0., 1_073_741_824.] {
+        let p = plane(bounds, Matrix3d::with_translation(x, 0., 0.));
+        let id = p.cache.id();
+        let mut context = LastContext::default();
+        context.update(1., &[p], &[id]);
+        for local in [
+            Point::ORIGIN,
+            Point::new(128., 128.),
+            Point::new(256., 256.),
+        ] {
+            assert_eq!(
+                context.hit(Point::new(x + local.x, local.y)),
+                Some((id, local))
+            );
+        }
+        assert_eq!(context.hit(Point::new(x + 512., 256.)), None);
+    }
+}
+
 /// A solid premultiplied texture, `side` texels square.
 #[cfg(feature = "tiny-skia")]
 fn solid(colour: [u8; 4], side: u32) -> Vec<u8> {

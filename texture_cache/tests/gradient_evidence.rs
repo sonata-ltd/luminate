@@ -1390,6 +1390,124 @@ fn far_gradient_boxes_meet_the_stored_reference_on_the_gpu() {
     );
 }
 
+fn four_pixel_rings(centre: Position) -> Gradient {
+    Gradient::radial(
+        RadialShape::circle(CircleSize::Extent(Extent::FarthestCorner)).with_center(centre),
+    )
+    .stop_at(Color::BLACK, LineOffset::amount(0.0))
+    .stop_at(Color::BLACK, LineOffset::amount(2.0))
+    .stop_at(Color::WHITE, LineOffset::amount(2.0))
+    .stop_at(Color::WHITE, LineOffset::amount(4.0))
+    .with_repeating(true)
+}
+
+/// At this distance the curvature over the shown tile displaces the ring
+/// by less than 2e-6 px. The tangent's normal is (3/5, 4/5), and its
+/// intercept is a whole number of periods. Integrate each stripe over
+/// the pixel by the area below its two boundary lines.
+fn check_diagonal_rings(renderer: &mut Renderer, target: reference::storage::Target) {
+    let unit = (1_u32 << 28) as f32;
+    let size = Size::new(64.0, 4.0);
+    for scale in [1.0_f32, 1.5] {
+        let root = gradient(four_pixel_rings(Position::new(-3.0 * unit, -4.0 * unit)))
+            .dither(false)
+            .width(size.width)
+            .height(size.height)
+            .into();
+        let bytes = shot_in(renderer, root, size, scale, Color::TRANSPARENT);
+        let a = 0.6 / f64::from(scale);
+        let b = 0.8 / f64::from(scale);
+        let square = |v: f64| v.max(0.0).powi(2);
+        let below = |s: f64| {
+            ((square(s) - square(s - a) - square(s - b) + square(s - a - b)) / (2.0 * a * b))
+                .clamp(0.0, 1.0)
+        };
+        let width = (size.width * scale) as usize;
+        for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let phase = (a * (i % width) as f64 + b * (i / width) as f64).rem_euclid(4.0);
+            let white = below(4.0 - phase) - below(2.0 - phase);
+            let want = reference::storage::store(target, [white, white, white, 1.0], [0.0; 4]);
+            assert!(
+                pixel.iter().zip(want).all(|(v, w)| v.abs_diff(w) <= 1),
+                "@{scale} pixel {i}: {pixel:?}, reference {want:?}"
+            );
+        }
+    }
+}
+
+/// At these radii the rise of a ring over the four shown rows is below
+/// 1e-7 px. Its area in each pixel rounds to pure black or white.
+fn check_distant_rings_and_calc(renderer: &mut Renderer, radial: bool) {
+    use iced_texture_cache::iced_animate::values::Offset;
+    let size = Size::new(64.0, 4.0);
+    for far in [1e9_f32, 1e12] {
+        let calc = |px| LineOffset(LengthPercentage::affine(Offset::new(px, 0.5)));
+        let g = if radial {
+            four_pixel_rings(Position::new(-far, 0.5))
+        } else {
+            Gradient::linear(Side::Right)
+                .stop_at(Color::BLACK, calc(10.0))
+                .stop_at(Color::WHITE, calc(10.0))
+        };
+        let mut layer = gradient(g)
+            .dither(false)
+            .width(size.width)
+            .height(size.height);
+        if !radial {
+            layer = layer.gradient_box(Rectangle {
+                x: -far * 0.5,
+                y: 0.0,
+                width: far,
+                height: size.height,
+            });
+        }
+        let bytes = shot_in(renderer, layer.into(), size, 1.0, Color::TRANSPARENT);
+        for (i, rgba) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let x = i % 64;
+            let white = if radial { x % 4 >= 2 } else { x >= 10 };
+            let c = if white { 255 } else { 0 };
+            assert_eq!(*rgba, [c, c, c, 255], "far={far} radial={radial} x={x}");
+        }
+    }
+}
+
+#[test]
+fn distant_rings_keep_their_phase() {
+    let mut renderer = headless_tiny_skia();
+    check_distant_rings_and_calc(&mut renderer, true);
+    check_diagonal_rings(&mut renderer, reference::storage::Target::Encoded);
+}
+
+#[test]
+fn distant_calc_keeps_its_pixel_offset() {
+    check_distant_rings_and_calc(&mut headless_tiny_skia(), false);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn distant_rings_and_calc_on_the_gpu() {
+    let mut renderer = iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 128, || {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+    })
+    .expect("a GPU adapter is available");
+    for radial in [true, false] {
+        check_distant_rings_and_calc(&mut renderer, radial);
+    }
+    check_diagonal_rings(&mut renderer, reference::storage::Target::Srgb);
+    let variants = iced_texture_cache::testing::gradient_variants_drawn();
+    for prefix in ["radial+period/", "linear/"] {
+        assert!(
+            variants.iter().any(|v| v.starts_with(prefix)),
+            "{variants:?}"
+        );
+    }
+}
+
 /// The far-input contract past the exact range (review round, 2026-12-02;
 /// docs/design/gradient.md "Far inputs"): a gradient whose line
 /// coordinates at the shown pixels are past 2^40 device pixels (here the

@@ -314,12 +314,29 @@ pub(crate) fn multipart_role(
         .map(|part| (part.view.read(), part.storage, part.owned))
         .collect();
     let semantic = size(stored.region)?;
-    let semantic_read = match placement {
-        RetainedMap::GlobalF => None,
-        RetainedMap::RoleG => Some(
+    let semantic_read = match (placement, role.warp) {
+        (RetainedMap::RoleG, None) => Some(
             crate::context_gpu::semantic_role_read(role, to_device, semantic)
                 .ok_or_else(|| invalid_picture(stored.region, 0))?,
         ),
+        _ => None,
+    };
+    // F is stored in device coordinates. G starts at the role's local
+    // output bounds, including any gutter or filter spill. After the warp
+    // maps into the role grid, read G through that same local placement.
+    let lattice_to_target = if placement == RetainedMap::RoleG && role.warp.is_some() {
+        crate::read::Map64::from_affine(to_device)
+            .then_after(crate::read::Map64::from_plane(role.transform))
+            .then_after(crate::read::Map64::translate(
+                f64::from(role.bounds.x),
+                f64::from(role.bounds.y),
+            ))
+            .then_after(crate::read::Map64::scale(
+                f64::from(role.bounds.width) / f64::from(semantic.width),
+                f64::from(role.bounds.height) / f64::from(semantic.height),
+            ))
+    } else {
+        crate::read::Map64::from_affine(Affine::IDENTITY)
     };
     let derived = canonical
         .is_none()
@@ -328,7 +345,7 @@ pub(crate) fn multipart_role(
     let (family, samples) = crate::context_gpu::multipart_lattice_read_samples(
         parts,
         stored.region,
-        crate::read::Map64::from_affine(Affine::IDENTITY),
+        lattice_to_target,
         role,
         to_device,
         canonical.or(derived.as_ref()),
@@ -576,11 +593,9 @@ fn rect_size(rect: TexelRect) -> Option<Size<u32>> {
     (width > 0 && height > 0).then_some(Size::new(width, height))
 }
 
-/// The output windows used by a multipart GPU filter. A source halo is not a
-/// fixed guess here: if the filter's exact first-pass domain does not fit the
-/// current device side, the owned output rectangle is subdivided until that
-/// complete domain does. This keeps every native assembly bounded without
-/// changing the filter's logical output or silently dropping its reach.
+/// Bounded output windows for a multipart GPU filter. Subdivide when a
+/// smaller output can bring the filter's dependencies within the device
+/// limit. The caller streams windows whose dependencies still exceed it.
 fn bounded_filter_windows(
     store: &WgpuCacheStore,
     region: Tile,
@@ -588,6 +603,11 @@ fn bounded_filter_windows(
     job: &crate::effect::FilterJob,
 ) -> Result<Vec<(Tile, Tile)>, ResolveError> {
     let mut pending = bounded_windows(store, region)?;
+    // Subdivision cannot shrink a mirrored spatial pass's native domains.
+    // Try each bounded storage window once, streaming it if the box is too large.
+    if job.mirror().is_some() && crate::effect::gpu::has_spatial_pass(job.plan()) {
+        return Ok(pending);
+    }
     let mut output = Vec::with_capacity(pending.len());
     while let Some((_, owned)) = pending.pop() {
         let storage = storage_window(region, owned);

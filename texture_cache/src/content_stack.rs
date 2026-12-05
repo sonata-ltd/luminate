@@ -108,6 +108,7 @@ struct Switch {
 
 #[derive(Debug)]
 struct State {
+    contacts: crate::pointer::ClipContacts,
     switch: Switch,
     /// Identity of this stack's slide track: it has the lifetime of this
     /// `tree::State`, not an application-level identity.
@@ -122,6 +123,7 @@ struct State {
 impl State {
     fn new(motion: Option<&Motion>, curve: Curve, page_count: usize, current: usize) -> Self {
         let mut state = Self {
+            contacts: crate::pointer::ClipContacts::default(),
             switch: Switch {
                 current: current.min(page_count.saturating_sub(1)),
                 pending: None,
@@ -205,21 +207,6 @@ fn visible_pages<'a>(
     layout: Layout<'a>,
 ) -> impl Iterator<Item = (usize, Layout<'a>)> {
     visible.iter().copied().zip(layout.children())
-}
-
-/// Moves the cursor into the pages' unshifted row.
-///
-/// The pages are laid out where they are *not* drawn, so everything that
-/// hit-tests against a layout box has to be corrected by the same offset the
-/// composite subtracts.
-fn shift_cursor(cursor: mouse::Cursor, offset_x: f32) -> mouse::Cursor {
-    let shift = |p: Point| Point::new(p.x + offset_x, p.y);
-
-    match cursor {
-        mouse::Cursor::Available(p) => mouse::Cursor::Available(shift(p)),
-        mouse::Cursor::Levitating(p) => mouse::Cursor::Levitating(shift(p)),
-        mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
-    }
 }
 
 /// Where a page's content is drawn, in the enclosing layout space, whether it
@@ -494,6 +481,7 @@ where
             ..
         } = tree;
         let State {
+            contacts,
             switch,
             slide,
             visible,
@@ -513,9 +501,12 @@ where
 
         let sliding = slide.is_animating();
         let offset_x = slide.get() * width;
-        let cursor = shift_cursor(cursor, offset_x);
-        let local_event =
-            crate::pointer::translate_pointer_event(event, Vector::new(offset_x, 0.0));
+        let clip = layout.bounds().intersection(viewport).unwrap_or_default();
+        let (event, cursor) = contacts.route(event, cursor, clip);
+        let offset = Vector::new(offset_x, 0.0);
+        let clip = clip + offset;
+        let cursor = cursor + offset;
+        let local_event = crate::pointer::translate_pointer_event(event, offset);
 
         let visible = visible.clone();
         for (i, child_layout) in visible_pages(&visible, layout) {
@@ -539,7 +530,7 @@ where
                 renderer,
                 clipboard,
                 shell,
-                viewport,
+                &clip,
             );
         }
     }
@@ -552,8 +543,15 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        let clip = layout.bounds().intersection(viewport).unwrap_or_default();
+        if !cursor.is_over(clip) {
+            return mouse::Interaction::None;
+        }
         let state = tree.state.downcast_ref::<State>();
-        let cursor = shift_cursor(cursor, state.position() * layout.bounds().width);
+        let offset_x = state.position() * layout.bounds().width;
+        let offset = Vector::new(offset_x, 0.0);
+        let cursor = cursor + offset;
+        let clip = clip + offset;
 
         visible_pages(&state.visible, layout)
             .map(|(i, child_layout)| {
@@ -561,7 +559,7 @@ where
                     &tree.children[i],
                     child_layout,
                     cursor,
-                    viewport,
+                    &clip,
                     renderer,
                 )
             })
@@ -590,7 +588,6 @@ where
         let filter = self.filter.unwrap_or_else(|| renderer.filter_quality());
 
         let offset_x = state.position() * bounds.width;
-        let cursor = shift_cursor(cursor, offset_x);
         let sliding = state.is_sliding();
 
         // A page mid-slide overhangs the stack's edges, and the stack itself
@@ -599,6 +596,7 @@ where
             return;
         };
 
+        let cursor = crate::pointer::clipped_cursor(cursor, clip) + Vector::new(offset_x, 0.0);
         let _ = filter;
         renderer.with_layer(clip, |renderer| {
             for (i, child_layout) in visible_pages(&state.visible, layout) {
@@ -721,12 +719,7 @@ where
             *self.children.borrow_mut() = pages
                 .into_iter()
                 .map(|child| {
-                    let page = crate::layer(child).live_at_rest(true);
-                    let page = match filter {
-                        Some(filter) => page.filter_quality(filter),
-                        None => page,
-                    };
-                    Element::from(page)
+                    crate::cached::page_layer(child, filter, crate::PixelSnap::LayoutOnly).into()
                 })
                 .collect();
         }

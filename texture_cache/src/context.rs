@@ -130,6 +130,8 @@ pub struct ContextPlane {
     /// The box a pointer hits, when narrower than `content`: a filtered
     /// plane shows its filter's extent (a shadow, say), hit as its box.
     pub(crate) hit: Option<Rectangle>,
+    /// Source-space radii when filtering has baked the corners into the texture.
+    pub(crate) hit_radii: [f32; 4],
     /// D110: the complete effective matrix of the plane's plane-defining
     /// ancestor, whose `z = 0` image is the plane it is ordered by; `None`
     /// when that is the plane itself (`transform`).
@@ -189,9 +191,45 @@ impl ContextPlane {
         self.window.map_or(self.bounds, |(layer, _)| layer)
     }
 
+    /// Equality of the per-plane inputs to `exact_elements`. IDs, rounded
+    /// source boxes and inverse warps come from the current placement on every hit.
+    fn same_hit_geometry(&self, other: &Self) -> bool {
+        self.transform == other.transform
+            && self.content == other.content
+            && self.shape() == other.shape()
+            && self.backface == other.backface
+            && self.corners == other.corners
+            && self.clip == other.clip
+            && self.piece == other.piece
+            && self.support == other.support
+            && self.nested_order == other.nested_order
+            && self.block == other.block
+            && self.sample_only == other.sample_only
+    }
+
     /// The box whose corners are rounded.
     pub(crate) fn shape(&self) -> Rectangle {
         self.shape.unwrap_or(self.content)
+    }
+
+    fn hits_source(&self, point: Point) -> bool {
+        let Some(bounds) = self.hit else {
+            return true;
+        };
+        if !bounds.contains(point) {
+            return false;
+        }
+        if self.hit_radii == [0.; 4] {
+            return true;
+        }
+        let left = f64::from(point.x) - f64::from(bounds.x);
+        let top = f64::from(point.y) - f64::from(bounds.y);
+        let right = f64::from(bounds.width) - left;
+        let bottom = f64::from(bounds.height) - top;
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+            .into_iter()
+            .zip(self.hit_radii.map(f64::from))
+            .all(|((x, y), r)| x >= r || y >= r || (r - x).hypot(r - y) <= r)
     }
 
     /// The texture of `cache`, recorded over `bounds`, showing `content`
@@ -229,6 +267,7 @@ impl ContextPlane {
             warp: None,
             piece: None,
             hit: None,
+            hit_radii: [0.; 4],
             support: None,
             nested_order: Vec::new(),
             block: 0,
@@ -1126,12 +1165,75 @@ pub(crate) fn pixel_over_grouped_masked(
     })
 }
 
+/// The last placement used for input. Keep one lazy set of exact elements per
+/// live context, only while the inputs to `exact_elements` still match.
+#[derive(Debug, Default)]
+pub(crate) struct LastContext {
+    scale: f32,
+    planes: Vec<ContextPlane>,
+    ids: Vec<crate::TextureCacheId>,
+    elements: std::cell::OnceCell<Vec<certified::Element>>,
+}
+
+impl LastContext {
+    pub(crate) fn update(
+        &mut self,
+        scale: f32,
+        planes: &[ContextPlane],
+        ids: &[crate::TextureCacheId],
+    ) {
+        if self.elements.get().is_some()
+            && (self.scale != scale
+                || self.planes.len() != planes.len()
+                || !self
+                    .planes
+                    .iter()
+                    .zip(planes)
+                    .all(|(a, b)| a.same_hit_geometry(b)))
+        {
+            self.elements.take();
+        }
+        self.scale = scale;
+        planes.clone_into(&mut self.planes);
+        ids.clone_into(&mut self.ids);
+    }
+
+    pub(crate) fn hit(&self, point: Point) -> Option<(crate::TextureCacheId, Point)> {
+        let elements = self.elements.get_or_init(|| {
+            exact_elements(&self.planes, Affine::with_scale(self.scale, self.scale))
+        });
+        // Test baked corners in source space, after undoing the warp.
+        let source = |i: usize, local| {
+            self.planes[i].warp.map_or(Some(local), |warp| {
+                warp.warp.source_point(true, warp.content, local)
+            })
+        };
+        let (i, local) = front_most(elements, &self.planes, self.scale, point, |i, local| {
+            source(i, local).is_some_and(|p| self.planes[i].hits_source(p))
+        })?;
+        Some((self.ids[i], source(i, local)?))
+    }
+
+    pub(crate) fn captured_point(
+        &self,
+        owner: crate::TextureCacheId,
+        point: Point,
+    ) -> Option<Point> {
+        let plane = &self.planes[self.ids.iter().position(|id| *id == owner)?];
+        let local = plane.transform.flatten().inverse()?.map_point(point)?;
+        plane.warp.map_or(Some(local), |warp| {
+            warp.warp.source_point(true, warp.content, local)
+        })
+    }
+}
+
 /// D78: the plane of `planes` (the context's, as drawn at `scale` device
 /// pixels per unit of the space they are drawn into) front-most at `point`
 /// (in that space), by the drawing's own geometry and depth, and the point
 /// of its box there. `hits(plane, local)` filters candidates (a filtered
 /// plane is hit as its box only).
-pub(crate) fn front_most(
+fn front_most(
+    elements: &[certified::Element],
     planes: &[ContextPlane],
     scale: f32,
     point: Point,
@@ -1139,7 +1241,6 @@ pub(crate) fn front_most(
 ) -> Option<(usize, Point)> {
     use crate::coverage::partition::{Visible, front_first};
     let to_device = Affine::with_scale(scale, scale);
-    let elements = exact_elements(planes, to_device);
     let device = to_device.map_point(point);
     let (x, y) = (
         crate::coverage::q32(device.x)?,
@@ -1161,7 +1262,8 @@ pub(crate) fn front_most(
     // exact depth, ties by painting order.
     let best = (0..elements.len())
         .filter(|&i| {
-            elements[i].footprint.contains(&x, &y)
+            elements[i].footprint.may_contain_point(device)
+                && elements[i].footprint.contains(&x, &y)
                 && local(elements[i].plane).is_some_and(|at| hits(elements[i].plane, at))
         })
         .min_by(|&i, &j| front_first(&visible, &x, &y, i, j))?;

@@ -514,8 +514,8 @@ fn assert_a_nested_layer_flattens(renderer: fn() -> Renderer) {
 /// spring) for 30, then `none` again for 40. Each frame equals a fresh
 /// renderer drawing the frame's value (read after it), and shows the
 /// squares flattened exactly while that value is not `none`. Both
-/// switches must be seen: a value other than `none` on the way in (at its
-/// identity, entering), and `none` again once the spring rests (an
+/// switches must be seen: a value other than `none` on the way in (on its
+/// first moving frame), and `none` again once the spring rests (an
 /// identity at rest is removed).
 /// Under `filter` the squares are filtered by the frame's value, so the
 /// overlap's colour is checked only at `none` (green, in 3D); the flatness
@@ -600,7 +600,7 @@ fn assert_transitions_under(
     let first_on = seen.iter().position(|value| !value.is_none());
     let last_on = seen.iter().rposition(|value| !value.is_none());
     println!("{property:?} transitions: filtered from frame {first_on:?} to {last_on:?}");
-    let entered = first_on == Some(3) && seen[3].filters() == [Filter::Invert(0.0)];
+    let entered = seen[3].is_none() && first_on == Some(4);
     if !entered {
         failures.push(format!(
             "{property:?} transition in: first filtered frame {first_on:?}, value {:?}",
@@ -620,6 +620,80 @@ fn assert_transitions_under(
             "{property:?}: no frame between invert(0) and invert(1)"
         ));
     }
+}
+
+fn assert_identity_bounds_child_backdrop(renderer: fn() -> Renderer) {
+    for (style, property) in [TransformStyle::Flat, TransformStyle::Preserve3d]
+        .into_iter()
+        .flat_map(|style| PROPERTIES.map(|property| (style, property)))
+    {
+        let mut window = Window::new(renderer());
+        // Keep the tree across both switches so the pane's cached backdrop
+        // must follow its new root each time.
+        for filter in [none(), blur(0.0), none(), invert(0.0), none()] {
+            let expected = if filter.is_none() { [255; 3] } else { [0; 3] };
+            let pane = layer(block(40.0, 40.0, Color::TRANSPARENT)).backdrop_filter(invert(1.0));
+            let parent = layer(stack![
+                block(40.0, 40.0, Color::TRANSPARENT),
+                block(10.0, 40.0, rgb(GREEN)),
+                pane
+            ]);
+            let parent = match property {
+                Property::BackdropFilter => parent.backdrop_filter(filter),
+                Property::Filter => parent.filter(filter),
+            };
+            let scene =
+                layer(stack![block(100.0, 60.0, Color::BLACK), parent]).transform_style(style);
+            let shot = window.frame(scene.into());
+            assert_eq!(pixel(&shot, 20, 20), expected, "{style:?} {property:?}");
+            assert_eq!(pixel(&shot, 5, 20), GREEN.map(|c| 255 - c));
+        }
+    }
+}
+
+fn assert_alternating_filter_restores_3d(renderer: fn() -> Renderer) {
+    let curve = iced_animate::Curve::ease(iced_animate::Easing::Linear, Duration::from_millis(100))
+        .repeat(iced_animate::Repeat::times(2).alternate());
+    for property in PROPERTIES {
+        let mut window = Window::new(renderer());
+        let motion = iced_animate::Motion::new();
+        let mut clock = iced_animate::testing::FrameClock::new(&motion);
+        let key = iced_animate::key!();
+        let _ = motion.to(key, curve, none());
+        let handle = motion.to(key, curve, invert(0.0));
+        for (frames, expected) in [(0, GREEN), (3, MAGENTA), (20, GREEN)] {
+            let _ = clock.run(frames);
+            let shot = window.frame(root_scene(
+                TransformStyle::Preserve3d,
+                handle.clone(),
+                property,
+            ));
+            let (x, y) = ROOT_POINTS.overlap;
+            assert_eq!(
+                pixel(&shot, x, y),
+                expected,
+                "{property:?} after {frames} frames"
+            );
+        }
+    }
+}
+
+#[test]
+fn alternating_identity_filter_restores_the_preserve_3d_context() {
+    assert_alternating_filter_restores_3d(headless_tiny_skia);
+}
+
+#[test]
+fn an_authored_identity_bounds_its_childs_backdrop() {
+    assert_identity_bounds_child_backdrop(headless_tiny_skia);
+}
+
+#[test]
+fn an_authored_identity_bounds_the_captured_backdrop_prefix() {
+    let previous = iced_texture_cache::testing::composition_runs_enabled();
+    iced_texture_cache::testing::composition_runs(false);
+    assert_identity_bounds_child_backdrop(headless_tiny_skia);
+    iced_texture_cache::testing::composition_runs(previous);
 }
 
 #[test]
@@ -655,6 +729,18 @@ mod gpu {
             )
         })
         .expect("a GPU adapter is available")
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_alternating_identity_filter_restores_the_preserve_3d_context() {
+        assert_alternating_filter_restores_3d(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_an_authored_identity_bounds_its_childs_backdrop() {
+        assert_identity_bounds_child_backdrop(headless_wgpu);
     }
 
     #[test]

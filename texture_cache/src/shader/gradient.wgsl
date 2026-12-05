@@ -1107,6 +1107,12 @@ fn field_t(p: vec2<f32>) -> f32 {
             let dy = p.y * h0.w;
             return sqrt(dx * dx + dy * dy);
         }
+        case 5u: {
+            let frame = hdr(1u);
+            let d = vec2(p.x, p.y * h0.w);
+            let scaled = d * frame.z;
+            return dot(d, 2.0 * frame.xy + scaled) / (1.0 + length(frame.xy + scaled));
+        }
 //#endif
 //#if zero_width
         case 2u: { return abs(p.x); }
@@ -1136,6 +1142,11 @@ fn field_gradient(p: vec2<f32>) -> vec2<f32> {
             let t = sqrt(dx * dx + dy * ratio * dy * ratio);
             if t == 0.0 { return vec2(0.0); }
             return vec2(dx / t, dy * ratio * ratio / t);
+        }
+        case 5u: {
+            let frame = hdr(1u);
+            let radial = frame.xy + vec2(p.x, p.y * h0.w) * frame.z;
+            return normalize(radial) * vec2(1.0, h0.w);
         }
 //#endif
 //#if zero_width

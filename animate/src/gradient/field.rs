@@ -18,6 +18,9 @@ use super::color::atan2_degrees;
 /// stop from the line's start (round 7), or the line's other stops from
 /// it (round 8).
 ///
+/// A distant radial field may likewise measure the change in radius from
+/// a point near the shown pixels (see [`Field::RadialWindow`]).
+///
 /// So a linear gradient's `t` is **not** CSS's position on the line (from
 /// the corner it starts at, `0%`) but that less the origin's: as
 /// resolved, the first stop is at `t = 0` (to the rounding of the origin
@@ -53,6 +56,18 @@ pub enum Field {
         /// The ending shape's `rx / ry`.
         ratio: f32,
     },
+    /// A radial field measured from a distant point on the plane. Its
+    /// parameter is the change in radius from this point.
+    RadialWindow {
+        /// Measuring point in the box.
+        origin: [f32; 2],
+        /// Unit vector from the centre in ellipse coordinates.
+        normal: [f32; 2],
+        /// Reciprocal distance from the centre in ellipse coordinates.
+        inverse_radius: f32,
+        /// Horizontal radius divided by vertical radius (zero for a folded line).
+        ratio: f32,
+    },
     /// An ellipse of zero width (CSS Images 3 §3.2.3): `t = |dx|`, a
     /// horizontal gradient mirrored about the centre.
     ZeroWidth {
@@ -80,7 +95,7 @@ impl Field {
     #[must_use]
     pub fn origin(&self) -> [f32; 2] {
         match *self {
-            Self::Linear { origin, .. } => origin,
+            Self::Linear { origin, .. } | Self::RadialWindow { origin, .. } => origin,
             Self::Radial { centre, .. } | Self::Conic { centre, .. } => centre,
             Self::ZeroWidth { centre } => [centre, 0.0],
             Self::Solid => [0.0, 0.0],
@@ -104,6 +119,20 @@ impl Field {
                 let (dx, dy) = (rel[0], rel[1] * ratio);
                 (dx * dx + dy * dy).sqrt()
             }
+            Self::RadialWindow {
+                normal,
+                inverse_radius,
+                ratio,
+                ..
+            } => {
+                // Rationalise |R*n + d| - R. Only d (the local offset)
+                // and d/R enter the calculation, even for a trillion-pixel R.
+                let d = [rel[0], rel[1] * ratio];
+                let scaled = d.map(|v| v * inverse_radius);
+                let norm = (normal[0] + scaled[0]).hypot(normal[1] + scaled[1]);
+                (d[0] * (2.0 * normal[0] + scaled[0]) + d[1] * (2.0 * normal[1] + scaled[1]))
+                    / (1.0 + norm)
+            }
             Self::ZeroWidth { .. } => rel[0].abs(),
             Self::Solid => 0.0,
             Self::Conic { from, .. } => {
@@ -125,6 +154,21 @@ impl Field {
                     [0.0, 0.0]
                 } else {
                     [dx / t, dy * ratio * ratio / t]
+                }
+            }
+            Self::RadialWindow {
+                normal,
+                inverse_radius,
+                ratio,
+                ..
+            } => {
+                let dx = normal[0] + rel[0] * inverse_radius;
+                let dy = normal[1] + rel[1] * ratio * inverse_radius;
+                let length = dx.hypot(dy);
+                if length > 0.0 {
+                    [dx / length, dy / length * ratio]
+                } else {
+                    [0.0; 2]
                 }
             }
             Self::ZeroWidth { .. } => [if rel[0] < 0.0 { -1.0 } else { 1.0 }, 0.0],
@@ -156,6 +200,16 @@ impl Field {
                 let (dx, dy) = (rel[0], rel[1]);
                 let scale = ratio.max(1.0);
                 Some((dx * dx + dy * ratio * dy * ratio).sqrt() / scale)
+            }
+            Self::RadialWindow {
+                normal,
+                inverse_radius,
+                ratio,
+                ..
+            } => {
+                let dx = normal[0] + rel[0] * inverse_radius;
+                let dy = normal[1] + rel[1] * ratio * inverse_radius;
+                Some(dx.hypot(dy) / inverse_radius / ratio.max(1.0))
             }
             Self::ZeroWidth { .. } => Some(rel[0].abs()),
             Self::Conic { .. } => {

@@ -121,6 +121,34 @@ fn run_cpu(plan: &Plan, input: &Image, output: TexelRect, mirror: Option<TexelRe
     }
 }
 
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn one_axis_mean_and_periodic_blur_match_cpu_in_an_offset_output_window() {
+    let input = inputs().remove(0).1;
+    let plan = FilterList::new([blur(20.0), Filter::Brightness(0.75)]).plan(1.0);
+    let iced_animate::filter::Pass::Blur(blur) = &plan.passes()[0] else {
+        panic!("expected a blur");
+    };
+    assert!(blur.x().mirrored_mean(7));
+    assert!(!blur.x().mirrored_mean(35));
+    for bounds in [TexelRect::new(-2, 3, 5, 38), TexelRect::new(3, -2, 38, 5)] {
+        let window = TexelRect::new(bounds.x0 + 1, bounds.y0 + 2, bounds.x1 - 1, bounds.y1 - 1);
+        let cpu = plan.run_mirrored(&input, bounds);
+        let (_, gpu) =
+            iced_texture_cache::testing::gpu_filter_f32(&plan, &input, window, Some(bounds))
+                .expect("a GPU adapter");
+        for y in window.y0..window.y1 {
+            for x in window.x0..window.x1 {
+                assert_eq!(
+                    gpu.at(x, y).map(f32::to_bits),
+                    cpu.at(x, y).map(f32::to_bits),
+                    "{bounds:?} ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
 /// Every plan on every input, on the GPU exactly as on the CPU.
 #[test]
 #[ignore = "needs a GPU adapter"]

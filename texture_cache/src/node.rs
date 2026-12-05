@@ -83,8 +83,8 @@ pub(crate) struct Picture {
     /// corner, its levels its extent's.
     pub(crate) grown_from: Option<Rectangle>,
     /// The CSS filter the layer and its members are drawn through, as one
-    /// picture, before it is composited (`draw_filtered`); identities only
-    /// when it has none.
+    /// picture, before it is composited (`draw_filtered`). A nonempty
+    /// identity list still bounds descendants' backdrop reads.
     pub(crate) filter: iced_animate::filter::FilterList,
     /// Its CSS backdrop filter, if any: the list and how it reads
     /// (`prepare_backdrop`).
@@ -499,10 +499,6 @@ pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewp
     renderer.with_primitives(false, |r| render(node, r, None, None, None, viewport));
 }
 
-/// A 3D rendering context as last drawn: the device scale it was ordered
-/// at, its planes, and the texture of each plane's layer's own plane.
-pub(crate) type LastContext = (f32, Vec<ContextPlane>, Vec<TextureCacheId>);
-
 /// One layer of the scene.
 #[derive(Debug)]
 pub(crate) struct Node {
@@ -674,7 +670,7 @@ pub(crate) struct Node {
     pub(crate) context_parts: RefCell<Vec<ContextPart>>,
     /// The planes of the 3D rendering context it establishes, as last drawn,
     /// with the device scale they were ordered at: for hit testing.
-    pub(crate) context: RefCell<Option<LastContext>>,
+    pub(crate) context: RefCell<Option<crate::context::LastContext>>,
     /// Active pointer captures in the context this node establishes.
     pub(crate) captures: RefCell<crate::pointer::Captures>,
     /// Stable semantic identity of this node's nested 3D context scope.
@@ -1632,7 +1628,8 @@ pub(crate) fn render<R: SnapshotRenderer>(
         }
     }
 
-    if (!members.is_empty() || has_backdrop) && (picture.grouped || run_group) {
+    let grouped = picture.grouped || (!run_group && isolates_backdrop_reads(node, &picture));
+    if (!members.is_empty() || has_backdrop) && (grouped || run_group) {
         let drawn = composite(picture.composite.clone());
         if node.strategy.get() == Strategy::Tiled {
             let Some(drawn) = drawn else {
@@ -1651,8 +1648,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
                 );
                 return;
             }
-            // Not a group: drawn as any tiled layer is, below.
-            if picture.grouped {
+            if grouped {
                 draw_surface_tiles(node, &picture, renderer, &drawn, viewport);
                 return;
             }
@@ -1809,7 +1805,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
             // Past one texture with its overflow: in surface tiles, a group
             // still.
             if let Some(drawn) = drawn {
-                if picture.grouped || run_group {
+                if grouped || run_group {
                     if run_group {
                         draw_grouped_surface_tiles(
                             node,
@@ -1857,11 +1853,39 @@ pub(crate) fn render<R: SnapshotRenderer>(
 /// warp or a morph, which cannot be read through member by member (F13).
 /// Corners are not one, as in CSS (Q2).
 fn is_backdrop_root(picture: &Picture) -> bool {
+    !picture.filter.is_none() || is_effect_backdrop_root(picture)
+}
+
+/// Whether the root has a compositing effect of its own. An outermost
+/// identity content filter can use the ordinary passive composition scope.
+fn is_effect_backdrop_root(picture: &Picture) -> bool {
     picture.composite.opacity < 1.0
         || !picture.filter.is_identity()
         || picture.backdrop.is_some()
         || picture.composite.warp.is_live()
         || picture.crop.is_some()
+}
+
+/// A deferred root reader samples the destination prefix. If its root is
+/// nested and has no group surface of its own, start the prefix on a
+/// transparent surface only when a descendant actually reads that root.
+pub(crate) fn isolates_backdrop_reads(node: &Node, picture: &Picture) -> bool {
+    fn reads_parent(node: &Node) -> bool {
+        node.members.borrow().iter().any(|child| {
+            child.picture.get().is_some_and(|picture| {
+                !picture.hidden
+                    && (picture
+                        .backdrop
+                        .as_ref()
+                        .is_some_and(|(_, b)| b.source().is_none())
+                        || (!is_backdrop_root(&picture) && reads_parent(child)))
+            })
+        })
+    }
+    crate::runs::enabled()
+        && (!picture.filter.is_none() || picture.backdrop.is_some())
+        && node.parent.borrow().upgrade().is_some()
+        && reads_parent(node)
 }
 
 /// The layers from `node`'s nearest backdrop root (or, without one, its
@@ -1893,7 +1917,7 @@ pub(crate) fn passive_outer_scope(node: &Node, picture: &Picture) -> Option<Text
     (crate::runs::enabled()
         && !PLANNING.with(Cell::get)
         && !picture.hidden
-        && !is_backdrop_root(picture)
+        && !is_effect_backdrop_root(picture)
         && node.parent.borrow().upgrade().is_none()
         && !node.members.borrow().is_empty())
     .then(|| node.surface_peek().id())
@@ -13037,7 +13061,10 @@ fn render_context<R: SnapshotRenderer>(
             });
             if first || space.is_none() {
                 let scale = renderer.scale_factor() * renderer.transformation().scale_factor();
-                *node.context.borrow_mut() = Some((scale, planes.clone(), ids.clone()));
+                node.context
+                    .borrow_mut()
+                    .get_or_insert_with(Default::default)
+                    .update(scale, &planes, &ids);
             }
         }
         // What a pane of glass over it reads is its whole picture, drawn into its
@@ -14072,12 +14099,13 @@ fn collect<R: SnapshotRenderer>(
     }
     let own = node.own.borrow().clone();
     let members = node.members.borrow().clone();
-    // A flat boundary projects geometry into its supporting plane. Only
-    // authored grouping properties introduce a quantising surface.
+    // A flat boundary projects geometry into its supporting plane. A group
+    // or an isolated backdrop read also needs a surface in that plane.
     let keeps = root || picture.preserves;
     let warped = picture.composite.warp.is_live();
     let to_plane = then(to_current, picture.composite.transform.to_matrix());
-    let flattens = picture.grouped && !members.is_empty();
+    let flattens =
+        !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
     let mut order = order.to_vec();
     if root || (keeps && order.last().is_some_and(|o| o.flat.is_some())) {
         let map = own_depth(to_current).unwrap_or(Matrix3d::IDENTITY);
@@ -14172,7 +14200,7 @@ fn collect<R: SnapshotRenderer>(
     // Through its CSS filter, before projection (a filtered layer is a
     // plane of its parent's context still, its own members flattened into
     // it): the plane shows its filtered picture, over the filter's extent,
-    // its corners already cut; hit as its box alone. A planning pass
+    // its corners already cut; hit as its original rounded box. A planning pass
     // filters nothing.
     let warp_content = picture.composite.warp_frame(picture.content);
     let mut hit = None;
@@ -14298,6 +14326,10 @@ fn collect<R: SnapshotRenderer>(
     };
     if <[f32; 4]>::from(plane.corners).iter().any(|r| *r > 0.0) {
         plane.shape = Some(content);
+    }
+    if let Some(source) = hit {
+        plane.hit_radii =
+            crate::geometry::clamp_radii(source.size(), picture.composite.corners.into());
     }
     plane.hit = hit.or(Some(content));
     plane.filter = picture.composite.quality;
@@ -14630,34 +14662,15 @@ fn build_flat_surface<R: SnapshotRenderer>(
 /// The plane of a context drawn under `point` (in the current space it was
 /// drawn in), and the point of that plane's box there: D78, the plane whose
 /// footprint holds the point and which is front-most there, by the drawing's
-/// own geometry and per-point depth (`context::front_most`).
+/// own geometry and per-point depth (`context::LastContext::hit`).
 pub(crate) fn context_hit(node: &Node, point: Point) -> Option<(TextureCacheId, Point)> {
-    let context = node.context.borrow();
-    let (scale, planes, ids) = context.as_ref()?;
-    // A filtered plane is hit as its box, not its filter's extent (a shadow
-    // is not hit).
-    let source = |index: usize, local| {
-        planes[index].warp.map_or(Some(local), |warp| {
-            warp.warp.source_point(true, warp.content, local)
-        })
-    };
-    let (index, local) = crate::context::front_most(planes, *scale, point, |index, local| {
-        source(index, local)
-            .is_some_and(|local| planes[index].hit.is_none_or(|hit| hit.contains(local)))
-    })?;
-    Some((ids[index], source(index, local)?))
+    node.context.borrow().as_ref()?.hit(point)
 }
 
 /// Continue a captured gesture in its plane's current coordinate system,
 /// including the extension of that plane beyond its painted footprint.
 pub(crate) fn captured_point(node: &Node, owner: TextureCacheId, point: Point) -> Option<Point> {
-    let context = node.context.borrow();
-    let (_, planes, ids) = context.as_ref()?;
-    let plane = &planes[ids.iter().position(|id| *id == owner)?];
-    let local = plane.transform.flatten().inverse()?.map_point(point)?;
-    plane.warp.map_or(Some(local), |warp| {
-        warp.warp.source_point(true, warp.content, local)
-    })
+    node.context.borrow().as_ref()?.captured_point(owner, point)
 }
 
 #[cfg(test)]

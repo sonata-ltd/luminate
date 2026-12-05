@@ -330,7 +330,8 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
     shape: Shape,
-    items: Arc<[Item]>,
+    // Clones share the list. A unique builder keeps its spare capacity across appends.
+    items: Arc<Vec<Item>>,
     interpolation: Interpolation,
     repeating: bool,
 }
@@ -339,7 +340,7 @@ impl Gradient {
     fn with_shape(shape: Shape) -> Self {
         Self {
             shape,
-            items: Arc::from([]),
+            items: Arc::default(),
             interpolation: Interpolation::Default,
             repeating: false,
         }
@@ -364,9 +365,7 @@ impl Gradient {
     }
 
     fn push(mut self, item: Item) -> Self {
-        let mut items = self.items.to_vec();
-        items.push(item);
-        self.items = items.into();
+        Arc::make_mut(&mut self.items).push(item);
         self
     }
 
@@ -409,7 +408,7 @@ impl Gradient {
     /// The same gradient with its items replaced.
     #[must_use]
     pub fn with_items(mut self, items: impl IntoIterator<Item = Item>) -> Self {
-        self.items = items.into_iter().collect();
+        self.items = Arc::new(items.into_iter().collect());
         self
     }
 

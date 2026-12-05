@@ -1131,10 +1131,7 @@ fn interpolation_follows_section_14() {
     assert_eq!(lerp_list(&gray, &invert, 0.5), invert);
     // Ends exactly.
     assert_eq!(lerp_list(&a, &b, 1.0), b);
-    assert_eq!(
-        lerp_list(&a, &b, 0.0).filters(),
-        &[blur(4.0), Filter::Grayscale(0.0)]
-    );
+    assert_eq!(lerp_list(&a, &b, 0.0), a);
     // Overshoot clamps to used values.
     assert_eq!(
         lerp_list(

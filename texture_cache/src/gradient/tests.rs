@@ -38,7 +38,11 @@ fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
     let layer = |size| gradient(mix.clone()).gradient_box(Rectangle::with_size(size));
     let state = State::default();
     let bounds = Rectangle::with_size(Size::new(4.0, 4.0));
-    let paint = |size, bounds| layer(size).paint(&state, bounds, Encoding::Srgb);
+    let paint = |size, area| {
+        layer(size)
+            .paint(area, &bounds, Encoding::Srgb)
+            .and_then(|inputs| inputs.resolve(&state))
+    };
     assert!(paint(Size::new(0.0, 4.0), bounds).is_none());
     assert!(paint(Size::new(2.0, 2.0), Rectangle::with_size(Size::ZERO)).is_none());
     let first = paint(bounds.size(), bounds).unwrap();

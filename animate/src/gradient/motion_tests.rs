@@ -512,6 +512,76 @@ fn reversing_before_the_switch_never_switches() {
     assert_eq!(single(&handle.get()), &a);
 }
 
+#[test]
+fn interrupted_switch_eases_from_the_displayed_gradient() {
+    let make = |angle, end| {
+        Gradient::linear(Degrees(angle))
+            .stop(Color::BLACK)
+            .stop_at(Color::WHITE, end)
+    };
+    let pixels = make(0.0, LineOffset::amount(10.0));
+    let percent = make(90.0, LineOffset::fraction(1.0));
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    for (frames, shown, target) in [
+        (3, &pixels, make(60.0, LineOffset::amount(20.0))),
+        (9, &percent, make(150.0, LineOffset::fraction(0.5))),
+    ] {
+        let motion = Motion::new();
+        let mut clock = FrameClock::new(&motion);
+        let key = key!();
+        let control = key!();
+        let handle = motion.to(key, curve, pixels.clone());
+        let expected = motion.to(control, curve, shown.clone());
+        let _ = clock.run(1);
+        let _ = motion.to(key, curve, percent.clone());
+        let _ = clock.run(frames);
+        assert_eq!(single(&handle.get()), shown);
+        let _ = motion.to(key, curve, target.clone());
+        let _ = motion.to(control, curve, target.clone());
+        let _ = clock.run(3);
+        assert!(angle_of(single(&handle.get())) > angle_of(shown));
+        assert_eq!(single(&handle.get()), single(&expected.get()));
+        let _ = clock.run_until_settled();
+        assert_eq!(single(&handle.get()), &target);
+    }
+}
+
+#[test]
+fn interrupted_switch_crossfades_from_displayed_repeating_cycle() {
+    let make = |count, offset: LineOffset| {
+        Gradient::linear(Degrees(0.0))
+            .with_items((0..count).map(|_| Item::Stop {
+                color: Color::BLACK.into(),
+                at: Some(offset.clone()),
+            }))
+            .with_repeating(true)
+    };
+    // The displayed and new cycles exceed MAX_ITEMS when expanded together.
+    // The pending two-stop cycle could correspond to either one.
+    let shown = make(256, LineOffset::amount(10.0));
+    let pending = make(2, LineOffset::fraction(1.0));
+    let target = make(257, LineOffset::amount(20.0));
+    let motion = Motion::new();
+    let mut clock = FrameClock::new(&motion);
+    let key = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    let handle = motion.to(key, curve, shown.clone());
+    let _ = clock.run(1);
+    let _ = motion.to(key, curve, pending);
+    let _ = clock.run(3);
+    let _ = motion.to(key, curve, target.clone());
+    let _ = clock.run(6);
+    let terms = flat(&handle.get());
+    assert_eq!(terms.len(), 2);
+    assert_eq!(terms[0].0, shown);
+    assert_eq!(terms[1].0, target);
+    assert!(
+        terms
+            .iter()
+            .all(|(_, weight)| *weight > 0.0 && *weight < 1.0)
+    );
+}
+
 /// Mixed-unit placement stays authored through a discrete switch. Its
 /// prefix maxima depend on the box size and need no animation leaves.
 #[test]
@@ -3091,4 +3161,93 @@ fn a_returned_crossfade_can_recurve_toward_its_declaration() {
     assert_eq!(single(&handle.target()), &goal);
     let _ = clock.run_until_settled();
     assert_eq!(single(&handle.get()), &goal);
+}
+
+fn length_stop_rings(shape: RadialShape, center_x: f32) -> Gradient {
+    Gradient::radial(shape.with_center(Position::new(center_x, 30.0)))
+        .stop_at(Color::BLACK, 0.0)
+        .stop_at(Color::WHITE, 10.0)
+}
+
+fn check_ring_samples(shown: &GradientMix, expected: &Gradient, center_x: f32) {
+    let size = Size::new(100.0, 60.0);
+    let actual = single(shown).resolve(size).unwrap();
+    let expected = expected.resolve(size).unwrap();
+    assert!((actual.line_length() - expected.line_length()).abs() < 1e-4);
+    for [dx, dy] in [[0.0, 15.0], [0.0, 4.0], [3.0, 4.0], [5.0, 0.0]] {
+        let point = [center_x + dx, 30.0 + dy];
+        let actual = actual.sample(actual.field().t(point));
+        let expected = expected.sample(expected.field().t(point));
+        for (a, b) in actual.into_iter().zip(expected) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "at {point:?}: {actual:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_zero_radius_circles_keep_their_length_stop_rings() {
+    let circle = |r: f32| RadialShape::circle(CircleSize::Radius(r.into()));
+    for initial_radius in [0.0, 8.0] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.7, 400);
+        let _ = animate(
+            &m,
+            k,
+            curve,
+            &length_stop_rings(circle(initial_radius), 20.0),
+        );
+        let (handle, shared) = animate(&m, k, curve, &length_stop_rings(circle(0.0), 60.0));
+        let (x, radii) = shared.published.load().state.radial_probe();
+        let rx = radii.unwrap().0;
+        let mut crossed_zero = false;
+        for _ in 0..120 {
+            let _ = clock.run(1);
+            let x = shared.leaf(x).0;
+            let r = shared.leaf(rx).0;
+            crossed_zero |= r < 0.0;
+            check_ring_samples(&handle.get(), &length_stop_rings(circle(r.max(0.0)), x), x);
+        }
+        assert_eq!(crossed_zero, initial_radius > 0.0);
+    }
+}
+
+#[test]
+fn circle_and_ellipse_interpolate_both_axes_and_keep_their_endpoints() {
+    let circle = RadialShape::circle(CircleSize::Radius(0.0.into()));
+    let ellipse = |rx: f32, ry: f32| RadialShape::ellipse(EllipseSize::Radii(rx.into(), ry.into()));
+    for (rx, ry) in [(0.0, 0.0), (20.0, 10.0)] {
+        for reverse in [false, true] {
+            let m = Motion::new();
+            let k = key!();
+            let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+            let expected = |t| {
+                let shape = if t == 0.0 {
+                    circle.clone()
+                } else {
+                    ellipse(rx * t, ry * t)
+                };
+                length_stop_rings(shape, 20.0 + 40.0 * t)
+            };
+            let progress = |ms: u64| {
+                if reverse {
+                    1.0 - ms as f32 / 100.0
+                } else {
+                    ms as f32 / 100.0
+                }
+            };
+            let _ = m.to(k, curve, expected(progress(0)));
+            let handle = m.to(k, curve, expected(progress(100)));
+            let start = Instant::now();
+            for ms in [0, 25, 50, 75, 100] {
+                let _ = m.tick(start + Duration::from_millis(ms));
+                let t = progress(ms);
+                check_ring_samples(&handle.get(), &expected(t), 20.0 + 40.0 * t);
+            }
+        }
+    }
 }

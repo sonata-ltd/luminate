@@ -235,6 +235,10 @@ where
         iced_core::widget::tree::Tag::of::<StackTag>()
     }
 
+    fn state(&self) -> iced_core::widget::tree::State {
+        iced_core::widget::tree::State::new(crate::pointer::ClipContacts::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -300,7 +304,7 @@ where
         tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
-        mut cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
@@ -309,6 +313,15 @@ where
         if self.children.is_empty() {
             return;
         }
+        let clip;
+        let (event, mut cursor, viewport) = if self.clip {
+            clip = layout.bounds().intersection(viewport).unwrap_or_default();
+            let contacts = tree.state.downcast_mut::<crate::pointer::ClipContacts>();
+            let (event, cursor) = contacts.route(event, cursor, clip);
+            (event, cursor, &clip)
+        } else {
+            (event, cursor, viewport)
+        };
         let is_over = cursor.is_over(layout.bounds());
         let end = self.children.len() - 1;
         for (i, ((child, tree), layout)) in self
@@ -344,6 +357,16 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        let clip;
+        let viewport = if self.clip {
+            clip = layout.bounds().intersection(viewport).unwrap_or_default();
+            if !cursor.is_over(clip) {
+                return mouse::Interaction::None;
+            }
+            &clip
+        } else {
+            viewport
+        };
         self.children
             .iter()
             .rev()
@@ -369,10 +392,15 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if bounds.intersection(viewport).is_none() {
+        let Some(intersection) = bounds.intersection(viewport) else {
             return;
-        }
+        };
         let clip = self.clip;
+        let cursor = if clip {
+            crate::pointer::clipped_cursor(cursor, intersection)
+        } else {
+            cursor
+        };
         // Cut to its bounds when asked to clip: a narrowed viewport, handed
         // through `report::hand` so that a culled pass keeps the full one.
         crate::report::hand(

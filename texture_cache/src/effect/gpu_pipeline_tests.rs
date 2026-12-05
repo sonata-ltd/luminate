@@ -72,6 +72,50 @@ fn unused_filter_passes_are_not_constructed() {
 
 #[test]
 #[ignore = "needs a GPU adapter"]
+fn mirrored_mean_bounds_the_actual_1080p_draw_work() {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::values::Length;
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let plan = FilterList::new([Filter::Blur(Length::px(5000.))]).plan(1.);
+    let [Pass::Blur(blur)] = plan.passes() else {
+        panic!("expected a blur");
+    };
+    let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "1080p mean");
+    let bounds = TexelRect::new(-19, 23, 1901, 1103);
+    let source = run.blank(bounds);
+    let out = run.mirrored(source, blur.x(), blur.y());
+    assert_eq!(out.rect, bounds);
+    // Inspect the actual cold pipeline draws before submission, so a
+    // regression cannot execute the original 6,220,800,000 texture reads.
+    let targets: Vec<_> = run
+        .pending
+        .iter()
+        .map(|draw| {
+            assert!(draw.draw);
+            let target = draw.target.texture();
+            (draw.entry, target.width(), target.height())
+        })
+        .collect();
+    assert_eq!(targets, [(6, 1, 1080), (6, 1, 1), (BROADCAST, 1920, 1080)]);
+    // Each line fragment reads its axis length; each broadcast reads once.
+    let samples: u64 = targets
+        .iter()
+        .zip([1920, 1080, 1])
+        .map(|(&(_, w, h), count)| u64::from(w) * u64::from(h) * count)
+        .sum();
+    assert_eq!(samples, 4_148_280);
+    // The broadcast reuses the full-size source once both means are drawn.
+    assert_eq!(run.peak_texture_bytes, 16 * (1920 * 1080 + 1080 + 1));
+    run.submit();
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
 fn short_direct_taps_match_every_tail_and_the_general_boundary() {
     let renderer = iced_test::futures::futures::executor::block_on(
         <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
@@ -318,7 +362,7 @@ fn selected_filter_passes_match_general_and_executor_exactly() {
         }
         assert_eq!(
             selected.constructed(),
-            if format.is_srgb() { 11 } else { 10 },
+            if format.is_srgb() { 12 } else { 11 },
             "all pass kinds must have been exercised"
         );
         assert_eq!(general.constructed(), 8);
@@ -550,4 +594,123 @@ fn interactive_layer_preserves_stored_alpha_and_inflight_versions() {
         alphas(&store.view(final_target.id()).unwrap()),
         [1, 1, 5, 64]
     );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn filter_chain_reuses_resident_intermediates() {
+    use iced_animate::filter::{DropShadow, Filter, FilterList, Image};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Vector};
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let rect = TexelRect::new(0, 0, 32, 16);
+    let mut input = Image::new(rect);
+    for y in 0..16 {
+        for x in 0..32 {
+            let v = ((17 * x + 31 * y) % 127) as f32 / 128.;
+            input.set(x, y, [v, 0.5 * v, 0., v]);
+        }
+    }
+    for (count, shadow) in [(1, false), (10, false), (40, false), (10, true)] {
+        let filters = (0..count).map(|i| {
+            if shadow && i % 2 == 0 {
+                Filter::DropShadow(
+                    DropShadow::new(Vector::new(1., -1.), Color::BLACK).with_blur(Length::px(1.)),
+                )
+            } else {
+                Filter::Blur(Length::px(1.))
+            }
+        });
+        let plan = FilterList::new(filters).plan(1.);
+        let expected = plan.run_mirrored(&input, rect);
+        let needed = domains(&plan, rect, rect, Some(rect));
+        let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+        for _ in 0..2 {
+            let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "chain residency");
+            let first = run.tex(rect);
+            gpu.queue.write_texture(
+                first.texture.as_image_copy(),
+                bytemuck::cast_slice(input.texels()),
+                wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(32 * 16),
+                    ..Default::default()
+                },
+                first.texture.size(),
+            );
+            let last = run.passes(&plan, &needed, true, first);
+            let bytes = run.peak_texture_bytes;
+            let slots = if shadow { 3 } else { 2 };
+            assert_eq!(bytes, slots * 32 * 16 * 16, "{count} filters");
+            assert!(run.used_buffers.len() <= 2 * BATCH_DRAWS);
+            let (actual, stride) = run.read_back(&last);
+            for y in 0..16 {
+                assert_eq!(
+                    &actual[y * stride..y * stride + 32],
+                    &expected.texels()[y * 32..(y + 1) * 32]
+                );
+            }
+            // The shared pool holds every physical texture after submit. A
+            // second run of this shape must not accumulate a second set.
+            assert_eq!(pipelines.pools().textures.len() as u64, slots);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn filter_pressure_batches_preserve_other_runs_and_retry() {
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let new_run = || Run::new(&pipelines, &gpu.device, &gpu.queue, "pressure");
+    let row = |w| TexelRect::new(0, 0, w, 1);
+    let input = [0.25_f32, 0.125, 0., 0.5];
+    let parked = {
+        let mut run = new_run();
+        let source = run.tex(row(32));
+        gpu.queue.write_texture(
+            source.texture.as_image_copy(),
+            bytemuck::cast_slice(&[[0.75_f32; 4]; 32]),
+            wgpu::TexelCopyBufferLayout::default(),
+            source.texture.size(),
+        );
+        (run, source)
+    };
+    for abandon in [true, false] {
+        let mut run = new_run();
+        // All 17 distinct shapes together would occupy 6,528 bytes.
+        run.texture_budget = 2 * 32 * 16;
+        let mut current = run.tex(row(32));
+        gpu.queue.write_texture(
+            current.texture.as_image_copy(),
+            bytemuck::cast_slice(&[input; 32]),
+            wgpu::TexelCopyBufferLayout::default(),
+            current.texture.size(),
+        );
+        for w in (16..32).rev() {
+            let out = run.tex(row(w));
+            run.draw(1, &out, &current.view, None, &[], Params::default());
+            current = out;
+        }
+        assert!(run.peak_texture_bytes <= run.texture_budget);
+        if abandon {
+            run.limit = 1;
+            drop(run.tex(row(2)));
+            assert!(run.oversize);
+            run.abandon();
+        } else {
+            let (actual, _) = run.read_back(&current);
+            assert_eq!(&actual[..16], &[input; 16]);
+        }
+    }
+    let (actual, _) = parked.0.read_back(&parked.1);
+    assert_eq!(&actual[..32], &[[0.75; 4]; 32]);
 }

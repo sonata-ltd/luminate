@@ -505,6 +505,9 @@ pub(crate) fn convex_overlap(a: &[(Q, Q)], b: &[(Q, Q)]) -> Option<bool> {
     Some(!separated(&a_lines, b) && !separated(&b_lines, a))
 }
 
+const LATTICE_MIN: i32 = i32::MIN / 4;
+const LATTICE_MAX: i32 = i32::MAX / 4;
+
 fn pixel_range(points: &[Pt]) -> [i32; 4] {
     let lattice_coordinate = |q: Q| {
         // Floor and ceil round in opposite directions, but an out-of-range
@@ -512,7 +515,7 @@ fn pixel_range(points: &[Pt]) -> [i32; 4] {
         q.to_integer()
             .to_i32()
             .unwrap_or_else(|| if q.is_negative() { i32::MIN } else { i32::MAX })
-            .clamp(i32::MIN / 4, i32::MAX / 4)
+            .clamp(LATTICE_MIN, LATTICE_MAX)
     };
     let x0 = points.iter().map(|p| &p.0).min();
     let x1 = points.iter().map(|p| &p.0).max();
@@ -1018,6 +1021,17 @@ impl Footprint {
             return None;
         }
         self.shape.rounded_area(reaching, x, y, tol)
+    }
+
+    /// The exact clipped polygon's outward-rounded bounds. Hits include
+    /// the upper edge. A saturated endpoint leaves its side unbounded.
+    pub(crate) fn may_contain_point(&self, point: iced_core::Point) -> bool {
+        let [x0, y0, x1, y1] = self.bbox;
+        let inside = |v: f32, lo, hi| {
+            (lo == LATTICE_MIN || f64::from(v) >= f64::from(lo))
+                && (hi == LATTICE_MAX || f64::from(v) <= f64::from(hi))
+        };
+        inside(point.x, x0, x1) && inside(point.y, y0, y1)
     }
 
     /// Whether device point `(x, y)` lies in the closed footprint (exact).

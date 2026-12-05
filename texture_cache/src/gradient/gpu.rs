@@ -200,7 +200,7 @@ impl Variant {
     /// Adds a gradient term, from its packed header.
     fn add_gradient(&mut self, header: &[[f32; 4]]) {
         match header[0][0] as u32 {
-            1 => self.radial = true,
+            1 | 5 => self.radial = true,
             2 => self.zero_width = true,
             4 => self.conic = true,
             _ => {}
@@ -910,6 +910,24 @@ impl GradientPrimitive {
                         ratio >= 1.0 / SHADER_RANGE
                             && within(ratio)
                             && within(reach * ratio.max(1.0))
+                    }
+                    iced_animate::gradient::Field::RadialWindow {
+                        inverse_radius,
+                        ratio,
+                        ..
+                    } => {
+                        let ratio = f64::from(ratio);
+                        let radius = f64::from(inverse_radius).recip();
+                        let metric_reach = reach * 1.0_f64.hypot(ratio);
+                        let nearest = radius - metric_reach;
+                        // The tangent filter is accurate over one pixel if the
+                        // maximum curvature displaces an edge by < 1/4096 px.
+                        // The CPU subdivides more strongly curved footprints.
+                        within(metric_reach)
+                            && nearest > 0.0
+                            && (ratio == 0.0
+                                || 4096.0 * inverse * (1.0 + ratio * ratio)
+                                    < nearest * ratio.min(1.0))
                     }
                     iced_animate::gradient::Field::Conic { from, .. } => {
                         within(reach) && within(f64::from(from))
@@ -2540,14 +2558,15 @@ mod tests {
     /// the build round (2026-12-02, the release blocker: the shader runs
     /// only the fast path, every other pixel the CPU's share, `edges.rs`;
     /// headers and tables as uniforms; one decoding site per integration path, its
-    /// loops kept from unrolling) the value below. The variants are still
+    /// loops kept from unrolling) `0xb713_92e4_7fee_9c5e`; after adding
+    /// the local distant radial field the value below. The variants are still
     /// this text with blocks left out, compared on the GPU by
     /// `tests/gradient_variants.rs`.
     #[test]
     fn every_feature_is_the_shader_before_the_split() {
         let whole = super::specialise(include_str!("../shader/gradient.wgsl"), |_| true);
         let hash = fnv(tokens(&whole).as_bytes());
-        assert_eq!(hash, 0xb713_92e4_7fee_9c5e, "{hash:#018x}");
+        assert_eq!(hash, 0x7581_e1dc_ebd2_42ca, "{hash:#018x}");
     }
 
     /// The instructions of `source`'s naga SPIR-V after inlining: per entry

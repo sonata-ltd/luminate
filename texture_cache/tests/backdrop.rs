@@ -450,6 +450,12 @@ fn a_turned_pane_reads_what_lies_behind_it() {
 }
 
 #[cfg(feature = "wgpu")]
+mod space;
+
+#[cfg(feature = "wgpu")]
+const SURROUNDING: &str = "surrounding blur 5";
+
+#[cfg(feature = "wgpu")]
 fn scenes(filtered: bool) -> Vec<(&'static str, El<'static>, Size)> {
     let pick = |filter: Filter| {
         if filtered {
@@ -488,7 +494,7 @@ fn scenes(filtered: bool) -> Vec<(&'static str, El<'static>, Size)> {
             size,
         ),
         (
-            "surrounding blur 5",
+            SURROUNDING,
             backdrop(
                 Filter::Blur(Length::px(5.0)),
                 Backdrop::root().with_edge(BackdropEdge::Surrounding),
@@ -530,8 +536,55 @@ mod gpu {
             .unwrap_or(0)
     }
 
-    /// Both backends draw every backdrop within a step of each other, and
-    /// each draws it filtered.
+    /// Surrounding blur reads transparent black beyond the painted root. Both
+    /// backends blur the same encoded premultiplied input, then composite
+    /// their stored result over white in their respective blending spaces.
+    fn assert_surrounding_blur(cpu: &[u8], gpu: &[u8], plain: &[u8], size: Size) {
+        let (width, height) = (size.width as usize, size.height as usize);
+        let [cpu, gpu, plain] = [cpu, gpu, plain].map(|shot| {
+            assert_eq!(shot.len(), width * height * 4);
+            shot.as_chunks::<4>().0
+        });
+        let mut source = reference::Image::new(width, height);
+        for (i, rgba) in plain.iter().enumerate() {
+            assert_eq!(rgba[3], 255);
+            let pixel = rgba.map(|c| f64::from(c) / 255.0);
+            source.set(i % width, i / width, pixel);
+        }
+        let blurred = reference::blur(&source, 5.0);
+        for (i, (cpu, gpu)) in cpu.iter().zip(gpu).enumerate() {
+            let (x, y) = (i % width, i / width);
+            if !(20..130).contains(&x) || !(10..70).contains(&y) {
+                assert_eq!(cpu, &plain[i], "outside pane ({x}, {y})");
+                assert_eq!(cpu, gpu, "outside pane ({x}, {y})");
+                continue;
+            }
+            let working = blurred
+                .at(x as i64, y as i64)
+                .map(|v| (255.0 * v).round() as u8);
+            let alpha = working[3];
+            assert_eq!((cpu[3], gpu[3]), (255, 255));
+            if alpha == 255 {
+                assert!(worst(cpu, gpu) <= 1, "opaque ({x}, {y}): {cpu:?}, {gpu:?}");
+            }
+            for c in 0..3 {
+                let under = 255 - alpha;
+                let encoded = working[c] + under;
+                let stored = space::glass::carried(working[c], alpha);
+                let linear = space::decode(f64::from(stored) / 255.0) + f64::from(under) / 255.0;
+                let srgb = (255.0 * space::encode(linear)).round() as u8;
+                assert!(
+                    cpu[c].abs_diff(encoded) <= 1,
+                    "CPU ({x}, {y}) channel {c}: {cpu:?}, want {encoded}"
+                );
+                assert!(
+                    gpu[c].abs_diff(srgb) <= 1,
+                    "GPU ({x}, {y}) channel {c}: {gpu:?}, want {srgb}"
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_a_turned_pane_reads_what_lies_behind_it() {
@@ -575,7 +628,12 @@ mod gpu {
             println!(
                 "gpu: backdrop {name}: worst {between} steps ({differing} bytes differ); the filter moves {effect}"
             );
-            assert!(between <= 1, "{name}: {between} steps between the backends");
+            assert_eq!(worst(&unfiltered, &unfiltered_cpu), 0, "{name} input");
+            if name == SURROUNDING {
+                assert_surrounding_blur(&cpu, &wgpu, &unfiltered, size);
+            } else {
+                assert!(between <= 1, "{name}: {between} steps between the backends");
+            }
             assert!(effect >= 20, "{name}: no backdrop drawn? ({effect})");
         }
     }

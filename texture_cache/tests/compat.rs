@@ -1,8 +1,8 @@
 //! Luminate's containers against iced's, on the same inputs: a custom theme
 //! implementing iced's catalogs styles both without adapters, and
 //! luminate's scrollable scrolls, anchors, lays out its scrollbars, reports
-//! its viewport and answers iced's scroll operations as iced's does — the
-//! same pixels and the same viewports, on both backends.
+//! its viewport and answers iced's scroll operations on both backends.
+//! Relative offsets on axes where the content fits are defined as zero.
 #![cfg(feature = "tiny-skia")]
 
 use std::time::Duration;
@@ -207,10 +207,15 @@ fn seen_iced(v: scrollable::Viewport) -> Seen {
         v.absolute_offset_reversed(),
         v.relative_offset(),
     );
+    // Luminate defines the relative offset on a fitting axis as zero.
+    let relative = |offset, content, viewport| if content <= viewport { 0.0 } else { offset };
     Seen {
         absolute: (a.x, a.y),
         reversed: (r.x, r.y),
-        relative: (rel.x, rel.y),
+        relative: (
+            relative(rel.x, v.content_bounds().width, v.bounds().width),
+            relative(rel.y, v.content_bounds().height, v.bounds().height),
+        ),
         bounds: v.bounds(),
         content: v.content_bounds(),
     }
@@ -343,6 +348,43 @@ fn wheel(x: f32, y: f32, lines: bool) -> Event {
     })
 }
 
+#[test]
+fn wheel_reports_zero_relative_offset_on_fitting_axes() {
+    use iced_texture_cache::scrollable::{Direction, Scrollbar};
+
+    let bar = Scrollbar::new();
+    for (direction, width, height, expected) in [
+        (Direction::Vertical(bar), 100.0, 400.0, (0.0, 0.1875)),
+        (
+            Direction::Vertical(bar.with_spacing(0)),
+            90.0,
+            400.0,
+            (0.0, 0.1875),
+        ),
+        (Direction::Horizontal(bar), 420.0, 80.0, (0.1875, 0.0)),
+        (
+            Direction::Horizontal(bar.with_spacing(0)),
+            420.0,
+            70.0,
+            (0.1875, 0.0),
+        ),
+    ] {
+        let widget = iced_texture_cache::scrollable(space().width(width).height(height))
+            .width(100)
+            .height(80)
+            .direction(direction)
+            .on_scroll(seen_own);
+        let mut window = Window::new(headless_tiny_skia(), iced::Theme::Light);
+        let (_, messages) = window.frame(widget.into(), &[wheel(-60.0, -60.0, false)], None);
+        let [viewport] = messages.as_slice() else {
+            panic!("expected one scroll notification, got {messages:?}");
+        };
+        assert_eq!(viewport.bounds.size(), Size::new(100.0, 80.0));
+        assert_eq!(viewport.content.size(), Size::new(width, height));
+        assert_eq!(viewport.relative, expected);
+    }
+}
+
 /// One step of input: events, or one of iced's scroll operations.
 enum Step {
     Events(Vec<Event>),
@@ -473,11 +515,8 @@ fn assert_the_scrollable_behaves_as_iceds(renderer: fn() -> Renderer) {
                 &events,
                 b_op.as_mut().map(|op| op.as_mut() as &mut dyn Operation),
             );
-            // Compared as written out: an axis that does not scroll has a
-            // relative offset of NaN in both.
             assert_eq!(
-                format!("{seen_x:?}"),
-                format!("{seen_y:?}"),
+                seen_x, seen_y,
                 "{}, step {index}: the viewports reported",
                 case.name
             );

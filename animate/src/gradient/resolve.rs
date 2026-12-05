@@ -121,7 +121,11 @@ pub(crate) struct Exact {
     /// Per segment: its start, its end and its stop pair's start (the
     /// colour's parameter origin).
     pub(crate) positions: Vec<[f64; 3]>,
-    /// A linear line's start (CSS's `0%`) in box coordinates, `f64`.
+    /// Direction used to place linear stops before narrowing the local field.
+    direction: [f64; 2],
+    /// Original radial axis ratio, before narrowing.
+    radial_ratio: f64,
+    /// A radial centre or linear line's start (CSS's `0%`) in box coordinates, `f64`.
     pub(crate) start: [f64; 2],
     /// A repeating gradient's first stop and period, `f64`.
     pub(crate) period: Option<(f64, f64)>,
@@ -173,6 +177,17 @@ impl Resolved {
         self.field
     }
 
+    /// Box-space measuring point before narrowing a radial or conic centre
+    /// to the field's public `f32` coordinates.
+    #[must_use]
+    pub fn field_origin(&self) -> [f64; 2] {
+        match self.field {
+            Field::Radial { .. } | Field::Conic { .. } => self.exact.start,
+            Field::ZeroWidth { .. } => [self.exact.start[0], 0.0],
+            _ => self.field.origin().map(f64::from),
+        }
+    }
+
     /// The gradient line's length (100%), in line units.
     #[must_use]
     pub fn line_length(&self) -> f32 {
@@ -214,8 +229,9 @@ impl Resolved {
     /// its first stop: see [`measured_from`](Self::measured_from)). For a
     /// linear gradient as resolved, its first stop's position (to the
     /// rounding of the origin to `f32` box coordinates), or where the
-    /// point it is [`measured_from`](Self::measured_from) is; `0` for
-    /// every other shape.
+    /// point it is [`measured_from`](Self::measured_from) is. For a
+    /// [`Field::RadialWindow`] this is its reference radius. All other
+    /// fields use zero.
     #[must_use]
     pub fn origin_t(&self) -> f64 {
         self.origin_t
@@ -241,9 +257,9 @@ impl Resolved {
     /// the filter points relative to that same point (placed exactly, see
     /// `iced_texture_cache`'s `Device::localise`).
     ///
-    /// `None` where the field's origin cannot move: a radial or conic
-    /// gradient is measured from its centre (where `t` is 0); a solid or
-    /// empty one has no positions; or `origin` is not finite.
+    /// Returns `None` for other shapes, solid or empty gradients, and
+    /// nonfinite origins. Renderers use [`Self::measured_for_pixels`]
+    /// to place distant radial fields as well.
     #[must_use]
     pub fn measured_from(&self, origin: [f64; 2]) -> Option<Resolved> {
         let Field::Linear { direction, .. } = self.field else {
@@ -252,7 +268,7 @@ impl Resolved {
         if self.solid.is_some() || self.empty || !origin.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let d = direction.map(f64::from);
+        let d = self.exact.direction;
         let s = self.exact.start;
         let origin_t = (origin[0] - s[0]) * d[0] + (origin[1] - s[1]) * d[1];
         if !origin_t.is_finite() {
@@ -266,6 +282,49 @@ impl Resolved {
                 direction,
             },
             origin_t,
+            segments,
+            period,
+            ..self.clone()
+        })
+    }
+
+    /// Measures a gradient for rendering near `origin`, with a logical
+    /// pixel of size `step`. At large radii, keep only the change in
+    /// distance on the local line so pixel offsets and repeat phase survive.
+    #[must_use]
+    pub fn measured_for_pixels(&self, origin: [f64; 2], step: f64) -> Option<Self> {
+        let ratio = match self.field {
+            Field::Radial { .. } | Field::ZeroWidth { .. } | Field::RadialWindow { .. } => {
+                self.exact.radial_ratio
+            }
+            _ => return self.measured_from(origin),
+        };
+        if self.solid.is_some() || self.empty {
+            return None;
+        }
+        let start = self.exact.start;
+        let delta = [origin[0] - start[0], (origin[1] - start[1]) * ratio];
+        let radius = delta[0].hypot(delta[1]);
+        // A few thousand pixel widths from the centre, f32 spacing
+        // approaches a thousandth of a pixel. Keep the ordinary near-centre
+        // geometry and its exact disk integration there.
+        if !(step > 0.0
+            && (ratio as f32).is_finite()
+            && radius.is_finite()
+            && (radius.recip() as f32).is_finite()
+            && radius > 8192.0 * step * ratio.max(1.0))
+        {
+            return None;
+        }
+        let (segments, period) = self.exact.place(&self.segments, radius);
+        Some(Self {
+            field: Field::RadialWindow {
+                origin: origin.map(crate::spring::saturate),
+                normal: delta.map(|d| (d / radius) as f32),
+                inverse_radius: (1.0 / radius) as f32,
+                ratio: ratio as f32,
+            },
+            origin_t: radius,
             segments,
             period,
             ..self.clone()
@@ -406,8 +465,7 @@ pub(crate) fn radii(
                     if !radius.is_finite() {
                         return Err(Invalid::NotFinite);
                     }
-                    let r =
-                        f64::from(radius.resolve((w.hypot(h) / std::f64::consts::SQRT_2) as f32));
+                    let r = radius.resolve_wide(w.hypot(h) / std::f64::consts::SQRT_2);
                     if r < 0.0 {
                         return Err(Invalid::Negative);
                     }
@@ -425,10 +483,7 @@ pub(crate) fn radii(
                 if !rx.is_finite() || !ry.is_finite() {
                     return Err(Invalid::NotFinite);
                 }
-                let (rx, ry) = (
-                    f64::from(rx.resolve(bounds.width)),
-                    f64::from(ry.resolve(bounds.height)),
-                );
+                let (rx, ry) = (rx.resolve_wide(w), ry.resolve_wide(h));
                 if rx < 0.0 || ry < 0.0 {
                     return Err(Invalid::Negative);
                 }
@@ -490,6 +545,8 @@ pub(crate) fn resolve(
         exact: Arc::new(Exact {
             positions: Vec::new(),
             start: [0.0; 2],
+            radial_ratio: 1.0,
+            direction: [0.0; 2],
             period: None,
         }),
     };
@@ -498,6 +555,9 @@ pub(crate) fn resolve(
     }
     let (w, h) = (f64::from(size.width), f64::from(size.height));
 
+    let mut line_start = [0.0; 2];
+    let mut radial_ratio = 1.0;
+    let mut line_direction = [0.0; 2];
     // Geometry.
     let mut zero_height = false;
     let (mut field, line_length) = match gradient.shape() {
@@ -507,6 +567,7 @@ pub(crate) fn resolve(
                 return Err(Invalid::NotFinite);
             }
             let (s, c) = sin_cos_degrees(angle);
+            line_direction = [s, -c];
             let length = (w * s).abs() + (h * c).abs();
             // The corner the line starts at (CSS's `0%`); the field's
             // origin moves from it to the first stop once the stops are
@@ -526,6 +587,14 @@ pub(crate) fn resolve(
         Shape::Radial(shape) => {
             let centre = position(&shape.center, size)?;
             let (rx, ry, circle) = radii(&shape.ending, centre, size)?;
+            line_start = centre;
+            radial_ratio = if circle {
+                1.0
+            } else if ry > 0.0 {
+                rx / ry
+            } else {
+                0.0
+            };
             let c = [centre[0] as f32, centre[1] as f32];
             if circle {
                 // A zero radius renders as a vanishingly small circle:
@@ -557,6 +626,7 @@ pub(crate) fn resolve(
                 return Err(Invalid::NotFinite);
             }
             let centre = position(center, size)?;
+            line_start = centre;
             (
                 Field::Conic {
                     centre: [centre[0] as f32, centre[1] as f32],
@@ -579,9 +649,8 @@ pub(crate) fn resolve(
     // draws (`Resolved::measured_from`), so a stop far from the first one
     // keeps its own precision there.
     let mut origin_t = 0.0;
-    let mut line_start = [0.0; 2];
-    if let Field::Linear { origin, direction } = &mut field {
-        let d = direction.map(f64::from);
+    if let Field::Linear { origin, .. } = &mut field {
+        let d = line_direction;
         let first = stops[0].at;
         let start = origin.map(f64::from);
         line_start = start;
@@ -688,6 +757,8 @@ pub(crate) fn resolve(
     let exact = Exact {
         positions,
         start: line_start,
+        radial_ratio,
+        direction: line_direction,
         period,
     };
     let (segments, placed_period) = exact.place(&template, origin_t);
@@ -823,8 +894,8 @@ fn position(position: &super::Position, size: Size) -> Result<[f64; 2], Invalid>
         return Err(Invalid::NotFinite);
     }
     Ok([
-        f64::from(position.x.resolve(size.width)),
-        f64::from(position.y.resolve(size.height)),
+        position.x.resolve_wide(f64::from(size.width)),
+        position.y.resolve_wide(f64::from(size.height)),
     ])
 }
 
@@ -886,13 +957,13 @@ fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Ve
         match item {
             Item::Stop { color, at } => list.push((
                 true,
-                at.as_ref().map(|at| f64::from(at.0.resolve(line as f32))),
+                at.as_ref().map(|at| at.0.resolve_wide(line)),
                 Some(color),
             )),
             Item::Hint(at) => {
                 let after_stop = list.last().is_some_and(|(stop, _, _)| *stop);
                 if after_stop {
-                    list.push((false, Some(f64::from(at.0.resolve(line as f32))), None));
+                    list.push((false, Some(at.0.resolve_wide(line)), None));
                 }
             }
         }
@@ -988,6 +1059,15 @@ impl Resolved {
                 [direction[0], direction[1], 0.0, 0.0],
             ),
             Field::Radial { centre, ratio } => ([1.0, centre[0], centre[1], ratio], [0.0; 4]),
+            Field::RadialWindow {
+                origin,
+                normal,
+                inverse_radius,
+                ratio,
+            } => (
+                [5.0, origin[0], origin[1], ratio],
+                [normal[0], normal[1], inverse_radius, 0.0],
+            ),
             Field::ZeroWidth { centre } => ([2.0, centre, 0.0, 0.0], [0.0; 4]),
             Field::Solid => ([3.0, 0.0, 0.0, 0.0], [0.0; 4]),
             Field::Conic { centre, from } => ([4.0, centre[0], centre[1], from], [0.0; 4]),

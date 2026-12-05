@@ -440,6 +440,16 @@ fn fs_line(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 }
 // @filter end
 
+// Restore the mirrored box from a row, column or single texel of means.
+// The compact texture starts at the same lattice origin as the box.
+// @filter for broadcast
+@fragment
+fn fs_broadcast(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(textureDimensions(input)) - vec2<i32>(1);
+    return textureLoad(input, min(out_texel(position), last), 0);
+}
+// @filter end
+
 // A drop shadow's merge: the content (`input`) over its colour times the
 // blurred, moved alpha (`second`).
 // @filter for shadow

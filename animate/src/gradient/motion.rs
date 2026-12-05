@@ -354,7 +354,7 @@ enum Geometry {
 
 #[derive(Debug, Clone, PartialEq)]
 enum RadialSize {
-    Radii(LengthPercentage, LengthPercentage),
+    Radii(LengthPercentage, LengthPercentage, bool),
     /// A size that needs the box to be lengths, and no box.
     Fixed(Ending),
 }
@@ -684,9 +684,9 @@ fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
 /// box, only what needs none.
 fn radial_size(shape: &RadialShape, reference: Option<Size>) -> RadialSize {
     match shape.ending() {
-        Ending::Ellipse(EllipseSize::Radii(x, y)) => RadialSize::Radii(x.clone(), y.clone()),
+        Ending::Ellipse(EllipseSize::Radii(x, y)) => RadialSize::Radii(x.clone(), y.clone(), false),
         Ending::Circle(CircleSize::Radius(r)) if !r.has_percentage() => {
-            RadialSize::Radii(r.clone(), r.clone())
+            RadialSize::Radii(r.clone(), r.clone(), true)
         }
         ending => match reference {
             Some(size) => {
@@ -697,10 +697,11 @@ fn radial_size(shape: &RadialShape, reference: Option<Size>) -> RadialSize {
                 match super::resolve::radii(ending, centre, size) {
                     // Radii past `f32` (a box or centre near its edge)
                     // stay a keyword: not representable as lengths.
-                    Ok((rx, ry, _)) if (rx as f32).is_finite() && (ry as f32).is_finite() => {
+                    Ok((rx, ry, circle)) if (rx as f32).is_finite() && (ry as f32).is_finite() => {
                         RadialSize::Radii(
                             LengthPercentage::px(rx as f32),
                             LengthPercentage::px(ry as f32),
+                            circle,
                         )
                     }
                     _ => RadialSize::Fixed(ending.clone()),
@@ -953,7 +954,10 @@ enum GeometryState {
 
 #[derive(Debug, Clone)]
 enum SizeState {
-    Radii(LpState, LpState),
+    // The third leaf is 1 at a circle and 0 at an ellipse. Mixed shapes
+    // interpolate both axes, preserving each endpoint's zero-radius field
+    // even on a reversing timeline.
+    Radii(LpState, LpState, Leaf),
     Fixed(Ending),
 }
 
@@ -1115,7 +1119,7 @@ impl Live {
                 center.x.is_finite()
                     && center.y.is_finite()
                     && match size {
-                        RadialSize::Radii(x, y) => x.is_finite() && y.is_finite(),
+                        RadialSize::Radii(x, y, _) => x.is_finite() && y.is_finite(),
                         RadialSize::Fixed(_) => true,
                     }
             }
@@ -1142,7 +1146,11 @@ impl Live {
                 x: center.x.rest(leaves),
                 y: center.y.rest(leaves),
                 size: match size {
-                    RadialSize::Radii(x, y) => SizeState::Radii(x.rest(leaves), y.rest(leaves)),
+                    RadialSize::Radii(x, y, circle) => SizeState::Radii(
+                        x.rest(leaves),
+                        y.rest(leaves),
+                        leaves.rest(f32::from(*circle)),
+                    ),
                     RadialSize::Fixed(ending) => SizeState::Fixed(ending.clone()),
                 },
             },
@@ -1206,7 +1214,7 @@ impl Live {
             GeometryState::Radial { x, y, size } => {
                 prune(x, leaves);
                 prune(y, leaves);
-                if let SizeState::Radii(a, b) = size {
+                if let SizeState::Radii(a, b, _) = size {
                     prune(a, leaves);
                     prune(b, leaves);
                 }
@@ -1251,7 +1259,8 @@ impl Live {
             GeometryState::Radial { x, y, size } => {
                 lp(x, &mut out);
                 lp(y, &mut out);
-                if let SizeState::Radii(a, b) = size {
+                if let SizeState::Radii(a, b, circle) = size {
+                    out.push(*circle);
                     lp(a, &mut out);
                     lp(b, &mut out);
                 }
@@ -1617,7 +1626,10 @@ impl Live {
             (GeometryState::Radial { x, y, size }, Geometry::Radial { center, size: to }) => {
                 center.x.retarget(x, leaves);
                 center.y.retarget(y, leaves);
-                if let (SizeState::Radii(a, b), RadialSize::Radii(ta, tb)) = (size, to) {
+                if let (SizeState::Radii(a, b, circle), RadialSize::Radii(ta, tb, to_circle)) =
+                    (size, to)
+                {
+                    leaves.retarget(*circle, f32::from(*to_circle));
                     ta.retarget(a, leaves);
                     tb.retarget(b, leaves);
                 }
@@ -1654,7 +1666,8 @@ impl Live {
             GeometryState::Radial { x, y, size } => {
                 x.collect(&mut out);
                 y.collect(&mut out);
-                if let SizeState::Radii(a, b) = size {
+                if let SizeState::Radii(a, b, circle) = size {
+                    out.push(*circle);
                     a.collect(&mut out);
                     b.collect(&mut out);
                 }
@@ -1698,6 +1711,16 @@ impl Live {
         }
     }
 
+    /// Number of items emitted when reading the animated placement.
+    fn placed_item_count(&self) -> usize {
+        self.stops.len()
+            + self
+                .hint_items
+                .iter()
+                .filter(|&&hint| hint != HintItem::Implicit)
+                .count()
+    }
+
     /// Each part that has reached its declaration keeps the authored geometry,
     /// placement or colour, including keywords and missing components.
     /// Other parts are read from their leaves, including parts an alternating
@@ -1720,10 +1743,16 @@ impl Live {
                 GeometryState::Radial { x, y, size } => {
                     let ending = match size {
                         // Used values: a radius below zero draws as zero.
-                        SizeState::Radii(a, b) => Ending::Ellipse(EllipseSize::Radii(
-                            LengthPercentage::max([lp(a), LengthPercentage::ZERO]),
-                            LengthPercentage::max([lp(b), LengthPercentage::ZERO]),
-                        )),
+                        SizeState::Radii(a, b, circle) => {
+                            let radius =
+                                |axis| LengthPercentage::max([lp(axis), LengthPercentage::ZERO]);
+                            let (rx, ry) = (radius(a), radius(b));
+                            if reader.at(*circle) == 1.0 && rx == ry && !rx.has_percentage() {
+                                Ending::Circle(CircleSize::Radius(rx))
+                            } else {
+                                Ending::Ellipse(EllipseSize::Radii(rx, ry))
+                            }
+                        }
                         SizeState::Fixed(ending) => ending.clone(),
                     };
                     Shape::Radial(RadialShape {
@@ -1757,17 +1786,17 @@ impl Live {
             }
         };
         let mut placement = Vec::new();
-        for at in &self.positions {
+        for at in self.positions.iter().chain(&self.hints) {
             at.collect(&mut placement);
-        }
-        for hint in &self.hints {
-            hint.collect(&mut placement);
         }
         for prefix in &self.prefixes {
             prefix.collect(&mut placement);
         }
-        let mut items = Vec::with_capacity(self.stops.len());
+        // A snapshot keeps this buffer, including its capacity. Allow for its
+        // emitted hints so one extra hint needn't double a long-lived list.
+        let mut items = Vec::new();
         if aligned && at_declaration(&placement) {
+            items.reserve_exact(self.target.items().len());
             let mut index = 0;
             for item in self.target.items() {
                 items.push(match item {
@@ -1782,6 +1811,7 @@ impl Live {
                 });
             }
         } else {
+            items.reserve_exact(self.placed_item_count());
             let lp = self.placement_reader(reader);
             for (i, stop) in self.stops.iter().enumerate() {
                 if i > 0 && self.hint_items[i - 1] != HintItem::Implicit {
@@ -2243,30 +2273,12 @@ fn retarget_body(
                 );
             }
             let shown_form = explicit(&switch.shown, reference);
-            let same_family = shown_form.family == form.family || switch.next.family == form.family;
-            if !same_family {
-                return (Body::Switch(switch), false);
-            }
-            // A new timeline from what is shown now (R4.8).
-            let Some(next) = Live::rest(form, &target.gradient, target.options, leaves) else {
-                // Not representable leaf by leaf: a cross-fade.
-                return (Body::Switch(switch), false);
-            };
+            // The displayed side was held still. Retire the pending side even
+            // when this term must fade out, so its obsolete switch cannot fire.
             leaves.release(switch.timeline);
             switch.next.release(leaves);
-            let (curve, threshold, after) = timeline(leaves.curve(), target.options.discrete);
-            let at = instant(leaves.clock, after);
-            let timeline = leaves.enter_with(curve, 0.0, 1.0);
-            (
-                Body::Switch(Box::new(Switch {
-                    shown: switch.shown,
-                    timeline,
-                    threshold,
-                    at,
-                    next,
-                })),
-                true,
-            )
+            let shown = body_of(&shown_form, &switch.shown, target.options, leaves);
+            retarget_body(shown, form, target, leaves)
         }
         Body::Snapshot(snapshot) => (Body::Snapshot(snapshot), false),
         // Held whole: it stays only as the same gradient.
@@ -2330,7 +2342,11 @@ impl Live {
                         );
                         a.move_px(velocity[0], leaves);
                         b.move_px(velocity[1], leaves);
-                        *state = SizeState::Radii(a, b);
+                        *state = SizeState::Radii(
+                            a,
+                            b,
+                            leaves.rest(f32::from(matches!(ending, Ending::Circle(_)))),
+                        );
                     }
                 }
             }
@@ -2346,7 +2362,7 @@ impl Live {
                 ..
             } => Geometry::Radial {
                 center: Position::center(),
-                size: RadialSize::Radii(LengthPercentage::ZERO, LengthPercentage::ZERO),
+                size: RadialSize::Radii(LengthPercentage::ZERO, LengthPercentage::ZERO, false),
             },
             _ => return,
         };
@@ -2610,7 +2626,7 @@ impl MixState {
             GeometryState::Radial { x, size, .. } => (
                 px(x),
                 match size {
-                    SizeState::Radii(a, b) => Some((px(a), px(b))),
+                    SizeState::Radii(a, b, _) => Some((px(a), px(b))),
                     SizeState::Fixed(_) => None,
                 },
             ),

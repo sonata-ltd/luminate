@@ -306,12 +306,8 @@ impl Grid {
         let [sx, sy] = self.step;
         let jacobian = [[sx, 0.0], [0.0, sy]];
         let mut texels = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
-        // Each term measured from the tile's centre (round 8,
-        // `Resolved::measured_from`: positions subtracted in `f64`, then
-        // narrowed), or from its own field origin where that cannot move
-        // (a radial or conic centre): a texel's offset from it is small,
-        // and the stops near it keep their precision however far the
-        // line's others, its first stop or the box's corner are.
+        // Place linear lines and distant rings relative to the tile's
+        // centre, as the live paint does for a device square.
         let centre = [
             f64::midpoint(f64::from(x0), f64::from(x1)) * f64::from(sx),
             f64::midpoint(f64::from(y0), f64::from(y1)) * f64::from(sy),
@@ -319,9 +315,11 @@ impl Grid {
         let local: Vec<(f32, Option<Resolved>, [f64; 2])> = self
             .terms
             .iter()
-            .map(|(weight, resolved)| match resolved.measured_from(centre) {
-                Some(measured) => (*weight, Some(measured), centre),
-                None => (*weight, None, resolved.field().origin().map(f64::from)),
+            .map(|(weight, resolved)| {
+                match resolved.measured_for_pixels(centre, f64::from(sx.max(sy))) {
+                    Some(measured) => (*weight, Some(measured), centre),
+                    None => (*weight, None, resolved.field_origin()),
+                }
             })
             .collect();
         for j in y0..y1 {

@@ -376,13 +376,20 @@ impl Resolved {
                     ((lo - over).min(s - outer), (hi + over).max(s + outer))
                 }
             }
-            Field::Radial { .. } | Field::ZeroWidth { .. } => {
+            Field::Radial { .. } | Field::ZeroWidth { .. } | Field::RadialWindow { .. } => {
                 // `t` is convex: at least the affine model's least, at most
                 // the corners' most.
                 let most = corners
                     .iter()
                     .fold(s + outer, |m, &c| m.max(self.field.t_at(c)));
-                ((s - outer).max(0.0), most)
+                (
+                    if matches!(self.field, Field::RadialWindow { .. }) {
+                        s - outer
+                    } else {
+                        (s - outer).max(0.0)
+                    },
+                    most,
+                )
             }
             Field::Linear { .. } | Field::Solid => (s - outer, s + outer),
         };

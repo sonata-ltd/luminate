@@ -926,6 +926,59 @@ fn assert_a_layer_in_a_page_stays_a_member(renderer: Renderer, stack: bool) {
 }
 
 #[test]
+fn pager_element_constructors_composite_the_same_sliding_pages() {
+    use iced_texture_cache::{FilterQuality, PixelSnap, pager, testing::texture_count};
+
+    let slide = |direct: bool, snap: PixelSnap, quality: FilterQuality| {
+        let motion = iced_animate::Motion::new();
+        let view = |current| {
+            let page = || stack![block(80.0, BLUE), block(36.0, RED)];
+            let pages = pager([page()])
+                .pixel_snap(snap)
+                .push(page())
+                .filter_quality(quality)
+                .current(current)
+                .motion(motion.clone());
+            motion.host(if direct { El::new(pages) } else { pages.into() })
+        };
+        let mut harness = Harness::new(headless_tiny_skia());
+        harness.frame(view(0));
+        let mut shot = Vec::new();
+        for _ in 0..4 {
+            shot = harness.frame(view(1));
+        }
+        assert_eq!(texture_count(&harness.renderer), 2);
+        shot
+    };
+
+    let fractional = slide(false, PixelSnap::Never, FilterQuality::Bilinear);
+    let snapped = slide(false, PixelSnap::Always, FilterQuality::Bilinear);
+    assert!(
+        fractional != snapped,
+        "the sampled slide has fractional phase"
+    );
+    for (snap, quality, expected) in [
+        (
+            PixelSnap::Never,
+            FilterQuality::Bilinear,
+            fractional.as_slice(),
+        ),
+        (
+            PixelSnap::Always,
+            FilterQuality::Bilinear,
+            snapped.as_slice(),
+        ),
+        (PixelSnap::Never, FilterQuality::Snap, snapped.as_slice()),
+    ] {
+        let direct = slide(true, snap, quality);
+        assert!(
+            direct == expected,
+            "direct pager differs with {snap:?} and {quality:?}"
+        );
+    }
+}
+
+#[test]
 fn a_layer_in_a_pager_page_stays_a_member() {
     assert_a_layer_in_a_page_stays_a_member(headless_tiny_skia(), false);
 }

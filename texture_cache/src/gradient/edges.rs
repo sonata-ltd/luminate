@@ -593,7 +593,10 @@ impl Device {
                         candidates.annulus(c, (at - margin).max(0.0), at + margin, ratio);
                     }
                 }
-                Field::Linear { .. } | Field::ZeroWidth { .. } | Field::Solid => {}
+                Field::Linear { .. }
+                | Field::ZeroWidth { .. }
+                | Field::RadialWindow { .. }
+                | Field::Solid => {}
             }
         }
         let bands = bands.merged();

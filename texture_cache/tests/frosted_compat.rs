@@ -610,20 +610,31 @@ fn a_layer_over_a_named_source_is_frosted_glass() {
     }
 }
 
-/// How much of pixel `(x, y)` the scene's pane covers: its rounded
-/// rectangle's coverage of the pixel, `½ − d` with `d` the signed distance
-/// on screen (the composite's anti-aliased cut, as the independent `f64`
-/// model `space::resample::rounded_coverage` states it; scale 1, so its
-/// Jacobian is the identity).
+/// Area of the pane inside the unit pixel. The independent shape reference
+/// integrates the rounded rectangle between its arc crossings of the pixel.
 #[cfg(feature = "wgpu")]
 fn pane_coverage(scene: &Scene, (x, y): (usize, usize)) -> f64 {
     let (px, py, pw, ph) = scene.pane;
-    space::resample::rounded_coverage(
-        (x as f64 + 0.5 - px as f64, y as f64 + 0.5 - py as f64),
-        (pw as f64, ph as f64),
-        [scene.corner; 4],
-        [[1.0, 0.0], [0.0, 1.0]],
-    )
+    if !(px..px + pw).contains(&x) || !(py..py + ph).contains(&y) {
+        return 0.0;
+    }
+    // When the farthest corner is inside, return exactly one, including
+    // arc tangencies. Roundoff in the integral could otherwise route a
+    // fully covered pixel past the comparison with the square scene.
+    let r = scene.corner;
+    let dx = (r - (x - px).min(px + pw - x - 1) as f64).max(0.0);
+    let dy = (r - (y - py).min(py + ph - y - 1) as f64).max(0.0);
+    if dx * dx + dy * dy <= r * r {
+        return 1.0;
+    }
+    let pane = gradient_reference::Placement {
+        rect: [px, py, px + pw, py + ph].map(|v| v as f64),
+        radii: [[scene.corner; 2]; 4],
+        origin: [px as f64, py as f64],
+        scale: 1.0,
+        opacity: scene.opacity,
+    };
+    gradient_reference::exact::coverage(&pane, x.try_into().unwrap(), y.try_into().unwrap())
 }
 
 /// The source's square: 40 px from the corner, 60 px rows (`index` a byte).
@@ -757,6 +768,17 @@ mod gpu {
                 let at = (pixel % width, pixel / width);
                 let byte = |image: &[u8], channel: usize| image[pixel * 4 + channel];
                 let k = pane_coverage(&scene, at);
+                if k == 0.0 {
+                    let span = pixel * 4..pixel * 4 + 4;
+                    if (0..2).any(|window| {
+                        cpu[window][span.clone()] != cpu_under[window][span.clone()]
+                            || gpu[window][span.clone()] != gpu_under[window][span.clone()]
+                    }) {
+                        bad.push(format!("{at:?}: the pane changed an uncovered pixel"));
+                    }
+                    checked += 1;
+                    continue;
+                }
                 if k > 0.0 && k < 1.0 {
                     // On a rounded pane's arc: the pane drawn at coverage
                     // `k`. The software backend (`resample::write_straight`,

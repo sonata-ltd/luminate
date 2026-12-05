@@ -124,9 +124,15 @@ repeating gradient's positions are moved as well by the whole periods that
 bring its first stop nearest `p` (a fused multiply-add: the phase is kept
 to `f64`'s rounding of `p`'s place). The moment tree's shifts are
 differences of the `f64` positions, so it is the same from every origin
-and is shared; the segments' own moments are their own. A radial or conic
-gradient cannot move its origin (`t` is 0 at the centre) and is measured
-from its centre. The renderers measure from a point near what they draw
+and is shared; the segments' own moments are their own. Conic gradients and nearby radial gradients measure from the centre.
+For distant rings, the CPU places a reference radius and its stops in
+`f64`. Both renderers evaluate the change in distance from that radius
+using the local pixel offset. In ellipse coordinates, for reference
+radius `R`, unit normal `n` and offset `d`, the change is
+`dot(d, 2n + d/R) / (1 + length(n + d/R))`. This retains curvature and
+repeat phase without subtracting two nearly equal single-precision
+distances. The CPU subdivides strongly curved distant footprints, and
+the GPU uses its raster fallback for those draws. The renderers measure from a point near what they draw
 (`Device::localise`): a whole device pixel, whose `f32` position is the
 point, its place in the box computed from that very value in `f64`, so a
 pixel's offset from it and the gradient's positions measured from it
@@ -164,7 +170,9 @@ the centre or the line's start, in device pixels — are within 2^40
 2^-12 of a pixel, so the phase of a repeating gradient and the position
 of every stop are a pixel's footprint's to the reference's precision
 (`gradient_evidence` `far_gradient_boxes_meet_the_stored_reference*`:
-boxes 1e9 and 1e12 px away, every pixel ≤ 1 level). Past 2^40, up to
+boxes 1e9 and 1e12 px away, every pixel ≤ 1 level). The
+`distant_rings` and `distant_calc` evidence tests check 4 px rings and a
+hard edge at `calc(50% + 10px)` at both distances. Past 2^40, up to
 `f32::MAX`, the measuring point's place on the line is that `f64`
 rounded (at 1e30 to 2^47 pixels), so where a repeating gradient's
 periods fall, and which side of a stop that far out a pixel is, are not
@@ -642,6 +650,13 @@ shader functions themselves, `divide` against `divide_long`, over
 CPU's IEEE quotient wherever it is normal.
 
 ## Backends
+
+An independent `GradientRenderer` can pass each `GradientPaint` to
+`rasterize`, including during an interrupted cross-fade. Supply the device
+scale, translation, target clip and storage encoding. The callback receives
+device rectangles and row-major premultiplied RGBA8 pixels ready to
+composite. The paint handles its own viewport, coverage, gradient box and
+frozen image sampling. The callback can upload each tile immediately.
 
 - **CPU** (`software.rs`): `Device::shade` runs per device pixel of the
   visible part (paint ∩ clips ∩ target ∩ the viewport the renderer was

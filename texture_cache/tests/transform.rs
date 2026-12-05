@@ -44,6 +44,7 @@ struct Harness {
     renderer: Renderer,
     cache: Option<user_interface::Cache>,
     now: Instant,
+    interaction: mouse::Interaction,
 }
 
 impl Harness {
@@ -52,6 +53,7 @@ impl Harness {
             renderer,
             cache: Some(user_interface::Cache::default()),
             now: Instant::now(),
+            interaction: mouse::Interaction::None,
         }
     }
 
@@ -70,13 +72,19 @@ impl Harness {
         let mut messages = Vec::new();
         let mut all = vec![Event::Window(window::Event::RedrawRequested(self.now))];
         all.extend_from_slice(events);
-        let _ = ui.update(
+        let (state, _) = ui.update(
             &all,
             cursor,
             &mut self.renderer,
             &mut clipboard::Null,
             &mut messages,
         );
+        if let user_interface::State::Updated {
+            mouse_interaction, ..
+        } = state
+        {
+            self.interaction = mouse_interaction;
+        }
         self.renderer.reset(Rectangle::with_size(WINDOW));
         ui.draw(
             &mut self.renderer,
@@ -127,6 +135,149 @@ impl Harness {
         published.extend(released);
         published
     }
+}
+
+fn clip_button() -> El<'static> {
+    button(text(""))
+        .width(40)
+        .height(30)
+        .on_press(Message::Pressed)
+        .into()
+}
+
+#[test]
+fn stack_pointer_clip_follows_the_painted_overflow() {
+    let point = Point::new(55.0, 10.0);
+    for clip in [false, true] {
+        let cache = TextureCache::new();
+        let view = || {
+            iced_texture_cache::Stack::new()
+                .push(cached(cache.clone(), clip_button()).translate(iced::Vector::new(50.0, 0.0)))
+                .width(30)
+                .height(30)
+                .clip(clip)
+                .into()
+        };
+        let mut harness = Harness::new(headless_tiny_skia());
+        let messages = harness.click(view, point);
+        assert_eq!(messages, if clip { vec![] } else { vec![Message::Pressed] });
+        assert_eq!(
+            harness.interaction,
+            if clip {
+                mouse::Interaction::None
+            } else {
+                mouse::Interaction::Pointer
+            }
+        );
+    }
+}
+
+#[test]
+fn rebuilt_pages_show_new_colors_during_a_slide() {
+    use iced_animate::{Curve, Easing, Motion};
+    use iced_texture_cache::{ContentStack, Pager};
+
+    for stack in [false, true] {
+        let motion = Motion::new();
+        let view = |current, outgoing: Color, incoming: Color| -> El<'_> {
+            let pages = [outgoing, incoming].map(|color| shape().width(100).height(40).fill(color));
+            let curve = Curve::ease(Easing::Linear, Duration::from_millis(500));
+            let pages: El<'_> = if stack {
+                ContentStack::new(pages)
+                    .width(100)
+                    .current(current)
+                    .curve(curve)
+                    .motion(motion.clone())
+                    .into()
+            } else {
+                Pager::new(pages)
+                    .width(100)
+                    .current(current)
+                    .curve(curve)
+                    .motion(motion.clone())
+                    .into()
+            };
+            motion.host(pages).into()
+        };
+
+        let mut harness = Harness::new(headless_tiny_skia());
+        harness.frame(view(0, RED, BLUE));
+        for _ in 0..5 {
+            harness.frame(view(1, RED, BLUE));
+        }
+        let before = harness.frame(view(1, RED, BLUE));
+        assert_eq!(pixel(&before, 1, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel(&before, 98, 10), [0, 0, 255, 255]);
+
+        let after = harness.frame(view(1, Color::from_rgb(0.0, 1.0, 0.0), Color::BLACK));
+        assert_eq!(pixel(&after, 1, 10), [0, 255, 0, 255], "stack={stack}");
+        assert_eq!(pixel(&after, 98, 10), [0, 0, 0, 255], "stack={stack}");
+    }
+}
+
+fn check_page_pointer_clip(content_stack: bool) {
+    use iced_animate::{Curve, Easing, Motion};
+    use iced_texture_cache::{ContentStack, Pager};
+    let motion = Motion::new();
+    let view = |current| {
+        let page = || -> El<'static> {
+            iced_texture_cache::Stack::new()
+                .push(clip_button())
+                .clip(true)
+                .into()
+        };
+        let pages = [page(), page()];
+        let curve = Curve::ease(Easing::Linear, Duration::from_secs(2));
+        let pages: El<'_> = if content_stack {
+            ContentStack::new(pages)
+                .current(current)
+                .width(40)
+                .curve(curve)
+                .motion(motion.clone())
+                .into()
+        } else {
+            Pager::new(pages)
+                .current(current)
+                .width(40)
+                .curve(curve)
+                .motion(motion.clone())
+                .into()
+        };
+        motion.host(pages).into()
+    };
+    let mut harness = Harness::new(headless_tiny_skia());
+    harness.frame(view(0));
+    for _ in 0..3 {
+        harness.frame(view(1));
+    }
+    assert_eq!(
+        harness.click(|| view(1), Point::new(50.0, 10.0)),
+        Vec::<Message>::new()
+    );
+    assert_eq!(harness.interaction, mouse::Interaction::None);
+    assert_eq!(
+        harness.click(|| view(1), Point::new(15.0, 10.0)),
+        [Message::Pressed]
+    );
+    assert_eq!(harness.interaction, mouse::Interaction::Pointer);
+    // Once page 1 is at rest its ContentStack layout still starts at x=40.
+    // The nested clip and its input viewport must be in the same space.
+    harness.now += Duration::from_secs(3);
+    harness.frame(view(1));
+    assert_eq!(
+        harness.click(|| view(1), Point::new(15.0, 10.0)),
+        [Message::Pressed]
+    );
+}
+
+#[test]
+fn pager_pointer_clip_during_slide() {
+    check_page_pointer_clip(false);
+}
+
+#[test]
+fn content_stack_pointer_clip_during_slide() {
+    check_page_pointer_clip(true);
 }
 
 /// `TextInput` starts selection from the cursor but extends it from each
@@ -252,6 +403,7 @@ mod pointer_capture {
                     shell.capture_event();
                 }
                 Event::Touch(_)
+                | Event::Keyboard(_)
                 | Event::Mouse(
                     mouse::Event::ButtonReleased(_) | mouse::Event::CursorMoved { .. },
                 ) => {}
@@ -269,6 +421,87 @@ mod pointer_capture {
             _: mouse::Cursor,
             _: &Rectangle,
         ) {
+        }
+    }
+
+    #[test]
+    fn pointer_clip_checks_touch_positions_and_preserves_drag_samples() {
+        use iced_texture_cache::{ContentStack, Pager, Stack};
+        let inside = Point::new(10.0, 10.0);
+        let outside = Point::new(55.0, 10.0);
+        let id = Finger(1);
+        let press = |position| Event::Touch(Touch::FingerPressed { id, position });
+        let movement = Event::Touch(Touch::FingerMoved {
+            id,
+            position: outside,
+        });
+        let lost = Event::Touch(Touch::FingerLost {
+            id,
+            position: outside,
+        });
+        let mouse_move = Event::Mouse(mouse::Event::CursorMoved { position: outside });
+        let mouse_press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let mouse_release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let keyboard = Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+            iced::keyboard::Modifiers::SHIFT,
+        ));
+        for kind in 0..3 {
+            let log = RefCell::new(Vec::new());
+            let view = || {
+                let child = El::new(Listen(&log));
+                match kind {
+                    0 => El::from(Stack::new().push(child).width(30).clip(true)),
+                    1 => Pager::new([child]).width(30).into(),
+                    _ => ContentStack::new([child]).width(30).into(),
+                }
+            };
+            let mut harness = Harness::new(headless_tiny_skia());
+            harness.frame(view());
+            // The cursor snapshot is inside even though this finger is outside.
+            harness.run(
+                view(),
+                mouse::Cursor::Available(inside),
+                &[press(outside), movement.clone()],
+            );
+            assert!(log.borrow().is_empty());
+            harness.run(view(), mouse::Cursor::Available(inside), &[press(inside)]);
+            harness.run(
+                view(),
+                mouse::Cursor::Unavailable,
+                &[movement.clone(), lost.clone()],
+            );
+            harness.run(
+                view(),
+                mouse::Cursor::Available(inside),
+                std::slice::from_ref(&mouse_press),
+            );
+            harness.run(
+                view(),
+                mouse::Cursor::Available(outside),
+                &[mouse_move.clone(), mouse_release.clone()],
+            );
+            harness.run(
+                view(),
+                mouse::Cursor::Available(outside),
+                std::slice::from_ref(&mouse_move),
+            );
+            harness.run(
+                view(),
+                mouse::Cursor::Available(outside),
+                std::slice::from_ref(&keyboard),
+            );
+            assert_eq!(
+                *log.borrow(),
+                [
+                    press(inside),
+                    movement.clone(),
+                    lost.clone(),
+                    mouse_press.clone(),
+                    mouse_move.clone(),
+                    mouse_release.clone(),
+                    keyboard.clone()
+                ]
+            );
         }
     }
 
@@ -1273,4 +1506,132 @@ fn a_clipped_member_drops_its_open_native_menu() {
         );
         assert_eq!(messages, []);
     }
+}
+
+#[test]
+fn a_native_menu_projects_the_pick_lists_offset_inside_ordinary_containers() {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    for (outer, inner) in [
+        (TransformList::new(), TransformList::new().scale(2.0, 1.0)),
+        (
+            TransformList::new().perspective(100.0),
+            TransformList::new().translate_z(50.0),
+        ),
+    ] {
+        let mut h = Harness::new(headless_tiny_skia());
+        let parent = TextureCache::new();
+        let owner = TextureCache::new();
+        let view = |outer, inner| {
+            let pick =
+                iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+                    .padding(2)
+                    .width(20);
+            let row = iced::widget::row![iced::widget::space().width(30), pick];
+            let child = cached(owner.clone(), iced::widget::container(row))
+                .transform(inner)
+                .transform_origin(TransformOrigin::TOP_LEFT);
+            cached(parent.clone(), child)
+                .transform(outer)
+                .transform_origin(TransformOrigin::TOP_LEFT)
+                .transform_style(TransformStyle::Preserve3d)
+        };
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        h.frame(view(TransformList::new(), TransformList::new()));
+        h.run(
+            view(TransformList::new(), TransformList::new()),
+            mouse::Cursor::Available(Point::new(35.0, 10.0)),
+            std::slice::from_ref(&press),
+        );
+        let open = h.frame(view(outer.clone(), inner.clone()));
+        let row = (0..100)
+            .filter(|x| !is_white(pixel(&open, *x, 56)))
+            .collect::<Vec<_>>();
+        assert_eq!(row, (60..80).collect::<Vec<_>>());
+        let point = Point::new(65.0, 35.0);
+        let (_, selected) = h.run(
+            view(outer, inner),
+            mouse::Cursor::Available(point),
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                press,
+            ],
+        );
+        assert_eq!(selected, [Message::Edited("1".into())]);
+    }
+}
+
+#[test]
+fn a_scrolled_native_menu_projects_its_visible_owner_and_leaves_with_it() {
+    use iced::widget::{pick_list, scrollable, space};
+    use scrollable::{Direction, Scrollbar};
+
+    let owner = TextureCache::new();
+    let mut h = Harness::new(headless_tiny_skia());
+    let view = |width, scale| {
+        let pick = pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+            .padding(2)
+            .width(20);
+        let row = iced::widget::row![space().width(50), pick, space().width(10)];
+        let scroll = scrollable(row)
+            .direction(Direction::Horizontal(Scrollbar::new()))
+            .anchor_right()
+            .width(width)
+            .height(30);
+        cached(owner.clone(), scroll)
+            .transform(TransformList::new().scale(scale, 1.0))
+            .transform_origin(TransformOrigin::TOP_LEFT)
+    };
+    // At width 50 the scroller subtracts 30, so the owner appears at x=20.
+    // Its screen anchor after doubling is x=40, and the menu is still 20px wide.
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    h.frame(view(50, 1.0));
+    h.run(
+        view(50, 1.0),
+        mouse::Cursor::Available(Point::new(25.0, 8.0)),
+        &[press],
+    );
+    let menu = |frame: &[u8]| {
+        (0..100)
+            .filter(|x| !is_white(pixel(frame, *x, 56)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(menu(&h.frame(view(50, 2.0))), (40..60).collect::<Vec<_>>());
+    // Only the trailing spacer remains in the scroll viewport.
+    assert_eq!(menu(&h.frame(view(8, 2.0))), []);
+    let point = Point::new(45.0, 35.0);
+    let (_, selected) = h.run(
+        view(8, 2.0),
+        mouse::Cursor::Available(point),
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: point }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+    );
+    assert_eq!(selected, []);
+}
+
+#[test]
+fn a_native_menu_chooses_its_side_after_projecting_the_owner() {
+    let owner = TextureCache::new();
+    let mut h = Harness::new(headless_tiny_skia());
+    let view = |scale| {
+        let pick = iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+            .padding(2)
+            .width(30);
+        let column = iced::widget::column![iced::widget::space().height(20), pick];
+        cached(owner.clone(), column)
+            .transform(TransformList::new().scale(1.0, scale))
+            .transform_origin(TransformOrigin::TOP_LEFT)
+    };
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    h.frame(view(1.0));
+    h.run(
+        view(1.0),
+        mouse::Cursor::Available(Point::new(6.0, 25.0)),
+        &[press],
+    );
+    // At y=20 iced opens below. The projected y=60 leaves room above.
+    assert!(is_white(pixel(&h.frame(view(1.0)), 4, 16)));
+    assert!(!is_white(pixel(&h.frame(view(3.0)), 4, 16)));
 }

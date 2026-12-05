@@ -204,8 +204,10 @@ pub enum PixelSnap {
 /// follow the drawn content. A move with no corresponding point on the
 /// layer signals cursor departure. A touch ending there signals finger loss.
 /// Operations (focus, scroll-to) see layout bounds. Native overlays such
-/// as pick-list menus follow the projected layer origin and retain their
-/// ordinary window layout. An entirely hidden owner offers no overlay. A map that
+/// as pick-list menus follow their owning widget's projected layout position.
+/// iced lays out each popup at its native size within the window. A fully hidden
+/// layer offers no overlay. Custom overlays anchored to private state, such as a
+/// saved pointer position, control their own placement. A map that
 /// collapses the content (a scale within `1e-4` of zero, a skew of 90°)
 /// draws nothing and disables hit-testing (the cursor becomes
 /// `Unavailable`).
@@ -258,10 +260,7 @@ pub enum PixelSnap {
 /// let cache = TextureCache::new();
 /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("expensive")).into();
 /// ```
-pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer>
-where
-    Renderer: renderer::Renderer + SnapshotRenderer,
-{
+pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     /// The texture of the layer's own plane: the one given to
     /// [`cache`](Self::cache), or until layout adopts it, a placeholder for
@@ -269,6 +268,8 @@ where
     cache: TextureCache,
     /// Whether `cache` was given; see [`Layer::cache`].
     explicit: bool,
+    /// Refresh a private page texture when its view rebuilds during a slide.
+    refresh_on_diff: bool,
     supersample: f32,
     /// A factor on the recording resolution, below one too: tests only, see
     /// [`Layer::test_resolution`].
@@ -359,13 +360,26 @@ pub type Cached<'a, Message, Theme = iced_core::Theme, Renderer = crate::Rendere
 #[must_use]
 pub fn layer<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Layer<'a, Message, Theme, Renderer>
-where
-    Renderer: renderer::Renderer + SnapshotRenderer,
-{
+) -> Layer<'a, Message, Theme, Renderer> {
     let mut layer = Layer::new(TextureCache::new(), content);
     layer.explicit = false;
     layer
+}
+
+/// A page drawn live at rest and recorded for a slide. Its caller has no
+/// cache handle with which to signal a change to the page's own pixels.
+pub(crate) fn page_layer<Message, Theme, Renderer>(
+    content: Element<'_, Message, Theme, Renderer>,
+    quality: Option<FilterQuality>,
+    pixel_snap: PixelSnap,
+) -> Layer<'_, Message, Theme, Renderer> {
+    Layer {
+        refresh_on_diff: true,
+        live_at_rest: true,
+        quality,
+        pixel_snap,
+        ..layer(content)
+    }
 }
 
 /// A [`Layer`] of `content` recorded under `cache`: `layer(content)
@@ -381,10 +395,7 @@ where
     Layer::new(cache, content)
 }
 
-impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer>
-where
-    Renderer: renderer::Renderer + SnapshotRenderer,
-{
+impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
     /// Caches the rasterization of `content` under `cache`.
     #[must_use]
     pub fn new(
@@ -395,6 +406,7 @@ where
             content: content.into(),
             cache,
             explicit: true,
+            refresh_on_diff: false,
             supersample: 1.0,
             test_resolution: 1.0,
             translate: Anim::constant(Vector::ZERO),
@@ -424,6 +436,16 @@ where
         }
     }
 
+    pub(crate) fn configure_page(&mut self, quality: Option<FilterQuality>, snap: PixelSnap) {
+        self.quality = quality;
+        self.pixel_snap = snap;
+    }
+}
+
+impl<Message, Theme, Renderer> Layer<'_, Message, Theme, Renderer>
+where
+    Renderer: renderer::Renderer + SnapshotRenderer,
+{
     /// CSS `perspective`: the distance, in logical pixels, from which the
     /// layers inside this one — its members — are seen. `f32::INFINITY` (the
     /// default) is `none`; a distance below one pixel is one pixel, and a
@@ -589,8 +611,9 @@ where
     /// painted, in paint order, from its nearest backdrop root up to it
     /// (Filter Effects 2 §2.1, §3) — filtered, cut to its border box with
     /// its corners, and drawn under its own content; its opacity applies to
-    /// both. A backdrop root is a layer with an opacity below one, a filter,
-    /// a backdrop filter, a warp or a morph (corners are not one, as in
+    /// both. A backdrop root is a layer with an opacity below one, a filter
+    /// or backdrop filter other than `none` (including an identity such
+    /// as `blur(0)`), a warp or a morph (corners are not one, as in
     /// CSS), or else the outermost layer: content outside every layer is
     /// not part of any backdrop.
     ///
@@ -797,10 +820,9 @@ where
     ///
     /// The pointer follows the picture: the cursor handed to the content is
     /// mapped through the inverse, so a press lands on what it is drawn
-    /// over. Native overlays follow the displayed position of the layer
-    /// origin through the transform. Content too
-    /// large for a texture is recorded in tiles and drawn as one, under the
-    /// same map.
+    /// over. Native menus open at their owning widget's projected layout
+    /// position and keep their ordinary window size. Content too large for
+    /// a texture is recorded in tiles and drawn as one, under the same map.
     ///
     /// # Examples
     ///
@@ -1280,9 +1302,12 @@ where
                     .warp(warp),
             ),
         };
-        // A collapsed map shows nothing and has no inverse to hit-test by.
-        let hidden =
-            transparent || user_transform.is_singular() || morph.is_some_and(MorphFrame::is_empty);
+        // An invertible 3D turn can put this plane edge-on in its parent's
+        // space. Its descendants can still face the viewer, and an ancestor
+        // can turn this plane back into view. The scene culls each plane
+        // under its accumulated transform.
+        let collapsed = user_transform.is_singular() && (!depth || carried.is_singular());
+        let hidden = transparent || collapsed || morph.is_some_and(MorphFrame::is_empty);
         picture(
             composite,
             content,
@@ -2250,11 +2275,20 @@ where
         let preserves = self.preserves();
         let hits = inherited_hits
             .or_else(|| preserves.then(|| PointerHits::new(&state.node, cursor, event)));
-        // Carry both hits through the context, including intervening
-        // planes whose own content the cursor or event is outside.
+        // An ungrouped flat layer still paints its members as separate
+        // planes. A group or an isolated backdrop root is itself the hit
+        // plane, so its members receive the local cursor and event.
         let frame = Frame::Updating {
             perspective: self.perspective_matrix(bounds),
-            hit: hits.clone().filter(|_| preserves),
+            hit: hits
+                .as_ref()
+                .filter(|_| {
+                    !self.grouped()
+                        && !state.node.picture.get().is_some_and(|picture| {
+                            scene_node::isolates_backdrop_reads(&state.node, &picture)
+                        })
+                })
+                .cloned(),
             ime_shell: None,
             caret: None,
         };
@@ -2639,6 +2673,7 @@ impl Drop for State {
 
 #[derive(Debug)]
 struct State {
+    overlay_layout: layout::Node,
     cache_id: TextureCacheId,
     /// Whether the layer was given its cache; see [`Layer::cache`].
     explicit: bool,
@@ -2735,6 +2770,7 @@ impl State {
             TextureCache::new()
         };
         Self {
+            overlay_layout: layout::Node::default(),
             cache_id: own.id(),
             explicit,
             node: Node::new(own.clone()),
@@ -2864,7 +2900,10 @@ where
         // content, which nothing else would re-record.
         let shape = content_shape(&tree.children[0]);
         let state = tree.state.downcast_mut::<State>();
-        if state.shape.replace(shape).is_some_and(|old| old != shape) {
+        let shape_changed = state.shape.replace(shape).is_some_and(|old| old != shape);
+        // Leaving live drawing already invalidates the page. Invalidating it
+        // on every live rebuild would also keep its enclosing scene busy at rest.
+        if (self.refresh_on_diff && !state.live) || shape_changed {
             state.own.invalidate();
         }
     }
@@ -2917,6 +2956,14 @@ where
         // (`crate::discovery`); any other operation traverses its content.
         let state = tree.state.downcast_ref::<State>();
         let node = Rc::clone(&state.node);
+        if native_overlay::indexing() {
+            report::announce(
+                operation,
+                layout.bounds(),
+                report::Announcement::Layer(node),
+            );
+            return;
+        }
         // Where it shows now, for the walk of the layer around to select it
         // by: its picture as drawn now, when its transform stands still (a
         // moving one is sampled when drawn, not here).
@@ -3357,20 +3404,31 @@ where
             picture.composite.transform = live.into();
             picture.children = live.into();
             picture.content = bounds;
+            picture.geometry.content_bounds = bounds;
         }
         native_overlay::place(
             &picture,
-            &state.node,
+            &Rc::clone(&state.node),
             *viewport,
             translation,
             scale,
-            |offset, visible| {
+            |projection, visible| {
+                let projected = projection.layout(layout, |indices, operation| {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        indices,
+                        renderer,
+                        operation,
+                    );
+                });
+                let state = tree.state.downcast_mut::<State>();
+                state.overlay_layout = projected;
                 self.content.as_widget_mut().overlay(
                     &mut tree.children[0],
-                    layout,
+                    Layout::new(&state.overlay_layout),
                     renderer,
                     visible,
-                    offset,
+                    Vector::ZERO,
                 )
             },
         )

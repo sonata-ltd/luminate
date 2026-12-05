@@ -137,9 +137,8 @@ jobs:
           package: iced_animate, iced_texture_cache, iced_page_router, iced_luminate
 
   gpu:
-    # The wgpu record/composite path on Mesa's software Vulkan driver
-    # (lavapipe): the `#[ignore]`d tests of iced_texture_cache need an
-    # adapter.
+    # Mesa's software Vulkan driver (lavapipe) provides the adapter for
+    # texture-cache rendering and application-level settling tests.
     runs-on: ubuntu-latest
     env:
       LUMINATE_GPU_PERMITS: "on"
@@ -150,4 +149,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 $LINUX_DEPS
+      - name: Run GPU settling tests through the application entry points
+        run: |
+          cargo test -p iced_luminate --all-features --test settling_entry -- gpu:: --ignored
       - run: cargo test -p iced_texture_cache --all-features -- --include-ignored

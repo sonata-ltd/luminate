@@ -529,3 +529,86 @@ fn brightness_and_its_target_follow_the_scalar_through_alternate_retargets() {
     assert!(!handle.is_animating());
     assert_eq!(handle.get(), brightness(4.0));
 }
+
+#[test]
+fn authored_filter_endpoints_survive_padding_and_alternation() {
+    let once = linear(100);
+    let alternate = once.repeat(crate::Repeat::times(2).alternate());
+    let transparent_red = list([shadow(0.0, 0.0, 0.0, Color::from_rgba(1.0, 0.0, 0.0, 0.0))]);
+    for (from, to) in [
+        (FilterList::none(), transparent_red.clone()),
+        (transparent_red, FilterList::none()),
+        (FilterList::none(), list([Filter::Invert(1.0)])),
+        (list([Filter::Invert(1.0)]), FilterList::none()),
+        (FilterList::none(), list([Filter::Invert(0.0)])),
+        (list([blur(2.0)]), list([blur(4.0), Filter::Invert(0.0)])),
+        (list([blur(2.0), Filter::Invert(0.0)]), list([blur(4.0)])),
+    ] {
+        for declare in [Motion::to::<FilterList>, Motion::transition::<FilterList>] {
+            let motion = Motion::new();
+            let mut clock = FrameClock::new(&motion);
+            let key = MotionKey::unique();
+            let _ = declare(&motion, key, alternate, from.clone());
+            let handle = declare(&motion, key, alternate, to.clone());
+            assert_eq!(handle.get(), from);
+            assert_eq!(handle.target(), from);
+            let _ = clock.run(3);
+            assert_eq!(
+                handle.get().filters().len(),
+                from.filters().len().max(to.filters().len())
+            );
+            let _ = clock.run_until_settled();
+            assert_eq!(handle.get(), from);
+            assert!(!handle.is_animating());
+            let _ = declare(&motion, key, once, to.clone());
+            assert_eq!(handle.target(), to);
+            let _ = clock.run_until_settled();
+            assert_eq!(handle.get(), to);
+        }
+    }
+}
+
+#[test]
+fn padded_filter_interpolation_preserves_endpoints_and_extrapolates() {
+    let short = list([Filter::Brightness(2.0)]);
+    let long = list([Filter::Brightness(3.0), Filter::Contrast(2.0)]);
+    assert_eq!(short.interpolate(&long, 0.0), short);
+    assert_eq!(long.interpolate(&short, 1.0), short);
+    assert_eq!(
+        short.interpolate(&long, -0.5),
+        list([Filter::Brightness(1.5), Filter::Contrast(0.5)])
+    );
+    assert_eq!(
+        short.interpolate(&long, 1.5),
+        list([Filter::Brightness(3.5), Filter::Contrast(2.5)])
+    );
+}
+
+#[test]
+fn interrupted_filter_length_changes_use_the_visible_list_as_origin() {
+    let once = linear(100);
+    let alternate = once.repeat(crate::Repeat::times(2).alternate());
+    for declare in [Motion::to::<FilterList>, Motion::transition::<FilterList>] {
+        let motion = Motion::new();
+        let mut clock = FrameClock::new(&motion);
+        let key = MotionKey::unique();
+        let _ = declare(&motion, key, once, FilterList::none());
+        let handle = declare(&motion, key, once, list([Filter::Invert(1.0)]));
+        let _ = clock.run(3);
+        let interrupted = handle.get();
+        let _ = declare(&motion, key, alternate, FilterList::none());
+        assert_eq!(handle.target(), interrupted);
+        let _ = clock.run_until_settled();
+        assert_eq!(handle.get(), interrupted);
+
+        let _ = declare(&motion, key, once, FilterList::none());
+        let _ = clock.run_until_settled();
+        let _ = declare(&motion, key, alternate, list([Filter::Invert(1.0)]));
+        let _ = clock.run_until_settled();
+        let _ = declare(&motion, key, once, list([Filter::Sepia(1.0)]));
+        let _ = clock.run(2);
+        assert!(
+            matches!(handle.get().filters(), [Filter::Sepia(value)] if *value > 0.0 && *value < 0.5)
+        );
+    }
+}

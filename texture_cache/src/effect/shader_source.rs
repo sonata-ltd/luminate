@@ -1,6 +1,6 @@
 //! Closed, per-pass filter source selection. Arithmetic stays literal WGSL.
 
-pub(super) const ENTRIES: [&str; 10] = [
+pub(super) const ENTRIES: [&str; 11] = [
     "fs_load_units",
     "fs_matrix",
     "fs_taps",
@@ -11,6 +11,7 @@ pub(super) const ENTRIES: [&str; 10] = [
     "fs_store",
     "fs_load_native",
     "fs_short_taps",
+    "fs_broadcast",
 ];
 
 pub(super) fn source(entry: usize) -> String {
@@ -45,6 +46,7 @@ fn sections(source: &str, entry: usize) -> String {
                     "matrix" => 1,
                     "taps" => 2,
                     "short_taps" => 9,
+                    "broadcast" => super::BROADCAST,
                     "halve" => 3,
                     "reconstruct" => 4,
                     "shadow" => 5,
