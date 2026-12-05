@@ -183,6 +183,199 @@ fn dragging_a_transformed_text_selection_uses_each_event_position() {
 }
 
 #[test]
+fn captured_selection_continues_outside_its_plane() {
+    use iced_texture_cache::transform::scene::TransformStyle::{Flat, Preserve3d};
+
+    let turn = TransformList::new()
+        .perspective(200.0)
+        .rotate_y(Degrees(-30.0))
+        .rotate(Degrees(90.0));
+    for transform in [TransformList::new(), turn] {
+        let size = Size::new(50.0, 30.0);
+        let map = transform
+            .to_matrix(size)
+            .around([25.0, 15.0, 0.0])
+            .flatten();
+        let point = |x| map.map_point(Point::new(x, 12.0)).unwrap();
+        for style in [Flat, Preserve3d] {
+            for touch in [false, true] {
+                let mut harness = Harness::new(headless_tiny_skia());
+                let outer = TextureCache::new();
+                let inner = TextureCache::new();
+                let view = || {
+                    let input = iced::widget::text_input("", "abcdefghij")
+                        .on_input(Message::Edited)
+                        .size(14)
+                        .width(50);
+                    let plane = cached(inner.clone(), container(input).width(50).height(30))
+                        .transform(transform.clone());
+                    cached(outer.clone(), plane).transform_style(style)
+                };
+                let value = drag_selection(&mut harness, view, point(22.0), point(85.0), touch);
+                assert_eq!(value, "ab", "{transform:?}, {style:?}, touch={touch}");
+            }
+        }
+    }
+}
+
+mod pointer_capture {
+    use super::*;
+    use iced::touch::{Event as Touch, Finger};
+    use iced_core::{Clipboard, Layout, Length, Shell, Widget, layout, widget::Tree};
+    use iced_texture_cache::transform::scene::TransformStyle::Preserve3d;
+    use std::cell::RefCell;
+
+    struct Listen<'a>(&'a RefCell<Vec<Event>>);
+    impl Widget<Message, iced::Theme, Renderer> for Listen<'_> {
+        fn size(&self) -> Size<Length> {
+            Size::new(40.into(), 30.into())
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.resolve(40, 30, Size::ZERO))
+        }
+        fn update(
+            &mut self,
+            _: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            _: &Rectangle,
+        ) {
+            match event {
+                Event::Touch(Touch::FingerPressed {
+                    id: Finger(1 | 2), ..
+                }) => shell.capture_event(),
+                Event::Mouse(mouse::Event::ButtonPressed(_)) if cursor.is_over(layout.bounds()) => {
+                    shell.capture_event();
+                }
+                Event::Touch(_)
+                | Event::Mouse(
+                    mouse::Event::ButtonReleased(_) | mouse::Event::CursorMoved { .. },
+                ) => {}
+                _ => return,
+            }
+            self.0.borrow_mut().push(event.clone());
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &iced::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    fn siblings<'a>(logs: &'a [RefCell<Vec<Event>>; 2]) -> impl Fn() -> El<'a> {
+        let outer = TextureCache::new();
+        let caches = [TextureCache::new(), TextureCache::new()];
+        move || {
+            let planes = caches
+                .iter()
+                .zip(logs)
+                .map(|(cache, log)| cached(cache.clone(), El::new(Listen(log))).into());
+            cached(outer.clone(), row(planes))
+                .transform_style(Preserve3d)
+                .into()
+        }
+    }
+    #[test]
+    fn captures_follow_each_finger_across_sibling_planes_until_lift_or_loss() {
+        let logs = Default::default();
+        let view = siblings(&logs);
+        let left = Point::new(10.0, 10.0);
+        let right = Point::new(55.0, 10.0);
+        let press = |id, position| Touch::FingerPressed {
+            id: Finger(id),
+            position,
+        };
+        let drag = |id, position| Touch::FingerMoved {
+            id: Finger(id),
+            position,
+        };
+        let lift = Touch::FingerLifted {
+            id: Finger(1),
+            position: right,
+        };
+        let lost = Touch::FingerLost {
+            id: Finger(2),
+            position: left,
+        };
+        let gesture = [
+            press(1, left),
+            press(2, right),
+            drag(1, right),
+            drag(2, left),
+            lift,
+            drag(1, right),
+            drag(2, left),
+            lost,
+            drag(2, left),
+            press(3, left),
+            drag(3, right),
+        ];
+        let mut harness = Harness::new(headless_tiny_skia());
+        harness.frame(view());
+        harness.run(
+            view(),
+            mouse::Cursor::Unavailable,
+            &gesture.map(Event::Touch),
+        );
+        assert_eq!(
+            *logs[0].borrow(),
+            [
+                press(1, left),
+                drag(1, right),
+                lift,
+                drag(2, left),
+                press(3, left)
+            ]
+            .map(Event::Touch)
+        );
+        assert_eq!(
+            *logs[1].borrow(),
+            [
+                press(2, right),
+                drag(2, left),
+                drag(1, right),
+                drag(2, left),
+                lost,
+                drag(3, right)
+            ]
+            .map(Event::Touch)
+        );
+    }
+
+    #[test]
+    fn captured_mouse_releases_over_a_sibling_then_resumes_hit_testing() {
+        let logs = Default::default();
+        let view = siblings(&logs);
+        let left = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        let position = Point::new(55.0, 10.0);
+        let right = mouse::Cursor::Available(position);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let movement = Event::Mouse(mouse::Event::CursorMoved { position });
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut harness = Harness::new(headless_tiny_skia());
+        harness.frame(view());
+        harness.run(view(), left, std::slice::from_ref(&press));
+        harness.run(
+            view(),
+            right,
+            &[movement.clone(), release.clone(), movement.clone()],
+        );
+        assert_eq!(*logs[0].borrow(), [press, movement.clone(), release]);
+        assert_eq!(*logs[1].borrow(), [movement]);
+    }
+}
+
+#[test]
 fn dragging_a_reported_text_selection_uses_each_event_position() {
     use iced_texture_cache::report::reported;
 
@@ -214,6 +407,64 @@ fn dragging_a_reported_text_selection_uses_each_event_position() {
             );
         }
     }
+}
+
+#[test]
+fn reported_input_caret_moves_with_its_ancestors() {
+    use iced::Vector;
+    use iced_core::input_method::{self, InputMethod, Purpose};
+    use iced_texture_cache::report::reported;
+
+    let caret = |outer: Vector, inner: Vector| {
+        let mut renderer = headless_tiny_skia();
+        let input = iced::widget::text_input("", "abc")
+            .secure(true)
+            .size(14)
+            .width(50)
+            .on_input(Message::Edited);
+        let owner = reported(reported(input).translate(inner)).translate(outer);
+        // This reporter updates after the focused input on the same shell.
+        let sibling = reported(iced::widget::Space::new()).translate(Vector::new(40.0, 0.0));
+        let mut ui: UserInterface<'_, Message, iced::Theme, Renderer> = UserInterface::build(
+            column![owner, sibling],
+            WINDOW,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let (state, _) = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::InputMethod(input_method::Event::Preedit("abc".into(), Some(1..2))),
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+            ],
+            mouse::Cursor::Available(Point::new(5.0, 10.0) + inner + outer),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        let user_interface::State::Updated {
+            input_method:
+                InputMethod::Enabled {
+                    cursor,
+                    purpose,
+                    preedit: Some(preedit),
+                },
+            ..
+        } = state
+        else {
+            panic!("expected a focused input with an active preedit, got {state:?}");
+        };
+        assert_eq!(purpose, Purpose::Secure);
+        assert_eq!(preedit.content, "abc");
+        assert_eq!(preedit.selection, Some(1..2));
+        assert_eq!(preedit.text_size, Some(iced::Pixels(14.0)));
+        cursor
+    };
+    let base = caret(Vector::ZERO, Vector::ZERO);
+    assert_eq!(base.x, 5.0);
+    let outer = Vector::new(15.5, -1.0);
+    let inner = Vector::new(9.5, 3.0);
+    assert_eq!(caret(outer, inner), base + inner + outer);
 }
 
 #[test]
@@ -868,4 +1119,158 @@ fn ime_caret_follows_the_drawn_plane() {
         ),
         None
     );
+}
+
+#[test]
+fn a_native_menu_follows_its_transformed_layer_and_selects_at_its_drawn_position() {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let identity = TransformList::new;
+    for (outer, inner, expected_x) in [
+        (identity(), identity().translate_x(55.0), 55),
+        (
+            identity(),
+            identity().translate_x(55.0).scale(-1.0, 1.0),
+            55,
+        ),
+        (
+            identity().translate_x(110.0),
+            identity().translate_x(-55.0),
+            55,
+        ),
+        (
+            identity(),
+            identity().translate_x(55.0).rotate(Degrees(1.0)),
+            55,
+        ),
+        // The child's Z changes the screen translation under the parent's perspective.
+        (
+            identity().perspective(100.0),
+            identity().translate_x(25.0).translate_z(50.0),
+            50,
+        ),
+    ] {
+        let mut h = Harness::new(headless_tiny_skia());
+        let parent = TextureCache::new();
+        let owner = TextureCache::new();
+        let view = |outer: TransformList, inner: TransformList| {
+            let pick =
+                iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+                    .padding(2)
+                    .width(34);
+            let child = cached(owner.clone(), pick)
+                .transform(inner)
+                .transform_origin(TransformOrigin::TOP_LEFT);
+            cached(parent.clone(), child)
+                .transform(outer)
+                .transform_origin(TransformOrigin::TOP_LEFT)
+                .transform_style(TransformStyle::Preserve3d)
+        };
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        h.frame(view(identity(), identity()));
+        h.run(
+            view(identity(), identity()),
+            mouse::Cursor::Available(Point::new(10.0, 10.0)),
+            std::slice::from_ref(&press),
+        );
+        let open = h.frame(view(outer.clone(), inner.clone()));
+        // Both options remain in their native 34-pixel-wide menu.
+        let row = (0..100)
+            .filter(|x| !is_white(pixel(&open, *x, 56)))
+            .collect::<Vec<_>>();
+        assert_eq!(row, (expected_x..expected_x + 34).collect::<Vec<_>>());
+        let point = Point::new(expected_x as f32 + 10.0, 35.0);
+        let (_, selected) = h.run(
+            view(outer, inner),
+            mouse::Cursor::Available(point),
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                press,
+            ],
+        );
+        assert_eq!(selected, [Message::Edited("1".into())]);
+    }
+}
+
+#[test]
+fn an_open_native_menu_disappears_and_stops_receiving_input_with_its_owner() {
+    let identity = TransformList::new;
+    for (transform, opacity) in [
+        (identity(), 0.0),
+        (identity().scale(0.0, 0.0), 1.0),
+        (identity().perspective(50.0).translate_z(60.0), 1.0),
+        (identity().translate_x(120.0), 1.0),
+        (identity().rotate_y(Degrees(90.0)), 1.0),
+    ] {
+        let mut h = Harness::new(headless_tiny_skia());
+        let owner = TextureCache::new();
+        let view = |transform, opacity| {
+            cached(
+                owner.clone(),
+                iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+                    .width(60),
+            )
+            .transform(transform)
+            .opacity(opacity)
+        };
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        h.frame(view(identity(), 1.0));
+        h.run(
+            view(identity(), 1.0),
+            mouse::Cursor::Available(Point::new(10.0, 10.0)),
+            std::slice::from_ref(&press),
+        );
+        let open = h.frame(view(identity(), 1.0));
+        assert!(!is_white(pixel(&open, 4, 40)));
+        let hidden = h.frame(view(transform.clone(), opacity));
+        assert!(hidden.iter().all(|byte| *byte == 255));
+        let point = Point::new(10.0, 40.0);
+        let (_, selected) = h.run(
+            view(transform, opacity),
+            mouse::Cursor::Available(point),
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                press,
+            ],
+        );
+        assert_eq!(selected, []);
+    }
+}
+
+#[test]
+fn a_clipped_member_drops_its_open_native_menu() {
+    let mut h = Harness::new(headless_tiny_skia());
+    let parent = TextureCache::new();
+    let owner = TextureCache::new();
+    let view = |x| {
+        let pick = iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+            .width(34);
+        let child = cached(owner.clone(), pick).translate(iced::Vector::new(x, 0.0));
+        cached(
+            parent.clone(),
+            iced_texture_cache::report::reported(child).clip(true),
+        )
+    };
+    h.frame(view(0.0));
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    h.run(
+        view(0.0),
+        mouse::Cursor::Available(Point::new(10.0, 10.0)),
+        std::slice::from_ref(&press),
+    );
+    assert!(!is_white(pixel(&h.frame(view(0.0)), 4, 40)));
+    let hidden = h.frame(view(50.0));
+    assert!(hidden.iter().all(|byte| *byte == 255));
+    for x in [10.0, 60.0] {
+        let point = Point::new(x, 40.0);
+        let (_, messages) = h.run(
+            view(50.0),
+            mouse::Cursor::Available(point),
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                press.clone(),
+            ],
+        );
+        assert_eq!(messages, []);
+    }
 }

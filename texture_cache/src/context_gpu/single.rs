@@ -21,9 +21,10 @@ pub(super) fn finish(
 ) {
     let plan = &primitive.plan;
     let [sx, sy, ex, ey] = plan.elements[0].1;
-    let top = sy.max(band.rows.0);
-    let bottom = ey.min(band.rows.1);
-    let sample_pitch = ((ex - sx) * 16).next_multiple_of(256).max(256);
+    let (sx, ex) = (sx.max(band.bounds[0]), ex.min(band.bounds[2]));
+    let top = sy.max(band.bounds[1]);
+    let bottom = ey.min(band.bounds[3]);
+    let sample_pitch = (ex.saturating_sub(sx) * 16).next_multiple_of(256).max(256);
     let dest_pitch = (clip.width * 4).next_multiple_of(256);
     let dest_offset = u64::from(sample_pitch) * u64::from(bottom.saturating_sub(top));
     let staging = corrector.staging(dest_offset + u64::from(dest_pitch) * u64::from(clip.height));

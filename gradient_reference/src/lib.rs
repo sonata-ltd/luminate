@@ -760,24 +760,21 @@ pub fn resolve(spec: &Spec, w: f64, h: f64, encode: bool) -> Line {
             max = max.max(*p);
         }
     }
-    let stop_idx: Vec<usize> = (0..list.len()).filter(|&i| list[i].0.is_some()).collect();
-    let mut k = 0;
-    while k < stop_idx.len() {
-        if list[stop_idx[k]].1.is_some() {
-            k += 1;
+    let mut i = first + 1;
+    while i < last {
+        if list[i].1.is_some() {
+            i += 1;
             continue;
         }
-        let s = k;
-        while list[stop_idx[k]].1.is_none() {
-            k += 1;
+        let start = i;
+        while list[i].1.is_none() {
+            i += 1;
         }
-        let (a, b) = (
-            list[stop_idx[s - 1]].1.unwrap(),
-            list[stop_idx[k]].1.unwrap(),
-        );
-        let n = (k - s + 1) as f64;
-        for (j, &i) in stop_idx[s..k].iter().enumerate() {
-            list[i].1 = Some(a + (b - a) * (j + 1) as f64 / n);
+        let left = list[start - 1].1.unwrap();
+        let right = list[i].1.unwrap();
+        let step = (right - left) / (i - start + 1) as f64;
+        for (j, item) in list[start..i].iter_mut().enumerate() {
+            item.1 = Some(left + (j + 1) as f64 * step);
         }
     }
     let mut stops = Vec::new();

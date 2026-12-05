@@ -532,6 +532,57 @@ fn specialized_pipelines_match_general_across_feature_transitions() {
                     actual, expected,
                     "{format:?} case={case} warp={warped} groups={grouped} forced={forced}"
                 );
+                if case == 1 && format == wgpu::TextureFormat::Rgba8UnormSrgb {
+                    // Two patterned, translucent planes. With four texels even
+                    // a single row needs several dispatches, and the packed
+                    // plan spans several 4x4 layers. Check the translated grid,
+                    // scissor, and the exact correction path on both axes.
+                    let mut translated = primitive.clone().in_grid(Vector::new(-1., 1.));
+                    let scissor = Rectangle {
+                        x: 2,
+                        y: 1,
+                        width: 5,
+                        height: 3,
+                    };
+                    let initial = [23, 41, 59, 255];
+                    translated.budget = ATLAS_BUDGET;
+                    let whole = render_scissored(
+                        &mut selected,
+                        &translated,
+                        false,
+                        gpu,
+                        &view,
+                        size,
+                        clip,
+                        initial,
+                        scissor,
+                    );
+                    let pixels = whole.as_chunks::<4>().0;
+                    let at = |x, y| pixels[(y * size.width + x) as usize];
+                    assert_eq!(at(1, 1), initial);
+                    assert_eq!(at(2, 4), initial);
+                    assert_ne!(at(2, 1), initial);
+                    assert_ne!(at(6, 3), initial);
+                    assert_ne!(at(2, 1), at(6, 3));
+                    let before = segment_metrics().submissions;
+                    let normal_limit = selected.packing_limit;
+                    selected.packing_limit = 4;
+                    translated.budget = 4;
+                    let split = render_scissored(
+                        &mut selected,
+                        &translated,
+                        false,
+                        gpu,
+                        &view,
+                        size,
+                        clip,
+                        initial,
+                        scissor,
+                    );
+                    selected.packing_limit = normal_limit;
+                    assert!(segment_metrics().submissions - before > u64::from(scissor.height));
+                    assert_eq!(whole, split, "segmented atlas and plan, forced={forced}");
+                }
                 if case == 17 && !forced {
                     reference.planes[0].as_mut().unwrap().1.snapshot_area[2] = 0.0;
                     let primary_only = render(
@@ -922,6 +973,60 @@ fn half_alpha_group_primitive(
         vec![Some((source.read(), size)); 2],
     );
     ContextPrimitive::new(&prepared, samples).with_groups(groups)
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn context_texture_descriptors_follow_work_and_reuse_warm_sizes() {
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let mut pipeline =
+        ContextPipeline::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut first = None;
+    for size in [Size::new(1, 1), Size::new(7, 3), Size::new(1, 1)] {
+        let source = half_alpha_group_storage(gpu, size);
+        let primitive = half_alpha_group_primitive(
+            &source,
+            size,
+            crate::coverage::run::GroupMode::BackdropPicture,
+            false,
+        );
+        primitive.prepare(
+            &mut pipeline,
+            &gpu.device,
+            &gpu.queue,
+            &Rectangle::with_size(Size::new(size.width as f32, size.height as f32)),
+            &Viewport::with_physical_size(size, 1.),
+        );
+        let drawn = &pipeline.drawn[&primitive.id];
+        let samples = &drawn.atlas_texture;
+        let masks = &drawn.mask_texture;
+        let data = drawn.data.as_ref().unwrap();
+        assert_eq!(
+            (samples.width(), samples.height()),
+            (2 * size.width, size.height)
+        );
+        assert_eq!((masks.width(), masks.height()), (1, 1));
+        let words = primitive.plan.texels.len() + 4;
+        assert_eq!(
+            (data.width(), data.height()),
+            (words.next_power_of_two() as u32, 1)
+        );
+        if size.width == 1 {
+            let handles = (samples.clone(), masks.clone(), data.clone());
+            if let Some(previous) = first.replace(handles.clone()) {
+                assert_eq!(handles, previous);
+            }
+        }
+        pipeline.trim();
+    }
+    // At 16 bytes per sample texel the tiny atlas fits this budget, while
+    // the 14x3 one must be evicted regardless of its position in the pool.
+    trim_pool(&mut pipeline.atlas_pool, 32);
+    assert_eq!(pipeline.atlas_pool, [first.unwrap().0]);
 }
 
 /// Equal operands must still retain their different Reader/Picture roles.

@@ -209,7 +209,7 @@ impl Corrector {
             return;
         }
         let (x, y) = (x as u32, y as u32);
-        if y < band.rows.0 || y >= band.rows.1 {
+        if x < band.bounds[0] || x >= band.bounds[2] || y < band.bounds[1] || y >= band.bounds[3] {
             return;
         }
         let (entries, _) = primitive.sample_entries();
@@ -260,9 +260,15 @@ impl Corrector {
                 );
             };
             let (ax, ay) = band.places[element];
-            let (ax, ay) = (ax + x - region[0], ay + y - region[1].max(band.rows.0));
+            let (ax, ay) = (
+                ax + x - region[0].max(band.bounds[0]),
+                ay + y - region[1].max(band.bounds[1]),
+            );
             copy(encoder, &drawn.atlas_texture, ax, ay, 0);
-            copy(encoder, &drawn.mask_texture, ax, ay, 16);
+            let writes_mask = super::shader_source::writes_mask(drawn.sample_features);
+            if writes_mask {
+                copy(encoder, &drawn.mask_texture, ax, ay, 16);
+            }
             let point = params.source_read().eval((i64::from(px), i64::from(py)));
             let footprint = params
                 .source_read()
@@ -362,7 +368,11 @@ impl Corrector {
             let sample: [u32; 4] = std::array::from_fn(|c| {
                 u32::from_le_bytes(bytes[c * 4..c * 4 + 4].try_into().unwrap())
             });
-            let mask = f32::from_bits(u32::from_le_bytes(bytes[16..20].try_into().unwrap()));
+            let mask = if writes_mask {
+                f32::from_le_bytes(bytes[16..20].try_into().unwrap())
+            } else {
+                1.0
+            };
             let source: Vec<_> = taps
                 .iter()
                 .enumerate()
@@ -468,8 +478,8 @@ impl Corrector {
                 reads.push((
                     pixel,
                     element,
-                    ax + x - region[0],
-                    ay + y - region[1].max(band.rows.0),
+                    ax + x - region[0].max(band.bounds[0]),
+                    ay + y - region[1].max(band.bounds[1]),
                 ));
             }
         }
@@ -504,6 +514,9 @@ impl Corrector {
                         depth_or_array_layers: 1,
                     },
                 );
+                if !super::shader_source::writes_mask(drawn.sample_features) {
+                    continue;
+                }
                 encoder.copy_texture_to_buffer(
                     wgpu::TexelCopyTextureInfo {
                         texture: &drawn.mask_texture,
@@ -532,8 +545,10 @@ impl Corrector {
                     u32::from_le_bytes(raw[c * 4..c * 4 + 4].try_into().expect("sample"))
                         & 0x1ff_ffff
                 });
-                masks[*pixel][*element] =
-                    u32::from_le_bytes(raw[16..20].try_into().expect("group mask"));
+                if super::shader_source::writes_mask(drawn.sample_features) {
+                    masks[*pixel][*element] =
+                        u32::from_le_bytes(raw[16..20].try_into().expect("group mask"));
+                }
             }
         }
         let elements: Vec<_> = plan

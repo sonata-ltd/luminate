@@ -1,4 +1,4 @@
-//! Interactive coverage for dense curved overlaps. Exact intersection areas
+//! Interactive coverage for dense arrangements. Exact curved intersection areas
 //! require 2^k subsets of k partial curves. Instead, take one joint visibility
 //! sample in each of 32×32 strata. Only strata crossed by a footprint or
 //! depth boundary can contribute area error (at most 1/1024 per such stratum).
@@ -45,6 +45,38 @@ pub(crate) fn dense<'a>(
         }
     }
     false
+}
+
+/// With k crossing straight and depth lines, the analytic arrangement can
+/// have 1 + k(k+1)/2 faces. Bound the combined cuts before either walker
+/// subdivides, leaving at most 121 faces for the analytic fold.
+pub(crate) const MAX_CUTS: usize = 15;
+
+pub(crate) fn dense_cuts(elements: &[Visible<'_>], px: i32, py: i32) -> bool {
+    let mut present = Vec::new();
+    let mut cuts = 0;
+    for (i, e) in elements.iter().enumerate() {
+        let f = e.footprint;
+        if f.support.as_ref().is_some_and(|s| s.n[2].is_zero()) {
+            continue;
+        }
+        match f.classify(px, py) {
+            Class::Outside => continue,
+            Class::Inside => {}
+            Class::Edge => {
+                for line in &f.lines {
+                    cuts += usize::from(line.crosses(px, py));
+                    if cuts > MAX_CUTS {
+                        return true;
+                    }
+                }
+            }
+        }
+        present.push(i);
+    }
+    super::partition::depth_cuts(elements, &present, px, py)
+        .nth(MAX_CUTS - cuts)
+        .is_some()
 }
 
 // Translate exactly before rounding, even when device coordinates are large.

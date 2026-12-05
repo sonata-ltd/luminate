@@ -24,6 +24,7 @@
 //! into range as it returns. The spring itself is never clamped, and the
 //! value is settled only when every spring is (R4.10).
 
+use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -36,7 +37,7 @@ use super::{
     Position, RadialShape, Shape,
 };
 use crate::structured::{Leaf, Leaves, Reader, Structure};
-use crate::values::LengthPercentage;
+use crate::values::{LengthPercentage, Offset, PrefixValues};
 use crate::{Anim, Curve, CurveKind, Easing, Motion, MotionKey, Target};
 
 type LpState = <LengthPercentage as Structure>::State;
@@ -379,6 +380,7 @@ enum Fixed {
 
 #[derive(Debug, Clone)]
 struct Explicit {
+    prefix: Option<PrefixForm>,
     family: Family,
     geometry: Geometry,
     colors: Vec<StopColor>,
@@ -386,6 +388,7 @@ struct Explicit {
     positions: Vec<LengthPercentage>,
     /// One per interval: the hint, or the interval's midpoint.
     hints: Vec<LengthPercentage>,
+    authored_hints: Vec<bool>,
     /// (some position px-only, some %-only, some both): D4.
     units: (bool, bool, bool),
 }
@@ -413,12 +416,22 @@ fn family_of(gradient: &Gradient, geometry: &Geometry, count: usize) -> Family {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PrefixForm {
+    /// Which stops and hints supplied the operands, so each authored
+    /// value retargets by its position in the original gradient.
+    layout: Vec<(bool, bool)>,
+    values: Arc<PrefixValues>,
+}
+
 /// Stop colours, stop positions, hints, and D4's units
 /// (px-only, %-only, both).
 type ExplicitStops = (
     Vec<StopColor>,
     Vec<LengthPercentage>,
     Vec<LengthPercentage>,
+    Vec<bool>,
+    Option<PrefixForm>,
     (bool, bool, bool),
 );
 
@@ -467,18 +480,25 @@ fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
             .flatten()
             .all(LengthPercentage::is_finite)
     {
-        return (colors, Vec::new(), Vec::new(), units);
+        return (colors, Vec::new(), Vec::new(), Vec::new(), None, units);
     }
-    let (positions, hints) = fix_up_positions(positions, authored_hints);
-    (colors, positions, hints, units)
+    authored_hints.truncate(positions.len().saturating_sub(1));
+    let authored = authored_hints.iter().map(Option::is_some).collect();
+    let (positions, hints, prefix) = fix_up_positions(positions, authored_hints);
+    (colors, positions, hints, authored, prefix, units)
 }
 
 /// §3.5.3 in symbolic lengths for the positions that can interpolate.
 fn fix_up_positions(
     mut positions: Vec<Option<LengthPercentage>>,
     mut authored_hints: Vec<Option<LengthPercentage>>,
-) -> (Vec<LengthPercentage>, Vec<LengthPercentage>) {
+) -> (
+    Vec<LengthPercentage>,
+    Vec<LengthPercentage>,
+    Option<PrefixForm>,
+) {
     let count = positions.len();
+    let mut prefix = None;
     if count > 0 {
         if positions[0].is_none() {
             positions[0] = Some(LengthPercentage::ZERO);
@@ -488,47 +508,77 @@ fn fix_up_positions(
         }
         // The fix-up's order (Images 4 §3.5.3): first every position — a
         // stop's or a hint's — no smaller than any before it, then the
-        // omitted ones spaced between those. Positions of one kind compare
-        // now; mixed ones as `max()`, which resolves exactly as the fix-up
-        // does at any line length.
-        let mut largest: Option<LengthPercentage> = None;
-        let mut clamp = |at: LengthPercentage| {
-            let clamped = match largest.take() {
-                None => at,
-                Some(before) => at_least(at, before),
-            };
-            largest = Some(clamped.clone());
-            clamped
-        };
+        // omitted ones spaced between those.
+        // Short maxima can interpolate directly. Otherwise share the
+        // entire sequence: one authored operand moves once, however many
+        // later stops or hints its prefix maximum can affect.
+        let layout = positions.iter().enumerate().map(|(i, at)| {
+            (
+                at.is_some(),
+                authored_hints.get(i).is_some_and(Option::is_some),
+            )
+        });
+        let authored = positions.iter().enumerate().flat_map(|(i, at)| {
+            at.iter()
+                .chain(authored_hints.get(i).and_then(Option::as_ref))
+                .cloned()
+        });
+        let mut largest = PositionMax::default();
+        let mut fixed = Vec::new();
+        for at in authored.clone() {
+            if at.small_position() {
+                fixed.push(largest.include(at));
+                if largest.candidates.len() <= 2 {
+                    continue;
+                }
+            }
+            let values = PrefixValues::bound(authored.collect());
+            fixed = (0..values.operands.len())
+                .map(|i| values.maximum(i))
+                .collect();
+            prefix = Some(PrefixForm {
+                layout: layout.collect(),
+                values,
+            });
+            break;
+        }
+        let mut fixed = fixed.into_iter();
         for (i, slot) in positions.iter_mut().enumerate() {
-            if let Some(at) = slot.take() {
-                *slot = Some(clamp(at));
+            if slot.is_some() {
+                *slot = fixed.next();
             }
             if let Some(Some(hint)) = authored_hints.get_mut(i) {
-                *hint = clamp(hint.clone());
+                *hint = fixed.next().expect("a fixed position per specified item");
             }
         }
-        let mut index = 0;
+        let mut index = 1;
         while index < count {
-            if positions[index].is_none() {
-                let start = index - 1;
-                let mut end = index;
-                while positions[end].is_none() {
-                    end += 1;
-                }
-                let (from, to) = (
-                    positions[start].clone().unwrap_or_default(),
-                    positions[end].clone().unwrap_or_default(),
-                );
-                for (k, slot) in positions.iter_mut().enumerate().take(end).skip(index) {
-                    let share = (k - start) as f32 / (end - start) as f32;
-                    *slot = Some(crate::transform::Interpolate::interpolate(
-                        &from, &to, share,
-                    ));
-                }
-                index = end;
+            if positions[index].is_some() {
+                index += 1;
+                continue;
             }
-            index += 1;
+            let start = index;
+            let from = authored_hints[start - 1]
+                .as_ref()
+                .or(positions[start - 1].as_ref())
+                .expect("a positioned stop or hint precedes the run")
+                .clone();
+            let to = loop {
+                index += 1;
+                if let Some(anchor) = authored_hints[index - 1]
+                    .as_ref()
+                    .or(positions[index].as_ref())
+                {
+                    break anchor.clone();
+                }
+            };
+            let intervals = (index - start + 1) as f32;
+            for (j, slot) in positions[start..index].iter_mut().enumerate() {
+                let share = (j + 1) as f32 / intervals;
+                *slot = Some(crate::transform::Interpolate::interpolate(
+                    &from, &to, share,
+                ));
+            }
         }
     }
     let positions: Vec<LengthPercentage> = positions
@@ -536,71 +586,61 @@ fn fix_up_positions(
         .map(Option::unwrap_or_default)
         .collect();
     authored_hints.resize(count.saturating_sub(1), None);
-    // A hint is kept within its interval: as the fix-up places stops, an
-    // omitted one may land before a hint authored earlier, which then
-    // lies past its stop — the same easing limit (D8) as at the stop
-    // itself, and a position no later stop is clamped to.
     let hints = authored_hints
         .into_iter()
         .enumerate()
-        .map(|(i, hint)| match hint {
-            Some(hint) => at_most(
-                at_least(hint, positions[i].clone()),
-                positions[i + 1].clone(),
-            ),
-            None => {
+        .map(|(i, hint)| {
+            hint.unwrap_or_else(|| {
                 crate::transform::Interpolate::interpolate(&positions[i], &positions[i + 1], 0.5)
-            }
+            })
         })
         .collect();
-    (positions, hints)
+    (positions, hints, prefix)
 }
 
-/// `max(at, before)`: compared at once when both are plain pixels or plain
-/// fractions, otherwise kept as CSS `max()`.
-fn at_least(at: LengthPercentage, before: LengthPercentage) -> LengthPercentage {
-    match (at.as_offset(), before.as_offset()) {
-        (Some(a), Some(b)) if a.fraction == 0.0 && b.fraction == 0.0 => {
-            if a.px >= b.px {
-                at
-            } else {
-                before
+/// The prefix maximum over nonnegative line lengths. In particular, a list
+/// of percentages with pixel hints needs at most the greatest of each unit.
+#[derive(Default)]
+struct PositionMax {
+    candidates: Vec<(LengthPercentage, Option<Offset>)>,
+}
+
+impl PositionMax {
+    fn include(&mut self, at: LengthPercentage) -> LengthPercentage {
+        let offset = at.ordering_offset();
+        if let Some(new) = offset {
+            if self.candidates.iter().any(|(_, old)| {
+                old.and_then(|old| old.cmp_on_line(new))
+                    .is_some_and(CmpOrdering::is_gt)
+            }) {
+                return self.value();
             }
+            self.candidates.retain(|(_, old)| {
+                !old.and_then(|old| old.cmp_on_line(new))
+                    .is_some_and(CmpOrdering::is_le)
+            });
+            // Pair the same units across retargets even when a different
+            // stop or hint supplied the largest operand in that unit.
+            let index = self
+                .candidates
+                .partition_point(|(_, old)| old.is_some_and(|old| old.fraction < new.fraction));
+            self.candidates.insert(index, (at, offset));
+        } else {
+            self.candidates.push((at, offset));
         }
-        (Some(a), Some(b)) if a.px == 0.0 && b.px == 0.0 => {
-            if a.fraction >= b.fraction {
-                at
-            } else {
-                before
-            }
-        }
-        _ => LengthPercentage::max([at, before]),
+        self.value()
     }
-}
 
-/// `min(at, after)`, as [`at_least`].
-fn at_most(at: LengthPercentage, after: LengthPercentage) -> LengthPercentage {
-    match (at.as_offset(), after.as_offset()) {
-        (Some(a), Some(b)) if a.fraction == 0.0 && b.fraction == 0.0 => {
-            if a.px <= b.px {
-                at
-            } else {
-                after
-            }
+    fn value(&self) -> LengthPercentage {
+        match &self.candidates[..] {
+            [(only, _)] => only.clone(),
+            many => LengthPercentage::max(many.iter().map(|(value, _)| value.clone())),
         }
-        (Some(a), Some(b)) if a.px == 0.0 && b.px == 0.0 => {
-            if a.fraction <= b.fraction {
-                at
-            } else {
-                after
-            }
-        }
-        _ => LengthPercentage::min([at, after]),
     }
 }
 
 fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
-    let (colors, positions, hints, units) = explicit_stops(gradient);
+    let (colors, positions, hints, authored, prefix, units) = explicit_stops(gradient);
     let geometry = match gradient.shape() {
         Shape::Linear(direction) => match direction {
             Direction::Angle(angle) => Geometry::Linear {
@@ -629,11 +669,13 @@ fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
         },
     };
     Explicit {
+        prefix,
         family: family_of(gradient, &geometry, colors.len()),
         geometry,
         colors,
         positions,
         hints,
+        authored_hints: authored,
         units,
     }
 }
@@ -921,6 +963,43 @@ struct StopColorState {
     space: LeafSpace,
 }
 
+/// An authored hint on its way to an implicit midpoint still needs an
+/// item until the hint and its bounding stops reach their declarations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintItem {
+    Implicit,
+    Authored,
+    Departing,
+}
+
+/// Tracks for the authored inputs of one shared prefix table. All the
+/// stops using it read the same positions and velocities at a given frame.
+#[derive(Debug, Clone)]
+struct MovingPrefix {
+    form: PrefixForm,
+    operands: Vec<LpState>,
+}
+
+impl MovingPrefix {
+    fn rest(form: &PrefixForm, leaves: &mut Leaves<'_>) -> Self {
+        Self {
+            form: form.clone(),
+            operands: form
+                .values
+                .operands
+                .iter()
+                .map(|at| at.rest(leaves))
+                .collect(),
+        }
+    }
+
+    fn collect(&self, out: &mut Vec<Leaf>) {
+        for at in &self.operands {
+            at.collect(out);
+        }
+    }
+}
+
 /// One family of corresponding gradients, leaf by leaf.
 #[derive(Debug, Clone)]
 struct Live {
@@ -934,6 +1013,8 @@ struct Live {
     /// Empty for discrete placement, which stays in `target.items`.
     positions: Vec<LpState>,
     hints: Vec<LpState>,
+    prefixes: Vec<MovingPrefix>,
+    hint_items: Vec<HintItem>,
     options: GradientAnimation,
 }
 
@@ -1086,6 +1167,22 @@ impl Live {
             stops,
             positions: form.positions.iter().map(|at| at.rest(leaves)).collect(),
             hints: form.hints.iter().map(|hint| hint.rest(leaves)).collect(),
+            prefixes: form
+                .prefix
+                .iter()
+                .map(|prefix| MovingPrefix::rest(prefix, leaves))
+                .collect(),
+            hint_items: form
+                .authored_hints
+                .iter()
+                .map(|&authored| {
+                    if authored {
+                        HintItem::Authored
+                    } else {
+                        HintItem::Implicit
+                    }
+                })
+                .collect(),
             options,
         })
     }
@@ -1125,6 +1222,24 @@ impl Live {
         for hint in &mut self.hints {
             prune(hint, leaves);
         }
+        self.prefixes.retain_mut(|prefix| {
+            if self
+                .positions
+                .iter()
+                .chain(&self.hints)
+                .any(|at| at.last_prefix_operand(&prefix.form.values).is_some())
+            {
+                for at in &mut prefix.operands {
+                    prune(at, leaves);
+                }
+                true
+            } else {
+                for at in prefix.operands.drain(..) {
+                    at.release(leaves);
+                }
+                false
+            }
+        });
     }
 
     fn leaves(&self) -> Vec<Leaf> {
@@ -1156,6 +1271,9 @@ impl Live {
         for hint in &self.hints {
             lp(hint, &mut out);
         }
+        for prefix in &self.prefixes {
+            prefix.collect(&mut out);
+        }
         out
     }
 
@@ -1177,9 +1295,7 @@ impl Live {
             if n == 0 || m == 0 {
                 return n == m;
             }
-            let cycle = n / gcd(n, m) * m;
-            // Stops and hints of the common cycle within one gradient.
-            if 2 * cycle > MAX_ITEMS {
+            if n / gcd(n, m) > MAX_ITEMS / m {
                 return false;
             }
         }
@@ -1196,12 +1312,29 @@ impl Live {
     /// once. Nothing is published before it is all checked: the leaves
     /// made for the copies go again.
     #[must_use]
-    fn expand(&mut self, count: usize, leaves: &mut Leaves<'_>) -> bool {
+    fn expand(&mut self, count: usize, hint_items: &[HintItem], leaves: &mut Leaves<'_>) -> bool {
         let n = self.stops.len();
-        if n == 0 || count <= n {
+        if n == 0 {
             return true;
         }
-        let period = now(leaves, &self.positions[n - 1]) - now(leaves, &self.positions[0]);
+        // A newly authored hint starts at the displayed midpoint and takes
+        // its velocity. During a retarget, an independently animated
+        // midpoint track need not equal the mean of the two moving stops.
+        let use_midpoint = |k: usize| {
+            (count > n || hint_items[k] == HintItem::Authored)
+                && self
+                    .hint_items
+                    .get(k % n)
+                    .is_none_or(|&item| item == HintItem::Implicit)
+        };
+        if count == n && !(0..hint_items.len()).any(use_midpoint) {
+            return true;
+        }
+        let period = if count > n {
+            now(leaves, &self.positions[n - 1]) - now(leaves, &self.positions[0])
+        } else {
+            LengthPercentage::ZERO
+        };
         if !period.is_finite() {
             return false;
         }
@@ -1223,14 +1356,13 @@ impl Live {
                 break;
             }
             let i = k % n;
-            let hint = if k < n - 1 {
+            let hint = if k < n - 1 && !use_midpoint(k) {
                 Some(self.hints[k].clone())
-            } else if i + 1 < n {
+            } else if i + 1 < n && !use_midpoint(k) {
                 // As a stop's copy: its source's motion plus the period's.
                 self.copy(&self.hints[i], (k / n) as f32, &period, &mut made, leaves)
             } else {
-                // The boundary between two periods: the midpoint of its
-                // two stops, moving as their mean.
+                // A newly authored hint or a boundary between two periods.
                 let mid = crate::transform::Interpolate::interpolate(
                     &now(leaves, &positions[k]),
                     &now(leaves, &positions[k + 1]),
@@ -1272,7 +1404,9 @@ impl Live {
             });
             self.stops.push(stop);
         }
-        // The old boundary interval (n − 1 → n) had no hint state.
+        for k in (0..n - 1).filter(|&k| use_midpoint(k)) {
+            self.hints[k].clone().release(leaves);
+        }
         self.positions = positions;
         self.hints = hints;
         true
@@ -1307,6 +1441,97 @@ impl Live {
             .then_some(state)
     }
 
+    fn hint_items_for(
+        &self,
+        form: &Explicit,
+        count: usize,
+        leaves: &Leaves<'_>,
+    ) -> Option<Vec<HintItem>> {
+        // Keep midpoints as internal motion state. Only intervals with an
+        // authored or still-moving outgoing hint consume a gradient item.
+        // The interval joining two copies of a cycle has no authored hint.
+        let mut hint_items = Vec::with_capacity(count.saturating_sub(1));
+        let mut item_count = count;
+        let mut interval_leaves = Vec::new();
+        let mut moving_prefixes = None;
+        for k in 0..count.saturating_sub(1) {
+            let i = k % self.stops.len();
+            let item = if form.authored_hints.get(k % form.colors.len()) == Some(&true) {
+                HintItem::Authored
+            } else {
+                match self.hint_items.get(i) {
+                    Some(HintItem::Authored) => HintItem::Departing,
+                    Some(HintItem::Departing) => {
+                        interval_leaves.clear();
+                        self.positions[i].collect(&mut interval_leaves);
+                        self.hints[i].collect(&mut interval_leaves);
+                        self.positions[i + 1].collect(&mut interval_leaves);
+                        let moving = moving_prefixes.get_or_insert_with(|| {
+                            self.prefixes
+                                .iter()
+                                .filter_map(|p| {
+                                    let mut raw = Vec::new();
+                                    let first = p.operands.iter().position(|at| {
+                                        raw.clear();
+                                        at.collect(&mut raw);
+                                        raw.iter().any(|&l| !leaves.rests_at_declaration(l))
+                                    })?;
+                                    Some((&p.form.values, first))
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        let prefix_moves = moving.iter().any(|(table, first)| {
+                            [&self.positions[i], &self.hints[i], &self.positions[i + 1]]
+                                .iter()
+                                .any(|at| {
+                                    at.last_prefix_operand(table)
+                                        .is_some_and(|last| last >= *first)
+                                })
+                        });
+                        if !prefix_moves
+                            && interval_leaves
+                                .iter()
+                                .all(|&l| leaves.rests_at_declaration(l))
+                        {
+                            HintItem::Implicit
+                        } else {
+                            HintItem::Departing
+                        }
+                    }
+                    _ => HintItem::Implicit,
+                }
+            };
+            hint_items.push(item);
+            item_count += usize::from(item != HintItem::Implicit);
+        }
+        (item_count <= MAX_ITEMS).then_some(hint_items)
+    }
+
+    fn retarget_prefix<'a>(
+        &mut self,
+        prefix: &PrefixForm,
+        positions: impl Iterator<Item = &'a mut LengthPercentage>,
+        leaves: &mut Leaves<'_>,
+    ) {
+        if let Some(active) = self
+            .prefixes
+            .iter_mut()
+            .find(|p| p.form.layout == prefix.layout)
+        {
+            for (state, to) in active.operands.iter_mut().zip(&prefix.values.operands) {
+                to.retarget(state, leaves);
+            }
+            // Reuse the active table's identity in every new prefix.
+            for at in positions {
+                *at = at.map_prefixes(|table| {
+                    Arc::ptr_eq(table, &prefix.values).then(|| Arc::clone(&active.form.values))
+                });
+            }
+        } else {
+            self.prefixes.push(MovingPrefix::rest(prefix, leaves));
+        }
+    }
+
     /// Points the leaves at `form` (which corresponds). `false`, nothing
     /// changed, when a repeating pair's common cycle is not representable
     /// ([`cycle`], [`expand`](Self::expand)): the pair then cross-fades.
@@ -1316,14 +1541,21 @@ impl Live {
         // may not be representable, and nothing changes until all is.
         let repeating = self.family.repeating && !form.colors.is_empty() && !self.stops.is_empty();
         let n = self.stops.len();
-        let (count, (positions, hints)) = if repeating {
-            let count = n / gcd(n, form.colors.len()) * form.colors.len();
+        let count = if repeating {
+            n / gcd(n, form.colors.len()) * form.colors.len()
+        } else {
+            n
+        };
+        let Some(hint_items) = self.hint_items_for(form, count, leaves) else {
+            return false;
+        };
+        let (mut positions, mut hints) = if repeating {
             let Some(cycle) = cycle(form, count) else {
                 return false;
             };
-            (count, cycle)
+            cycle
         } else {
-            (n, (form.positions.clone(), form.hints.clone()))
+            (form.positions.clone(), form.hints.clone())
         };
         // Each colour's retarget, against the stop it will be: a copy is
         // its source's leaves, moving as they do.
@@ -1341,8 +1573,11 @@ impl Live {
                 None => return false,
             }
         }
-        if repeating && !self.expand(count, leaves) {
+        if !self.expand(count, &hint_items, leaves) {
             return false;
+        }
+        if let Some(prefix) = &form.prefix {
+            self.retarget_prefix(prefix, positions.iter_mut().chain(&mut hints), leaves);
         }
         // Geometry.
         match (&mut self.geometry, &form.geometry) {
@@ -1403,6 +1638,7 @@ impl Live {
         for (hint, to) in self.hints.iter_mut().zip(&hints) {
             to.retarget(hint, leaves);
         }
+        self.hint_items = hint_items;
         self.target = target.clone();
         self.units = form.units;
         self.family = form.family.clone();
@@ -1430,6 +1666,36 @@ impl Live {
             }
         }
         out
+    }
+
+    /// Read each shared input once for the frame, then bind every position
+    /// and hint to that immutable set of values.
+    fn placement_reader<'a>(
+        &'a self,
+        reader: &'a dyn Reader,
+    ) -> impl Fn(&LpState) -> LengthPercentage + 'a {
+        let prefixes: Vec<_> = self
+            .prefixes
+            .iter()
+            .map(|prefix| {
+                let shown = PrefixValues::snapshot(
+                    prefix
+                        .operands
+                        .iter()
+                        .map(|at| LengthPercentage::read(at, reader))
+                        .collect(),
+                );
+                (&prefix.form.values, shown)
+            })
+            .collect();
+        move |state| {
+            LengthPercentage::read(state, reader).map_prefixes(|table| {
+                prefixes
+                    .iter()
+                    .find(|(key, _)| Arc::ptr_eq(key, table))
+                    .map(|(_, shown)| Arc::clone(shown))
+            })
+        }
     }
 
     /// Each part that has reached its declaration keeps the authored geometry,
@@ -1497,7 +1763,10 @@ impl Live {
         for hint in &self.hints {
             hint.collect(&mut placement);
         }
-        let mut items = Vec::with_capacity(self.stops.len() * 2);
+        for prefix in &self.prefixes {
+            prefix.collect(&mut placement);
+        }
+        let mut items = Vec::with_capacity(self.stops.len());
         if aligned && at_declaration(&placement) {
             let mut index = 0;
             for item in self.target.items() {
@@ -1513,11 +1782,10 @@ impl Live {
                 });
             }
         } else {
+            let lp = self.placement_reader(reader);
             for (i, stop) in self.stops.iter().enumerate() {
-                if i > 0
-                    && let Some(hint) = self.hints.get(i - 1)
-                {
-                    items.push(Item::Hint(LineOffset(lp(hint))));
+                if i > 0 && self.hint_items[i - 1] != HintItem::Implicit {
+                    items.push(Item::Hint(LineOffset(lp(&self.hints[i - 1]))));
                 }
                 items.push(Item::Stop {
                     color: color(i, stop),

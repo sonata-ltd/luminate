@@ -452,7 +452,9 @@ fn plane_sample(centre: vec2<f32>) -> vec4<f32> {
 // folds.
 struct SampleStore {
     @location(0) colour: vec4<u32>,
+// @context if sample_warp
     @location(1) mask: u32,
+// @context end
 }
 
 @fragment
@@ -499,7 +501,11 @@ fn fs_sample(in: SampleOut) -> SampleStore {
             ((payload >> 21u) & 0xfu) << 25u,
         );
     }
-    return SampleStore(out, bitcast<u32>(sample_mask));
+    return SampleStore(out,
+// @context if sample_warp
+        bitcast<u32>(sample_mask),
+// @context end
+    );
 }
 
 // ---------------------------------------------------------------- stage C
@@ -510,8 +516,8 @@ struct Compose {
     // The plan's size in pixels.
     size: vec2<u32>,
     tiles_x: u32,
-    // Texels per row of `plan_data`.
-    data_width: u32,
+    // log2(width) and log2(layer height) of the linear plan layout.
+    data_shifts: u32,
     // Where each section of `plan_data` starts (texels).
     tiles_at: u32,
     entries_at: u32,
@@ -523,6 +529,7 @@ struct Compose {
     elements_at: u32,
     // Bit 0: undecided pixels stored as the testing marker
     // (`testing::mark_undecided_context_pixels`).
+    // Bit 4: Stage S wrote a spatial warp mask.
     // Bit 3: the final run is one independently folded authored scope.
     flags: u32,
     // Zero for a final run; otherwise partition-only marker index + 1.
@@ -530,7 +537,7 @@ struct Compose {
 }
 
 @group(0) @binding(3) var samples: texture_2d<u32>;
-@group(0) @binding(4) var plan_data: texture_2d<u32>;
+@group(0) @binding(4) var plan_data: texture_2d_array<u32>;
 // Canonical f32 role masks, stored losslessly as raw bits by Stage S. They
 // are independent coverage operands, never colour or alpha.
 @group(0) @binding(7) var masks_or_levels: texture_2d<u32>;
@@ -550,7 +557,11 @@ const TILE: i32 = 16;
 const ONE31: u32 = 2147483648u;
 
 fn datum(index: u32) -> vec4<u32> {
-    return textureLoad(plan_data, vec2<i32>(i32(index % compose.data_width), i32(index / compose.data_width)), 0);
+    let x_bits = compose.data_shifts & 255u;
+    let y_bits = compose.data_shifts >> 8u;
+    let row = index >> x_bits;
+    let xy = vec2<u32>(index & ((1u << x_bits) - 1u), row & ((1u << y_bits) - 1u));
+    return textureLoad(plan_data, vec2<i32>(xy), i32(row >> y_bits), 0);
 }
 
 // The sample of element `element` at plan pixel `rel` (2^24 units).
@@ -560,6 +571,7 @@ fn sample_of(element: u32, rel: vec2<i32>) -> vec4<u32> {
 }
 
 fn group_mask_of(element: u32, rel: vec2<i32>) -> u32 {
+    if ((compose.flags & 16u) == 0u) { return bitcast<u32>(1.0); }
     let place = bitcast<vec4<i32>>(datum(compose.elements_at + 2u * element));
     return textureLoad(masks_or_levels, place.xy + rel - place.zw, 0).x;
 }

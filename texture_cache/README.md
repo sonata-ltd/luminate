@@ -125,8 +125,9 @@ keeps the members in 3D. Within their shared context, the layer's own plane
 and its members blend back to front wherever their projected footprints
 overlap. Each plane supplies one colour per device pixel. The pixel weights
 each blend by the area it covers, including where two planes cross.
-For dense overlaps of curved edges, tiny-skia and wgpu estimate those areas
-using the same 1,024 visibility samples per pixel.
+When many curved edges, straight edges or depth crossings share a pixel,
+tiny-skia and wgpu estimate its region areas using the same 1,024 visibility
+samples.
 `backface_visibility(Hidden)` drops a plane whose back faces the viewer. At
 the pointer position, hit testing selects the front-most eligible plane
 whose clipped footprint contains that point. Coplanar ties follow painting

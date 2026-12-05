@@ -13,6 +13,10 @@ pub(super) const SAMPLE_VARIANTS: usize = SAMPLE_CUBIC + 1;
 pub(crate) const SAMPLE_GENERAL: usize = SAMPLE_IDENTITY - 1;
 pub(super) const COMPOSE_SCOPE_HISTORY: usize = 1 << 5;
 
+pub(super) fn writes_mask(sample: usize) -> bool {
+    sample != SAMPLE_CUBIC && sample & 1 != 0
+}
+
 #[derive(Clone, Copy)]
 enum Feature {
     Warp,
@@ -52,7 +56,7 @@ impl Feature {
         let bits = if sample == SAMPLE_CUBIC { 0 } else { sample };
         match self {
             Self::Cubic => sample == SAMPLE_CUBIC,
-            Self::Warp => bits & 1 != 0,
+            Self::Warp => writes_mask(sample),
             Self::Projective => bits & 2 != 0,
             Self::Decoded => bits & 4 != 0,
             Self::Auxiliary => bits & SAMPLE_AUXILIARY != 0,

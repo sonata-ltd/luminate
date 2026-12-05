@@ -22,8 +22,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::pointer::{Contact, Pointer};
 use iced_animate::transform::Matrix3d;
-use iced_core::{Point, Shell, Transformation};
+use iced_core::{Event, Point, Shell, Transformation, mouse};
 
 use crate::cached::ime::Caret;
 
@@ -108,10 +109,90 @@ pub(crate) type Hit = Option<(TextureCacheId, Point)>;
 
 /// The current cursor and the independent sample carried by a positional
 /// event can be over different planes of the context.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct PointerHits {
     pub(crate) cursor: Hit,
-    pub(crate) event: Option<(crate::pointer::Pointer, Hit)>,
+    pub(crate) press: Option<CaptureRequest>,
+    captured: Option<TextureCacheId>,
+    release: Option<mouse::Button>,
+    event: Option<(Pointer, Hit)>,
+}
+
+/// Accepted only if the hit plane's own content captures the press.
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureRequest {
+    root: Rc<Node>,
+    contact: Contact,
+    pub(crate) target: TextureCacheId,
+}
+
+impl CaptureRequest {
+    pub(crate) fn accept(self) {
+        self.root
+            .captures
+            .borrow_mut()
+            .claim(self.contact, self.target);
+    }
+}
+
+impl PointerHits {
+    pub(crate) fn new(node: &Rc<Node>, cursor: mouse::Cursor, event: Option<&Event>) -> Self {
+        use crate::node::{captured_point, context_hit};
+        let (press, captured) = event.map_or((None, None), |event| {
+            node.captures.borrow_mut().route(event)
+        });
+        let hit = |point| match captured {
+            Some(owner) => captured_point(node, owner, point).map(|point| (owner, point)),
+            None => context_hit(node, point),
+        };
+        let cursor_hit = cursor.position().and_then(hit);
+        let positional = event.and_then(Pointer::read).map(|(pointer, point)| {
+            (
+                pointer,
+                if cursor.position() == Some(point) {
+                    cursor_hit
+                } else {
+                    hit(point)
+                },
+            )
+        });
+        let target = positional.map_or(cursor_hit, |(_, target)| target);
+        let press = press
+            .zip(target)
+            .map(|(contact, (target, _))| CaptureRequest {
+                root: Rc::clone(node),
+                contact,
+                target,
+            });
+        let release = match event {
+            Some(Event::Mouse(mouse::Event::ButtonReleased(button))) if captured.is_some() => {
+                Some(*button)
+            }
+            _ => None,
+        };
+        Self {
+            cursor: cursor_hit,
+            event: positional,
+            press,
+            captured,
+            release,
+        }
+    }
+
+    pub(crate) fn event_for(&self, id: TextureCacheId, origin: Point) -> Option<Event> {
+        if let Some(button) = self.release {
+            return Some(Event::Mouse(if self.captured == Some(id) {
+                mouse::Event::ButtonReleased(button)
+            } else {
+                mouse::Event::CursorLeft
+            }));
+        }
+        self.event.map(|(pointer, hit)| match hit {
+            Some((target, point)) if target == id => pointer.at(point),
+            _ if self.captured == Some(id) => pointer.outside(origin),
+            _ => Event::Mouse(mouse::Event::CursorLeft),
+        })
+    }
 }
 
 /// How a layer is to draw itself, from the frame it is drawn in.
@@ -237,7 +318,7 @@ pub(crate) fn updating() -> (Option<Matrix3d>, Option<PointerHits>) {
     FRAMES.with(|frames| match frames.borrow().last() {
         Some(Frame::Updating {
             perspective, hit, ..
-        }) => (*perspective, *hit),
+        }) => (*perspective, hit.clone()),
         _ => (None, None),
     })
 }

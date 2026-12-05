@@ -619,6 +619,63 @@ fn shot_in(
     unreachable!()
 }
 
+/// Chromium renders these two CSS gradients alike. The 80% hint anchors
+/// the omitted lime stop at 90% on a 100px line.
+#[test]
+fn an_implicit_stop_after_a_hint_matches_its_explicit_position() {
+    let red = Color::from_rgb(1.0, 0.0, 0.0);
+    let lime = Color::from_rgb(0.0, 1.0, 0.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+    let size = Size::new(100.0, 20.0);
+    let mut renderer = headless_tiny_skia();
+    let mut frames = Vec::new();
+    for position in [None, Some(0.9)] {
+        let g = Gradient::linear(Side::Right)
+            .with_interpolation(Interpolation::Rectangular(RectangularSpace::Srgb))
+            .stop_at(red, LineOffset::fraction(0.0))
+            .hint(LineOffset::fraction(0.8));
+        let g = match position {
+            None => g.stop(lime),
+            Some(at) => g.stop_at(lime, LineOffset::fraction(at)),
+        }
+        .stop_at(blue, LineOffset::fraction(1.0));
+        let spec = reference::Spec {
+            shape: reference::Shape::Linear(90.0),
+            items: vec![
+                reference::Item::Stop(ref_rgb(red), Some((0.0, 0.0))),
+                reference::Item::Hint((0.0, 0.8)),
+                reference::Item::Stop(ref_rgb(lime), position.map(|at| (0.0, f64::from(at)))),
+                reference::Item::Stop(ref_rgb(blue), Some((0.0, 1.0))),
+            ],
+            space: Some((reference::Space::Srgb, reference::Hue::Shorter)),
+            repeating: false,
+        };
+        let line = reference::resolve(&spec, 100.0, 20.0, true);
+        let expected = [230, 25, 0, 255];
+        assert_eq!(
+            line.point(60.5, 10.5).map(|c| (c * 255.0).round() as u8),
+            expected
+        );
+        let resolved = g.resolve(size).unwrap();
+        assert_eq!(
+            resolved.sample(60.5).map(|c| (c * 255.0).round() as u8),
+            expected
+        );
+        let element = gradient(g)
+            .width(size.width)
+            .height(size.height)
+            .dither(false);
+        let frame = shot_in(&mut renderer, element.into(), size, 1.0, Color::BLACK);
+        let pixel = &frame[60 * 4..61 * 4];
+        assert!(
+            pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{pixel:?}"
+        );
+        frames.push(frame);
+    }
+    assert_eq!(frames[0], frames[1]);
+}
+
 /// The reference integrator's tolerance per pixel (its summed `|K − G|`
 /// estimate, absolute, premultiplied units), and the error BOUND the
 /// stored reference is computed with: every reference pixel's store is

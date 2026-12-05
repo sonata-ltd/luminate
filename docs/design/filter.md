@@ -340,8 +340,8 @@ fixture require equality on the same backend. llvmpipe matches throughout.
 In the original D59 implementation, the
 3D context stored four 8-bit premultiplied samples per pixel. The current context on both backends
 weights the blends by visible region area and rounds at the pixel store.
-Dense overlaps of curved edges use bounded joint sampling to estimate
-these areas. Every cache texture on wgpu has ONE format, `CACHE_FORMAT`
+Pixels with dense curved edges or many straight and depth cuts use bounded
+joint sampling to estimate these areas. Every cache texture on wgpu has ONE format, `CACHE_FORMAT`
 (`Rgba8UnormSrgb`), whatever the window presents to (D58, D60, takeover
 33): recordings render through an `iced_wgpu` engine of that format (the
 window's own when it presents to it, else a second one), the store's

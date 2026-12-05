@@ -3,6 +3,7 @@
 //! separately.
 
 pub(crate) mod ime;
+mod native_overlay;
 
 use std::rc::Rc;
 
@@ -27,7 +28,7 @@ use crate::ancestors;
 use crate::discovery;
 use crate::filter::FilterQuality;
 use crate::geometry;
-use crate::layer_context::{self, Frame, Hit, PointerHits, Role};
+use crate::layer_context::{self, CaptureRequest, Frame, Hit, PointerHits, Role};
 #[cfg(doc)]
 use crate::morph::Morph;
 use crate::morph::{MorphFrame, MorphPath};
@@ -39,6 +40,13 @@ use crate::renderer::Backend;
 use crate::report;
 use crate::texture_cache::{TextureCache, TextureCacheId};
 use crate::warp::{Genie, GenieShape, Warp};
+
+struct UpdateFrame {
+    cursor: mouse::Cursor,
+    event: Option<Event>,
+    frame: Frame,
+    claim: Option<CaptureRequest>,
+}
 
 /// Logical pixels of content padding recorded around the layout bounds, so
 /// bilinear filtering at the texture's edge does not clip anti-aliasing.
@@ -195,10 +203,9 @@ pub enum PixelSnap {
 /// through the inverse of the layer's transform, so pressing and dragging
 /// follow the drawn content. A move with no corresponding point on the
 /// layer signals cursor departure. A touch ending there signals finger loss.
-/// Operations (focus, scroll-to) see layout bounds. An overlay (pick list
-/// menu, tooltip) of translated content opens where the image
-/// is; iced's overlay API can only translate, so the overlay of *scaled*,
-/// rotated or skewed content opens at the layout origin. A map that
+/// Operations (focus, scroll-to) see layout bounds. Native overlays such
+/// as pick-list menus follow the projected layer origin and retain their
+/// ordinary window layout. An entirely hidden owner offers no overlay. A map that
 /// collapses the content (a scale within `1e-4` of zero, a skew of 90°)
 /// draws nothing and disables hit-testing (the cursor becomes
 /// `Unavailable`).
@@ -447,6 +454,8 @@ where
     /// layer. Each pixel blends planes in depth order and weights the blends
     /// by their visible areas (see [`TextureRenderer::draw_context`](crate::TextureRenderer::draw_context)).
     /// Hit testing selects the front-most eligible plane at the pointer.
+    /// When its content captures a press, that plane receives the drag in
+    /// its own coordinates through release or loss, even outside its footprint.
     ///
     /// As in CSS, a grouping property forces flat: a layer with an opacity
     /// below one, rounded corners, a running warp or a morph draws its
@@ -788,8 +797,8 @@ where
     ///
     /// The pointer follows the picture: the cursor handed to the content is
     /// mapped through the inverse, so a press lands on what it is drawn
-    /// over. An overlay of rotated or skewed content opens at the layout
-    /// origin, since iced's overlay API can only translate. Content too
+    /// over. Native overlays follow the displayed position of the layer
+    /// origin through the transform. Content too
     /// large for a texture is recorded in tiles and drawn as one, under the
     /// same map.
     ///
@@ -2228,10 +2237,10 @@ where
         &self,
         state: &State,
         cursor: mouse::Cursor,
-        event: Option<(Pointer, Point)>,
+        event: Option<&Event>,
         bounds: Rectangle,
         renderer: &Renderer,
-    ) -> (mouse::Cursor, Option<Event>, Frame) {
+    ) -> UpdateFrame {
         let (perspective, inherited_hits) = layer_context::updating();
         self.inherited.set(if inherited_hits.is_some() {
             None
@@ -2239,43 +2248,30 @@ where
             perspective
         });
         let preserves = self.preserves();
-        let hits = inherited_hits.or_else(|| {
-            preserves.then(|| {
-                let hit = |point| scene_node::context_hit(&state.node, point);
-                let cursor_hit = cursor.position().and_then(hit);
-                let event_hit = event.map(|(pointer, point)| {
-                    let target = if cursor.position() == Some(point) {
-                        cursor_hit
-                    } else {
-                        hit(point)
-                    };
-                    (pointer, target)
-                });
-                PointerHits {
-                    cursor: cursor_hit,
-                    event: event_hit,
-                }
-            })
-        });
+        let hits = inherited_hits
+            .or_else(|| preserves.then(|| PointerHits::new(&state.node, cursor, event)));
         // Carry both hits through the context, including intervening
         // planes whose own content the cursor or event is outside.
         let frame = Frame::Updating {
             perspective: self.perspective_matrix(bounds),
-            hit: hits.filter(|_| preserves),
+            hit: hits.clone().filter(|_| preserves),
             ime_shell: None,
             caret: None,
         };
         if let Some(hits) = hits {
-            let event = hits.event.map(|(pointer, hit)| match hit {
-                Some((id, point)) if id == self.cache.id() => pointer.at(point),
-                _ => pointer.outside(bounds.position()),
-            });
-            (self.hit_cursor(cursor, hits.cursor), event, frame)
+            let event = hits.event_for(self.cache.id(), bounds.position());
+            let claim = hits.press.filter(|press| press.target == self.cache.id());
+            UpdateFrame {
+                cursor: self.hit_cursor(cursor, hits.cursor),
+                event,
+                frame,
+                claim,
+            }
         } else {
             let transform = self.flat_map(bounds, renderer.scale_factor());
             let map = |cursor| self.content_cursor(cursor, bounds, transform, state, renderer);
             let local = map(cursor);
-            let event = event.map(|(pointer, point)| {
+            let event = event.and_then(Pointer::read).map(|(pointer, point)| {
                 let position = if cursor.land().position() == Some(point) {
                     local.land().position()
                 } else {
@@ -2283,7 +2279,12 @@ where
                 };
                 position.map_or_else(|| pointer.outside(bounds.position()), |p| pointer.at(p))
             });
-            (local, event, frame)
+            UpdateFrame {
+                cursor: local,
+                event,
+                frame,
+                claim: None,
+            }
         }
     }
 
@@ -2955,10 +2956,15 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let (cursor, local_event, frame) = self.update_frame(
+        let UpdateFrame {
+            cursor,
+            event: local_event,
+            frame,
+            claim,
+        } = self.update_frame(
             tree.state.downcast_ref::<State>(),
             cursor,
-            Pointer::read(event),
+            Some(event),
             bounds,
             renderer,
         );
@@ -3114,6 +3120,12 @@ where
                 })
             })
         });
+
+        if local.is_event_captured()
+            && let Some(claim) = claim
+        {
+            claim.accept();
+        }
 
         // What its content reports of how it draws (a walk, nothing drawn),
         // once a frame, after the content took its events: when that
@@ -3295,7 +3307,7 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let (cursor, _, frame) = self.update_frame(
+        let UpdateFrame { cursor, frame, .. } = self.update_frame(
             tree.state.downcast_ref::<State>(),
             cursor,
             None,
@@ -3322,23 +3334,45 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        // An overlay of translated content opens where the image is; iced's
-        // overlay API can only translate, so scaled, rotated or skewed
-        // content keeps the layout origin.
-        let (bounds, scale) = (layout.bounds(), renderer.scale_factor());
-        let translation = match self.affine(bounds, scale) {
-            Some(transform) if geometry::nearly_translation(transform, bounds, scale) => {
-                translation + transform.translation()
-            }
-            _ => translation,
-        };
-
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
+        let state = tree.state.downcast_ref::<State>();
+        let scale = renderer.scale_factor();
+        let bounds = layout.bounds();
+        let mut picture = self.picture(
+            state,
+            bounds,
+            scale,
+            (renderer.filter_quality(), renderer.read_quality()),
+        );
+        // The standalone live path draws directly through iced, without the
+        // texture's snapping. Members still use their composite placements.
+        if native_overlay::standalone()
+            && !picture.preserves
+            && state.at_rest
+            && self.draws_live(bounds, scale)
+            && let Some(live) = self
+                .affine(bounds, scale)
+                .and_then(|affine| geometry::expressible(affine, bounds, scale))
+        {
+            let live = Affine::with_translation(state.node.carried.get()) * Affine::from(live);
+            picture.composite.transform = live.into();
+            picture.children = live.into();
+            picture.content = bounds;
+        }
+        native_overlay::place(
+            &picture,
+            &state.node,
+            *viewport,
             translation,
+            scale,
+            |offset, visible| {
+                self.content.as_widget_mut().overlay(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    visible,
+                    offset,
+                )
+            },
         )
     }
 

@@ -1203,6 +1203,365 @@ fn omitted_stops_convert_without_changing_the_gradient() {
     assert_eq!(ends(&shown), ends(&g(180.0)));
 }
 
+#[test]
+fn retargeted_pixel_hint_spaces_implicit_stops_at_each_box_size() {
+    let gradient = |hint| {
+        Gradient::linear(Side::Right)
+            .stop(Color::BLACK)
+            .hint(LineOffset::amount(hint))
+            .stop(Color::WHITE)
+            .stop(rgb(1.0, 0.0, 0.0))
+            .stop(Color::BLACK)
+    };
+    let m = Motion::new();
+    let key = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let _ = m.to(key, curve, gradient(40.0));
+    let handle = m.to(key, curve, gradient(80.0));
+    let start = Instant::now();
+    let _ = m.tick(start);
+    let _ = m.tick(start + Duration::from_millis(50));
+    let check = |shown: &GradientMix, hint: f32| {
+        for width in [32.0_f32, 100.0, 200.0] {
+            let end = width.max(hint);
+            let step = (end - hint) / 3.0;
+            let size = Size::new(width, 20.0);
+            let actual = single(shown).resolve(size).unwrap();
+            let expected = Gradient::linear(Side::Right)
+                .stop(Color::BLACK)
+                .hint(LineOffset::amount(hint))
+                .stop_at(Color::WHITE, LineOffset::amount(hint + step))
+                .stop_at(rgb(1.0, 0.0, 0.0), LineOffset::amount(hint + 2.0 * step))
+                .stop_at(Color::BLACK, LineOffset::amount(end))
+                .resolve(size)
+                .unwrap();
+            for (a, b) in actual.segments().iter().zip(expected.segments()) {
+                assert!((a.end - b.end).abs() < 0.0001, "{width}: {a:?} {b:?}");
+            }
+            for x in 0..width as u32 {
+                let x = x as f32 + 0.5;
+                for (a, b) in actual.sample(x).into_iter().zip(expected.sample(x)) {
+                    assert!((a - b).abs() < 0.0001, "width {width}, x {x}: {a} vs {b}");
+                }
+            }
+        }
+    };
+    check(&handle.get(), 60.0);
+    let handle = m.to(key, curve, gradient(20.0));
+    check(&handle.get(), 60.0);
+    let _ = m.tick(start + Duration::from_millis(100));
+    check(&handle.get(), 40.0);
+}
+
+#[test]
+fn maximum_stop_list_keeps_midpoints_implicit() {
+    use crate::gradient::MAX_ITEMS;
+    let gradient = |shift: f32| {
+        Gradient::linear(Side::Right).with_items((0..MAX_ITEMS).map(|i| Item::Stop {
+            color: Color::BLACK.into(),
+            at: Some(LineOffset::fraction(
+                (i as f32 + shift) / (MAX_ITEMS - 1) as f32,
+            )),
+        }))
+    };
+    let m = Motion::new();
+    let k = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let _ = m.to(k, curve, gradient(0.0));
+    let handle = m.to(k, curve, gradient(1.0));
+    let start = Instant::now();
+    let _ = m.tick(start);
+    let _ = m.tick(start + Duration::from_millis(50));
+    let shown = handle.get();
+    let g = single(&shown);
+    assert_eq!(g.items().len(), MAX_ITEMS);
+    let Item::Stop {
+        at: Some(first), ..
+    } = &g.items()[0]
+    else {
+        panic!("expected a stop")
+    };
+    assert_eq!(first.0.resolve(1.0), 0.5 / (MAX_ITEMS - 1) as f32);
+    g.resolve(Size::new(32.0, 32.0)).unwrap();
+}
+
+#[test]
+fn disjoint_hints_at_the_item_limit_cross_fade() {
+    use crate::gradient::MAX_ITEMS;
+    let gradient = |hint_after: usize| {
+        let mut items = Vec::with_capacity(MAX_ITEMS);
+        for i in 0..MAX_ITEMS - 1 {
+            items.push(Item::Stop {
+                color: Color::BLACK.into(),
+                at: Some(LineOffset::amount(i as f32)),
+            });
+            if i == hint_after {
+                items.push(Item::Hint(LineOffset::amount(i as f32 + 0.25)));
+            }
+        }
+        Gradient::linear(Side::Right).with_items(items)
+    };
+    let m = Motion::new();
+    let k = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let _ = m.to(k, curve, gradient(0));
+    let handle = m.to(k, curve, gradient(1));
+    let start = Instant::now();
+    let _ = m.tick(start);
+    let _ = m.tick(start + Duration::from_millis(50));
+    let shown = handle.get();
+    assert_eq!(shown.terms().len(), 2);
+    for (weight, term) in shown.terms() {
+        assert_eq!(*weight, 0.5);
+        let MixTerm::Gradient(g) = term else {
+            panic!("expected a gradient")
+        };
+        assert_eq!(g.items().len(), MAX_ITEMS);
+        g.resolve(Size::new(32.0, 32.0)).unwrap();
+    }
+}
+
+#[test]
+fn one_sided_hints_survive_a_moving_retarget() {
+    let gradient = |first: Option<f32>, second: Option<f32>| {
+        let mut g = Gradient::linear(Side::Right).stop_at(Color::BLACK, 0.0);
+        if let Some(at) = first {
+            g = g.hint(LineOffset::amount(at));
+        }
+        g = g.stop_at(Color::WHITE, 100.0);
+        if let Some(at) = second {
+            g = g.hint(LineOffset::amount(at));
+        }
+        g.stop_at(Color::BLACK, 200.0)
+    };
+    let m = Motion::new();
+    let k = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let _ = m.to(k, curve, gradient(Some(20.0), None));
+    let handle = m.to(k, curve, gradient(None, None));
+    let start = Instant::now();
+    let _ = m.tick(start);
+    let _ = m.tick(start + Duration::from_millis(50));
+    let hints = |mix: &GradientMix| {
+        single(mix)
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Hint(at) => Some(at.0.resolve(200.0)),
+                Item::Stop { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hints(&handle.get()), [35.0]);
+    let handle = m.to(k, curve, gradient(None, Some(110.0)));
+    assert_eq!(hints(&handle.get()), [35.0, 150.0]);
+    let _ = m.tick(start + Duration::from_millis(100));
+    // The first hint keeps its existing timeline when the target is unchanged.
+    assert_eq!(hints(&handle.get()), [50.0, 130.0]);
+    let _ = m.tick(start + Duration::from_millis(150));
+    assert_eq!(hints(&handle.get()), [110.0]);
+}
+
+/// Prefix fix-up must stay compact while its winning operand can still
+/// change with both the line length and the movement of a `max()`'s operands.
+#[test]
+fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
+    const COUNT: usize = 128;
+    let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
+    for pixel_hints in [true, false] {
+        let gradient = |a: f32, b: f32, hint_px: f32| {
+            let mut items = Vec::new();
+            for i in 0..COUNT {
+                let base = i as f32 / COUNT as f32;
+                let at = if pixel_hints {
+                    LengthPercentage::fraction(base)
+                } else {
+                    LengthPercentage::max([base + a, base + b].map(LengthPercentage::fraction))
+                };
+                items.push(Item::Stop {
+                    color: Color::BLACK.into(),
+                    at: Some(LineOffset(at)),
+                });
+                if pixel_hints && i + 1 < COUNT {
+                    items.push(Item::Hint(LineOffset::amount((i + 1) as f32 * hint_px)));
+                }
+            }
+            Gradient::linear(Side::Right).with_items(items)
+        };
+        let check = |g: &Gradient, a: f32, b: f32, hint_px: f32| {
+            for width in [64.0, 256.0, 512.0] {
+                for (index, item) in g.items().iter().enumerate() {
+                    let i = if pixel_hints { index / 2 } else { index } as f32;
+                    let stop = |i: f32| {
+                        let fraction = i / COUNT as f32;
+                        if pixel_hints {
+                            (fraction * width).max(i * hint_px)
+                        } else {
+                            (fraction + a.max(b)) * width
+                        }
+                    };
+                    let (at, expected) = match item {
+                        Item::Stop { at: Some(at), .. } => (at, stop(i)),
+                        Item::Hint(at) if pixel_hints => (at, stop(i).max((i + 1.0) * hint_px)),
+                        Item::Hint(_) => panic!("unauthored midpoint became a hint item"),
+                        Item::Stop { at: None, .. } => panic!("expected explicit positions"),
+                    };
+                    assert!(
+                        (at.0.resolve(width) - expected).abs() < 0.001,
+                        "item {index}, width {width}, hints {pixel_hints}: {} vs {expected}",
+                        at.0.resolve(width)
+                    );
+                }
+            }
+        };
+        let m = Motion::new();
+        let k = key!();
+        let (_, shared) = animate(&m, k, curve, &gradient(0.125, 0.0, 1.0));
+        let left = shared.leaf_count();
+        let (handle, _) = animate(&m, k, curve, &gradient(0.0, 0.125, 3.0));
+        assert!(left < 24 * COUNT && shared.leaf_count() < 24 * COUNT);
+        let start = Instant::now();
+        let _ = m.tick(start);
+        let mut elapsed = 0;
+        let mut advance = |to: u64| {
+            while elapsed < to {
+                elapsed = (elapsed + 50).min(to);
+                let _ = m.tick(start + Duration::from_millis(elapsed));
+            }
+        };
+        for ms in [1_u64, 500] {
+            advance(ms);
+            let t = ms as f32 / 1000.0;
+            check(
+                single(&handle.get()),
+                (1.0 - t) * 0.125,
+                t * 0.125,
+                1.0 + 2.0 * t,
+            );
+        }
+        let (handle, _) = animate(&m, k, curve, &gradient(0.1875, 0.0625, 4.0));
+        check(single(&handle.get()), 0.0625, 0.0625, 2.0);
+        advance(1499);
+        check(
+            single(&handle.get()),
+            0.0625 + 0.999 * 0.125,
+            0.0625,
+            2.0 + 0.999 * 2.0,
+        );
+    }
+}
+
+#[test]
+fn a_single_wide_winning_stop_shares_its_operands() {
+    const COUNT: usize = 128;
+    let first = LengthPercentage::max((1..=COUNT).map(|i| LengthPercentage::px(i as f32)));
+    let items = std::iter::once(first)
+        .chain(std::iter::repeat_n(LengthPercentage::px(1.0), COUNT - 1))
+        .map(|at| Item::Stop {
+            color: Color::BLACK.into(),
+            at: Some(LineOffset(at)),
+        });
+    let g = Gradient::linear(Side::Right).with_items(items);
+    let m = Motion::new();
+    let (_, shared) = animate(&m, key!(), spring(0.0, 300), &g);
+    assert!(shared.leaf_count() < 20 * COUNT);
+}
+
+/// Mixed affine hints can each win the prefix maximum at a distinct line
+/// length. A `min()` hint can also change its winning operand during a move.
+#[test]
+fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
+    const COUNT: usize = 128;
+    let gradient = |stretch: f32, capped: bool, hints: bool| {
+        let mut items = Vec::new();
+        for i in 0..COUNT {
+            let t = i as f32 / (COUNT - 1) as f32;
+            items.push(Item::Stop {
+                color: Color::BLACK.into(),
+                at: Some(LineOffset::fraction(0.1 * t)),
+            });
+            if hints && i + 1 < COUNT {
+                let at = LengthPercentage::px(96.0 * (1.0 - t * t) * stretch)
+                    + LengthPercentage::fraction(0.12 + 0.5 * t);
+                let at = if capped {
+                    LengthPercentage::min([at, LengthPercentage::fraction((0.3 + t) / stretch)])
+                } else {
+                    at
+                };
+                items.push(Item::Hint(LineOffset(at)));
+            }
+        }
+        Gradient::linear(Side::Right).with_items(items)
+    };
+    let positions = |g: &Gradient, width| {
+        let mut largest = f32::NEG_INFINITY;
+        g.items()
+            .iter()
+            .map(|item| {
+                let at = match item {
+                    Item::Stop { at: Some(at), .. } | Item::Hint(at) => at,
+                    Item::Stop { at: None, .. } => panic!("expected positioned stop"),
+                };
+                largest = largest.max(at.0.resolve(width));
+                largest
+            })
+            .collect::<Vec<_>>()
+    };
+    let start = Instant::now();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    for capped in [false, true] {
+        let m = Motion::new();
+        let k = key!();
+        let a = gradient(1.0, capped, true);
+        let b = gradient(2.0, capped, true);
+        let (_, shared) = animate(&m, k, curve, &a);
+        let (handle, _) = animate(&m, k, curve, &b);
+        assert!(shared.leaf_count() < 24 * COUNT);
+        let _ = m.tick(start);
+        for ms in [1_u64, 50, 99] {
+            let _ = m.tick(start + Duration::from_millis(ms));
+            let t = ms as f32 / 100.0;
+            let shown = handle.get();
+            for width in [12.0, 96.0, 195.0, 382.0, 600.0] {
+                let actual = positions(single(&shown), width);
+                let mut largest = f32::NEG_INFINITY;
+                for (index, at) in actual.into_iter().enumerate() {
+                    let j = (index / 2) as f32 / (COUNT - 1) as f32;
+                    let authored = if index % 2 == 0 {
+                        0.1 * j * width
+                    } else {
+                        let affine = 96.0 * (1.0 - j * j) * (1.0 + t) + (0.12 + 0.5 * j) * width;
+                        if capped {
+                            affine.min((0.3 + j) * (1.0 - 0.5 * t) * width)
+                        } else {
+                            affine
+                        }
+                    };
+                    largest = largest.max(authored);
+                    assert!(
+                        (at - largest).abs() < 0.001,
+                        "item {index}, width {width}: {at} vs {largest}"
+                    );
+                }
+            }
+        }
+        let before = handle.get();
+        let plain = gradient(1.0, capped, false);
+        let (handle, _) = animate(&m, k, curve, &plain);
+        for width in [64.0, 256.0, 512.0] {
+            assert_eq!(
+                positions(single(&before), width),
+                positions(single(&handle.get()), width)
+            );
+        }
+        let _ = m.tick(start + Duration::from_millis(149));
+        let _ = m.tick(start + Duration::from_millis(199));
+        let _ = animate(&m, k, curve, &plain);
+        assert_eq!(single(&handle.get()), &plain);
+        assert!(shared.leaf_count() < 9 * COUNT);
+    }
+}
+
 /// Review finding 4 for gradients and transitions: a changed curve with
 /// the same target reaches every leaf and a transition's progress.
 #[test]
@@ -1680,9 +2039,10 @@ impl crate::structured::Reader for AheadOf<'_> {
 /// The displayed velocity of a length state, resolved against `reference`:
 /// a central difference of its reads a millisecond either way.
 fn displayed_velocity(shared: &Shared<Animated>, state: &LpState, reference: f32) -> f32 {
-    use crate::structured::Structure;
+    let published = shared.published.load();
+    let live = published.state.first_live();
     let h = 1e-3;
-    let at = |dt: f32| LengthPercentage::read(state, &AheadOf(shared, dt)).resolve(reference);
+    let at = |dt: f32| live.placement_reader(&AheadOf(shared, dt))(state).resolve(reference);
     (at(h) - at(-h)) / (2.0 * h)
 }
 

@@ -86,6 +86,19 @@ fn fix_up_follows_the_seven_spec_examples() {
     }
 }
 
+#[test]
+fn hints_bound_implicit_stop_runs_after_clamping() {
+    let gradient = Gradient::linear(Side::Bottom)
+        .stop_at(RED, pct(40.0))
+        .hint(pct(20.0))
+        .stop(WHITE)
+        .stop(BLACK)
+        .hint(pct(70.0))
+        .stop(WHITE)
+        .stop(BLUE);
+    assert_eq!(positions(&gradient, 100.0), [40.0, 50.0, 60.0, 85.0, 100.0]);
+}
+
 /// Images 3 §3.1.1: `abs(W sin A) + abs(H cos A)`, and `to top right` on
 /// 200×100 makes the 50% stop meet the two other corners.
 #[test]

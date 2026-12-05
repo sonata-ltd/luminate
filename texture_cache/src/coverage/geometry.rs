@@ -66,6 +66,18 @@ impl DLine {
         &self.a * x + &self.b * y + &self.c
     }
 
+    /// Strict signs at the affine extrema exclude tangencies along pixel sides.
+    pub(crate) fn crosses(&self, px: i32, py: i32) -> bool {
+        let corner = |x: bool, y: bool| {
+            self.eval(
+                &Q::from_integer((i64::from(px) + i64::from(x)).into()),
+                &Q::from_integer((i64::from(py) + i64::from(y)).into()),
+            )
+        };
+        corner(self.a.is_negative(), self.b.is_negative()).is_negative()
+            && corner(self.a.is_positive(), self.b.is_positive()).is_positive()
+    }
+
     pub(crate) fn negated(&self) -> Self {
         Self {
             a: -self.a.clone(),

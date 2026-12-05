@@ -1,6 +1,6 @@
 //! Finish pass (A1, A2): a 3D context's pixels from D71-CORE's exact
 //! geometry, valued by a certified `f64` tier and decided exactly when that
-//! tier cannot (`coverage::run::evaluate_pixel`). Dense curved overlaps use
+//! tier cannot (`coverage::run::evaluate_pixel`). Dense arrangements use
 //! the fixed stratified coverage rule in `coverage::sampled`.
 //!
 //! **Geometry.** Each plane is a `coverage::geometry::Footprint`: its exact
@@ -573,6 +573,7 @@ struct Arcs {
 /// One present element of a pixel.
 struct Present {
     element: usize,
+    straight: std::ops::Range<usize>,
     /// Its arcs, when some reach the pixel and some chord or tangent
     /// crosses it.
     arcs: Option<Arcs>,
@@ -684,38 +685,48 @@ impl Context {
         fast::decide(Space::Encoded, &total)
     }
 
+    fn sampled_regions(&self, px: i32, py: i32, check_cuts: bool) -> Option<Regions> {
+        use crate::coverage::{partition::Visible, sampled};
+        let visible: Vec<_> = self
+            .elements
+            .iter()
+            .map(|e| Visible {
+                footprint: &e.footprint,
+                block: e.block,
+                painting: Some(e.painting),
+            })
+            .collect();
+        if check_cuts && !sampled::dense_cuts(&visible, px, py) {
+            // The conservative tier counted tangent lines. Exact clipping
+            // can discard them without walking through redundant cuts.
+            return None;
+        }
+        let list = sampled::regions(&visible, px, py)
+            .into_iter()
+            .map(|(members, count)| {
+                (
+                    F::point(f64::from(count) / f64::from(sampled::SAMPLES)),
+                    members,
+                )
+            })
+            .collect();
+        Some(Regions {
+            list,
+            slack: F::ZERO,
+        })
+    }
+
     /// The pixel `(px, py)` cut into regions of one covering set and one
     /// order, independent of any sample (finish pass GPUK: what the GPU
     /// folds): each region's area enclosed, its elements (indices into
     /// `elements`) front to back; `slack` encloses the area of cells found
     /// empty after rounding (`[0, Σ strips]`, valued at most one per
-    /// channel). Dense curved overlaps return exact sample counts divided by
+    /// channel). Dense arrangements return exact sample counts divided by
     /// the fixed number of strata. `None` defers to the exact partition.
     pub(crate) fn regions(&self, px: i32, py: i32, tol: f64) -> Option<Regions> {
-        use crate::coverage::{partition::Visible, sampled};
+        use crate::coverage::sampled;
         if sampled::dense(self.elements.iter().map(|e| &e.footprint), px, py) {
-            let visible: Vec<_> = self
-                .elements
-                .iter()
-                .map(|e| Visible {
-                    footprint: &e.footprint,
-                    block: e.block,
-                    painting: Some(e.painting),
-                })
-                .collect();
-            let list = sampled::regions(&visible, px, py)
-                .into_iter()
-                .map(|(members, count)| {
-                    (
-                        F::point(f64::from(count) / f64::from(sampled::SAMPLES)),
-                        members,
-                    )
-                })
-                .collect();
-            return Some(Regions {
-                list,
-                slack: F::ZERO,
-            });
+            return self.sampled_regions(px, py, false);
         }
         let mut present: Vec<Present> = Vec::new();
         let mut cuts: Vec<Cut> = Vec::new();
@@ -769,10 +780,15 @@ impl Context {
                     continue;
                 }
             }
+            let first = cuts.len();
             cuts.extend(own);
+            if cuts.len() > sampled::MAX_CUTS {
+                return self.sampled_regions(px, py, true);
+            }
             let bracketed = arcs.inner_empty || !arcs.inner.is_empty() || !arcs.outer.is_empty();
             present.push(Present {
                 element: index,
+                straight: first..cuts.len(),
                 arcs: bracketed.then_some(arcs),
             });
         }
@@ -785,31 +801,45 @@ impl Context {
         }
         // The pairs' constant orders, and their cuts where they cross.
         let n = present.len();
+        let mut fixed_wins = vec![0; n];
+        let first_pair = cuts.len();
         let mut constant: Vec<Vec<Order>> = vec![vec![None; n]; n];
         for i in 0..n {
             for j in i + 1..n {
                 let (ei, ej) = (present[i].element, present[j].element);
-                let Some(line) = self.pairs.get(&(ei, ej)) else {
-                    continue;
-                };
-                let line = (*line)?.at(px, py);
-                match line.side() {
-                    Side::In => constant[i][j] = Some(true),
-                    Side::Out => constant[i][j] = Some(false),
-                    Side::Cross => {
-                        let (line, strip) = line.fixed()?;
-                        cuts.push(Cut {
-                            line,
-                            strip,
-                            element: 0,
-                            kind: Kind::Pair(i, j),
-                        });
+                let front = match self.pairs.get(&(ei, ej)) {
+                    None => {
+                        let (a, b) = (&self.elements[ei], &self.elements[ej]);
+                        (a.block, a.painting) > (b.block, b.painting)
                     }
-                }
+                    Some(line) => {
+                        let line = (*line)?.at(px, py);
+                        match line.side() {
+                            Side::In => true,
+                            Side::Out => false,
+                            Side::Cross => {
+                                let (line, strip) = line.fixed()?;
+                                cuts.push(Cut {
+                                    line,
+                                    strip,
+                                    element: 0,
+                                    kind: Kind::Pair(i, j),
+                                });
+                                if cuts.len() > sampled::MAX_CUTS {
+                                    return self.sampled_regions(px, py, true);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+                fixed_wins[if front { i } else { j }] += 1;
+                constant[i][j] = Some(front);
             }
         }
         let walk = Walk {
-            context: self,
+            fixed_wins: &fixed_wins,
+            first_pair,
             present: &present,
             cuts: &cuts,
             constant: &constant,
@@ -969,7 +999,8 @@ pub(crate) struct Chord {
 
 /// The depth-first walk over the arrangement of one pixel's cuts.
 struct Walk<'a> {
-    context: &'a Context,
+    fixed_wins: &'a [usize],
+    first_pair: usize,
     present: &'a [Present],
     cuts: &'a [Cut],
     constant: &'a [Vec<Order>],
@@ -979,9 +1010,7 @@ impl Walk<'_> {
     /// Whether present element `i` is certainly outside the cell `signs`
     /// defines (so far).
     fn absent(&self, signs: &[i8], i: usize) -> bool {
-        self.cuts.iter().zip(signs).any(|(cut, &s)| {
-            s < 0 && cut.element == i && matches!(cut.kind, Kind::Straight | Kind::Outer)
-        })
+        signs[self.present[i].straight.clone()].contains(&-1)
     }
 
     fn walk(
@@ -1030,15 +1059,26 @@ impl Walk<'_> {
     fn leaf(&self, signs: &[i8], poly: &Poly, bound: f64, total: &mut Regions) -> Option<()> {
         let n = self.present.len();
         let member: Vec<bool> = (0..n).map(|i| !self.absent(signs, i)).collect();
-        // Front to back: the order is a tournament; count wins.
-        let mut wins = vec![0_usize; n];
-        for i in 0..n {
-            for j in i + 1..n {
-                if !member[i] || !member[j] {
-                    continue;
+        // Fixed pairs contribute the same wins to every face unless one
+        // member drops out. Recount only those losses and the crossing pairs.
+        let mut wins = self.fixed_wins.to_vec();
+        for (absent, _) in member.iter().enumerate().filter(|(_, inside)| !**inside) {
+            for (other, _) in member.iter().enumerate().filter(|(_, inside)| **inside) {
+                let (i, j) = (absent.min(other), absent.max(other));
+                if self.constant[i][j] == Some(i == other) {
+                    wins[other] -= 1;
                 }
-                let front = self.front(signs, i, j)?;
-                wins[if front { i } else { j }] += 1;
+            }
+        }
+        for (cut, &sign) in self.cuts[self.first_pair..]
+            .iter()
+            .zip(&signs[self.first_pair..])
+        {
+            if let Kind::Pair(i, j) = cut.kind
+                && member[i]
+                && member[j]
+            {
+                wins[if sign > 0 { i } else { j }] += 1;
             }
         }
         let mut order: Vec<usize> = (0..n).filter(|&i| member[i]).collect();
@@ -1140,27 +1180,5 @@ impl Walk<'_> {
             total.list.push((region, members));
         }
         Some(())
-    }
-
-    /// Whether present `i < j`: `i` is in front of `j` in the cell.
-    fn front(&self, signs: &[i8], i: usize, j: usize) -> Option<bool> {
-        let elements = &self.context.elements;
-        let (ei, ej) = (self.present[i].element, self.present[j].element);
-        if elements[ei].block != elements[ej].block {
-            // A4: blocks by painting order, the later in front.
-            return Some(elements[ei].block > elements[ej].block);
-        }
-        if !self.context.pairs.contains_key(&(ei, ej)) {
-            // One supporting plane (or none): painting order.
-            return Some(elements[ei].painting > elements[ej].painting);
-        }
-        if let Some(order) = self.constant[i][j] {
-            return Some(order);
-        }
-        self.cuts
-            .iter()
-            .zip(signs)
-            .find(|(cut, _)| cut.kind == Kind::Pair(i, j))
-            .map(|(_, &s)| s > 0)
     }
 }

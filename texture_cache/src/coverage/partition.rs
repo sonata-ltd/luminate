@@ -165,35 +165,38 @@ fn interior(poly: &[(Q, Q)]) -> (Q, Q) {
     )
 }
 
-/// The depth cells of the pixel for the present elements.
-pub(crate) fn cells(elements: &[Visible<'_>], present: &[usize], px: i32, py: i32) -> Vec<Cell> {
+/// Pair boundaries that actually cut the open pixel. Callers checking for
+/// constant order can stop at the first one, without constructing any cells.
+pub(super) fn depth_cuts<'a>(
+    elements: &'a [Visible<'_>],
+    present: &'a [usize],
+    px: i32,
+    py: i32,
+) -> impl Iterator<Item = DLine> + 'a {
+    present.iter().enumerate().flat_map(move |(n, &i)| {
+        present[n + 1..].iter().filter_map(move |&j| {
+            let (a, b) = (elements[i], elements[j]);
+            if a.block != b.block {
+                return None;
+            }
+            let (sa, sb) = a.footprint.order_supports(b.footprint);
+            let (sa, sb) = (sa?, sb?);
+            if sa == sb {
+                return None;
+            }
+            let line = sa.difference(sb, &super::q32(a.footprint.scale)?)?;
+            line.crosses(px, py).then_some(line)
+        })
+    })
+}
+
+fn cells(elements: &[Visible<'_>], present: &[usize], px: i32, py: i32) -> Vec<Cell> {
     let mut cells = vec![Cell {
         poly: square(px, py),
         lines: square_lines(px, py),
     }];
-    for (n, &i) in present.iter().enumerate() {
-        for &j in &present[n + 1..] {
-            let (a, b) = (&elements[i], &elements[j]);
-            if a.block != b.block {
-                continue;
-            }
-            let (Some(sa), Some(sb)) = a.footprint.order_supports(b.footprint) else {
-                continue;
-            };
-            if same_plane(sa, sb) {
-                continue;
-            }
-            let Some(s) = super::q32(a.footprint.scale) else {
-                continue;
-            };
-            let Some(line) = sa.difference(sb, &s) else {
-                continue;
-            };
-            if line.a.is_zero() && line.b.is_zero() {
-                continue;
-            }
-            cells = split(cells, &line);
-        }
+    for line in depth_cuts(elements, present, px, py) {
+        cells = split(cells, &line);
     }
     cells
 }
@@ -279,7 +282,7 @@ pub(crate) fn partition(
         let mut faces = vec![cell];
         for &i in &straight {
             for l in &elements[i].footprint.lines {
-                if !(l.a.is_zero() && l.b.is_zero()) {
+                if l.crosses(px, py) {
                     faces = split(faces, l);
                 }
             }

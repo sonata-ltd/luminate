@@ -15,7 +15,7 @@
 //! stage C reads every element of a pixel's tile, so how the work is cut
 //! into bands or draws never changes a byte (D80's proof). When the atlas
 //! for the whole context would pass the device's texture limit or
-//! [`ATLAS_BUDGET`], the context is drawn in bands of rows (spatial
+//! [`ATLAS_BUDGET`], the context is drawn in rectangular bands (spatial
 //! streaming), each complete. Data textures and render targets only: no
 //! storage buffers, no multisampling, no per-sample shading (the GL adapter
 //! case).
@@ -37,7 +37,7 @@ use iced_wgpu::wgpu;
 
 use crate::blend::counts;
 use crate::context::PreparedGpu;
-use crate::context::gpu_plan::{GpuPlan, TILE};
+use crate::context::gpu_plan::GpuPlan;
 
 const SHADER: &str = concat!(
     include_str!("shader/context.wgsl"),
@@ -175,7 +175,7 @@ thread_local! {
 
 /// Render one semantic segment, completing its spatial bands in order.
 /// The source views are retained by the primitive; output bands are
-/// disjoint. A later band reads only its untouched destination rows.
+/// disjoint. A later band reads only its untouched destination pixels.
 pub(crate) fn present_segment(
     renderer: &mut iced_wgpu::Renderer,
     clear: Option<iced_core::Color>,
@@ -329,7 +329,7 @@ struct ComposeParams {
     origin: [i32; 2],
     size: [u32; 2],
     tiles_x: u32,
-    data_width: u32,
+    data_shifts: u32,
     tiles_at: u32,
     entries_at: u32,
     lines_at: u32,
@@ -1317,10 +1317,9 @@ impl ContextPrimitive {
     }
 }
 
-/// One band of rows of a context: its own atlas layout.
+/// A disjoint rectangle of plan pixels with its own sample atlas layout.
 struct Band {
-    /// Rows of the plan, `[first, end)`.
-    rows: (u32, u32),
+    bounds: [u32; 4],
     /// Its sample draws: each plane's vertex range.
     draws: Vec<(usize, std::ops::Range<u32>)>,
     /// Atlas locations of each element in this band, for flagged reads.
@@ -1376,6 +1375,8 @@ pub(crate) struct ContextPipeline {
     tables: wgpu::Buffer,
     destination: Option<crate::blend::Destination>,
     format: wgpu::TextureFormat,
+    /// Device packing dimension, reducible for atlas and plan paging tests.
+    packing_limit: u32,
     stride: u64,
     compose_stride: u64,
     drawn: HashMap<u64, Arc<Drawn>>,
@@ -1391,63 +1392,37 @@ pub(crate) struct ContextPipeline {
     timer: Option<crate::timing::Timer>,
 }
 
-/// A texture of `pool` at least `width × height`, taken out of it, or a new
-/// one (sizes rounded up, so that a growing context does not allocate every
-/// frame).
-fn take(
+/// Reuse an exact descriptor so a previous large frame cannot inflate a small one.
+fn take_texture(
     pool: &mut Vec<wgpu::Texture>,
     device: &wgpu::Device,
     label: &str,
     usage: wgpu::TextureUsages,
-    width: u32,
-    height: u32,
-    limit: u32,
-) -> wgpu::Texture {
-    take_format(pool, device, label, usage, (width, height), limit, ATLAS)
-}
-
-fn take_format(
-    pool: &mut Vec<wgpu::Texture>,
-    device: &wgpu::Device,
-    label: &str,
-    usage: wgpu::TextureUsages,
-    size: (u32, u32),
-    limit: u32,
+    size: wgpu::Extent3d,
     format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
-    let (width, height) = size;
-    if let Some(at) = pool.iter().position(|texture| {
-        if format == wgpu::TextureFormat::R32Uint {
-            texture.width() == width && texture.height() == height
-        } else {
-            texture.width() >= width && texture.height() >= height
-        }
-    }) {
+    let wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: layers,
+    } = size;
+    if let Some(at) = pool.iter().position(|t| t.size() == size) {
         if crate::timing::cpu_enabled() {
             eprintln!(
-                "overview texture pool: reuse {label} requested={width}x{height} actual={}x{} format={format:?}",
-                pool[at].width(),
-                pool[at].height()
+                "overview texture pool: reuse {label} actual={width}x{height} layers={layers} format={format:?}"
             );
         }
         return pool.swap_remove(at);
     }
-    let round = |v: u32| v.next_multiple_of(256).min(limit).max(v);
     if crate::timing::cpu_enabled() {
         eprintln!(
-            "overview texture pool: allocate {label} requested={width}x{height} actual={}x{} format={format:?} retained={}",
-            round(width),
-            round(height),
+            "overview texture pool: allocate {label} actual={width}x{height} layers={layers} format={format:?} retained={}",
             pool.len()
         );
     }
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
-            width: round(width),
-            height: round(height),
-            depth_or_array_layers: 1,
-        },
+        size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -1455,6 +1430,26 @@ fn take_format(
         usage,
         view_formats: &[],
     })
+}
+
+/// Retain up to four recently returned descriptors per kind. Budgets
+/// apply to idle texel payload per pipeline, including old frames.
+fn trim_pool(pool: &mut Vec<wgpu::Texture>, mut bytes: u64) {
+    pool.reverse();
+    let mut count = 0;
+    pool.retain(|t| {
+        let cost = u64::from(t.width())
+            * u64::from(t.height())
+            * u64::from(t.depth_or_array_layers())
+            * u64::from(t.format().block_copy_size(None).unwrap());
+        if count == 4 || cost > bytes {
+            return false;
+        }
+        bytes -= cost;
+        count += 1;
+        true
+    });
+    pool.reverse();
 }
 
 /// The sample atlas's format: `f32` bits, stored exactly.
@@ -1471,7 +1466,11 @@ impl Pipeline for ContextPipeline {
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
+                view_dimension: if binding == 4 {
+                    wgpu::TextureViewDimension::D2Array
+                } else {
+                    wgpu::TextureViewDimension::D2
+                },
                 multisampled: false,
             },
             count: None,
@@ -1550,6 +1549,7 @@ impl Pipeline for ContextPipeline {
             tables,
             destination: None,
             format,
+            packing_limit: device.limits().max_texture_dimension_2d,
             stride: alignment.max(PARAMS_SIZE).next_multiple_of(alignment),
             compose_stride: alignment.max(COMPOSE_SIZE).next_multiple_of(alignment),
             drawn: HashMap::new(),
@@ -1582,17 +1582,12 @@ impl Pipeline for ContextPipeline {
             if Some(id) != retained {
                 self.atlas_pool.push(drawn.atlas_texture.clone());
                 self.mask_pool.push(drawn.mask_texture.clone());
-                self.data_pool.extend(drawn.data.clone());
+                self.data_pool.extend(drawn.data.iter().cloned());
             }
         }
-        // Keep a few of each: as many as a frame's contexts used.
-        let keep = |pool: &mut Vec<wgpu::Texture>| {
-            pool.sort_by_key(|t| std::cmp::Reverse(u64::from(t.width()) * u64::from(t.height())));
-            pool.truncate(4);
-        };
-        keep(&mut self.atlas_pool);
-        keep(&mut self.mask_pool);
-        keep(&mut self.data_pool);
+        trim_pool(&mut self.atlas_pool, 8 << 20);
+        trim_pool(&mut self.mask_pool, 2 << 20);
+        trim_pool(&mut self.data_pool, 6 << 20);
     }
 }
 
@@ -1677,7 +1672,7 @@ impl ContextPipeline {
             blend: fixed.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        if sample {
+        if sample && shader_source::writes_mask(features) {
             targets.push(Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::R32Uint,
                 blend: None,
@@ -1827,12 +1822,18 @@ fn exact_pipeline_does_not_construct_fixed_function_variant() {
     );
 }
 
+struct PackedRegions {
+    places: Vec<(u32, u32)>,
+    size: iced_core::Size<u32>,
+}
+
 /// `regions` (width, height) packed into shelves `width` wide: each one's
-/// corner, and the height used; `None` past `height`.
-fn pack(regions: &[(u32, u32)], width: u32, height: u32) -> Option<(Vec<(u32, u32)>, u32)> {
+/// corner and the occupied extent; `None` past `height`.
+fn pack(regions: &[(u32, u32)], width: u32, height: u32) -> Option<PackedRegions> {
     let mut order: Vec<usize> = (0..regions.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(regions[i].1));
     let mut places = vec![(0, 0); regions.len()];
+    let mut used_width = 0;
     let (mut x, mut y, mut shelf) = (0_u32, 0_u32, 0_u32);
     for i in order {
         let (w, h) = regions[i];
@@ -1849,12 +1850,16 @@ fn pack(regions: &[(u32, u32)], width: u32, height: u32) -> Option<(Vec<(u32, u3
         }
         places[i] = (x, y);
         x += w;
+        used_width = used_width.max(x);
         shelf = shelf.max(h);
         if y + shelf > height {
             return None;
         }
     }
-    Some((places, y + shelf))
+    Some(PackedRegions {
+        places,
+        size: iced_core::Size::new(used_width, y + shelf),
+    })
 }
 
 impl Primitive for ContextPrimitive {
@@ -2038,69 +2043,53 @@ impl Primitive for ContextPrimitive {
         // Each element's region: the plan pixels its samples may be read at.
         let (sample_entries, filtered_entries) = self.sample_entries();
         let regions: Vec<[u32; 4]> = sample_entries.iter().map(|(_, region)| *region).collect();
-        // Bands: the whole plan, else halved until every band's atlas fits
-        // (spatial streaming; never a partial store).
-        let budget = match self.budget {
-            0 => ATLAS_BUDGET,
-            forced => forced,
-        };
         let atlas_width = if host {
             width
         } else {
-            limit.min(4096.max(width))
+            pipeline.packing_limit.min(4096.max(width))
         };
-        let atlas_rows = limit.min((budget / u64::from(atlas_width)).max(1) as u32);
-        let mut band_height = height.div_ceil(TILE as u32) * TILE as u32;
-        // Every fragment may be flagged. Stream enough rows that its
-        // report fits the actual storage-binding limit, without dropping
-        // any pixel or limiting the scene.
-        let report_rows = ((u64::from(device.limits().max_storage_buffer_binding_size)
+        let atlas_rows =
+            (budget / u64::from(atlas_width)).clamp(1, u64::from(pipeline.packing_limit)) as u32;
+        let report_pixels = (u64::from(device.limits().max_storage_buffer_binding_size)
             - REPORT_SIZE)
-            / (u64::from(width) * self.report_entry_bytes()))
-        .max(1);
-        band_height = band_height.min(report_rows as u32);
-        let layout = loop {
-            let mut bands = Vec::new();
-            let mut fits = true;
-            let mut first = 0;
-            while first < height {
-                let end = (first + band_height).min(height);
-                let sizes: Vec<(u32, u32)> = regions
-                    .iter()
-                    .map(|[rx0, ry0, rx1, ry1]| {
-                        let (top, bottom) = ((*ry0).max(first), (*ry1).min(end));
-                        if bottom > top && rx1 > rx0 {
-                            (rx1 - rx0, bottom - top)
-                        } else {
-                            (0, 0)
-                        }
-                    })
-                    .collect();
-                match pack(&sizes, atlas_width, atlas_rows) {
-                    Some((places, used)) => bands.push(((first, end), sizes, places, used)),
-                    None => {
-                        fits = false;
-                        break;
-                    }
-                }
-                first = end;
+            / self.report_entry_bytes();
+        let mut pending = vec![[0, 0, width, height]];
+        let mut layout = Vec::new();
+        let mut atlas_size = wgpu::Extent3d::default();
+        while let Some(bounds @ [left, top, right, bottom]) = pending.pop() {
+            let sizes: Vec<_> = regions
+                .iter()
+                .map(|&[x0, y0, x1, y1]| {
+                    (
+                        x1.min(right).saturating_sub(x0.max(left)),
+                        y1.min(bottom).saturating_sub(y0.max(top)),
+                    )
+                })
+                .collect();
+            let pixels = u64::from(right - left) * u64::from(bottom - top);
+            // A single pixel is the indivisible unit of composition. If a
+            // forced budget cannot hold its operands, use the rows they need.
+            let rows = if pixels == 1 { limit } else { atlas_rows };
+            if pixels <= report_pixels
+                && let Some(packed) = pack(&sizes, atlas_width, rows)
+            {
+                atlas_size.width = atlas_size.width.max(packed.size.width);
+                atlas_size.height = atlas_size.height.max(packed.size.height);
+                layout.push((bounds, sizes, packed.places));
+            } else if bottom - top > 1 {
+                let mid = top + (bottom - top) / 2;
+                pending.extend([[left, mid, right, bottom], [left, top, right, mid]]);
+            } else {
+                assert!(right - left > 1, "one pixel must fit the sample atlas");
+                let mid = left + (right - left) / 2;
+                pending.extend([[mid, top, right, bottom], [left, top, mid, bottom]]);
             }
-            if fits {
-                break Some(bands);
-            }
-            if band_height == 1 {
-                break None;
-            }
-            band_height = (band_height / 2).max(1);
-        };
-        let Some(layout) = layout else {
-            log::error!(
-                "a 3D rendering context's samples for one row of {width} device pixels do not fit \
-                 a {atlas_width}x{atlas_rows} atlas; it is not drawn"
-            );
-            return;
-        };
-        let atlas_height = layout.iter().map(|band| band.3).max().unwrap_or(1).max(1);
+        }
+        let max_pixels = layout
+            .iter()
+            .map(|([x0, y0, x1, y1], ..)| u64::from(x1 - x0) * u64::from(y1 - y0))
+            .max()
+            .unwrap_or(0);
 
         // The data texture: the plan, then each band's element places.
         let mut texels = if host {
@@ -2118,13 +2107,13 @@ impl Primitive for ContextPrimitive {
             members_at,
         ] = plan.sections;
         let mut elements_at = Vec::with_capacity(layout.len());
-        for (rows, _, places, _) in &layout {
+        for (bounds, _, places) in &layout {
             elements_at.push(texels.len() as u32);
             for (index, region) in regions.iter().enumerate() {
                 let (ax, ay) = places[index];
                 // Atlas pixel of plan pixel `rel`: `(ax, ay) + rel − corner`,
                 // the corner being the region's first pixel in this band.
-                texels.push([ax, ay, region[0], region[1].max(rows.0)]);
+                texels.push([ax, ay, region[0].max(bounds[0]), region[1].max(bounds[1])]);
                 let mut op = match self.ops[sample_entries[index].0 % self.planes.len()] {
                     crate::runs::RunOp::Over => [0; 4],
                     crate::runs::RunOp::Replace { opacity } => {
@@ -2171,74 +2160,102 @@ impl Primitive for ContextPrimitive {
                 texels.push(op);
             }
         }
-        let data_width = limit.min(2048);
-        let data_rows = (texels.len() as u32).div_ceil(data_width).max(1);
-        if data_rows > limit {
-            log::error!("a 3D rendering context's plan exceeds a data texture; it is not drawn");
-            return;
-        }
+        // The plan and per-band addresses form one linear texel stream.
+        // Spill it across array layers when it exceeds one device texture.
+        let side = 1u32 << pipeline.packing_limit.ilog2();
+        let max_width = if texels.len() > (2048 * u64::from(side)) as usize {
+            side
+        } else {
+            side.min(2048)
+        };
+        // datum() uses bit shifts for addressing. Only the final row can
+        // be partial, including a small plan that fits entirely in one row.
+        let data_width = texels
+            .len()
+            .clamp(1, max_width as usize)
+            .next_power_of_two() as u32;
+        let data_shifts = data_width.ilog2() | (side.ilog2() << 8);
         let data = (!host).then(|| {
-            texels.resize((data_width * data_rows) as usize, [0; 4]);
-            let data = take(
+            let row = data_width as usize;
+            let rows = texels.len().div_ceil(row).max(1);
+            texels.resize(rows * row, [0; 4]);
+            let layers = rows.div_ceil(side as usize) as u32;
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let label = "iced_texture_cache context plan";
+            let data = take_texture(
                 &mut pipeline.data_pool,
                 device,
-                "iced_texture_cache context plan",
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                data_width,
-                data_rows,
-                limit,
-            );
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &data,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&texels),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(data_width * 16),
-                    rows_per_image: Some(data_rows),
-                },
+                label,
+                usage,
                 wgpu::Extent3d {
                     width: data_width,
-                    height: data_rows,
-                    depth_or_array_layers: 1,
+                    height: rows.min(side as usize) as u32,
+                    depth_or_array_layers: layers,
                 },
+                ATLAS,
             );
+            for (layer, page) in texels.chunks(row * side as usize).enumerate() {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &data,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice(page),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(data_width * 16),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: data_width,
+                        height: (page.len() / row) as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             data
         });
-        let data_view = data
-            .as_ref()
-            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let data_view = data.as_ref().map(|texture| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
         // Every atlas texel read was written by this frame's stage S first:
         // what a reused atlas held before is never read.
-        let atlas_texture = take(
+        let atlas_texture = take_texture(
             &mut pipeline.atlas_pool,
             device,
             "iced_texture_cache context samples",
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            atlas_width,
-            atlas_height,
-            limit,
+            atlas_size,
+            ATLAS,
         );
-        let atlas_size = (atlas_texture.width(), atlas_texture.height());
         let atlas = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
         // The canonical f32 warp mask is an independent operand. Storing
         // its bits preserves every value; colour's fixed24 encoding is
         // deliberately not reused for this mask.
-        let mask_texture = take_format(
+        let writes_mask = shader_source::writes_mask(sample_features);
+        let mask_texture = take_texture(
             &mut pipeline.mask_pool,
             device,
             "iced_texture_cache context masks",
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            atlas_size,
-            limit,
+            if writes_mask {
+                atlas_size
+            } else {
+                wgpu::Extent3d::default()
+            },
             wgpu::TextureFormat::R32Uint,
         );
         let mask = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2250,7 +2267,7 @@ impl Primitive for ContextPrimitive {
         // Stage S's quads: per band, per element with a texture.
         let mut vertices: Vec<[f32; 6]> = Vec::new();
         let mut band_draws = Vec::with_capacity(layout.len());
-        for (rows, sizes, places, _) in &layout {
+        for (bounds, sizes, places) in &layout {
             let mut owner_rows = owner_rows::Rows::new(owners_trace);
             let mut draws = Vec::new();
             for (index, (plane, _)) in sample_entries.iter().enumerate() {
@@ -2267,8 +2284,8 @@ impl Primitive for ContextPrimitive {
                 let region = regions[index];
                 // From an atlas pixel to its device-grid pixel.
                 let shift = [
-                    (plan.origin[0] + region[0] as i32 - ax as i32) as f32,
-                    (plan.origin[1] + region[1].max(rows.0) as i32 - ay as i32) as f32,
+                    (plan.origin[0] + region[0].max(bounds[0]) as i32 - ax as i32) as f32,
+                    (plan.origin[1] + region[1].max(bounds[1]) as i32 - ay as i32) as f32,
                 ];
                 let mut quad = |source, left: u32, top: u32, right: u32, bottom: u32| {
                     let start = u32::try_from(vertices.len()).expect("sample vertex address");
@@ -2279,8 +2296,8 @@ impl Primitive for ContextPrimitive {
                             y,
                             shift[0],
                             shift[1],
-                            atlas_size.0 as f32,
-                            atlas_size.1 as f32,
+                            atlas_size.width as f32,
+                            atlas_size.height as f32,
                         ]);
                     }
                     draws.push((
@@ -2424,7 +2441,7 @@ impl Primitive for ContextPrimitive {
                 origin: [origin.0 as i32, origin.1 as i32],
                 size: [width, height],
                 tiles_x: plan.tiles_x,
-                data_width,
+                data_shifts,
                 tiles_at,
                 entries_at,
                 lines_at,
@@ -2436,7 +2453,8 @@ impl Primitive for ContextPrimitive {
                 flags: u32::from(self.mark)
                     | (u32::from(self.groups.iter().any(Option::is_some)) << 2)
                     | (u32::from(self.force_cpu) << 1)
-                    | (u32::from(self.scope_over_target) << 3),
+                    | (u32::from(self.scope_over_target) << 3)
+                    | (u32::from(writes_mask) << 4),
                 marker: self.marker.map_or(0, |m| m as u32 + 1),
             };
             chunk[..COMPOSE_SIZE as usize].copy_from_slice(bytemuck::bytes_of(&params));
@@ -2451,10 +2469,7 @@ impl Primitive for ContextPrimitive {
             size: if host {
                 REPORT_SIZE
             } else {
-                REPORT_SIZE
-                    + u64::from(width)
-                        * u64::from(band_height.min(height))
-                        * self.report_entry_bytes()
+                REPORT_SIZE + max_pixels * self.report_entry_bytes()
             },
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
@@ -2487,8 +2502,8 @@ impl Primitive for ContextPrimitive {
             .iter()
             .zip(band_draws)
             .enumerate()
-            .map(|(band, ((rows, _, places, _), draws))| Band {
-                rows: *rows,
+            .map(|(band, ((bounds, _, places), draws))| Band {
+                bounds: *bounds,
                 draws,
                 places: places.clone(),
                 compose: data_view.as_ref().map(|view| {
@@ -2647,18 +2662,18 @@ impl Primitive for ContextPrimitive {
         });
         for index in indices {
             let band = &drawn.bands[index];
-            // The band's rows in the target, within the scissor.
-            let top = (drawn.origin.1 + i64::from(band.rows.0)).clamp(i64::from(y0), i64::from(y1))
-                as u32;
-            let bottom = (drawn.origin.1 + i64::from(band.rows.1))
-                .clamp(i64::from(y0), i64::from(y1)) as u32;
-            if bottom <= top {
+            // Convert both axes from the plan's grid to the clipped target.
+            let [left, top, right, bottom] = band.bounds;
+            let x = |p| (drawn.origin.0 + i64::from(p)).clamp(i64::from(x0), i64::from(x1)) as u32;
+            let y = |p| (drawn.origin.1 + i64::from(p)).clamp(i64::from(y0), i64::from(y1)) as u32;
+            let (left, top, right, bottom) = (x(left), y(top), x(right), y(bottom));
+            if right <= left || bottom <= top {
                 continue;
             }
             let clip = Rectangle {
-                x: x0,
+                x: left,
                 y: top,
-                width: x1 - x0,
+                width: right - left,
                 height: bottom - top,
             };
             if !drawn.host {
@@ -2670,28 +2685,30 @@ impl Primitive for ContextPrimitive {
             // Stage S.
             let timer = crate::timing::begin(pipeline.timer.as_ref(), "context samples");
             {
+                let attachments = [
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &drawn.atlas,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &drawn.mask,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ];
+                let count = 1 + usize::from(shader_source::writes_mask(drawn.sample_features));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_texture_cache context samples"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &drawn.atlas,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &drawn.mask,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
+                    color_attachments: &attachments[..count],
                     depth_stencil_attachment: None,
                     timestamp_writes: crate::timing::writes(timer.as_ref()),
                     occlusion_query_set: None,
@@ -2758,7 +2775,7 @@ impl Primitive for ContextPrimitive {
                     pass.set_bind_group(1, &pipeline.tables_group, &[]);
                 }
                 pass.set_bind_group(0, band.compose.as_ref().expect("prepared composition"), &[]);
-                pass.set_scissor_rect(x0, top, x1 - x0, bottom - top);
+                pass.set_scissor_rect(clip.x, clip.y, clip.width, clip.height);
                 pass.draw(0..3, 0..1);
                 drop(pass);
                 crate::timing::finish(timer, encoder);

@@ -2,12 +2,13 @@
 //! `iced_widget` 0.14's `keyed::column` (MIT), adapted to report how it
 //! draws (see [`crate::report`]).
 //!
-//! The same widget and API as `iced::widget::keyed::Column`. What it
+//! Like `iced::widget::keyed::Column`, with hashable keys for state matching. What it
 //! reports, as it draws (`iced_widget` 0.14 `keyed/column.rs` `draw`): every
 //! child, handed the viewport it was handed — it culls nothing, opens no
 //! layer and translates nothing. A stock keyed column in a layer's content
 //! works the same, but makes the layer draw all of its content.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 
 use iced_core::layout;
 use iced_core::mouse;
@@ -23,9 +24,12 @@ use iced_core::{
 use crate::report::{self, ChildReport, DrawReport, DrawReporting};
 
 /// A container that distributes its contents vertically while keeping continuity.
+///
+/// On reorder, a child's state follows its key. Repeated keys match their
+/// previous occurrences in order. Matching takes expected linear time.
 pub struct Column<'a, Key, Message, Theme = iced_core::Theme, Renderer = crate::Renderer>
 where
-    Key: Copy + PartialEq,
+    Key: Copy + Eq + Hash,
 {
     spacing: f32,
     padding: Padding,
@@ -39,7 +43,7 @@ where
 
 impl<'a, Key, Message, Theme, Renderer> Column<'a, Key, Message, Theme, Renderer>
 where
-    Key: Copy + PartialEq,
+    Key: Copy + Eq + Hash,
     Renderer: iced_core::Renderer,
 {
     /// Creates an empty [`Column`].
@@ -180,7 +184,7 @@ where
 
 impl<Key, Message, Renderer> Default for Column<'_, Key, Message, Renderer>
 where
-    Key: Copy + PartialEq,
+    Key: Copy + Eq + Hash,
     Renderer: iced_core::Renderer,
 {
     fn default() -> Self {
@@ -190,7 +194,7 @@ where
 
 struct State<Key>
 where
-    Key: Copy + PartialEq,
+    Key: Copy + Eq + Hash,
 {
     keys: Vec<Key>,
 }
@@ -199,7 +203,7 @@ impl<Key, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Column<'_, Key, Message, Theme, Renderer>
 where
     Renderer: iced_core::Renderer + crate::TextureRenderer,
-    Key: Copy + PartialEq + 'static,
+    Key: Copy + Eq + Hash + 'static,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State<Key>>()
@@ -222,17 +226,22 @@ where
             return;
         }
 
-        // Consume each old tree at most once. With repeated keys, the first
-        // remaining occurrence wins. Unchanged runs consume the queue's front.
-        let mut previous: VecDeque<_> = state.keys.drain(..).zip(tree.children.drain(..)).collect();
+        let mut previous = HashMap::with_capacity(state.keys.len());
+        for (key, child) in state.keys.drain(..).zip(tree.children.drain(..)) {
+            previous
+                .entry(key)
+                .or_insert_with(VecDeque::new)
+                .push_back(child);
+        }
+
         for (key, child) in self.keys.iter().zip(&self.children) {
-            let next = if let Some(index) = previous.iter().position(|(old, _)| old == key) {
-                let (_, mut matched) = previous.remove(index).unwrap();
-                matched.diff(child);
-                matched
-            } else {
-                Tree::new(child)
-            };
+            let next =
+                if let Some(mut matched) = previous.get_mut(key).and_then(VecDeque::pop_front) {
+                    matched.diff(child);
+                    matched
+                } else {
+                    Tree::new(child)
+                };
             tree.children.push(next);
         }
         state.keys.extend_from_slice(&self.keys);
@@ -369,7 +378,7 @@ where
 impl<'a, Key, Message, Theme, Renderer> From<Column<'a, Key, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
-    Key: Copy + PartialEq + 'static,
+    Key: Copy + Eq + Hash + 'static,
     Message: 'a,
     Theme: 'a,
     Renderer: iced_core::Renderer + crate::TextureRenderer + 'a,
@@ -382,7 +391,7 @@ where
 impl<Key, Message, Theme, Renderer> DrawReporting<Renderer>
     for Column<'_, Key, Message, Theme, Renderer>
 where
-    Key: Copy + PartialEq + 'static,
+    Key: Copy + Eq + Hash + 'static,
     Renderer: iced_core::Renderer + crate::TextureRenderer,
 {
     fn draw_report(&self, _tree: &Tree, layout: Layout<'_>) -> DrawReport {
@@ -414,7 +423,7 @@ pub fn column<'a, Key, Message, Theme, Renderer>(
     children: impl IntoIterator<Item = (Key, Element<'a, Message, Theme, Renderer>)>,
 ) -> Column<'a, Key, Message, Theme, Renderer>
 where
-    Key: Copy + PartialEq,
+    Key: Copy + Eq + Hash,
     Renderer: iced_core::Renderer,
 {
     Column::with_children(children)

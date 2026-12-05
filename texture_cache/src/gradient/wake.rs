@@ -24,74 +24,31 @@
 //! Without either, the CPU's raster stays until the window draws again for
 //! any other reason (an event, an animation, a message).
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
-
 use iced_runtime::futures::Subscription;
 use iced_runtime::futures::futures::stream::{self, Stream};
 use iced_runtime::{Action, Task, task, window};
 
-/// Builds finished so far, and who waits for the next.
-struct Builds {
-    finished: u64,
-    waiting: Vec<Waker>,
-}
+use crate::wake::WakeSignal;
 
-static BUILDS: Mutex<Builds> = Mutex::new(Builds {
-    finished: 0,
-    waiting: Vec::new(),
-});
+static BUILDS: WakeSignal = WakeSignal::new();
 
 /// Builds finished so far in the process.
 pub(crate) fn finished() -> u64 {
-    BUILDS.lock().map_or(0, |builds| builds.finished)
+    BUILDS.revision()
 }
 
 /// A pipeline built in the background is ready (or failed): wakes whatever
 /// waits.
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))] // only `wgpu` builds pipelines
 pub(crate) fn notify() {
-    let waiting = match BUILDS.lock() {
-        Ok(mut builds) => {
-            builds.finished += 1;
-            std::mem::take(&mut builds.waiting)
-        }
-        Err(_) => return,
-    };
-    for waker in waiting {
-        waker.wake();
-    }
-}
-
-/// Resolves with the count of builds finished once it is past `seen`.
-struct Past {
-    seen: u64,
-}
-
-impl Future for Past {
-    type Output = u64;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<u64> {
-        let Ok(mut builds) = BUILDS.lock() else {
-            return Poll::Pending;
-        };
-        if builds.finished != self.seen {
-            return Poll::Ready(builds.finished);
-        }
-        if !builds.waiting.iter().any(|w| w.will_wake(context.waker())) {
-            builds.waiting.push(context.waker().clone());
-        }
-        Poll::Pending
-    }
+    BUILDS.notify();
 }
 
 /// One item per gradient pipeline finished in the background (coalesced:
 /// builds finished before the stream is polled again give one item).
 fn builds() -> impl Stream<Item = ()> {
     stream::unfold(finished(), |seen| async move {
-        let now = Past { seen }.await;
+        let now = BUILDS.changed_after(seen).await;
         Some(((), now))
     })
 }
@@ -135,6 +92,7 @@ pub fn wake_on_pipelines<Message: Send + 'static>() -> Task<Message> {
 mod tests {
     use super::*;
     use iced_runtime::futures::futures::{StreamExt as _, executor::block_on};
+    use std::task::{Context, Waker};
 
     #[test]
     fn wake_task_redraws_for_each_batch_on_a_bounded_stack() {

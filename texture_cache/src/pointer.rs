@@ -1,7 +1,9 @@
 //! Positions embedded in input events. A batch of events can share a cursor,
 //! and a captured drag can still receive moves while the cursor is unavailable.
 
-use iced_core::{Event, Point, Vector, mouse, touch};
+use iced_core::{Event, Point, Vector, mouse, touch, window};
+
+use crate::texture_cache::TextureCacheId;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Pointer {
@@ -50,6 +52,61 @@ impl Pointer {
             Self::Lift(id) | Self::Lost(id) => Self::Lost(id).at(origin),
             _ => Event::Mouse(mouse::Event::CursorLeft),
         }
+    }
+}
+
+/// Presses that can start independent drags inside one 3D context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Contact {
+    Mouse(mouse::Button),
+    Touch(touch::Finger),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Captures(Vec<(Contact, TextureCacheId)>);
+
+impl Captures {
+    pub(crate) fn claim(&mut self, contact: Contact, owner: TextureCacheId) {
+        self.0.retain(|(key, _)| *key != contact);
+        self.0.push((contact, owner));
+    }
+
+    fn take(&mut self, contact: Contact) -> Option<TextureCacheId> {
+        let index = self.0.iter().position(|(key, _)| *key == contact)?;
+        Some(self.0.remove(index).1)
+    }
+
+    /// Hit-test a new press. Moves and the final sample follow its owner.
+    pub(crate) fn route(&mut self, event: &Event) -> (Option<Contact>, Option<TextureCacheId>) {
+        let press = match *event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => Contact::Mouse(button),
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => Contact::Touch(id),
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let owner = self
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| matches!(key, Contact::Mouse(_)));
+                return (None, owner.map(|(_, id)| *id));
+            }
+            Event::Touch(touch::Event::FingerMoved { id, .. }) => {
+                let owner = self.0.iter().find(|(key, _)| *key == Contact::Touch(id));
+                return (None, owner.map(|(_, id)| *id));
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                return (None, self.take(Contact::Mouse(button)));
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) => return (None, self.take(Contact::Touch(id))),
+            Event::Window(window::Event::Unfocused) => {
+                self.0.clear();
+                return (None, None);
+            }
+            _ => return (None, None),
+        };
+        self.take(press);
+        (Some(press), None)
     }
 }
 

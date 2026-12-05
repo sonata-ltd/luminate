@@ -1,7 +1,7 @@
 //! `<length-percentage>`: an affine `calc(px + %)`, or an expression with
 //! `min()`, `max()` and `clamp()`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{Length, Offset};
 use crate::structured::{Leaf, Leaves, Reader, Structure};
@@ -42,14 +42,109 @@ struct Calc {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
+    Prefix(Prefix),
     Min(Arc<[LengthPercentage]>),
     Max(Arc<[LengthPercentage]>),
     Clamp(Arc<[LengthPercentage; 3]>),
 }
 
+/// All specified positions of one gradient in CSS fix-up order. Every
+/// prefix uses the same operands. A resolution at a new line length
+/// computes all of its maxima in one pass.
+#[derive(Debug)]
+pub(crate) struct PrefixValues {
+    pub(crate) operands: Vec<LengthPercentage>,
+    summaries: Vec<(bool, bool, bool, usize)>,
+    bound: bool,
+    resolved: Mutex<Option<(u32, Vec<f32>)>>,
+}
+
+impl PrefixValues {
+    pub(crate) fn bound(operands: Vec<LengthPercentage>) -> Arc<Self> {
+        Self::new(operands, true)
+    }
+
+    pub(crate) fn snapshot(operands: Vec<LengthPercentage>) -> Arc<Self> {
+        Self::new(operands, false)
+    }
+
+    fn new(operands: Vec<LengthPercentage>, bound: bool) -> Arc<Self> {
+        let mut summary = (true, false, false, 0_usize);
+        let summaries = operands
+            .iter()
+            .map(|value| {
+                let (px, pct) = value.parts();
+                summary.0 &= value.is_finite();
+                summary.1 |= px;
+                summary.2 |= pct;
+                summary.3 = summary.3.saturating_add(value.node_count());
+                summary
+            })
+            .collect();
+        Arc::new(Self {
+            operands,
+            bound,
+            summaries,
+            resolved: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn maximum(self: &Arc<Self>, index: usize) -> LengthPercentage {
+        LengthPercentage(Repr::Calc(Arc::new(Calc {
+            affine: Offset::ZERO,
+            terms: vec![(
+                1.0,
+                Node::Prefix(Prefix {
+                    values: Arc::clone(self),
+                    index,
+                }),
+            )],
+        })))
+    }
+
+    fn resolve(&self, index: usize, reference: f32) -> f32 {
+        let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((key, values)) = &*cache
+            && *key == reference.to_bits()
+        {
+            return values[index];
+        }
+        let mut largest = f32::NEG_INFINITY;
+        let values: Vec<_> = self
+            .operands
+            .iter()
+            .map(|at| {
+                largest = largest.max(at.resolve(reference));
+                largest
+            })
+            .collect();
+        let value = values[index];
+        *cache = Some((reference.to_bits(), values));
+        value
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Prefix {
+    values: Arc<PrefixValues>,
+    index: usize,
+}
+
+impl PartialEq for Prefix {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+            && (Arc::ptr_eq(&self.values, &other.values)
+                || (!self.values.bound
+                    && !other.values.bound
+                    && self.values.operands[..=self.index]
+                        == other.values.operands[..=other.index]))
+    }
+}
+
 impl Node {
     fn resolve(&self, reference: f32) -> f32 {
         match self {
+            Self::Prefix(prefix) => prefix.values.resolve(prefix.index, reference),
             Self::Min(items) => items
                 .iter()
                 .map(|item| item.resolve(reference))
@@ -69,6 +164,10 @@ impl Node {
 
     fn children(&self) -> &[LengthPercentage] {
         match self {
+            // A published prefix animated on its own is an ordinary max.
+            // Within a gradient, its operands already have shared tracks.
+            Self::Prefix(p) if !p.values.bound => &p.values.operands[..=p.index],
+            Self::Prefix(_) => &[],
             Self::Min(items) | Self::Max(items) => items,
             Self::Clamp(items) => &**items,
         }
@@ -150,6 +249,46 @@ impl LengthPercentage {
         }
     }
 
+    /// An affine value or one comparison of at most three affine values.
+    /// Duplicating one of these into a later stop costs constant space.
+    pub(crate) fn small_position(&self) -> bool {
+        let (_, terms) = self.split();
+        match terms {
+            [] => true,
+            [(_, node)] => {
+                let operands = node.children();
+                !operands.is_empty()
+                    && operands.len() <= 3
+                    && operands.iter().all(|at| at.as_offset().is_some())
+            }
+            _ => false,
+        }
+    }
+
+    /// An affine value equal to this expression on nonnegative reference
+    /// lengths, when its comparisons can be decided symbolically. Used only
+    /// to order gradient stops: the authored operands themselves still animate.
+    pub(crate) fn ordering_offset(&self) -> Option<Offset> {
+        if let Some(offset) = self.as_offset() {
+            return offset.is_finite().then_some(offset);
+        }
+        let (affine, terms) = self.split();
+        let [(1.0, node)] = terms else { return None };
+        if affine != Offset::ZERO {
+            return None;
+        }
+        let max = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_ge() { a } else { b });
+        let min = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_le() { a } else { b });
+        let mut operands = node.children().iter().map(Self::ordering_offset);
+        let first = operands.next()??;
+        match node {
+            Node::Prefix(_) => None,
+            Node::Min(_) => operands.try_fold(first, |a, b| min(a, b?)),
+            Node::Max(_) => operands.try_fold(first, |a, b| max(a, b?)),
+            Node::Clamp(_) => max(first, min(operands.next()??, operands.next()??)?),
+        }
+    }
+
     /// Whether every number in it is finite and every `min`/`max` has an
     /// argument.
     #[must_use]
@@ -160,8 +299,13 @@ impl LengthPercentage {
                 calc.affine.is_finite()
                     && calc.terms.iter().all(|(weight, node)| {
                         weight.is_finite()
-                            && !node.children().is_empty()
-                            && node.children().iter().all(Self::is_finite)
+                            && match node {
+                                Node::Prefix(p) => p.values.summaries[p.index].0,
+                                _ => {
+                                    !node.children().is_empty()
+                                        && node.children().iter().all(Self::is_finite)
+                                }
+                            }
                     })
             }
         }
@@ -186,6 +330,12 @@ impl LengthPercentage {
             Repr::Calc(calc) => {
                 let mut parts = (calc.affine.px != 0.0, calc.affine.fraction != 0.0);
                 for (_, node) in &calc.terms {
+                    if let Node::Prefix(p) = node {
+                        let (_, px, pct, _) = p.values.summaries[p.index];
+                        parts.0 |= px;
+                        parts.1 |= pct;
+                        continue;
+                    }
                     for child in node.children() {
                         let (length, percentage) = child.parts();
                         parts.0 |= length;
@@ -206,9 +356,38 @@ impl LengthPercentage {
             Repr::Calc(calc) => calc
                 .terms
                 .iter()
-                .map(|(_, node)| 1 + node.children().iter().map(Self::node_count).sum::<usize>())
+                .map(|(_, node)| {
+                    1 + match node {
+                        Node::Prefix(p) => p.values.summaries[p.index].3,
+                        _ => node.children().iter().map(Self::node_count).sum::<usize>(),
+                    }
+                })
                 .sum(),
         }
+    }
+
+    /// Replace the gradient's generated prefix operand table. Generated
+    /// prefixes remain top-level terms under interpolation and period shifts.
+    pub(crate) fn map_prefixes(
+        &self,
+        mut map: impl FnMut(&Arc<PrefixValues>) -> Option<Arc<PrefixValues>>,
+    ) -> Self {
+        let Repr::Calc(calc) = &self.0 else {
+            return self.clone();
+        };
+        let mut result = None;
+        for (i, (_, node)) in calc.terms.iter().enumerate() {
+            if let Node::Prefix(prefix) = node
+                && let Some(values) = map(&prefix.values)
+            {
+                let calc = result.get_or_insert_with(|| (**calc).clone());
+                calc.terms[i].1 = Node::Prefix(Prefix {
+                    values,
+                    index: prefix.index,
+                });
+            }
+        }
+        result.map_or_else(|| self.clone(), |calc| Self(Repr::Calc(Arc::new(calc))))
     }
 
     /// `self · factor`.
@@ -365,8 +544,9 @@ struct NodeState {
     operands: Vec<State>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Operator {
+    Prefix(Prefix),
     Min,
     Max,
     Clamp,
@@ -375,6 +555,8 @@ enum Operator {
 impl Node {
     fn operator(&self) -> Operator {
         match self {
+            Self::Prefix(p) if !p.values.bound => Operator::Max,
+            Self::Prefix(p) => Operator::Prefix(p.clone()),
             Self::Min(_) => Operator::Min,
             Self::Max(_) => Operator::Max,
             Self::Clamp(_) => Operator::Clamp,
@@ -390,6 +572,16 @@ impl State {
             .iter()
             .map(|node| 1 + node.operands.iter().map(Self::node_count).sum::<usize>())
             .sum()
+    }
+
+    pub(crate) fn last_prefix_operand(&self, bank: &Arc<PrefixValues>) -> Option<usize> {
+        self.nodes
+            .iter()
+            .filter_map(|node| match &node.operator {
+                Operator::Prefix(p) if Arc::ptr_eq(&p.values, bank) => Some(p.index),
+                _ => None,
+            })
+            .max()
     }
 
     /// Every leaf it holds, into `out`.
@@ -753,7 +945,8 @@ impl Structure for LengthPercentage {
                     .operands
                     .iter()
                     .map(|operand| Self::read(operand, reader));
-                let node_value = match node.operator {
+                let node_value = match &node.operator {
+                    Operator::Prefix(p) => Node::Prefix(p.clone()),
                     Operator::Min => Node::Min(operands.collect()),
                     Operator::Max => Node::Max(operands.collect()),
                     Operator::Clamp => {

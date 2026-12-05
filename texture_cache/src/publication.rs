@@ -1,10 +1,7 @@
 //! Application-owned cross-renderer publication domains (D15/D21).
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::task::{Context, Poll, Waker};
 
 use iced_core::layout::{self, Layout};
 use iced_core::mouse;
@@ -17,6 +14,7 @@ use iced_runtime::futures::futures::stream::{self, Stream};
 use iced_runtime::{Action, Task, task, window};
 
 use crate::effect::Publisher;
+use crate::wake::WakeSignal;
 
 /// The exact cache-storage arithmetic used by a transported RGBA8 image.
 /// Byte order alone is insufficient: wgpu's sRGB texture encodes a linear
@@ -167,16 +165,12 @@ impl PublicationScope {
                             .get(&(store, source))
                             .is_some_and(|payload| transfer_is_complete(payload.as_ref()))
                     });
-                (ready, state.revision)
+                (ready, self.domain.finished())
             };
             if ready {
                 return;
             }
-            let _ = PublicationPast {
-                domain: Arc::clone(&self.domain),
-                seen,
-            }
-            .await;
+            self.domain.wakes.changed_after(seen).await;
         }
     }
 }
@@ -203,6 +197,7 @@ impl std::fmt::Debug for PublicationScope {
 pub(crate) struct Domain {
     id: u64,
     state: Mutex<State>,
+    wakes: WakeSignal,
 }
 
 type SourceKey = (usize, crate::TextureCacheId);
@@ -234,8 +229,6 @@ struct State {
     /// Keys a reader may need again when capturing the preceding frame.
     reader_keys: HashMap<usize, HashSet<SourceKey>>,
     boundaries: HashMap<usize, FrozenState>,
-    revision: u64,
-    waiting: Vec<Waker>,
 }
 
 struct DemandInterests {
@@ -447,6 +440,7 @@ impl Domain {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let domain = Arc::new(Self {
             id: next_id(&NEXT),
+            wakes: WakeSignal::new(),
             state: Mutex::new(State {
                 next_registration: 1,
                 ..State::default()
@@ -465,16 +459,12 @@ impl Domain {
     }
 
     pub(crate) fn finished(&self) -> u64 {
-        lock(&self.state).revision
+        self.wakes.revision()
     }
 
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) async fn changed_after(self: &Arc<Self>, seen: u64) -> u64 {
-        PublicationPast {
-            domain: Arc::clone(self),
-            seen,
-        }
-        .await
+        self.wakes.changed_after(seen).await
     }
 
     #[cfg(all(test, feature = "wgpu"))]
@@ -491,7 +481,7 @@ impl Domain {
                         .payloads
                         .get(&(store, source))
                         .is_some_and(|payload| transfer_is_complete(payload.as_ref())),
-                    state.revision,
+                    self.finished(),
                 )
             };
             if ready {
@@ -502,17 +492,7 @@ impl Domain {
     }
 
     fn notify(&self) {
-        let waiting = {
-            let mut state = lock(&self.state);
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("publication wake revision space exhausted"));
-            std::mem::take(&mut state.waiting)
-        };
-        for waiting in waiting {
-            waiting.wake();
-        }
+        self.wakes.notify();
     }
 
     pub(crate) fn claim(self: &Arc<Self>, store: usize, publisher: Publisher) -> Claim {
@@ -1312,39 +1292,11 @@ fn live_domains() -> Vec<Arc<Domain>> {
     domains
 }
 
-struct PublicationPast {
-    domain: Arc<Domain>,
-    seen: u64,
-}
-
-impl Future for PublicationPast {
-    type Output = u64;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = lock(&self.domain.state);
-        if state.revision != self.seen {
-            return Poll::Ready(state.revision);
-        }
-        if !state
-            .waiting
-            .iter()
-            .any(|waiting| waiting.will_wake(context.waker()))
-        {
-            state.waiting.push(context.waker().clone());
-        }
-        Poll::Pending
-    }
-}
-
 fn publication_events(domain: Option<Arc<Domain>>) -> impl Stream<Item = ()> {
     let seen = domain.as_ref().map_or(0, |domain| domain.finished());
     stream::unfold((domain, seen), |(domain, seen)| async move {
         let domain = domain?;
-        let now = PublicationPast {
-            domain: Arc::clone(&domain),
-            seen,
-        }
-        .await;
+        let now = domain.wakes.changed_after(seen).await;
         Some(((), (Some(domain), now)))
     })
 }
@@ -1924,6 +1876,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
 
     use iced_runtime::futures::futures::{StreamExt as _, executor::block_on};
 
@@ -3186,7 +3140,7 @@ mod tests {
 
     #[test]
     fn publication_wakes_are_scoped_and_stable_states_do_not_spin() {
-        fn poll(past: &mut Pin<Box<PublicationPast>>) -> Poll<u64> {
+        fn poll(past: &mut Pin<Box<impl Future<Output = u64>>>) -> Poll<u64> {
             let mut context = Context::from_waker(Waker::noop());
             past.as_mut().poll(&mut context)
         }
@@ -3199,10 +3153,7 @@ mod tests {
         let publisher = scope.publisher(iced_core::window::Id::unique());
         let _reader = scope.domain.register_store(reader);
 
-        let mut wake = Box::pin(PublicationPast {
-            domain: Arc::clone(&scope.domain),
-            seen: scope.domain.finished(),
-        });
+        let mut wake = Box::pin(scope.domain.wakes.changed_after(scope.domain.finished()));
         let unrelated_revision = unrelated.domain.finished();
         assert!(poll(&mut wake).is_pending());
 
@@ -3213,10 +3164,7 @@ mod tests {
         };
         assert_eq!(unrelated.domain.finished(), unrelated_revision);
 
-        let mut wake = Box::pin(PublicationPast {
-            domain: Arc::clone(&scope.domain),
-            seen: claim_revision,
-        });
+        let mut wake = Box::pin(scope.domain.wakes.changed_after(claim_revision));
         assert!(poll(&mut wake).is_pending());
         assert!(scope.domain.demand(reader, &source, Some(publisher)));
         let demand_revision = match poll(&mut wake) {
@@ -3227,10 +3175,7 @@ mod tests {
         assert!(!scope.domain.demand(reader, &source, Some(publisher)));
         assert_eq!(scope.domain.finished(), demand_revision);
 
-        let mut wake = Box::pin(PublicationPast {
-            domain: Arc::clone(&scope.domain),
-            seen: demand_revision,
-        });
+        let mut wake = Box::pin(scope.domain.wakes.changed_after(demand_revision));
         assert!(poll(&mut wake).is_pending());
         assert!(
             scope

@@ -1,6 +1,7 @@
 //! The affine length: pixels plus a share of a reference side.
 
 use crate::value::Animatable;
+use std::cmp::Ordering;
 
 /// A length along one side of a reference box: `px` logical pixels plus
 /// `fraction` of the side, CSS's `calc(px + percentage)`.
@@ -50,6 +51,18 @@ impl Offset {
     #[must_use]
     pub fn is_finite(self) -> bool {
         self.px.is_finite() && self.fraction.is_finite()
+    }
+
+    /// A size-independent order on nonnegative reference lengths.
+    pub(crate) fn cmp_on_line(self, other: Self) -> Option<Ordering> {
+        match (
+            self.px.partial_cmp(&other.px)?,
+            self.fraction.partial_cmp(&other.fraction)?,
+        ) {
+            (Ordering::Equal, order) | (order, Ordering::Equal) => Some(order),
+            (a, b) if a == b => Some(a),
+            _ => None,
+        }
     }
 
     /// `self + (to − self)·t`, formed in `f64` and rounded once, saturated

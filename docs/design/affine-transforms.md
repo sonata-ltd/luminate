@@ -84,7 +84,7 @@ instead of a bound, and `Derived` projections are handed the track itself.
   (on the software backend nearest is chosen on the same test over the
   device map); live drawing only when iced can express the map to within the
   tolerance, under that transformation, with the pointer mapped through what
-  is drawn; overlays translate only for a near translation; a singular map
+  is drawn. Native overlays follow the projected layer origin. A singular map
   draws nothing. `effective_transform` keeps a `Cached::scale` a hair off one
   as a scale. Exactly-axis-aligned stays exact where over-approximating is
   free: `composite_clip` grows the clip for any slant at all. Content too large for a texture is drawn in place under

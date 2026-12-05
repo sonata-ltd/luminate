@@ -1023,10 +1023,15 @@ timed (`Discrete`).
     percentage radius needs the box: with `reference` it converts, without
     it two such keywords that differ cross-fade. Stop positions follow the
     fix-up's order (Images 4 §3.5.3): every position, a stop's or a hint's,
-    clamped to the largest before it (compared at once when both are plain
-    pixels or plain fractions, else kept as CSS `max()`), then omitted ones
-    spaced between those; a hint belongs to its interval, kept within it
-    (`max()`/`min()` likewise), its midpoint where none is authored (D3).
+    clamped to the largest before it, then omitted positions spaced between
+    those. Percentages with pixel hints need at most the greatest of each
+    unit. When the maximum needs more operands, each authored position or
+    hint has one set of motion tracks shared by all later maxima. A frame
+    resolves the prefix maxima in one pass at the current line length.
+    Matching layouts of authored stops and hints retain their individual
+    springs across retargets. When the layout changes, the outgoing maximum
+    can keep contributing until its coefficient settles at zero.
+    A hint stays within its interval, with a midpoint where none is authored (D3).
     The conversion changes nothing that is drawn (property-tested on random
     gradients, every leaf read as if moving), and each part at rest — the
     geometry, the positions with the hints, each stop's colour — reads as

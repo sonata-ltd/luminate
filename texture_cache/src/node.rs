@@ -675,6 +675,8 @@ pub(crate) struct Node {
     /// The planes of the 3D rendering context it establishes, as last drawn,
     /// with the device scale they were ordered at: for hit testing.
     pub(crate) context: RefCell<Option<LastContext>>,
+    /// Active pointer captures in the context this node establishes.
+    pub(crate) captures: RefCell<crate::pointer::Captures>,
     /// Stable semantic identity of this node's nested 3D context scope.
     /// Independent of cache handles, writers, windows and allocation reuse.
     pub(crate) context_scope: u64,
@@ -821,6 +823,7 @@ impl Node {
             member_told: RefCell::new(std::collections::HashMap::new()),
             untold: Cell::new(0),
             context: RefCell::new(None),
+            captures: RefCell::default(),
             context_scope: fresh_context_scope(),
             strategy: Cell::new(Strategy::Texture),
             carried: Cell::new(Vector::ZERO),
@@ -8396,6 +8399,7 @@ fn forget_context(node: &Node, store: usize) {
     }
     node.context_parts.borrow_mut().clear();
     if node.context.borrow_mut().take().is_some() {
+        *node.captures.borrow_mut() = crate::pointer::Captures::default();
         let own = node.own.borrow().id();
         CONTEXTS.with(|contexts| {
             let _ = contexts.borrow_mut().remove(&(store, own));
@@ -14642,6 +14646,18 @@ pub(crate) fn context_hit(node: &Node, point: Point) -> Option<(TextureCacheId, 
             .is_some_and(|local| planes[index].hit.is_none_or(|hit| hit.contains(local)))
     })?;
     Some((ids[index], source(index, local)?))
+}
+
+/// Continue a captured gesture in its plane's current coordinate system,
+/// including the extension of that plane beyond its painted footprint.
+pub(crate) fn captured_point(node: &Node, owner: TextureCacheId, point: Point) -> Option<Point> {
+    let context = node.context.borrow();
+    let (_, planes, ids) = context.as_ref()?;
+    let plane = &planes[ids.iter().position(|id| *id == owner)?];
+    let local = plane.transform.flatten().inverse()?.map_point(point)?;
+    plane.warp.map_or(Some(local), |warp| {
+        warp.warp.source_point(true, warp.content, local)
+    })
 }
 
 #[cfg(test)]

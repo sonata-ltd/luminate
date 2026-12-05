@@ -91,6 +91,7 @@ mod test_support;
 mod texture_cache;
 #[cfg(feature = "wgpu")]
 mod timing;
+mod wake;
 mod warp;
 mod widgets;
 

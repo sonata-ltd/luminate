@@ -490,7 +490,17 @@ fn axis_regions(context: &Context, rects: &[AxisRect], px: i32, py: i32) -> Opti
     });
     let mut xs: Vec<i128> = vec![0, one];
     let mut ys: Vec<i128> = vec![0, one];
-    for (_, r) in &present {
+    let mut possible_cuts = 0;
+    for &(index, r) in &present {
+        if r != [0, one, 0, one] {
+            // The rectangle combines all its half-planes, including clips.
+            // Let the shared classifier count actual crossings when this
+            // upper bound exceeds the arrangement budget.
+            possible_cuts += context.elements[index].footprint.lines.len();
+            if possible_cuts > crate::coverage::sampled::MAX_CUTS {
+                return None;
+            }
+        }
         xs.extend([r[0], r[1]]);
         ys.extend([r[2], r[3]]);
     }
@@ -565,6 +575,7 @@ fn pixel_regions(context: &Context, rects: &[AxisRect], px: i32, py: i32) -> Opt
 /// precision it completes at.
 fn exact_regions(context: &Context, px: i32, py: i32) -> Option<PixelRegions> {
     use crate::coverage::partition::{CoverageError, Visible, partition};
+    use crate::coverage::sampled;
     let visible: Vec<Visible<'_>> = context
         .elements
         .iter()
@@ -574,6 +585,17 @@ fn exact_regions(context: &Context, px: i32, py: i32) -> Option<PixelRegions> {
             painting: Some(e.painting),
         })
         .collect();
+    if sampled::dense(visible.iter().map(|e| e.footprint), px, py)
+        || sampled::dense_cuts(&visible, px, py)
+    {
+        let mut out = PixelRegions::default();
+        for (order, count) in sampled::regions(&visible, px, py) {
+            let area = u64::from(count) * ((1 << 62) / u64::from(sampled::SAMPLES));
+            out.list
+                .push(([area, area], order.into_iter().map(|i| i as u32).collect()));
+        }
+        return Some(out);
+    }
     let scale = Q::from_integer(crate::coverage::backend::BigInt::from(1_u128 << 62));
     let fixed = |q: &Q, up: bool| -> Option<u64> {
         let s = q.clamp(&Q::zero(), &Q::from_integer(1.into())) * &scale;

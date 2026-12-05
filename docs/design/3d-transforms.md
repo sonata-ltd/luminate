@@ -1792,9 +1792,10 @@ frames each (`DIFFERENTIAL_LONG=1`) and seeds 33 to 128
 - For `TextureRenderer::draw_context(planes, clip)`, each plane supplies a
   colour at the device pixel's centre through its inverse map. Both backends
   blend back to front in each region of constant visibility and depth order,
-  then weight the results by region area. Where enough distinct curved edges
-  cross a pixel, both estimate the region areas with one joint visibility
-  sample in each of 32×32 strata.
+  then weight the results by region area. For more than three distinct
+  partial curved footprints or more than fifteen straight footprint and
+  depth cuts combined, both estimate the region areas with one joint
+  visibility sample in each of 32×32 strata.
 - The root keeps the planes it last drew and their device scale.
   `node::context_hit` tests their clipped footprints and hit boxes at the
   pointer, orders eligible planes there by depth and painting order, and publishes

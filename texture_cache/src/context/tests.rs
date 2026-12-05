@@ -1660,3 +1660,90 @@ fn dense_rounded_overlaps_bound_work_and_preserve_depth_and_colour() {
         );
     }
 }
+
+/// Straight footprint and depth cuts share the same arrangement budget.
+/// Check both the packed plan and its independent rational correction route.
+#[test]
+#[cfg(feature = "tiny-skia")]
+fn dense_straight_and_depth_cuts_match_subpixel_visibility() {
+    use crate::coverage::run::{ElementOp, Procedure, RunElement, Space, evaluate_pixel};
+    use crate::coverage::{Q, sampled};
+
+    // Pure depth, pure oblique footprint edges, and five crossing depths
+    // plus ten footprint edges (each category alone fits the budget).
+    for (count, edges, depth) in [(16, false, true), (20, true, false), (5, true, true)] {
+        let planes: Vec<_> = (0..count)
+            .map(|i| {
+                let t = i as f32 * 2.13;
+                let (s, c) = t.sin_cos();
+                let mut m = Matrix3d::IDENTITY.to_array();
+                if depth {
+                    m[2] = c;
+                    m[6] = s;
+                    m[14] = -(c + s) * 0.5 + 0.03 * (t * 2.).cos();
+                }
+                let bounds = if edges {
+                    let angle = t * 0.7;
+                    let (y, x) = angle.sin_cos();
+                    m[0] = x;
+                    m[1] = y;
+                    m[4] = -y;
+                    m[5] = x;
+                    m[12] = 0.5 + 0.17 * c;
+                    m[13] = 0.5 + 0.17 * s;
+                    Rectangle::with_size(Size::new(3., 4.))
+                } else {
+                    Rectangle::new(Point::new(-1., -1.), Size::new(3., 4.))
+                };
+                plane(bounds, Matrix3d::new(m))
+            })
+            .collect();
+        let colours: Vec<_> = (0..count)
+            .map(|i| {
+                if i % 2 == 0 {
+                    [128, 128, 0, 128]
+                } else {
+                    [0, 0, 128, 128]
+                }
+            })
+            .collect();
+        let context = certified::Context::new(exact_elements(&planes, Affine::IDENTITY));
+        let plan = gpu_plan::build(&context, [0, 0], [1, 1]);
+        let gpu_plan::PlanPixel::Cut(regions, slack) = plan.at(0, 0) else {
+            panic!("expected cut pixel");
+        };
+        assert_eq!(slack, 0);
+        assert!(regions.len() <= sampled::SAMPLES as usize);
+        let Planned::Decided(byte) = planned(&plan, 0, 0, &|i| colours[i].map(f64::from)) else {
+            panic!("sampled plan must decide");
+        };
+        let elements: Vec<_> = context
+            .elements
+            .iter()
+            .map(|e| RunElement {
+                footprint: &e.footprint,
+                block: e.block,
+                op: ElementOp::Over,
+            })
+            .collect();
+        let samples: Vec<_> = colours
+            .iter()
+            .map(|c| c.map(|v| Q::new(v.into(), 255.into())))
+            .collect();
+        let corrected = evaluate_pixel(
+            &elements,
+            &samples,
+            &Default::default(),
+            Space::Encoded,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(corrected.procedure, Procedure::Sampled);
+        assert_eq!(corrected.byte, byte);
+        let reference = quantise(supersampled(&planes, &colours, 0, 0, 256));
+        for (got, want) in byte.into_iter().zip(reference) {
+            assert!(got.abs_diff(want) <= 2, "{byte:?} vs {reference:?}");
+        }
+    }
+}

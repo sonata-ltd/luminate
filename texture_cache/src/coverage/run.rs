@@ -326,7 +326,11 @@ fn fast(
     if edges.len() > 1 {
         return None;
     }
-    if static_order.is_none() && super::partition::cells(visible, &present, px, py).len() != 1 {
+    if static_order.is_none()
+        && super::partition::depth_cuts(visible, &present, px, py)
+            .next()
+            .is_some()
+    {
         return None;
     }
     let mut order = if let Some(order) = static_order {
@@ -396,7 +400,11 @@ fn grouped_full_order(
                     .is_none_or(|support| !support.n[2].is_zero())
         })
         .collect();
-    if static_order.is_none() && super::partition::cells(visible, &present, px, py).len() != 1 {
+    if static_order.is_none()
+        && super::partition::depth_cuts(visible, &present, px, py)
+            .next()
+            .is_some()
+    {
         return None;
     }
     Some(if let Some(order) = static_order {
@@ -489,11 +497,12 @@ fn grouped_fast_order(
         }
         present.push(index);
     }
-    if static_order.is_none() {
-        let cells = super::partition::cells(visible, &present, px, py);
-        if cells.len() != 1 {
-            return None;
-        }
+    if static_order.is_none()
+        && super::partition::depth_cuts(visible, &present, px, py)
+            .next()
+            .is_some()
+    {
+        return None;
     }
     let order = if let Some(order) = static_order {
         order
@@ -1593,7 +1602,9 @@ fn evaluate_pixel_refining_prepared(
         };
         Ok(scope_over(colour, under))
     };
-    if sampled::dense(visible.iter().map(|e| e.footprint), px, py) {
+    if sampled::dense(visible.iter().map(|e| e.footprint), px, py)
+        || sampled::dense_cuts(visible, px, py)
+    {
         let mut total: [Q; 4] = std::array::from_fn(|_| Q::zero());
         for (order, count) in sampled::regions(visible, px, py) {
             let colour = fold_region(&order)?;

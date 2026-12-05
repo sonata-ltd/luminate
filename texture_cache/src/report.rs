@@ -111,7 +111,9 @@ use iced_core::mouse;
 use iced_core::overlay;
 use iced_core::renderer;
 use iced_core::widget::{Operation, Tree};
-use iced_core::{Clipboard, Element, Event, Length, Rectangle, Shell, Size, Vector, Widget};
+use iced_core::{
+    Clipboard, Element, Event, InputMethod, Length, Rectangle, Shell, Size, Vector, Widget,
+};
 
 use crate::record::TextureRenderer;
 
@@ -543,6 +545,7 @@ where
         let visible = self.visible_viewport(layout.bounds(), *viewport);
         let cursor = self.local_cursor(cursor, visible);
         let local_event = crate::pointer::translate_pointer_event(event, -self.translation);
+        let had_input_method = shell.input_method().is_enabled();
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             local_event.as_ref().unwrap_or(event),
@@ -553,6 +556,9 @@ where
             shell,
             &(visible - self.translation),
         );
+        if !had_input_method && let InputMethod::Enabled { cursor, .. } = shell.input_method_mut() {
+            *cursor = *cursor + self.translation;
+        }
     }
 
     fn mouse_interaction(

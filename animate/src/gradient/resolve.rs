@@ -922,24 +922,16 @@ fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Ve
             largest = largest.max(*at);
         }
     }
-    // 3. Runs of unpositioned stops, evenly spaced between positioned
-    //    stops (hints are not stops).
-    let stop_indices: Vec<usize> = (0..list.len()).filter(|&i| list[i].0).collect();
-    let mut k = 0;
-    while k < stop_indices.len() {
-        if list[stop_indices[k]].1.is_some() {
-            k += 1;
-            continue;
-        }
-        let run_start = k;
-        while k < stop_indices.len() && list[stop_indices[k]].1.is_none() {
-            k += 1;
-        }
-        let before = list[stop_indices[run_start - 1]].1.expect("positioned");
-        let after = list[stop_indices[k]].1.expect("positioned");
-        let n = (k - run_start + 1) as f64;
-        for (j, &index) in stop_indices[run_start..k].iter().enumerate() {
-            list[index].1 = Some(before + (after - before) * (j + 1) as f64 / n);
+    // 3. Each positioned item, including a hint, bounds the adjacent run.
+    let mut left = 0;
+    for right in 1..list.len() {
+        if let Some(to) = list[right].1 {
+            let from = list[left].1.expect("the first stop is positioned");
+            let intervals = (right - left) as f64;
+            for (i, entry) in list[left + 1..right].iter_mut().enumerate() {
+                entry.1 = Some(from + (to - from) * (i + 1) as f64 / intervals);
+            }
+            left = right;
         }
     }
     let mut stops = Vec::new();
