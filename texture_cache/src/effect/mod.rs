@@ -528,7 +528,7 @@ impl FilterJob {
     /// filter lattice. Storage parts with identical local offsets but
     /// different anchors are not semantically interchangeable.
     #[must_use]
-    pub(crate) fn anchor(&self) -> (i64, i64) {
+    pub fn anchor(&self) -> (i64, i64) {
         self.anchor
     }
 

@@ -7,7 +7,9 @@
 //! - **Stage C** values every pixel once from the CPU's plan
 //!   (`context/gpu_plan.rs`, uploaded as a data texture) and the atlas,
 //!   over a copy of the target (D67's destination), and stores the bytes
-//!   its integer enclosure decides (finish pass GPUK).
+//!   its integer enclosure decides (finish pass GPUK). For small single-plane
+//!   draws into transferable native targets, the synchronous decision reads the
+//!   sample and destination directly and avoids compiling a composition shader.
 //!
 //! A sample depends only on its plane and pixel and is stored exactly, and
 //! stage C reads every element of a pixel's tile, so how the work is cut
@@ -48,6 +50,7 @@ mod glass;
 mod identity;
 mod owner_rows;
 pub(crate) mod shader_source;
+mod single;
 pub(crate) use glass::{FrozenSources, NativeFrameTiles, RootPrefix, RootStorage};
 
 #[cfg(test)]
@@ -128,13 +131,38 @@ struct Pending {
     drawn: Drawn,
     band: usize,
     target: wgpu::TextureView,
+    clip: Rectangle<u32>,
 }
 
 struct ActiveBand {
+    edges: Option<identity::Edges>,
     transferable: bool,
     index: usize,
     total: usize,
     pending: Vec<Pending>,
+}
+
+impl ActiveBand {
+    /// Complete this semantic segment before any later draw can read it.
+    fn finish(self) -> usize {
+        assert!(
+            self.pending.len() + usize::from(self.edges.is_some()) <= 1,
+            "each context has its own semantic segment"
+        );
+        if let Some(edges) = self.edges {
+            edges.finish();
+        }
+        for pending in self.pending {
+            pending.corrector.finish(
+                &pending.primitive,
+                &pending.drawn,
+                &pending.drawn.bands[pending.band],
+                &pending.target,
+                pending.clip,
+            );
+        }
+        self.total
+    }
 }
 
 thread_local! {
@@ -157,6 +185,7 @@ pub(crate) fn present_segment(
     loop {
         ACTIVE_BAND.with(|active| {
             active.borrow_mut().push(ActiveBand {
+                edges: None,
                 index,
                 transferable: identity::transferable(target.texture()),
                 total: 0,
@@ -172,20 +201,9 @@ pub(crate) fn present_segment(
             s.submissions += 1;
         });
         let active = ACTIVE_BAND.with(|active| active.borrow_mut().pop().expect("active segment"));
-        assert!(
-            active.pending.len() <= 1,
-            "each context has its own semantic segment"
-        );
-        for pending in active.pending {
-            pending.corrector.finish(
-                &pending.primitive,
-                &pending.drawn,
-                &pending.drawn.bands[pending.band],
-                &pending.target,
-            );
-        }
+        let total = active.finish();
         index += 1;
-        if index >= active.total {
+        if index >= total {
             break;
         }
     }
@@ -1299,19 +1317,20 @@ struct Band {
     draws: Vec<(usize, std::ops::Range<u32>)>,
     /// Atlas locations of each element in this band, for flagged reads.
     places: Vec<(u32, u32)>,
-    compose: wgpu::BindGroup,
+    compose: Option<wgpu::BindGroup>,
 }
 
 /// What one context drew this frame.
 #[derive(Clone)]
 struct Drawn {
+    host: bool,
     sample_features: usize,
     atlas: wgpu::TextureView,
     mask: wgpu::TextureView,
     mask_texture: wgpu::Texture,
     /// The atlas's and the plan's textures, back to the pools at `trim`.
     atlas_texture: wgpu::Texture,
-    data: wgpu::Texture,
+    data: Option<wgpu::Texture>,
     vertices: wgpu::Buffer,
     _params: wgpu::Buffer,
     _compose: wgpu::Buffer,
@@ -1340,6 +1359,7 @@ pub(crate) struct ContextPipeline {
     compose_exact: [Option<wgpu::RenderPipeline>; 64],
     compose_fixed: [Option<wgpu::RenderPipeline>; 32],
     tables_layout: wgpu::BindGroupLayout,
+    cubic: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     plane_layout: wgpu::BindGroupLayout,
     compose_layout: wgpu::BindGroupLayout,
     scope_history_layout: Option<wgpu::BindGroupLayout>,
@@ -1513,6 +1533,7 @@ impl Pipeline for ContextPipeline {
             compose_exact: std::array::from_fn(|_| None),
             compose_fixed: std::array::from_fn(|_| None),
             tables_layout,
+            cubic: None,
             plane_layout,
             compose_layout,
             scope_history_layout: None,
@@ -1546,7 +1567,7 @@ impl Pipeline for ContextPipeline {
         for (_, drawn) in self.drawn.drain() {
             self.atlas_pool.push(drawn.atlas_texture);
             self.mask_pool.push(drawn.mask_texture);
-            self.data_pool.push(drawn.data);
+            self.data_pool.extend(drawn.data);
         }
         // Keep a few of each: as many as a frame's contexts used.
         let keep = |pool: &mut Vec<wgpu::Texture>| {
@@ -1562,6 +1583,10 @@ impl Pipeline for ContextPipeline {
 impl ContextPipeline {
     /// Feature flags disable only branches already false for the captured
     /// primitive. The general variants remain available on demand.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the whole render pipeline descriptor together"
+    )]
     fn build_variant(
         &self,
         device: &wgpu::Device,
@@ -1597,7 +1622,14 @@ impl ContextPipeline {
         });
         drop(shader_span);
         let layouts = if sample {
-            [&self.plane_layout, &self.tables_layout]
+            [
+                &self.plane_layout,
+                if features == shader_source::SAMPLE_CUBIC {
+                    &self.cubic.as_ref().expect("prepared cubic sampler").0
+                } else {
+                    &self.tables_layout
+                },
+            ]
         } else if fixed {
             [&self.compose_layout, &self.tables_layout]
         } else {
@@ -1673,6 +1705,30 @@ impl ContextPipeline {
     }
 
     fn ensure_sample(&mut self, device: &wgpu::Device, features: usize) {
+        if features == shader_source::SAMPLE_CUBIC && self.cubic.is_none() {
+            let cubic_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("native cubic decode table"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+            let cubic_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("native cubic decode table"),
+                layout: &cubic_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.tables.as_entire_binding(),
+                }],
+            });
+            self.cubic = Some((cubic_layout, cubic_group));
+        }
         if self.sample_pipeline[features].is_none() {
             self.sample_pipeline[features] =
                 Some(self.build_variant(device, true, false, features));
@@ -1864,14 +1920,29 @@ impl Primitive for ContextPrimitive {
         } else {
             self.budget
         };
+        // The edge map addresses a complete, bounded plan. Streamed, scoped
+        // and diagnostic draws retain the general decision machinery.
+        let cut_identity = features == 24
+            && !self.mark
+            && self.budget == 0
+            && !self.scope_over_target
+            && self.scope_underlay.is_none()
+            && shown.width == width
+            && shown.height == height
+            && u64::from(width) * u64::from(height) <= 65_536
+            && std::env::var_os("LUMINATE_TRACE_SAMPLE_PIXEL").is_none();
         if sample_features == shader_source::SAMPLE_IDENTITY
-            && features == 16
-            && plan.full_single
+            && ((features == 16 && plan.full_single) || cut_identity)
             && !self.fixed
             && !self.force_cpu
             && ACTIVE_BAND
                 .with(|active| active.borrow().last().is_some_and(|band| band.transferable))
-            && let Some(pitch) = identity::pitch(device, shown, budget)
+            && let Some(pitch) = identity::pitch(
+                device,
+                shown,
+                budget,
+                if cut_identity { plan.cut } else { 0 },
+            )
         {
             let (source, p) = self.planes[0].as_ref().expect("single identity source");
             let source_origin = [
@@ -1888,7 +1959,14 @@ impl Primitive for ContextPrimitive {
                 .get_or_insert_with(|| identity::Pipeline::new(device, pipeline.format));
             pipeline.identity_draws.insert(
                 self.id,
-                direct.prepare(device, source, source_origin, shown, pitch),
+                direct.prepare(
+                    device,
+                    source,
+                    source_origin,
+                    shown,
+                    pitch,
+                    cut_identity.then_some(plan),
+                ),
             );
             return;
         }
@@ -1903,8 +1981,33 @@ impl Primitive for ContextPrimitive {
         } else {
             sample_features
         };
+        // A bounded single-plane decision needs one readback, just like the
+        // normal same-frame correction. Keep large scenes on the GPU.
+        let host = matches!(features, 16 | 24)
+            && matches!(sample_features, 0 | shader_source::SAMPLE_IDENTITY)
+            && !self.fixed
+            && !self.mark
+            && !self.force_cpu
+            && self.budget == 0
+            && !self.scope_over_target
+            && self.scope_underlay.is_none()
+            && u64::from(width) * u64::from(height) <= 65_536
+            && ACTIVE_BAND
+                .with(|active| active.borrow().last().is_some_and(|band| band.transferable))
+            && std::env::var_os("LUMINATE_TRACE_SAMPLE_PIXEL").is_none();
+        let sample_features = if host
+            && device.limits().max_storage_buffers_per_shader_stage >= 1
+            && self.planes[0].as_ref().is_some_and(|(_, p)| {
+                p.extra[3] == 0. || sample_features == shader_source::SAMPLE_IDENTITY
+            }) {
+            shader_source::SAMPLE_CUBIC
+        } else {
+            sample_features
+        };
         pipeline.ensure_sample(device, sample_features);
-        pipeline.ensure_compose(device, self.fixed, features);
+        if !host {
+            pipeline.ensure_compose(device, self.fixed, features);
+        }
 
         // Each element's region: the plan pixels its samples may be read at.
         let (sample_entries, filtered_entries) = self.sample_entries();
@@ -1915,7 +2018,11 @@ impl Primitive for ContextPrimitive {
             0 => ATLAS_BUDGET,
             forced => forced,
         };
-        let atlas_width = limit.min(4096.max(width));
+        let atlas_width = if host {
+            width
+        } else {
+            limit.min(4096.max(width))
+        };
         let atlas_rows = limit.min((budget / u64::from(atlas_width)).max(1) as u32);
         let mut band_height = height.div_ceil(TILE as u32) * TILE as u32;
         // Every fragment may be flagged. Stream enough rows that its
@@ -1970,7 +2077,11 @@ impl Primitive for ContextPrimitive {
         let atlas_height = layout.iter().map(|band| band.3).max().unwrap_or(1).max(1);
 
         // The data texture: the plan, then each band's element places.
-        let mut texels = plan.texels.clone();
+        let mut texels = if host {
+            Vec::new()
+        } else {
+            plan.texels.clone()
+        };
         let [
             tiles_at,
             entries_at,
@@ -2040,36 +2151,41 @@ impl Primitive for ContextPrimitive {
             log::error!("a 3D rendering context's plan exceeds a data texture; it is not drawn");
             return;
         }
-        texels.resize((data_width * data_rows) as usize, [0; 4]);
-        let data = take(
-            &mut pipeline.data_pool,
-            device,
-            "iced_texture_cache context plan",
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            data_width,
-            data_rows,
-            limit,
-        );
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &data,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&texels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(data_width * 16),
-                rows_per_image: Some(data_rows),
-            },
-            wgpu::Extent3d {
-                width: data_width,
-                height: data_rows,
-                depth_or_array_layers: 1,
-            },
-        );
-        let data_view = data.create_view(&wgpu::TextureViewDescriptor::default());
+        let data = (!host).then(|| {
+            texels.resize((data_width * data_rows) as usize, [0; 4]);
+            let data = take(
+                &mut pipeline.data_pool,
+                device,
+                "iced_texture_cache context plan",
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                data_width,
+                data_rows,
+                limit,
+            );
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &data,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(data_width * 16),
+                    rows_per_image: Some(data_rows),
+                },
+                wgpu::Extent3d {
+                    width: data_width,
+                    height: data_rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+            data
+        });
+        let data_view = data
+            .as_ref()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         // Every atlas texel read was written by this frame's stage S first:
         // what a reused atlas held before is never read.
         let atlas_texture = take(
@@ -2302,8 +2418,14 @@ impl Primitive for ContextPrimitive {
         });
         let report = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iced_texture_cache context report"),
-            size: REPORT_SIZE
-                + u64::from(width) * u64::from(band_height.min(height)) * self.report_entry_bytes(),
+            size: if host {
+                REPORT_SIZE
+            } else {
+                REPORT_SIZE
+                    + u64::from(width)
+                        * u64::from(band_height.min(height))
+                        * self.report_entry_bytes()
+            },
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -2324,7 +2446,7 @@ impl Primitive for ContextPrimitive {
         });
         // Single Over has no group masks. Reuse that binding for the
         // compact colour/threshold texture in its exact fragment program.
-        let mask_or_levels = if features & 16 != 0 && !self.fixed {
+        let mask_or_levels = if features & 16 != 0 && !self.fixed && !host {
             pipeline
                 .single_levels
                 .get_or_insert_with(|| crate::blend::Tables::new().single_levels(device, queue))
@@ -2339,50 +2461,55 @@ impl Primitive for ContextPrimitive {
                 rows: *rows,
                 draws,
                 places: places.clone(),
-                compose: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("iced_texture_cache context compose"),
-                    layout: &pipeline.compose_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&atlas),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&data_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &compose,
-                                offset: (band * compose_stride) as u64,
-                                size: wgpu::BufferSize::new(COMPOSE_SIZE),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: report.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: wgpu::BindingResource::TextureView(mask_or_levels),
-                        },
-                    ],
+                compose: data_view.as_ref().map(|view| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("iced_texture_cache context compose"),
+                        layout: &pipeline.compose_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(&atlas),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &compose,
+                                    offset: (band * compose_stride) as u64,
+                                    size: wgpu::BufferSize::new(COMPOSE_SIZE),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: report.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(mask_or_levels),
+                            },
+                        ],
+                    })
                 }),
             })
             .collect();
         // The copy of the frame under the context: as large as the frame.
-        let _ = crate::blend::Destination::ensure(
-            &mut pipeline.destination,
-            device,
-            &pipeline.destination_layout,
-            &pipeline.tables,
-            pipeline.format,
-            frame,
-        );
+        if !host {
+            let _ = crate::blend::Destination::ensure(
+                &mut pipeline.destination,
+                device,
+                &pipeline.destination_layout,
+                &pipeline.tables,
+                pipeline.format,
+                frame,
+            );
+        }
         let _ = pipeline.drawn.insert(
             self.id,
             Drawn {
+                host,
                 sample_features,
                 atlas,
                 atlas_texture,
@@ -2437,6 +2564,17 @@ impl Primitive for ContextPrimitive {
                     .as_ref()
                     .expect("prepared identity")
                     .render(draw, target, clip, encoder, pipeline.timer.as_ref());
+                if let Some(edges) =
+                    draw.read_edges(&pipeline.correction, &self.plan, target, clip, encoder)
+                {
+                    ACTIVE_BAND.with(|active| {
+                        active
+                            .borrow_mut()
+                            .last_mut()
+                            .expect("identity edges require a semantic segment")
+                            .edges = Some(edges);
+                    });
+                }
             }
             return;
         }
@@ -2457,17 +2595,19 @@ impl Primitive for ContextPrimitive {
             .as_ref()
             .filter(|destination| !self.fixed && destination.takes(target.texture()));
         if let Some(destination) = exact {
-            destination.copy(
-                encoder,
-                target.texture(),
-                &Rectangle {
-                    x: x0,
-                    y: y0,
-                    width: x1 - x0,
-                    height: y1 - y0,
-                },
-            );
-        } else if !self.fixed {
+            if !drawn.host {
+                destination.copy(
+                    encoder,
+                    target.texture(),
+                    &Rectangle {
+                        x: x0,
+                        y: y0,
+                        width: x1 - x0,
+                        height: y1 - y0,
+                    },
+                );
+            }
+        } else if !self.fixed && !drawn.host {
             // D70: never blended by fixed function in place of the exact
             // blend; unreachable by construction (`counts::refused`).
             counts::refused(target.texture().format());
@@ -2491,7 +2631,9 @@ impl Primitive for ContextPrimitive {
             if bottom <= top {
                 continue;
             }
-            encoder.clear_buffer(&drawn.report, 0, Some(REPORT_SIZE));
+            if !drawn.host {
+                encoder.clear_buffer(&drawn.report, 0, Some(REPORT_SIZE));
+            }
             // Stage S.
             let timer = crate::timing::begin(pipeline.timer.as_ref(), "context samples");
             {
@@ -2527,7 +2669,15 @@ impl Primitive for ContextPrimitive {
                         .expect("sample pipeline prepared"),
                 );
                 pass.set_vertex_buffer(0, drawn.vertices.slice(..));
-                pass.set_bind_group(1, &pipeline.tables_group, &[]);
+                pass.set_bind_group(
+                    1,
+                    if drawn.sample_features == shader_source::SAMPLE_CUBIC {
+                        &pipeline.cubic.as_ref().expect("prepared cubic sampler").1
+                    } else {
+                        &pipeline.tables_group
+                    },
+                    &[],
+                );
                 for (plane, range) in &band.draws {
                     let Some(Some(group)) = drawn.plane_groups.get(*plane) else {
                         continue;
@@ -2537,48 +2687,50 @@ impl Primitive for ContextPrimitive {
                 }
             }
             crate::timing::finish(timer, encoder);
-            // Stage C.
-            let timer = crate::timing::begin(pipeline.timer.as_ref(), "context compose");
-            counts::add(&counts::EXACT_PASSES, 1);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("iced_texture_cache context compose"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: crate::timing::writes(timer.as_ref()),
-                occlusion_query_set: None,
-            });
-            if let Some(destination) = exact {
-                pass.set_pipeline(
-                    pipeline.compose_exact[features]
-                        .as_ref()
-                        .expect("exact pipeline prepared"),
-                );
-                pass.set_bind_group(1, destination.bind_group(), &[]);
-                if let Some(history) = &drawn.scope_history {
-                    pass.set_bind_group(2, history, &[]);
+            if !drawn.host {
+                // Stage C.
+                let timer = crate::timing::begin(pipeline.timer.as_ref(), "context compose");
+                counts::add(&counts::EXACT_PASSES, 1);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iced_texture_cache context compose"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: crate::timing::writes(timer.as_ref()),
+                    occlusion_query_set: None,
+                });
+                if let Some(destination) = exact {
+                    pass.set_pipeline(
+                        pipeline.compose_exact[features]
+                            .as_ref()
+                            .expect("exact pipeline prepared"),
+                    );
+                    pass.set_bind_group(1, destination.bind_group(), &[]);
+                    if let Some(history) = &drawn.scope_history {
+                        pass.set_bind_group(2, history, &[]);
+                    }
+                } else {
+                    pass.set_pipeline(
+                        pipeline.compose_fixed[features]
+                            .as_ref()
+                            .expect("fixed pipeline prepared"),
+                    );
+                    pass.set_bind_group(1, &pipeline.tables_group, &[]);
                 }
-            } else {
-                pass.set_pipeline(
-                    pipeline.compose_fixed[features]
-                        .as_ref()
-                        .expect("fixed pipeline prepared"),
-                );
-                pass.set_bind_group(1, &pipeline.tables_group, &[]);
+                pass.set_bind_group(0, band.compose.as_ref().expect("prepared composition"), &[]);
+                pass.set_scissor_rect(x0, top, x1 - x0, bottom - top);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                crate::timing::finish(timer, encoder);
             }
-            pass.set_bind_group(0, &band.compose, &[]);
-            pass.set_scissor_rect(x0, top, x1 - x0, bottom - top);
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            crate::timing::finish(timer, encoder);
-            if exact.is_some() {
+            if exact.is_some() || drawn.host {
                 ACTIVE_BAND.with(|active| {
                     let mut active = active.borrow_mut();
                     let state = active
@@ -2591,6 +2743,12 @@ impl Primitive for ContextPrimitive {
                         drawn: drawn.clone(),
                         band: index,
                         target: target.clone(),
+                        clip: Rectangle {
+                            x: x0,
+                            y: top,
+                            width: x1 - x0,
+                            height: bottom - top,
+                        },
                     });
                 });
             }

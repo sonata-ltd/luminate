@@ -110,6 +110,68 @@ fn finding_the_tiles_of_a_huge_layer_is_bounded() {
     }
 }
 
+#[test]
+fn anchored_surface_tiles_fit_the_limit_with_both_gutters() {
+    let previous = crate::diagnostics::settings();
+    crate::diagnostics::configure(|settings| settings.max_texture_size = Some(300));
+    let mut surface = picture(rect(28., 17.6, 1100., 1100.), 1.25);
+    for offset in [0., 0.8, 2., -12.8] {
+        let anchor = surface.geometry.cache_bounds.position() + Vector::new(offset, -offset);
+        surface.grown_from = Some(Rectangle::new(anchor, surface.geometry.cache_bounds.size()));
+        let (columns, rows) = grid(&surface);
+        for level in 0..=2 {
+            for x in 0..=((columns - 1) >> level) {
+                for y in 0..=((rows - 1) >> level) {
+                    let tile = tile_of(&surface, (level, x, y)).unwrap();
+                    let bounds = surface.geometry.cache_bounds;
+                    for (start, length, anchor, base, cell, physical) in [
+                        (
+                            tile.texture.x,
+                            tile.texture.width,
+                            anchor.x,
+                            bounds.x,
+                            x,
+                            surface.geometry.physical.width,
+                        ),
+                        (
+                            tile.texture.y,
+                            tile.texture.height,
+                            anchor.y,
+                            bounds.y,
+                            y,
+                            surface.geometry.physical.height,
+                        ),
+                    ] {
+                        let count = (length * tile.scale).round() as i32;
+                        assert!(count <= 300);
+                        let (first, _) =
+                            grid_offset(Point::new(anchor, 0.), Point::new(start, 0.), tile.scale)
+                                .expect("storage aligned to the source lattice");
+                        let phase = (f64::from(base) - f64::from(anchor)) * f64::from(tile.scale);
+                        let near = phase + f64::from(cell * 292);
+                        let far = phase
+                            + f64::from((cell + 1) * 292)
+                                .min(f64::from(physical) / f64::from(1 << level));
+                        for texel in near.floor() as i32..far.ceil() as i32 {
+                            if (near..far).contains(&(f64::from(texel) + 0.5)) {
+                                assert!(
+                                    (first + 4..first + count - 4).contains(&texel),
+                                    "texel {texel} must have both gutters"
+                                );
+                            }
+                        }
+                    }
+                    if x == 0 && y == 0 {
+                        assert_eq!((tile.texture.width * tile.scale).round(), 300.);
+                        assert_eq!((tile.texture.height * tile.scale).round(), 300.);
+                    }
+                }
+            }
+        }
+    }
+    crate::diagnostics::configure(|settings| *settings = previous);
+}
+
 /// Partitioning the same source into smaller physical allocations must
 /// not exhaust the ordinary byte budget at its old tile count. Identity
 /// views keep their native detail; authored minification still chooses

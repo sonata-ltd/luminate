@@ -506,13 +506,7 @@ impl Device {
                 }
                 PaintTerm::Snapshot(_) => false,
             });
-        let noise = (self.dither && !flat).then(|| {
-            let (u, v) = (
-                pixel_phase(x, self.anchor[0]),
-                pixel_phase(y, self.anchor[1]),
-            );
-            [0, 1, 2, 3].map(|c| paint::noise(u, v, c))
-        });
+        let noise = (self.dither && !flat).then(|| self.noise(x, y));
         if cover >= 1.0 {
             // Wholly covered: the pixel's own footprint, once.
             let mut color = [0.0_f32; 4];
@@ -700,6 +694,61 @@ impl Device {
         self.shade_local(&self.localise_square(terms, square), x, y)
     }
 
+    fn noise(&self, x: i32, y: i32) -> [f32; 4] {
+        let u = pixel_phase(x, self.anchor[0]);
+        let v = pixel_phase(y, self.anchor[1]);
+        [0, 1, 2, 3].map(|c| paint::noise(u, v, c))
+    }
+
+    /// A horizontal or vertical linear field has one filtered colour per
+    /// column or row of a local square. Rounded edges still integrate their
+    /// own sub-pixels, and dithering still uses each pixel's own phase.
+    fn axis_samples(&self, local: &Local, rect: [i64; 4]) -> Option<AxisSamples> {
+        use iced_animate::gradient::Field;
+        let [(weight, PaintTerm::Gradient(gradient))] = local.terms.as_slice() else {
+            return None;
+        };
+        let Field::Linear { direction, .. } = gradient.field() else {
+            return None;
+        };
+        let axis = if direction[1] == 0.0 {
+            0
+        } else if direction[0] == 0.0 {
+            1
+        } else {
+            return None;
+        };
+        let other = 1 - axis;
+        let inverse = 1.0 / self.scale;
+        let origin = local.origins[0];
+        let rel = |pixel: i64, i: usize| (pixel as f32 + 0.5 - origin[i]) * inverse;
+        // Even a zero direction component would propagate an infinite
+        // coordinate through the field's dot product.
+        if rect[other + 2] - rect[other] < 8
+            || !rel(rect[other], other).is_finite()
+            || !rel(rect[other + 2] - 1, other).is_finite()
+        {
+            return None;
+        }
+        let jacobian = [[inverse, 0.0], [0.0, inverse]];
+        let values = (rect[axis]..rect[axis + 2])
+            .map(|i| {
+                let mut point = [0.0; 2];
+                point[axis] = rel(i, axis);
+                let color = gradient
+                    .pixel_local(point, jacobian)
+                    .map(|c| (0.0 + c * weight) * self.opacity);
+                let dither = self.dither && !gradient.is_flat_local(point, jacobian);
+                (color, dither)
+            })
+            .collect();
+        Some(AxisSamples {
+            axis,
+            start: rect[axis],
+            values,
+        })
+    }
+
     /// The stored bytes of the device pixels `rect` (`[left, top, right,
     /// bottom)`, non-empty), rows top to bottom: each [`SQUARE`] it meets
     /// measured from its own centre (round 8: a visible area as wide as
@@ -729,10 +778,18 @@ impl Device {
         let mut locals = Vec::with_capacity(columns * rows);
         for row in 0..rows {
             for column in 0..columns {
-                locals.push(self.localise_square(
-                    terms,
-                    self.square(x0 + column as i64 * SQUARE, y0 + row as i64 * SQUARE),
-                ));
+                let square = self.square(x0 + column as i64 * SQUARE, y0 + row as i64 * SQUARE);
+                let local = self.localise_square(terms, square);
+                let samples = self.axis_samples(
+                    &local,
+                    [
+                        left.max(square[0]),
+                        top.max(square[1]),
+                        right.min(square[2]),
+                        bottom.min(square[3]),
+                    ],
+                );
+                locals.push((local, samples));
             }
         }
         let shade = |index: usize, pixels: &mut [[u8; 4]]| {
@@ -740,7 +797,17 @@ impl Device {
             let mut y = top + (index / width) as i64;
             for pixel in pixels {
                 let square = ((y - y0) / SQUARE) as usize * columns + ((x - x0) / SQUARE) as usize;
-                *pixel = self.shade_local(&locals[square], x as i32, y as i32);
+                let (local, samples) = &locals[square];
+                *pixel = if let Some(samples) = samples
+                    && self.cover([x as f32 + 0.5, y as f32 + 0.5], 1.0) >= 1.0
+                {
+                    let (color, dither) =
+                        samples.values[([x, y][samples.axis] - samples.start) as usize];
+                    let noise = dither.then(|| self.noise(x as i32, y as i32));
+                    paint::quantise(color, noise, self.storage)
+                } else {
+                    self.shade_local(local, x as i32, y as i32)
+                };
                 x += 1;
                 if x == right {
                     x = left;
@@ -766,6 +833,12 @@ impl Device {
         }
         out
     }
+}
+
+struct AxisSamples {
+    axis: usize,
+    start: i64,
+    values: Vec<([f32; 4], bool)>,
 }
 
 /// Adds a worker thread's refinement counts to this thread's.

@@ -579,6 +579,53 @@ fn foreign_widgets_import_explicitly_mapped_pixels() {
     );
 }
 
+#[test]
+fn an_expired_foreign_read_does_not_bind_an_unqualified_reader() {
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let unrelated = TextureCache::new();
+    let mut source_window = Window::new(headless_tiny_skia());
+    let mut visited = Window::new(headless_tiny_skia());
+    let mut fresh = Window::new(headless_tiny_skia());
+    let published =
+        || -> El<'static> { publishing(publisher, cached(source.clone(), block(RED))).into() };
+    let pane = |source: &TextureCache| {
+        frosted(source.clone())
+            .with_mapping(Mapping::at_origin())
+            .filter(FilterList::new([Filter::Brightness(1.0)]))
+            .width(SIDE)
+            .height(SIDE)
+    };
+    let center = |shot: &[u8]| pixel(shot, SIDE / 2.0, SIDE / 2.0);
+
+    source_window.frame(published());
+    visited.frame(pane(&unrelated).with_publisher(publisher).into());
+    visited.frame(space().into());
+
+    let exports = iced_texture_cache::testing::transport_exports();
+    for _ in 0..3 {
+        assert_eq!(center(&visited.frame(pane(&source).into())), PAGE);
+        assert_eq!(center(&fresh.frame(pane(&source).into())), PAGE);
+        source_window.frame(published());
+    }
+    assert_eq!(iced_texture_cache::testing::transport_exports(), exports);
+
+    // Even a completed transfer for a different reader cannot make this
+    // publisher eligible for the unqualified pane.
+    let explicit = || pane(&source).with_publisher(publisher).into();
+    fresh.frame(explicit());
+    source_window.frame(published());
+    assert_eq!(center(&fresh.frame(explicit())), RED);
+    assert_eq!(center(&visited.frame(pane(&source).into())), PAGE);
+
+    let reader_window = scope.publisher(window::Id::unique());
+    let joined = || publishing(reader_window, pane(&source)).into();
+    visited.frame(joined());
+    source_window.frame(published());
+    assert_eq!(center(&visited.frame(joined())), RED);
+}
+
 /// D21 source-local S is rooted at the source widget's layout origin, not
 /// at the source window. A positioned publisher must therefore still put
 /// S(0, 0) at a pane reader's origin under `Mapping::at_origin()`.

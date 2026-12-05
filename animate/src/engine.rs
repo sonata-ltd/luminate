@@ -473,9 +473,11 @@ impl Motion {
                 key,
                 curve,
                 build,
+                tier: shared.anchor.tier(),
                 clock: self.0.clock.load(Ordering::Relaxed),
                 map: &mut tracks,
                 tracks: &mut working.tracks,
+                free: &mut working.free,
                 salt: &mut working.salt,
             };
             T::prune(&mut working.state, &mut leaves);
@@ -494,14 +496,17 @@ impl Motion {
             Arc::clone(&shared)
         } else {
             let mut list = Vec::new();
+            let mut free = Vec::new();
             let mut salt = 0;
             let mut leaves = Leaves {
                 key,
                 curve,
                 build,
+                tier: None,
                 clock: self.0.clock.load(Ordering::Relaxed),
                 map: &mut tracks,
                 tracks: &mut list,
+                free: &mut free,
                 salt: &mut salt,
             };
             let state = target.rest(&mut leaves);
@@ -510,6 +515,7 @@ impl Motion {
                 target,
                 curve,
                 tracks: list,
+                free,
                 salt,
             };
             let shared = Arc::new(Shared {

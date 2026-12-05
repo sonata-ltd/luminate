@@ -1967,7 +1967,10 @@ impl Primitive for GradientPrimitive {
                 )
             }));
             pass.set_bind_group(1, destination.bind_group(), &[]);
+            // Pipeline creation above overlaps the worker rasterising each
+            // tile. Queue writes still precede submission of this pass.
             for tile in &raster.tiles {
+                tile.upload(&pipeline.queue);
                 pass.set_bind_group(0, &tile.group, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -2362,9 +2365,6 @@ impl Fallback {
         target: &wgpu::Texture,
         clip: &Rectangle<u32>,
     ) -> bool {
-        for tile in &self.tiles {
-            tile.upload(&pipeline.queue);
-        }
         let Some(compute) = pipeline.compute.get() else {
             return false;
         };
@@ -2377,6 +2377,9 @@ impl Fallback {
             || self.tiles.iter().any(|tile| tile.compute.is_none())
         {
             return false;
+        }
+        for tile in &self.tiles {
+            tile.upload(&pipeline.queue);
         }
         for tile in self.tiles.iter().filter_map(|tile| tile.compute.as_ref()) {
             tile.draw(compute, encoder, target, clip, pipeline.timer.as_ref());

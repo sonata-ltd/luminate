@@ -438,8 +438,14 @@ pub(super) fn scenes() -> Vec<Scene> {
 /// Plans `scene` at scale 1, with every plane textured.
 fn plan_of(scene: &Scene) -> (std::sync::Arc<GpuPlan>, certified::Context) {
     let textured = vec![true; scene.planes.len()];
-    let prepared = super::prepare_gpu(&scene.planes, &textured, Affine::IDENTITY, scene.clip)
-        .expect("the scene is visible");
+    let prepared = super::prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
+        &scene.planes,
+        &textured,
+        Affine::IDENTITY,
+        scene.clip,
+    )
+    .expect("the scene is visible");
     let context = certified::Context::new(super::exact_elements(&scene.planes, Affine::IDENTITY));
     (prepared.plan, context)
 }
@@ -450,6 +456,55 @@ fn samples_of(scene: &Scene, plan: &GpuPlan) -> Vec<[u32; 4]> {
         .iter()
         .map(|(plane, _)| sample_of(scene.colours[*plane], scene.planes[*plane].opacity))
         .collect()
+}
+
+#[test]
+fn hidden_and_eye_crossing_caps_keep_the_exact_visible_arc() {
+    // Device (4/(u−2), 4v/(u−2)): the left edge is behind the eye.
+    // The larger top-left arc emerges above y=0 inside the clip.
+    let transform = Matrix3d::new([
+        0., 0., 0., 1., 0., 4., 0., 0., 0., 0., 1., 0., 4., 0., 0., -2.,
+    ]);
+    for (radius, crosses_eye) in [(1., false), (4., true)] {
+        let mut p = plane(Rectangle::with_size(Size::new(16., 16.)), transform, 0., 1.);
+        p.corners.top_left = radius;
+        let scene = Scene {
+            name: "left corner at the eye",
+            planes: vec![p],
+            colours: vec![[255; 3]],
+            clip: Rectangle::with_size(Size::new(12., 8.)),
+        };
+        let (plan, context) = plan_of(&scene);
+        let element = &context.elements[0];
+        let arc = element.footprint.shape.corners[0].arc.as_ref().unwrap();
+        let count = element.chords(arc, 1.).len();
+        if crosses_eye {
+            assert!((2..128).contains(&count), "{count} chords");
+        } else {
+            assert_eq!(count, 1);
+        }
+        let samples = samples_of(&scene, &plan);
+        let replica = Replica { plan: &plan };
+        let mut partial_arc = false;
+        let mut decided = 0;
+        for y in 0..plan.size[1] as i32 {
+            for x in 0..plan.size[0] as i32 {
+                let (px, py) = (plan.origin[0] + x, plan.origin[1] + y);
+                if let Some(bytes) = decide(replica.value((x, y), &|e| samples[e as usize], [0; 4]))
+                {
+                    assert_eq!(
+                        bytes,
+                        exact_bytes(&context, &samples, [0; 4], px, py),
+                        "r={radius} ({px},{py})"
+                    );
+                    decided += 1;
+                    partial_arc |= px >= 4 && (1..255).contains(&bytes[3]);
+                }
+            }
+        }
+        assert!(decided > plan.size[0] * plan.size[1] / 2);
+        assert_eq!(partial_arc, crosses_eye);
+    }
 }
 
 /// Fail-first for the GPU plan and stage C's arithmetic: wherever the

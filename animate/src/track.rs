@@ -499,6 +499,9 @@ pub(crate) struct Track {
     /// widget can read it in `layout` as cheaply as it reads the value.
     target: AtomicSlots,
     components: usize,
+    /// Whether the published endpoint is the declaration (an even alternate
+    /// cycle with distinct ends instead publishes its origin).
+    ends_at_declaration: AtomicBool,
     settled: AtomicBool,
     tier: AtomicU8,
     /// Set by every read or write since the last [`stamp`](Self::stamp).
@@ -547,6 +550,7 @@ impl Track {
             run: AtomicU64::new(0),
             ends,
             components,
+            ends_at_declaration: AtomicBool::new(true),
             settled: AtomicBool::new(true),
             tier: AtomicU8::new(UNMARKED),
             touched: AtomicBool::new(true),
@@ -684,6 +688,8 @@ impl Track {
         for (slot, component) in self.target.iter().zip(rest.iter()) {
             slot.store(component.to_bits(), Ordering::Relaxed);
         }
+        self.ends_at_declaration
+            .store(!repeat.rests_at_start(), Ordering::Relaxed);
         self.forever.store(repeat.is_forever(), Ordering::Relaxed);
     }
 
@@ -709,6 +715,22 @@ impl Track {
                  frame for as long as it is on screen"
             );
         }
+    }
+
+    pub(crate) fn ends_at_declaration(&self) -> bool {
+        self.ends_at_declaration.load(Ordering::Relaxed)
+    }
+
+    /// Applies a new curve toward the original declaration, even when the
+    /// previous curve was set to finish back at its origin.
+    pub(crate) fn recurve(&self, curve: Curve) {
+        let declared = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .declared
+            .clone();
+        self.retarget(curve, &declared);
     }
 
     /// Points the track at a new target, keeping its current motion.

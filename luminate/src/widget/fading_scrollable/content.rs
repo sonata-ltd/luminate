@@ -59,9 +59,10 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         viewport: &Rectangle,
     ) {
         let correction = self.correction();
+        let local_event = iced_texture_cache::__private::translate_pointer_event(event, correction);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
-            event,
+            local_event.as_ref().unwrap_or(event),
             layout,
             cursor + correction,
             renderer,

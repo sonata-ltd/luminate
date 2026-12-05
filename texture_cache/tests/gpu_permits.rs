@@ -23,6 +23,22 @@ fn child() {
     let Ok(role) = std::env::var("LUMINATE_GPU_PERMIT_CHILD") else {
         return;
     };
+    if role == "disabled" {
+        assert!(gpu_permit::acquire().slot().is_none());
+        return;
+    }
+    if role == "unavailable" {
+        use iced::advanced::renderer::Headless;
+        let renderer = iced_test::futures::futures::executor::block_on(
+            <iced_texture_cache::Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                Some("wgpu"),
+            ),
+        );
+        assert!(renderer.is_none());
+        return;
+    }
     let permit = gpu_permit::acquire();
     println!("held slot {:?} units {}", permit.slot(), permit.units());
     if role == "nested" {
@@ -36,6 +52,34 @@ fn child() {
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
+    }
+}
+
+/// With a regular file as the directory, any attempt to create a permit
+/// must fail on every platform, even if the test runs as root.
+#[test]
+fn an_unusable_pool_is_ignored_by_default_and_fails_headless_creation_when_enabled() {
+    let exe = std::env::current_exe().expect("the test binary");
+    for role in ["disabled", "unavailable"] {
+        let mut child = Command::new(&exe);
+        child
+            .args(["--exact", "child"])
+            .env("LUMINATE_GPU_PERMIT_CHILD", role)
+            .env("LUMINATE_GPU_PERMIT_DIR", &exe)
+            .env_remove("XDG_RUNTIME_DIR");
+        if role == "disabled" {
+            child
+                .env_remove("LUMINATE_GPU_PERMITS")
+                .env("LUMINATE_GPU_DEVICE_MIB", "unused");
+        } else {
+            child.env("LUMINATE_GPU_PERMITS", "on");
+        }
+        let output = child.output().expect("the test binary runs");
+        assert!(
+            output.status.success(),
+            "{role}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }
 

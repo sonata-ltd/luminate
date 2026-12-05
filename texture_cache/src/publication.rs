@@ -1408,17 +1408,25 @@ pub(crate) fn forget_reader(store: usize) {
     }
 }
 
-fn known_domains(default: &Arc<Domain>, store: usize) -> Vec<Arc<Domain>> {
-    let mut domains = vec![Arc::clone(default)];
+/// An unqualified read can use the renderer's compositor domain and the
+/// domains in which the renderer has a live store registration.
+fn store_domains(default: &Arc<Domain>, store: usize) -> Vec<Arc<Domain>> {
+    let mut domains = live_domains();
+    domains.retain(|domain| {
+        Arc::ptr_eq(default, domain) || lock(&domain.state).stores.contains_key(&store)
+    });
+    domains.sort_unstable_by_key(|domain| domain.id);
+    domains
+}
+
+/// Explicit reads also need frame boundaries in their publisher's domain.
+/// Remembering that domain for a reader does not bind the renderer to it.
+fn boundary_domains(default: &Arc<Domain>, store: usize) -> Vec<Arc<Domain>> {
+    let mut domains = store_domains(default, store);
     if let Some(readers) = lock(reader_domains()).get_mut(&store) {
         readers.retain(|candidate| candidate.strong_count() > 0);
         domains.extend(readers.iter().filter_map(Weak::upgrade));
     }
-    domains.extend(live_domains().into_iter().filter(|domain| {
-        let state = lock(&domain.state);
-        state.stores.contains_key(&store)
-            || state.demands.keys().any(|(target, _)| *target == store)
-    }));
     domains.sort_unstable_by_key(|domain| domain.id);
     domains.dedup_by_key(|domain| domain.id);
     domains
@@ -1439,7 +1447,7 @@ pub(crate) fn demand(
             remember_reader(reader_store, &domain);
             domain.demand(reader_store, source, Some(publisher))
         }
-        None => known_domains(default, reader_store)
+        None => store_domains(default, reader_store)
             .into_iter()
             .fold(false, |changed, domain| {
                 remember_reader(reader_store, &domain);
@@ -1471,7 +1479,7 @@ pub(crate) fn interest(
         Some(publisher) => resolve(publisher, default, reader_store)
             .into_iter()
             .collect(),
-        None => known_domains(default, reader_store),
+        None => store_domains(default, reader_store),
     };
     let mut desired = Vec::new();
     for domain in domains {
@@ -1526,7 +1534,7 @@ pub(crate) fn interest(
 
 pub(crate) fn demands(default: &Arc<Domain>, store: usize) -> Vec<PublicationDemand> {
     let mut demands = HashMap::new();
-    for domain in known_domains(default, store) {
+    for domain in store_domains(default, store) {
         for demand in domain.demands_for(store) {
             demands
                 .entry(demand.source.id())
@@ -1559,7 +1567,7 @@ fn broadcast(
     transfer: TransferSnapshot,
     callback: bool,
 ) -> bool {
-    let domains = known_domains(default, store);
+    let domains = store_domains(default, store);
     let Some((last, preceding)) = domains.split_last() else {
         return false;
     };
@@ -1579,7 +1587,7 @@ fn broadcast(
 /// the read.
 #[cfg(test)]
 pub(crate) fn wanted(default: &Arc<Domain>, store: usize, source: crate::TextureCacheId) -> bool {
-    known_domains(default, store)
+    store_domains(default, store)
         .into_iter()
         .any(|domain| domain.wanted(store, source))
 }
@@ -1594,7 +1602,7 @@ pub(crate) fn transfer_needed(
     source: crate::TextureCacheId,
     version: crate::node::SnapshotVersion,
 ) -> bool {
-    known_domains(default, store).into_iter().any(|domain| {
+    store_domains(default, store).into_iter().any(|domain| {
         let state = lock(&domain.state);
         state.wants_transfer((store, source))
             && state
@@ -1609,7 +1617,7 @@ pub(crate) fn late_local_version(
     store: usize,
     source: crate::TextureCacheId,
 ) -> Option<crate::node::SnapshotVersion> {
-    known_domains(default, store)
+    store_domains(default, store)
         .into_iter()
         .map(|domain| domain.late_local_version(store, source))
         .collect::<Option<Vec<_>>>()?
@@ -1625,7 +1633,7 @@ pub(crate) fn publish_late_local(
     if late_local_version(default, store, transfer.source).is_none() {
         return false;
     }
-    let domains = known_domains(default, store);
+    let domains = store_domains(default, store);
     let Some((last, preceding)) = domains.split_last() else {
         return false;
     };
@@ -1637,14 +1645,14 @@ pub(crate) fn publish_late_local(
 }
 
 pub(crate) fn freeze(default: &Arc<Domain>, reader_store: usize) {
-    let domains = known_domains(default, reader_store);
+    let domains = boundary_domains(default, reader_store);
     for domain in domains {
         domain.start_boundary(reader_store);
     }
 }
 
 pub(crate) fn finish_boundary(default: &Arc<Domain>, reader: usize) {
-    for domain in known_domains(default, reader) {
+    for domain in boundary_domains(default, reader) {
         domain.finish_boundary(reader);
     }
 }
@@ -1662,7 +1670,7 @@ pub(crate) fn selected(
         return domain.resolved_transfer_at_boundary(reader_store, source, Some(publisher));
     }
     let mut selected = HashMap::new();
-    for domain in known_domains(default, reader_store) {
+    for domain in store_domains(default, reader_store) {
         match domain.resolved_transfer_at_boundary(reader_store, source, None) {
             Ok(Some(transfer)) => {
                 let _ = selected.insert(transfer.store, transfer);

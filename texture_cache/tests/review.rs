@@ -1325,6 +1325,33 @@ fn assert_unused_textures_are_freed(renderer: fn() -> Renderer) {
     );
 }
 
+/// Read the completed source from a fresh pane over the white cover.
+fn pane_over_previous_source(
+    renderer: fn() -> Renderer,
+    size: Size,
+    scene: impl FnOnce(&TextureCache) -> El<'static>,
+    pane: impl FnOnce(&TextureCache) -> El<'static>,
+) -> Vec<u8> {
+    let mut reference = Window::new(renderer(), size);
+    let prior_source = TextureCache::new();
+    let first = reference.frame(scene(&prior_source));
+    assert!(
+        first.iter().all(|&byte| byte == 255),
+        "first read over white"
+    );
+
+    // Keep the completed source alive through the publication boundary.
+    // Only the fresh reader and its white background draw in this frame.
+    let _source_tree = reference.cache.replace(user_interface::Cache::default());
+    reference.frame(
+        stack![
+            solid(Color::WHITE, size.width, size.height),
+            pane(&prior_source)
+        ]
+        .into(),
+    )
+}
+
 // Glass over a layer whose flattened picture is too large for one texture
 // reads it in parts, its members' overflow included (round L, item 3).
 
@@ -1334,7 +1361,14 @@ fn assert_glass_reads_an_oversized_flattened_layers_overflow(renderer: fn() -> R
     force_tiles(true);
     let size = Size::new(200.0, 100.0);
     let source = TextureCache::new();
-    let scene = || -> El<'static> {
+    let pane = |source: &TextureCache| {
+        at(
+            frosted(source.clone()).radius(1.0).width(60.0).height(30.0),
+            10.0,
+            55.0,
+        )
+    };
+    let scene = |source: &TextureCache| -> El<'static> {
         // The first child of a stack gives its size: the window's.
         stack![
             solid(Color::WHITE, 200.0, 100.0),
@@ -1350,28 +1384,24 @@ fn assert_glass_reads_an_oversized_flattened_layers_overflow(renderer: fn() -> R
             ),
             // A cover: what the pane shows is what it reads.
             solid(Color::WHITE, 200.0, 100.0),
-            at(
-                frosted(source.clone()).radius(1.0).width(60.0).height(30.0),
-                10.0,
-                55.0
-            ),
+            pane(source),
         ]
         .into()
     };
     let mut window = Window::new(renderer(), size);
     let mut shot = Vec::new();
     for _ in 0..3 {
-        shot = window.frame(scene());
+        shot = window.frame(scene(&source));
     }
     // Under the pane, the red member's overflow (y 50..80), blurred a little.
-    let fresh = Window::new(renderer(), size).frame(scene());
+    let fresh = pane_over_previous_source(renderer, size, scene, pane);
     force_tiles(false);
     let under = pixel(&shot, size, 40, 70);
     assert!(
         is(under, [255, 0, 0]),
         "glass over the overflow shows {under:?}"
     );
-    assert_eq!(shot, fresh, "fresh");
+    assert_eq!(shot, fresh, "pane reading the previous source");
 }
 
 // Glass over a context drawn into a later surface tile reads that tile's
@@ -1384,7 +1414,14 @@ fn assert_glass_reads_a_context_in_a_later_surface_tile(renderer: fn() -> Render
     force_tiles(true);
     let size = Size::new(200.0, 100.0);
     let source = TextureCache::new();
-    let scene = || -> El<'static> {
+    let pane = |source: &TextureCache| {
+        at(
+            frosted(source.clone()).radius(1.0).width(60.0).height(40.0),
+            130.0,
+            10.0,
+        )
+    };
+    let scene = |source: &TextureCache| -> El<'static> {
         // A 3D context, 200 px, at x 1 000 of a group whose surface (with a
         // member 10 000 px away) is in tiles: the context lies across the
         // tiles' boundary near x 1 018. The group moved 900 px left: the
@@ -1410,21 +1447,17 @@ fn assert_glass_reads_a_context_in_a_later_surface_tile(renderer: fn() -> Render
             group,
             solid(Color::WHITE, 200.0, 100.0),
             // Over the context's x 30..90: the part in the later tile.
-            at(
-                frosted(source.clone()).radius(1.0).width(60.0).height(40.0),
-                130.0,
-                10.0
-            ),
+            pane(source),
         ]
         .into()
     };
     let mut window = Window::new(renderer(), size);
     let mut shot = Vec::new();
     for _ in 0..3 {
-        shot = window.frame(scene());
+        shot = window.frame(scene(&source));
     }
     let records = iced_texture_cache::testing::surface_tile_records();
-    let fresh = Window::new(renderer(), size).frame(scene());
+    let fresh = pane_over_previous_source(renderer, size, scene, pane);
     let tiled = iced_texture_cache::testing::surface_tile_records() > records;
     force_tiles(false);
     assert!(tiled, "the group is drawn in surface tiles");
@@ -1433,7 +1466,7 @@ fn assert_glass_reads_a_context_in_a_later_surface_tile(renderer: fn() -> Render
     let blue = pixel(&shot, size, 135, 45);
     assert!(is(red, [255, 0, 0]), "glass over the member shows {red:?}");
     assert!(is(blue, [0, 0, 255]), "glass over the panel shows {blue:?}");
-    assert_eq!(shot, fresh, "fresh");
+    assert_eq!(shot, fresh, "pane reading the previous source");
 }
 
 // Clip provenance (round N): every renderer clip is a clip, but the

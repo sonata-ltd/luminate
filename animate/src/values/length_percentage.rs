@@ -466,8 +466,8 @@ impl Reader for Now<'_, '_> {
         self.0.value(leaf)
     }
 
-    fn rests(&self, leaf: Leaf) -> bool {
-        self.0.rests_at(leaf, self.0.value(leaf))
+    fn at_declaration(&self, leaf: Leaf) -> bool {
+        self.0.rests_at_declaration(leaf)
     }
 
     fn clock(&self) -> u64 {

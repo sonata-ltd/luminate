@@ -79,11 +79,10 @@ impl<P, F> Default for Captured<P, F> {
 }
 
 /// What a layer's content drew, kept to be drawn again: see the module.
-/// Opaque; only the renderer that captured it can replay it.
+/// A renderer identifies compatible lists by its private payload type.
 #[derive(Clone)]
 pub struct DisplayList {
-    pub(crate) list: Rc<dyn Any>,
-    replayable: bool,
+    payload: Option<Rc<dyn Any>>,
     direct_reader: bool,
 }
 
@@ -94,35 +93,61 @@ impl std::fmt::Debug for DisplayList {
 }
 
 impl DisplayList {
-    /// Keeps `captured`.
-    pub(crate) fn new<P: 'static, F: 'static>(captured: Captured<P, F>) -> Self {
-        let direct_reader = captured.commands.iter().any(|command| match command {
-            Command::Frosted(..) | Command::FrostedSnapshot(..) => true,
-            Command::Context(planes, _) => planes.iter().any(|plane| plane.glass.is_some()),
-            _ => false,
-        });
+    /// Keeps a complete recording. Use a backend-specific payload type so
+    /// another renderer can recognize an incompatible list before drawing.
+    /// Cloning a list shares the payload.
+    #[must_use]
+    pub fn from_payload<T: 'static>(payload: T) -> Self {
         Self {
-            replayable: captured.replayable,
-            list: Rc::new(captured),
-            direct_reader,
+            payload: Some(Rc::new(payload)),
+            direct_reader: false,
         }
     }
 
-    /// The list, if it was captured by a renderer whose calls are `P`, `F`.
-    pub(crate) fn get<P: 'static, F: 'static>(&self) -> Option<&Captured<P, F>> {
-        self.list.downcast_ref()
+    /// A capture encountered an operation it could not retain. Replaying
+    /// this list must leave the destination untouched.
+    #[must_use]
+    pub fn unreplayable() -> Self {
+        Self {
+            payload: None,
+            direct_reader: false,
+        }
+    }
+
+    /// Borrows a complete recording of the requested type. Returns
+    /// `None` for an incomplete recording or an incompatible payload.
+    #[must_use]
+    pub fn payload<T: 'static>(&self) -> Option<&T> {
+        self.payload.as_ref()?.downcast_ref()
     }
 
     /// Whether every call could be kept, so that the list can stand in for
-    /// the content.
+    /// the content on its originating backend.
     #[must_use]
     pub fn is_replayable(&self) -> bool {
-        self.replayable
+        self.payload.is_some()
     }
 
     /// Explicit directly authored read operations; cached descendants do
     /// not make their ordinary recording ancestors reader-derived.
     pub(crate) fn directly_reads(&self) -> bool {
         self.direct_reader
+    }
+}
+
+impl<P: 'static, F: 'static> Captured<P, F> {
+    pub(crate) fn finish(self, backend: crate::Backend) -> DisplayList {
+        let direct_reader = self.commands.iter().any(|command| match command {
+            Command::Frosted(..) | Command::FrostedSnapshot(..) => true,
+            Command::Context(planes, _) => planes.iter().any(|plane| plane.glass.is_some()),
+            _ => false,
+        });
+        let mut list = if self.replayable {
+            DisplayList::from_payload((backend, self.commands))
+        } else {
+            DisplayList::unreplayable()
+        };
+        list.direct_reader = direct_reader;
+        list
     }
 }

@@ -324,17 +324,29 @@ straight-alpha RGBA `iced_tiny_skia` premultiplies back, every `c ≤ a`).
 A group's opacity applies once, in the composite reading its store. So a
 group whose only content is one stored texture equals that texture
 composited at its opacity: glass and the grid agree byte for byte at whole
-positions (`tests/glass_reach.rs`). The 3D context's software path is
-under it since D59: each of a pixel's four coverage samples is stored as 8
-premultiplied bits, rounded to nearest after each plane's blend in the
-GPU's plane-by-plane order, and the resolve's average is rounded once
-(`context::rasterise`; `tests/context_rounding.rs` against an `f64`
-model). Every cache texture on wgpu has ONE format, `CACHE_FORMAT`
+positions (`tests/glass_reach.rs`).
+
+When a group contains both the source and a member layer holding
+`frosted`, the member records its glass into an 8-bit texture before the
+group composites it over the source. A named backdrop on the member
+itself blends at composition time. Moving the blend across that store
+can change the final RGB rounding. At scale 1.25 with the source at
+(20.25, 20.25), the full-frame regression accepts equality or the measured
+RGBA pairs at one pixel on TinySkia and three on Intel ARL Vulkan. Each
+pair has identical alpha and differs by one code in the affected RGB
+channels. Every other pixel and each other scale and placement in the
+fixture require equality on the same backend. llvmpipe matches throughout.
+
+In the original D59 implementation, the
+3D context stored four 8-bit premultiplied samples per pixel. The current context on both backends
+weights the blends by visible region area and rounds at the pixel store.
+Dense overlaps of curved edges use bounded joint sampling to estimate
+these areas. Every cache texture on wgpu has ONE format, `CACHE_FORMAT`
 (`Rgba8UnormSrgb`), whatever the window presents to (D58, D60, takeover
 33): recordings render through an `iced_wgpu` engine of that format (the
 window's own when it presents to it, else a second one), the store's
 pipelines (filter, reduce, hash, change) are built for it, and a 3D
-context's samples and resolve are stored in it; only the composite onto
+context recorded into a cache stores its pixels in it; only the composite onto
 the window (a composite, a context's blit, a gradient's blit) is built for
 the window's format. `tests/cache_format.rs`: the same scene (translucent
 quads, a translucent group at a fractional place, a filter chain, a
@@ -361,11 +373,9 @@ sRGB-encoded byte (ties up) of those VALID at that stored alpha (D85, below);
 a stored byte is read decoded exactly (the
 hardware's sRGB decode snapped to its byte, then a table). The destination
 is a GPU-local copy of the target taken just before the composite's own
-pass. A context blends each of its 4 MSAA samples in plane order (two
-sample targets, ping-pong) and resolves the four in linear light, exactly.
-So flat and 3D give the same bytes on fully covered pixels; at a plane's
-fractional edge they differ by coverage, not blending (analytic ramp vs 4
-samples, D71). The contract (D70, narrowed): every blend luminate performs
+pass. A context blends in linear light in each visibility region and
+weights each result by its region's share of the pixel before storing it.
+The contract (D70, narrowed): every blend luminate performs
 — composites, contexts, gradients (shader and CPU-raster blit) — is this
 one; iced's own quads, text, images and meshes still blend as iced blends
 them (stock iced), and making those exact is remaining scope (it means
@@ -382,8 +392,8 @@ working space first. **One validity invariant (D85).** A stored texel of
 not exceed its alpha, `decode(k/255) ≤ A/255`; the valid colour bytes at
 alpha byte `A` are `0..=cap[A]` (`iced_animate::premultiplied::srgb_cap`,
 the one definition, proved against exact integer arithmetic for every
-pair). Every ARITHMETIC store — a blend, a context's per-sample blend and
-its resolve, the gradient quantiser, the filter boundary's store — rounds
+pair). Every ARITHMETIC store — a blend, a context's area-weighted pixel, the
+gradient quantiser, the filter boundary's store — rounds
 its alpha first and stores, of the colours valid at that final alpha, the
 one nearest the exact result (`srgb_store`: the nearest byte held at the
 cap); the shaders read the same table (`blend.wgsl`'s `cap`, the gradient's

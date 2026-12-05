@@ -13,6 +13,11 @@ for crate in "${crates[@]}"; do
     cp -R -- "$package_dir/$crate"-[0-9]*/ "$scratch/$crate/package"
 done
 
+# Both crates ship widget code adapted from iced.
+for crate in iced_texture_cache iced_luminate; do
+    cmp -- "$(dirname -- "${BASH_SOURCE[0]}")/../texture_cache/LICENSE-iced" "$scratch/$crate/package/LICENSE-iced"
+done
+
 for crate in "${crates[@]}"; do
     cd "$scratch/$crate"
     # Each extracted package has its own workspace and lockfile. Resolve the

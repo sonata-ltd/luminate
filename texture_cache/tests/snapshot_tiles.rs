@@ -596,11 +596,11 @@ fn copy_on_write_equals_a_full_copy() {
 /// member ends before the second part's gutter, but the later Root pane reads
 /// and blurs that earlier sibling into the part. A per-member-only cull loses
 /// it; the conservative dependency closure must equal a whole snapshot.
-fn root_dependency_run(tiling: SnapshotTiling) -> Vec<Vec<u8>> {
+fn root_dependency_run(renderer: fn() -> Renderer, tiling: SnapshotTiling) -> Vec<Vec<u8>> {
     snapshot_tiling(tiling);
     let source = TextureCache::new();
     let contributor = TextureCache::new();
-    let mut window = Window::new(headless_tiny_skia(), 1.0);
+    let mut window = Window::new(renderer(), 1.0);
     let mut shots = Vec::new();
     for frame in 0..4 {
         if frame == 2 {
@@ -638,18 +638,38 @@ fn root_dependency_run(tiling: SnapshotTiling) -> Vec<Vec<u8>> {
 
 #[test]
 fn sparse_snapshot_keeps_earlier_siblings_read_by_a_later_root_blur() {
+    assert_root_dependency(headless_tiny_skia);
+}
+
+fn assert_root_dependency(renderer: fn() -> Renderer) {
     let _runs = CompositionRuns::new(true);
-    let whole = root_dependency_run(SnapshotTiling::Whole);
-    let sparse = root_dependency_run(SnapshotTiling::Tiles {
-        side: TILE,
-        reuse: true,
-    });
-    assert_eq!(sparse, whole);
-    let (changed, worst) = differences(&whole[2], &whole[3]);
+    let whole = root_dependency_run(renderer, SnapshotTiling::Whole);
+    let sparse = root_dependency_run(
+        renderer,
+        SnapshotTiling::Tiles {
+            side: TILE,
+            reuse: true,
+        },
+    );
+    for (frame, (actual, expected)) in sparse.iter().zip(&whole).enumerate() {
+        assert_eq!(differences(actual, expected), (0, 0), "frame {frame}");
+    }
+    // The contributor itself is visible outside the pane. Check only
+    // inside the pane to prove its blur reads across the tile boundary.
+    let inside_pane = |shot: &[u8]| {
+        let stride = WINDOW.0 as usize * 4;
+        let x = (AT.0 as usize + 128) * 4;
+        let y = AT.1 as usize + 10;
+        (y..y + 40)
+            .flat_map(|row| &shot[row * stride + x..row * stride + x + 40 * 4])
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let before = inside_pane(&whole[1]);
+    assert_eq!(differences(&before, &inside_pane(&whole[2])), (0, 0));
     assert!(
-        changed > 0,
-        "the contributor change must be visible through the Root blur at the next D19 boundary \
-         (differing={changed}, worst={worst})"
+        before != inside_pane(&whole[3]),
+        "the contributor change must reach the Root blur at the next D19 boundary"
     );
 }
 
@@ -1197,6 +1217,47 @@ fn assert_texels(renderer: fn() -> Renderer) {
 #[test]
 fn every_partition_holds_the_texels_of_one_texture() {
     assert_texels(headless_tiny_skia);
+}
+
+/// A source wider than the texture limit is recorded into its group surface
+/// and then into its first published snapshot. At 1.25x a tile can cover a
+/// sliver of a device pixel whose centre belongs to the neighbouring tile.
+fn assert_fractional_source_tile_owner(renderer: fn() -> Renderer) {
+    let _runs = CompositionRuns::new(true);
+    let capture = |limit, tiles| {
+        iced_texture_cache::testing::simulate_max_texture_size(limit);
+        let source = TextureCache::new();
+        let child = TextureCache::new();
+        let mut window = Window::with_size(renderer(), 1.25, Size::new(320., 12.));
+        for _ in 0..2 {
+            let group = cached(
+                source.clone(),
+                iced::widget::Stack::with_children([
+                    block(310., 8., rgb(60, 90, 120)),
+                    member(&child, 230., 2., block(12., 3., rgb(90, 180, 20))),
+                ]),
+            )
+            .opacity(0.5);
+            let reader = layer(space().width(310.).height(8.))
+                .backdrop_filter(FilterList::new([Filter::Invert(1.)]))
+                .backdrop(Backdrop::of(source.clone()));
+            window.frame(iced::widget::Stack::with_children([group.into(), reader.into()]).into());
+        }
+        snapshot_texels(&window.renderer, &source, tiles)
+    };
+    snapshot_tiling(SnapshotTiling::Whole);
+    let whole = capture(None, None);
+    let parts = capture(Some(300), Some((256, whole.0)));
+    iced_texture_cache::testing::simulate_max_texture_size(None);
+    snapshot_tiling(SnapshotTiling::Auto);
+    assert_eq!(parts.0, whole.0);
+    assert_eq!(differences(&parts.1, &whole.1), (0, 0));
+    assert_eq!(parts.2, (0, 0));
+}
+
+#[test]
+fn fractional_source_tiles_share_the_centre_owner() {
+    assert_fractional_source_tile_owner(headless_tiny_skia);
 }
 
 /// The smallest strict D28 reproduction: at the fractional scale, one
@@ -2043,8 +2104,20 @@ mod gpu {
 
     #[test]
     #[ignore = "needs a GPU adapter"]
+    fn sparse_snapshot_keeps_earlier_siblings_read_by_a_later_root_blur() {
+        assert_root_dependency(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
     fn copy_on_write_equals_a_full_copy() {
         assert_equivalence(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn fractional_source_tiles_share_the_centre_owner() {
+        assert_fractional_source_tile_owner(headless_wgpu);
     }
 
     #[test]

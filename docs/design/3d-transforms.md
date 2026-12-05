@@ -6,8 +6,8 @@ as an `Affine`, and 2D lists keep 2D arithmetic bit for bit.
 
 Status: the backend-free arithmetic, transitions and context geometry (M1),
 single flat 3D composites on both backends (M2), `Layer` with members
-composited separately (M3) and preserve-3d contexts drawn with 4× sample
-coverage on both backends (M4) are implemented.
+composited separately (M3) and preserve-3d contexts (M4) are implemented.
+Both backends weight each context pixel by visible footprint area.
 
 ## Arithmetic (`animate/src/transform/`)
 
@@ -1789,37 +1789,25 @@ frames each (`DIFFERENTIAL_LONG=1`) and seeds 33 to 128
     `a_context_in_a_flat_parent_is_ordered_then_flattened`. Both were red
     without the flattening; the second also without `own_depth`, on CPU,
     AMD and llvmpipe.
-- `TextureRenderer::draw_context(planes, clip)` orders the planes with
-  `scene::order` at the device scale (so only drawing planes enter the BSP,
-  and split pieces are kept, however thin) and rasterises the pieces in
-  device pixels: four samples per pixel at the standard 4× positions,
-  coverage by an exactly antisymmetric edge function with the top-left
-  rule (`context::covers`; a property test splits squares through sample
-  positions and checks every sample has exactly one owner), shading once
-  per pixel at its centre through the plane's inverse (bilinear, opacity,
-  analytic rounded corners), source-over per sample in order, resolved by
-  averaging. tiny-skia: `context::rasterise`. wgpu (`context_gpu.rs`,
-  `shader/context.wgsl`): the pieces as triangle fans into a 4×
-  multisampled offscreen target, one uniform block per plane, resolved, then
-  composited 1:1 in a second pass; the rasteriser supplies the samples and
-  the tie rule.
-- Hit testing: the root keeps the planes it last drew (with the device
-  scale) in its node, finds the piece under the pointer
-  (`node::context_hit`, the same order and pieces as drawn), and publishes
+- For `TextureRenderer::draw_context(planes, clip)`, each plane supplies a
+  colour at the device pixel's centre through its inverse map. Both backends
+  blend back to front in each region of constant visibility and depth order,
+  then weight the results by region area. Where enough distinct curved edges
+  cross a pixel, both estimate the region areas with one joint visibility
+  sample in each of 32×32 strata.
+- The root keeps the planes it last drew and their device scale.
+  `node::context_hit` tests their clipped footprints and hit boxes at the
+  pointer, orders eligible planes there by depth and painting order, and publishes
   the hit through `Frame::Updating` around its content's `update` and
   `mouse_interaction`; a participant's content gets the local point when
   its plane is hit and `Unavailable` otherwise. Flat nesting keeps iced's
   no-occlusion mapping.
-- Clips between participants cut their pieces (fragment ∩ clip polygon)
-  before coverage, and hit testing uses the same pieces; morphs are part
-  of a participant's placement (its crop a clip); a warped participant
-  shows its warp through its surface; a tiled participant contributes one
-  coplanar plane per visible tile, cut to the part it owns, its corners
-  rounded on the whole layer's box (a flat one with members, or warped,
-  one per tile of its surface). Corners use `geometry::corner_coverage`
-  (rounded over straight analytic coverage, inside corner squares only,
-  along the edge normal) so straight edges are covered once, by samples;
-  each plane is reconstructed with its layer's filter, as a composite is.
+- Clips between participants cut their projected footprints before coverage
+  and hit testing. Morphs are part of a participant's placement, with the
+  crop applied as a clip. A warped participant shows its warp through its
+  surface. Each visible tile of a tiled participant owns its part of the
+  layer, with corners rounded on the whole layer's box. Each plane is
+  reconstructed with its layer's filter, as a composite is.
 - Limits: the software raster is not cached between frames; a warped
   participant is cut to its padded box.
 

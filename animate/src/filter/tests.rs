@@ -1308,7 +1308,7 @@ fn evaluating_each_pass_once_changes_no_bit() {
     }
 }
 
-/// D4: the pointwise streamed executor is the same arithmetic as the cached
+/// D4: the streamed executor is the same arithmetic as the cached
 /// image executor, including reduced blur grids, shadows and a pointwise
 /// stage. It reads through a callback so a caller can supply disjoint storage
 /// windows without assembling their bounding rectangle.
@@ -1352,6 +1352,67 @@ fn streamed_filter_input_changes_no_bit() {
                 .collect()
         };
         assert_eq!(bits(&streamed), bits(&whole), "{list:?}");
+    }
+}
+
+/// A cell in this oversized source reads two small patches 16,384 texels
+/// apart. Both the shadow and the visible content read three preceding blurs.
+#[test]
+fn streamed_blurs_share_taps_across_a_distant_shadow_cell() {
+    let input_rect = TexelRect::new(0, 0, 64, 17_000);
+    let mut input = super::Image::new(input_rect);
+    for y in (0..64).chain(16_384..16_448) {
+        for x in 0..64 {
+            let alpha = ((19 * x + 47 * y) % 251) as f32 / 251.0;
+            input.set(x, y, [alpha * 0.7, alpha * 0.3, 0.0, alpha]);
+        }
+    }
+    let plan = FilterList::new([
+        blur(1.0),
+        blur(1.0),
+        blur(1.0),
+        shadow(0.0, 16_384.0, 0.0, Color::BLACK),
+    ])
+    .plan(1.0);
+    let cell = TexelRect::new(24, 16_408, 40, 16_424);
+    let reads = std::cell::RefCell::new(std::collections::HashSet::new());
+    let actual = plan.run_streamed(input_rect, cell, |x, y| {
+        assert!(
+            (0..64).contains(&y) || (16_384..16_448).contains(&y),
+            "sampled gap at {y}"
+        );
+        assert!(
+            reads.borrow_mut().insert((x, y)),
+            "repeated source read at ({x}, {y})"
+        );
+        input.at(x, y)
+    });
+    assert_eq!(actual, plan.run(&input, cell));
+}
+
+/// Reflected taps, means and intermediate reduced grids share source texels
+/// across both passes and output tiles on a lattice with a negative origin.
+#[test]
+fn streamed_mirrored_blurs_share_taps_across_tiles() {
+    let rect = TexelRect::new(-15, -7, 26, 24);
+    let mut input = super::Image::new(rect);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let alpha = (x * 31 + y * 17).rem_euclid(251) as f32 / 251.0;
+            input.set(x, y, [0.0, alpha * 0.5, alpha * 0.2, alpha]);
+        }
+    }
+    for radius in [1.0, 20.0, 100.0] {
+        let plan = FilterList::new([blur(1.0), blur(radius)]).plan(1.0);
+        let reads = std::cell::RefCell::new(std::collections::HashSet::new());
+        let actual = plan.run_mirrored_streamed(rect, rect, |x, y| {
+            assert!(
+                reads.borrow_mut().insert((x, y)),
+                "repeated mirrored source read"
+            );
+            input.at(x, y)
+        });
+        assert_eq!(actual, plan.run_mirrored(&input, rect));
     }
 }
 

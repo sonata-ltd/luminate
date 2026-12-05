@@ -6,7 +6,10 @@ use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
 use iced::widget::container;
 use iced::{Color, Event, Font, Length, Padding, Pixels, Rectangle, Settings, Size, mouse, window};
+use iced_animate::testing::FrameClock;
+use iced_animate::values::LengthPercentage;
 use iced_animate::widget::{shape, sized};
+use iced_animate::{Motion, MotionKey, Tier, curves};
 use iced_test::Simulator;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_test::selector;
@@ -19,6 +22,46 @@ fn simulator(root: iced::Element<'_, ()>) -> Simulator<'_, ()> {
 
 fn bounds(ui: &mut Simulator<'_, ()>, id: &'static str) -> Rectangle {
     ui.find(selector::id(id)).expect("laid out").bounds()
+}
+
+#[test]
+fn a_retained_structured_width_invalidates_layout_after_its_leaves_change() {
+    let motion = Motion::new();
+    let key = MotionKey::unique();
+    let zero = LengthPercentage::ZERO;
+    let length = motion.to(key, curves::SMOOTH, zero.clone());
+    let width = length.map(|value| value.resolve(100.0));
+    let _ui = simulator(sized(shape()).width(&width).into());
+    assert_eq!(width.tier(), Some(Tier::Layout));
+    length.mark_tier(Tier::Paint);
+
+    let mut clock = FrameClock::new(&motion);
+    for upper in [20.0, 30.0] {
+        let max = LengthPercentage::max([LengthPercentage::px(10.0), LengthPercentage::px(upper)]);
+        let _ = motion.to(key, curves::SMOOTH, max);
+        let status = clock.run(2);
+        assert!(width.get() > 0.0);
+        assert!(
+            status.layout_invalid,
+            "a changed retained width needs layout"
+        );
+
+        let _ = motion.to(key, curves::SMOOTH, zero.clone());
+        let _ = clock.run_until_settled();
+        assert_eq!(width.get(), 0.0);
+    }
+
+    let paint_key = MotionKey::unique();
+    let paint = motion.to(paint_key, curves::SMOOTH, zero);
+    paint.mark_tier(Tier::Paint);
+    let _ = motion.to(
+        paint_key,
+        curves::SMOOTH,
+        LengthPercentage::max([LengthPercentage::px(1.0), LengthPercentage::px(2.0)]),
+    );
+    let status = clock.run(2);
+    assert!(paint.get().resolve(100.0) > 0.0);
+    assert!(!status.layout_invalid);
 }
 
 #[test]

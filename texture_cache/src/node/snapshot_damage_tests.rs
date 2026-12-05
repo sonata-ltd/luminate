@@ -50,6 +50,61 @@ fn regions(damage: &Damage) -> Option<Vec<Rectangle>> {
 }
 
 #[test]
+fn a_removed_backdrop_publication_lives_through_previous_frame_capture() {
+    use crate::runs::{GlassPicture, PublishedGlass};
+    let node = Node::new(TextureCache::new());
+    let mut pane = flat_picture();
+    pane.backdrop = Some((
+        FilterList::new([Filter::Invert(1.0)]),
+        crate::effect::Backdrop::root(),
+    ));
+    node.set_picture(Some(&pane), 1);
+    let native = TextureCache::new();
+    let owner = native.liveness();
+    let native_id = native.id();
+    node.glass_publication
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .publish(PublishedGlass {
+            picture: GlassPicture::one(
+                native,
+                crate::read::Map64::translate(0.0, 0.0),
+                Size::new(1, 1),
+                [0, 0, 1, 1],
+                vec![],
+            ),
+            reader_to_device: crate::read::Map64::translate(0.0, 0.0),
+            source_epoch: 1,
+            placement_epoch: 1,
+            semantic_version: 1,
+        });
+    node.set_picture(Some(&flat_picture()), 2);
+    assert!(node.glass_publication.borrow().is_none());
+    super::as_last_drawn(&node, 2, || {
+        let held = node
+            .glass_publication
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        assert_eq!(held.picture.parts[0].cache.id(), native_id);
+    });
+    assert!(node.glass_publication.borrow().is_none());
+    node.set_picture(Some(&pane), 3);
+    assert!(owner.upgrade().is_none());
+    assert!(
+        node.glass_publication
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .is_none()
+    );
+}
+
+#[test]
 fn spatial_culling_uses_half_open_conservative_footprints() {
     let viewport = rect(10.0, 10.0, 20.0, 20.0);
     assert!(!damage_reaches(&Damage::None, viewport));

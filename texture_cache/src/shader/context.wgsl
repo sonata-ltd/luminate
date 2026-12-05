@@ -158,12 +158,16 @@ fn texel(at: vec2<f32>) -> vec4<f32> {
     // table decode and alpha operand as the legacy branch, without first
     // asking hardware to decode sRGB and then recovering the byte.
     let bytes = blend_bytes(read);
+// @context if sample_cubic
+    return vec4<f32>(vec3<f32>(vec3<u32>(sample_levels[bytes.r], sample_levels[bytes.g], sample_levels[bytes.b])) / 16777216.0, read.a);
+// @context else
     return vec4<f32>(
         f32(blend_linear(bytes.r)) / 16777216.0,
         f32(blend_linear(bytes.g)) / 16777216.0,
         f32(blend_linear(bytes.b)) / 16777216.0,
         read.a,
     );
+// @context end
 }
 
 // A bilinear read at `at`, in the layer's texels (centres at half
@@ -190,6 +194,8 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
     let dims = select(layer_dims(),plane.colour_grid.xy,plane.family.w != 0u);
     let first = select(plane.per_unit.zw,vec2<f32>(0.0),plane.family.w != 0u);
     let end = first + dims;
+// @context if sample_cubic
+// @context else
     if (plane.extra.w > 1.5) {
         let t = min(floor(at), first + ceil(dims) - vec2<f32>(1.0));
         return texel(max(t, first));
@@ -197,6 +203,7 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
     if (plane.extra.w > 0.5) {
         return tap(clamp(at, first + vec2<f32>(0.5), max(first + vec2<f32>(0.5),end - vec2<f32>(0.5))));
     }
+// @context end
     let coord = at - vec2<f32>(0.5);
     let base = floor(coord);
     let f = coord - base;
@@ -233,11 +240,11 @@ fn reconstruct_at(at: vec2<f32>) -> vec4<f32> {
         wy = array<f32, 4>(0.0, w1.y / pair, w2.y / pair, 0.0);
     }
     var color = vec4<f32>(0.0);
-    for (var j = 0; j < 4; j++) {
+    for (var j = select(0, 1, near_y); j < select(4, 3, near_y); j++) {
         if (wy[j] == 0.0) {
             continue;
         }
-        for (var i = 0; i < 4; i++) {
+        for (var i = select(0, 1, near_x); i < select(4, 3, near_x); i++) {
             let weight = wx[i] * wy[j];
             if (weight == 0.0) {
                 continue;
@@ -435,6 +442,9 @@ fn plane_sample(centre: vec2<f32>) -> vec4<f32> {
     return finish_plane_sample(colour,mask);
 }
 
+// @context if sample_cubic
+@group(1) @binding(3) var<storage, read> sample_levels: array<u32>;
+// @context end
 @group(1) @binding(1) var<uniform> blend_tables: BlendTables;
 
 // The sample in 2^24 units, each channel rounded to nearest (`blend_fixed`,

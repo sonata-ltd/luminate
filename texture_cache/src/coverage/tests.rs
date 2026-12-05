@@ -17,6 +17,34 @@ const I: [f32; 16] = [
 ];
 
 #[test]
+fn a_face_touching_a_rounded_corner_from_inside_has_exact_unit_area() {
+    let mut disk = PlaneInput::plain(I, [0., 0., 11.5, 10.]);
+    disk.radii = [[5., 5.]; 4];
+    let fp = footprint(&disk, 1.).unwrap().unwrap();
+    let visible = [Visible {
+        footprint: &fp,
+        block: 0,
+        painting: None,
+    }];
+    // (1,2) touches the upper-left quarter of the 3-4-5 circle. The
+    // other top corner's *extended* ellipse crosses the pixel's sides
+    // at irrational positions, but its corner square is outside the face.
+    let part = super::partition::partition(&visible, 1, 2, 64).unwrap();
+    assert!(part.exact);
+    assert_eq!(part.regions.len(), 1);
+    assert_eq!(part.regions[0].order, [0]);
+    assert_eq!(part.regions[0].area, Iv::point(Q::from_integer(1.into())));
+    let crossing = super::partition::partition(&visible, 0, 2, 64).unwrap();
+    assert_eq!(crossing.regions.len(), 2);
+    assert!(
+        crossing
+            .regions
+            .iter()
+            .all(|region| region.area.lo.is_positive())
+    );
+}
+
+#[test]
 fn one_curved_piece_can_be_an_exact_rational_alpha_tie() {
     // Independent reviewer fixture: project the unit disk with W=x+1.
     // Its upper-right quarter becomes x=(1-y^2)/2. The clipping chord
@@ -707,6 +735,47 @@ fn grouped_edge_keeps_exact_area_fallback_over_the_actual_destination() {
         .unwrap(),
         Some(expected),
         "coincident crossing roles share one certified coverage variable",
+    );
+
+    let mut disk = PlaneInput::plain(I, [0., 0., 10., 10.]);
+    disk.radii = [[5., 5.]; 4];
+    let original = footprint(&disk, 1.).unwrap().unwrap();
+    disk.clips.push(ClipInput {
+        matrix: I,
+        rect: [-1., -1., 5., 12.],
+    });
+    let tile = footprint(&disk, 1.).unwrap().unwrap();
+    let roles = [
+        RunElement {
+            footprint: &original,
+            block: 0,
+            op: ElementOp::Over,
+        },
+        RunElement {
+            footprint: &tile,
+            block: 0,
+            op: ElementOp::Over,
+        },
+    ];
+    let program = prepare_grouped_program(&roles, &[0, 0], &coincident_groups, 0, 2).unwrap();
+    let exact = evaluate_pixel_grouped_masked(
+        &roles,
+        &[0, 0],
+        &coincident_groups,
+        None,
+        &coincident_samples,
+        &[Q::from_integer(1.into()), Q::from_integer(1.into())],
+        &blue,
+        Space::Encoded,
+        0,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_grouped_program_fast(&program, &coincident_fast, &fast_blue, Space::Encoded, 0, 2)
+            .unwrap(),
+        Some(exact.byte),
+        "a clipped copy and its pane share one curved boundary in this pixel"
     );
 }
 

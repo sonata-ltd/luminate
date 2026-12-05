@@ -60,8 +60,8 @@ pub(crate) trait Structure: Clone + PartialEq + Send + Sync + 'static {
 pub(crate) trait Reader {
     /// The leaf's value (its target, for a target read).
     fn at(&self, leaf: Leaf) -> f32;
-    /// Whether the leaf rests at its target (always, for a target read).
-    fn rests(&self, leaf: Leaf) -> bool;
+    /// Whether this read represents the leaf at its authored declaration.
+    fn at_declaration(&self, leaf: Leaf) -> bool;
     /// The engine's clock, in nanoseconds (`u64::MAX` for a target read:
     /// every pending instant has passed).
     fn clock(&self) -> u64;
@@ -73,10 +73,13 @@ pub(crate) struct Leaves<'a> {
     pub(crate) key: MotionKey,
     pub(crate) curve: Curve,
     pub(crate) build: u64,
+    /// The strongest tier a consumer has marked on this group.
+    pub(crate) tier: Option<Tier>,
     /// The engine's clock, in nanoseconds, at this declaration.
     pub(crate) clock: u64,
     pub(crate) map: &'a mut HashMap<MotionKey, Arc<Track>>,
     pub(crate) tracks: &'a mut Vec<Option<Arc<Track>>>,
+    pub(crate) free: &'a mut Vec<Leaf>,
     pub(crate) salt: &'a mut u64,
 }
 
@@ -91,16 +94,18 @@ impl Leaves<'_> {
         *self.salt += 1;
         let key = self.key.with(&("leaf", *self.salt));
         let track = Arc::new(Track::new(self.curve, &[value], None, self.build));
+        if let Some(tier) = self.tier {
+            track.mark_tier(tier);
+        }
         let _ = self.map.insert(key, Arc::clone(&track));
-        let slot = self.tracks.iter().position(Option::is_none);
-        let index = if let Some(index) = slot {
-            self.tracks[index] = Some(track);
-            index
+        if let Some(leaf) = self.free.pop() {
+            self.tracks[leaf as usize] = Some(track);
+            leaf
         } else {
+            let leaf = Leaf::try_from(self.tracks.len()).expect("fewer than 2³² leaves");
             self.tracks.push(Some(track));
-            self.tracks.len() - 1
-        };
-        Leaf::try_from(index).expect("fewer than 2³² leaves")
+            leaf
+        }
     }
 
     /// A new leaf at `from`, at rest, headed for `to` under the curve.
@@ -160,10 +165,14 @@ impl Leaves<'_> {
         self.track(leaf).is_settled()
     }
 
-    /// Whether `leaf` rests at exactly `value`: settled there, headed
-    /// nowhere else.
+    /// Whether the leaf has settled at a declaration of exactly `value`.
+    /// A leaf returned to its origin still needs its declaration if recurved.
     pub(crate) fn rests_at(&self, leaf: Leaf, value: f32) -> bool {
-        self.is_settled(leaf) && self.value(leaf) == value && self.target(leaf) == value
+        self.rests_at_declaration(leaf) && self.value(leaf) == value && self.target(leaf) == value
+    }
+
+    pub(crate) fn rests_at_declaration(&self, leaf: Leaf) -> bool {
+        self.track(leaf).ends_at_declaration() && self.is_settled(leaf)
     }
 
     /// Every leaf the state holds, under the value's new curve: each keeps
@@ -177,20 +186,19 @@ impl Leaves<'_> {
             if skip.contains(&(index as Leaf)) {
                 continue;
             }
-            let mut target = [0.0];
-            track.target_into(&mut target);
-            track.retarget(curve, &target);
+            track.recurve(curve);
         }
     }
 
     /// Lets go of `leaf`: it is stopped where it is and left to the
     /// engine's collector.
     pub(crate) fn release(&mut self, leaf: Leaf) {
-        if let Some(track) = self.tracks[leaf as usize].take()
-            && !track.is_settled()
-        {
-            let here = track.value();
-            track.reseat(self.curve, &here, &[0.0], &here);
+        if let Some(track) = self.tracks[leaf as usize].take() {
+            self.free.push(leaf);
+            if !track.is_settled() {
+                let here = track.value();
+                track.reseat(self.curve, &here, &[0.0], &here);
+            }
         }
     }
 }
@@ -222,17 +230,11 @@ impl<S> Reader for Reading<'_, S> {
         out[0]
     }
 
-    fn rests(&self, leaf: Leaf) -> bool {
-        if self.target {
-            return true;
-        }
+    fn at_declaration(&self, leaf: Leaf) -> bool {
         let Some(Some(track)) = self.published.tracks.get(leaf as usize) else {
             return true;
         };
-        let (mut value, mut target) = ([0.0], [0.0]);
-        track.value_into(&mut value);
-        track.target_into(&mut target);
-        track.is_settled() && value == target
+        track.ends_at_declaration() && (self.target || track.is_settled())
     }
 
     fn clock(&self) -> u64 {
@@ -255,6 +257,8 @@ pub(crate) struct Working<T: Structure> {
     /// The curve last declared.
     pub(crate) curve: Curve,
     pub(crate) tracks: Vec<Option<Arc<Track>>>,
+    /// Vacant indices in `tracks`, reusable in constant time.
+    pub(crate) free: Vec<Leaf>,
     pub(crate) salt: u64,
 }
 
@@ -299,6 +303,8 @@ impl<T: Structure> Shared<T> {
 pub(crate) trait Source: std::any::Any + Send + Sync {
     fn for_each(&self, f: &mut dyn FnMut(&Track));
     fn leaf_count(&self) -> usize;
+    fn mark_tier(&self, tier: Tier);
+    fn tier(&self) -> Option<Tier>;
 }
 
 impl<T: Structure> Source for Shared<T> {
@@ -312,6 +318,23 @@ impl<T: Structure> Source for Shared<T> {
     fn leaf_count(&self) -> usize {
         Shared::leaf_count(self)
     }
+
+    fn mark_tier(&self, tier: Tier) {
+        if self.anchor.tier() >= Some(tier) {
+            return;
+        }
+        // Serialize a promotion with leaf creation. Later declarations inherit
+        // the mark from the anchor, even after the current leaves are pruned.
+        let working = lock(self);
+        for track in working.tracks.iter().flatten() {
+            track.mark_tier(tier);
+        }
+        self.anchor.mark_tier(tier);
+    }
+
+    fn tier(&self) -> Option<Tier> {
+        self.anchor.tier()
+    }
 }
 
 /// Every leaf of a group settled.
@@ -323,16 +346,6 @@ pub(crate) fn settled(source: &dyn Source) -> bool {
 
 pub(crate) fn touch(source: &dyn Source) {
     source.for_each(&mut |track| track.touch());
-}
-
-pub(crate) fn mark_tier(source: &dyn Source, tier: Tier) {
-    source.for_each(&mut |track| track.mark_tier(tier));
-}
-
-pub(crate) fn tier(source: &dyn Source) -> Option<Tier> {
-    let mut most = None;
-    source.for_each(&mut |track| most = most.max(track.tier()));
-    most
 }
 
 /// The lock of a working state, poisoned or not.

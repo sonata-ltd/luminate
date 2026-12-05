@@ -231,6 +231,7 @@ fn specialized_pipelines_match_general_across_feature_transitions() {
                 planes[1].sample_only = true;
             }
             let mut prepared = crate::context::prepare_gpu(
+                &crate::context::gpu_plan::Cache::default(),
                 &planes,
                 &vec![true; planes.len()],
                 Affine::IDENTITY,
@@ -622,7 +623,7 @@ fn single_nonidentity_over_reuses_the_exact_cut_pipeline() {
     let source_size = Size::new(6, 4);
     let source = half_alpha_group_storage(gpu, source_size);
     let bytes: Vec<_> = (0_u8..24)
-        .flat_map(|i| [5 + 4 * i, 35 + i, 60 + 2 * i, 160])
+        .flat_map(|i| [5 + 4 * i, 35 + i, 60 + 2 * i, i.wrapping_mul(37)])
         .collect();
     gpu.queue.write_texture(
         source.render().texture().as_image_copy(),
@@ -645,8 +646,14 @@ fn single_nonidentity_over_reuses_the_exact_cut_pipeline() {
         plane.opacity = opacity;
         plane.filter = crate::FilterQuality::Bilinear;
         let planes = [plane];
-        let prepared = crate::context::prepare_gpu(&planes, &[true], Affine::IDENTITY, clip)
-            .expect("visible single plane");
+        let prepared = crate::context::prepare_gpu(
+            &crate::context::gpu_plan::Cache::default(),
+            &planes,
+            &[true],
+            Affine::IDENTITY,
+            clip,
+        )
+        .expect("visible single plane");
         let samples = ContextPrimitive::shading_reads(
             &planes,
             Affine::IDENTITY,
@@ -697,6 +704,53 @@ fn single_nonidentity_over_reuses_the_exact_cut_pipeline() {
             clip,
             true,
         );
+        assert!(
+            selected.sample_features_built.is_empty(),
+            "certified identity built a resampling pipeline"
+        );
+        let scissor = Rectangle {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: 2,
+        };
+        let prefix = [74, 38, 19, 127];
+        let expected = render_with_initial(
+            &mut general,
+            &identity,
+            true,
+            gpu,
+            &view,
+            target_size,
+            clip,
+            prefix,
+        );
+        let actual = render_scissored(
+            &mut selected,
+            &identity,
+            false,
+            gpu,
+            &view,
+            target_size,
+            clip,
+            prefix,
+            scissor,
+        );
+        for y in 0..target_size.height {
+            for x in 0..target_size.width {
+                let i = ((y * target_size.width + x) * 4) as usize;
+                let expected = if x >= scissor.x
+                    && y >= scissor.y
+                    && x < scissor.x + scissor.width
+                    && y < scissor.y + scissor.height
+                {
+                    &expected[i..i + 4]
+                } else {
+                    &prefix
+                };
+                assert_eq!(&actual[i..i + 4], expected, "{format:?} scissor at {x},{y}");
+            }
+        }
         for transparent in [false, true] {
             let actual = render(
                 &mut selected,
@@ -754,7 +808,34 @@ fn single_nonidentity_over_reuses_the_exact_cut_pipeline() {
             }
         }
         assert_eq!(motion.pipeline_features().1, 24, "{format:?}");
-        assert_eq!(selected.compose_features_built, [24], "{format:?}");
+        assert!(selected.compose_features_built.is_empty(), "{format:?}");
+        for quality in [crate::FilterQuality::CatmullRom, crate::FilterQuality::Snap] {
+            let mut moving = motion.clone();
+            moving.planes[0].as_mut().unwrap().1.extra[3] = quality.shader_mode();
+            for initial in [[0, 0, 0, 0], [143, 88, 60, 163]] {
+                let got = render_with_initial(
+                    &mut selected,
+                    &moving,
+                    false,
+                    gpu,
+                    &view,
+                    target_size,
+                    clip,
+                    initial,
+                );
+                let expected = render_with_initial(
+                    &mut general,
+                    &moving,
+                    true,
+                    gpu,
+                    &view,
+                    target_size,
+                    clip,
+                    initial,
+                );
+                assert_eq!(got, expected, "{format:?}, {quality:?}, {initial:?}");
+            }
+        }
     }
 }
 
@@ -803,9 +884,14 @@ fn half_alpha_group_primitive(
             )
         })
         .collect();
-    let mut prepared =
-        crate::context::prepare_gpu(&planes, &[true, true], Affine::IDENTITY, bounds)
-            .expect("two visible group roles");
+    let mut prepared = crate::context::prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
+        &planes,
+        &[true, true],
+        Affine::IDENTITY,
+        bounds,
+    )
+    .expect("two visible group roles");
     let mut exact = crate::context::exact_elements(&planes, Affine::IDENTITY);
     for element in &mut exact {
         element.painting = 0;
@@ -947,6 +1033,36 @@ pub(super) fn render_with_initial(
     clip: Rectangle,
     initial: [u8; 4],
 ) -> Vec<u8> {
+    render_scissored(
+        pipeline,
+        primitive,
+        general,
+        gpu,
+        target,
+        size,
+        clip,
+        initial,
+        Rectangle {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scissored(
+    pipeline: &mut ContextPipeline,
+    primitive: &ContextPrimitive,
+    general: bool,
+    gpu: &crate::record::GpuContext,
+    target: &wgpu::TextureView,
+    size: Size<u32>,
+    clip: Rectangle,
+    initial: [u8; 4],
+    scissor: Rectangle<u32>,
+) -> Vec<u8> {
     let mut primitive = primitive.clone();
     primitive.general_pipelines = general;
     gpu.queue.write_texture(
@@ -963,6 +1079,7 @@ pub(super) fn render_with_initial(
     loop {
         ACTIVE_BAND.with(|active| {
             active.borrow_mut().push(ActiveBand {
+                edges: None,
                 index,
                 transferable: identity::transferable(target.texture()),
                 total: 0,
@@ -979,29 +1096,12 @@ pub(super) fn render_with_initial(
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        primitive.render(
-            pipeline,
-            &mut encoder,
-            target,
-            &Rectangle {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            },
-        );
+        primitive.render(pipeline, &mut encoder, target, &scissor);
         gpu.queue.submit(Some(encoder.finish()));
         let active = ACTIVE_BAND.with(|active| active.borrow_mut().pop().unwrap());
-        for pending in active.pending {
-            pending.corrector.finish(
-                &pending.primitive,
-                &pending.drawn,
-                &pending.drawn.bands[pending.band],
-                &pending.target,
-            );
-        }
+        let total = active.finish();
         index += 1;
-        if index >= active.total {
+        if index >= total {
             break;
         }
     }
@@ -1029,8 +1129,14 @@ fn opaque_named_group_primitive(
             )
         })
         .collect();
-    let mut prepared = crate::context::prepare_gpu(&planes, &[true; 3], Affine::IDENTITY, bounds)
-        .expect("prefix and both group roles are visible");
+    let mut prepared = crate::context::prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
+        &planes,
+        &[true; 3],
+        Affine::IDENTITY,
+        bounds,
+    )
+    .expect("prefix and both group roles are visible");
     let mut exact = crate::context::exact_elements(&planes, Affine::IDENTITY);
     for (index, element) in exact.iter_mut().enumerate() {
         element.painting = usize::from(index != 0);
@@ -1185,6 +1291,7 @@ fn half_pixel_root_scope(
         Matrix3d::IDENTITY,
     );
     let prepared = crate::context::prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
         std::slice::from_ref(&plane),
         &[true],
         Affine::IDENTITY,
@@ -1340,6 +1447,7 @@ fn correction_pipeline_is_built_only_for_actual_corrected_pixels() {
         Matrix3d::IDENTITY,
     );
     let prepared = crate::context::prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
         std::slice::from_ref(&plane),
         &[true],
         Affine::IDENTITY,

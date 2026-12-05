@@ -501,3 +501,31 @@ fn a_dropped_settled_filter_is_collected() {
     }
     assert_eq!(motion.track_count(), 0);
 }
+
+#[test]
+fn brightness_and_its_target_follow_the_scalar_through_alternate_retargets() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let (k, scalar_key) = (key!(), key!());
+    let once = linear(100);
+    let alternate = once.repeat(crate::Repeat::times(2).alternate());
+    let brightness = |v| list([Filter::Brightness(v)]);
+    let handle = m.to(k, alternate, brightness(1.0));
+    let scalar = m.to(scalar_key, alternate, 1.0);
+    for (curve, goal, frames) in [
+        (alternate, 2.0, 15),
+        (alternate, 3.0, 4),
+        (alternate, 4.0, 15),
+        (once, 4.0, 10),
+    ] {
+        let _ = m.to(k, curve, brightness(goal));
+        let _ = m.to(scalar_key, curve, goal);
+        assert_eq!(handle.target(), brightness(scalar.target()));
+        for _ in 0..frames {
+            let _ = clock.run(1);
+            assert_eq!(handle.get(), brightness(scalar.get()));
+        }
+    }
+    assert!(!handle.is_animating());
+    assert_eq!(handle.get(), brightness(4.0));
+}

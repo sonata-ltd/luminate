@@ -333,6 +333,61 @@ pub(crate) struct Footprint {
     pub(crate) scale: f32,
     /// The certified `f64` tier's data (`fast::Shape`).
     pub(crate) shape: super::fast::Shape,
+    /// Prepared only when this footprint participates in a dense overlap.
+    pub(crate) sampled: std::sync::OnceLock<Box<super::sampled::Shape>>,
+}
+
+#[cfg(feature = "wgpu")]
+impl Footprint {
+    /// The geometry in a cached plan is a fresh clone. Its rationals own
+    /// compact digit slices and its sampled predicates may be filled later.
+    pub(crate) fn cloned_heap_bytes(&self) -> usize {
+        fn line_bytes(line: &DLine) -> usize {
+            [&line.a, &line.b, &line.c]
+                .into_iter()
+                .map(Q::cloned_heap_bytes)
+                .sum()
+        }
+        let allocated = self.lines.capacity() * size_of::<DLine>()
+            + self.fast.capacity() * size_of::<FastLine>()
+            + self.arcs.capacity() * size_of::<Arc>()
+            + self.nested_order.capacity() * size_of::<(u64, SupportPlane)>()
+            + self.key.capacity() * size_of::<u64>()
+            + self.shape.outline.capacity() * size_of::<(f64, f64)>()
+            + self.shape.outline_err.capacity() * size_of::<f64>()
+            + super::sampled::Shape::heap_bytes_for(self);
+        let coefficients = self
+            .h
+            .rows
+            .iter()
+            .chain(&self.h.adj)
+            .flatten()
+            .chain(
+                self.support
+                    .iter()
+                    .chain(self.nested_order.iter().map(|(_, s)| s))
+                    .flat_map(|s| &s.n),
+            )
+            .map(Q::cloned_heap_bytes)
+            .sum::<usize>();
+        let curves = self
+            .arcs
+            .iter()
+            .map(|arc| {
+                [&arc.centre.0, &arc.centre.1, &arc.radii.0, &arc.radii.1]
+                    .into_iter()
+                    .map(Q::cloned_heap_bytes)
+                    .sum::<usize>()
+                    + arc
+                        .square
+                        .iter()
+                        .chain(&arc.exact_square)
+                        .map(line_bytes)
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        allocated + coefficients + curves + self.lines.iter().map(line_bytes).sum::<usize>()
+    }
 }
 
 /// The near `w` of a rect under `m`, as `iced_animate` computes it.
@@ -852,6 +907,7 @@ fn build(
         key,
         scale,
         shape,
+        sampled: std::sync::OnceLock::new(),
     }))
 }
 
@@ -893,11 +949,23 @@ impl Footprint {
             return Class::Outside;
         }
         let mut inside = true;
-        for l in &self.fast {
-            match l.classify(x, y) {
+        for (fast, line) in self.fast.iter().zip(&self.lines) {
+            match fast.classify(x, y) {
                 Some(false) => return Class::Outside,
                 Some(true) => {}
-                None => inside = false,
+                None => {
+                    // A tile or box side often lies exactly on a pixel edge.
+                    // The affine minimum at a corner certifies full coverage
+                    // even when the floating-point enclosure straddles zero.
+                    let cx = x + i32::from(line.a.is_negative());
+                    let cy = y + i32::from(line.b.is_negative());
+                    if line
+                        .eval(&Q::from_integer(cx.into()), &Q::from_integer(cy.into()))
+                        .is_negative()
+                    {
+                        inside = false;
+                    }
+                }
             }
         }
         if inside && self.arcs.iter().all(|a| a.misses(x, y)) {

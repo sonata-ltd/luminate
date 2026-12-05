@@ -512,6 +512,58 @@ fn reversing_before_the_switch_never_switches() {
     assert_eq!(single(&handle.get()), &a);
 }
 
+/// Mixed-unit placement stays authored through a discrete switch. Its
+/// prefix maxima depend on the box size and need no animation leaves.
+#[test]
+fn long_mixed_stop_lists_switch_without_materialising_prefix_maxima() {
+    const COUNT: usize = 160;
+    let make = |offset: f32| {
+        let items = (0..COUNT).flat_map(|i| {
+            let color = if i % 2 == 0 {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            };
+            let at = match i % 5 {
+                0 => None,
+                1 | 3 => Some(LineOffset::fraction(i as f32 / COUNT as f32)),
+                _ => Some(LineOffset::amount(i as f32 + offset)),
+            };
+            let hint = (i % 7 == 0 && i + 1 < COUNT)
+                .then(|| Item::Hint(LineOffset::amount(i as f32 + 0.5)));
+            std::iter::once(Item::Stop {
+                color: color.into(),
+                at,
+            })
+            .chain(hint)
+        });
+        Gradient::linear(Side::Right).with_items(items)
+    };
+    let (a, b) = (make(0.0), make(10.0));
+    let motion = Motion::new();
+    let mut clock = FrameClock::new(&motion);
+    let key = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    let handle = motion.to(key, curve, a.clone());
+    assert!(motion.track_count() <= 5 * COUNT);
+    let _ = clock.run(1);
+    let _ = motion.to(key, curve, b.clone());
+    let _ = clock.run(3);
+    assert_eq!(single(&handle.get()), &a);
+    assert_eq!(single(&handle.target()), &b);
+    let _ = clock.run(8);
+    let mix = handle.get();
+    let shown = single(&mix);
+    for width in [50.0, 500.0] {
+        let size = Size::new(width, 100.0);
+        assert_eq!(
+            shown.resolve(size).unwrap().segments(),
+            b.resolve(size).unwrap().segments()
+        );
+    }
+    assert!(motion.track_count() <= 10 * COUNT);
+}
+
 /// R4.8: under an ease, CSS's threshold on the curve's own progress — an
 /// overshooting easing switches as often as it crosses 0.5.
 #[test]
@@ -980,6 +1032,113 @@ fn a_ninth_term_freezes_the_oldest_into_a_snapshot() {
     assert_eq!(shared.published.load().state.term_count(), 1);
 }
 
+/// Compare each new snapshot against folding the same pair of outer terms
+/// into an exact running pixel sum. The oracle carries every previous
+/// contribution, including those the bounded representation has combined.
+#[test]
+fn interrupted_snapshots_bound_history_and_preserve_pixels() {
+    let probes = [
+        (64.0, 32.0, 0.36),
+        (741.0, 135.0, 0.36),
+        (103.0, 253.0, 0.08),
+        (403.0, 93.0, 0.91),
+        (193.0, 373.0, 0.71),
+    ];
+    let samples = |g: &Gradient| {
+        probes.map(|(w, h, x)| {
+            let size = Size::new(w, h);
+            g.resolve(size).unwrap().pixel(
+                [size.width * x, size.height * 0.7],
+                [[1.0, 0.0], [0.0, 1.0]],
+            )
+        })
+    };
+    for distinct in [false, true] {
+        let m = Motion::new();
+        let key = key!();
+        let t = Instant::now();
+        let mut previous = GradientMix::new([]);
+        let mut reference = [[0.0_f64; 4]; 5];
+        let mut peak = 0;
+        let mut max_error = 0.0_f64;
+        let mut squared_error = 0.0;
+        let mut measurements = 0;
+        // The slower curve keeps more of the distinct history visible.
+        let curve = if distinct {
+            spring(0.0, 1800)
+        } else {
+            crate::curves::SMOOTH
+        };
+        for frame in 0_u32..1500 {
+            let kind = frame % 13;
+            let id = if distinct { frame } else { kind };
+            let n = 2 + kind;
+            let g = (0..n).fold(Gradient::linear(Side::Right), |g, j| {
+                let color = Color::from_rgba(
+                    ((id * 47 + j * 31) % 251) as f32 / 250.0,
+                    ((id * 71 + j * 17) % 251) as f32 / 250.0,
+                    j as f32 / (n - 1) as f32,
+                    0.25 + 0.75 * ((id + j) % 7) as f32 / 6.0,
+                );
+                let offset = if j == 1 && n > 2 {
+                    LineOffset::amount(29.0)
+                } else {
+                    LineOffset::fraction(j as f32 / (n - 1) as f32)
+                };
+                g.stop_at(color, offset)
+            });
+            let handle = m.to(key, curve, g);
+            let _ = m.tick(t + Duration::from_millis(u64::from(frame) * 8));
+            let mix = handle.get();
+            assert!(mix.terms().len() <= MAX_TERMS);
+            if let Some((_, MixTerm::Snapshot(snapshot))) = mix.terms().first() {
+                let len = snapshot.terms().len();
+                peak = peak.max(len);
+                assert!(len <= if distinct { MAX_SNAPSHOT_GRADIENTS } else { 13 });
+                let [(a, first), (b, MixTerm::Gradient(second)), ..] = previous.terms() else {
+                    panic!("two leaving terms at frame {frame}");
+                };
+                let first = match first {
+                    MixTerm::Snapshot(_) => reference,
+                    MixTerm::Gradient(g) => samples(g).map(|c| c.map(f64::from)),
+                };
+                let second = samples(second);
+                let share = f64::from(*a) / (f64::from(*a) + f64::from(*b));
+                for (i, pixel) in reference.iter_mut().enumerate() {
+                    for (c, channel) in pixel.iter_mut().enumerate() {
+                        *channel = first[i][c] * share + f64::from(second[i][c]) * (1.0 - share);
+                    }
+                }
+                if frame % 100 == 0 || frame == 1499 {
+                    let mut measured = [[0.0_f64; 4]; 5];
+                    for (weight, g) in snapshot.terms() {
+                        for (i, pixel) in samples(g).iter().enumerate() {
+                            for (c, value) in pixel.iter().enumerate() {
+                                measured[i][c] += f64::from(*weight) * f64::from(*value);
+                            }
+                        }
+                    }
+                    for (a, b) in measured.iter().flatten().zip(reference.iter().flatten()) {
+                        max_error = max_error.max((a - b).abs());
+                        squared_error += (a - b).powi(2);
+                        measurements += 1;
+                    }
+                }
+            }
+            previous = mix;
+            m.end_build();
+            m.collect();
+        }
+        let rms = (squared_error / f64::from(measurements)).sqrt();
+        eprintln!(
+            "distinct={distinct}, peak={peak}, max channel error={max_error:.8}, rms={rms:.8}"
+        );
+        assert_eq!(peak, if distinct { MAX_SNAPSHOT_GRADIENTS } else { 13 });
+        assert!(max_error < if distinct { 3.0 / 255.0 } else { 1e-5 });
+        assert!(rms < 1.0 / 255.0);
+    }
+}
+
 /// Review finding 8: huge finite weights normalise to a valid cross-fade.
 #[test]
 fn huge_finite_weights_normalise() {
@@ -1079,7 +1238,7 @@ impl crate::structured::Reader for Numeric<'_> {
             .map_or(0.0, |track| track.value()[0])
     }
 
-    fn rests(&self, _: Leaf) -> bool {
+    fn at_declaration(&self, _: Leaf) -> bool {
         false
     }
 
@@ -1509,7 +1668,7 @@ impl crate::structured::Reader for AheadOf<'_> {
         value + self.1 * velocity
     }
 
-    fn rests(&self, _: crate::structured::Leaf) -> bool {
+    fn at_declaration(&self, _: crate::structured::Leaf) -> bool {
         false
     }
 
@@ -2292,8 +2451,10 @@ fn extreme_retargets(
             last = target;
         }
         if frames {
+            let endpoint = handle.target();
             let settle = clock.run_until_settled();
             assert!(settle < 10_000, "case {case}: {curve:?} never settles");
+            assert_eq!(handle.get(), endpoint, "case {case}: {curve:?} endpoint");
             let (handle, shared) = animate_with(&m, k, curve, &last, options);
             assert_finite_display(&handle, &shared, &format!("case {case}: settled"));
             // An even number of alternating runs comes back to where the
@@ -2495,4 +2656,79 @@ fn an_easing_returning_nan_holds_the_gradient_shown() {
         }
         assert_eq!(single(&handle.get()), &b, "{easing:?}: at rest");
     }
+}
+
+#[test]
+fn gradient_angle_and_target_follow_the_scalar_through_finite_repeats() {
+    for repeat in [
+        Repeat::ONCE,
+        Repeat::times(2),
+        Repeat::times(2).alternate(),
+        Repeat::times(3).alternate(),
+    ] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let (k, scalar_key) = (key!(), key!());
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100)).repeat(repeat);
+        let gradient = |angle| linear(angle, Color::BLACK, Color::WHITE);
+        let handle = m.to(k, curve, gradient(0.0));
+        let scalar = m.to(scalar_key, curve, 0.0);
+        let _ = m.to(k, curve, gradient(90.0));
+        let _ = m.to(scalar_key, curve, 90.0);
+        assert_eq!(angle_of(single(&handle.target())), scalar.target());
+        for _ in 0..25 {
+            let _ = clock.run(1);
+            assert_eq!(angle_of(single(&handle.get())), scalar.get());
+        }
+        assert!(!handle.is_animating());
+        if !repeat.rests_at_start() {
+            assert_eq!(single(&handle.get()), &gradient(90.0));
+        }
+    }
+}
+
+#[test]
+fn rebuilding_a_returned_repeating_gradient_keeps_its_common_cycle() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100))
+        .repeat(Repeat::times(2).alternate());
+    let start = Gradient::linear(Degrees(0.0))
+        .stop_at(Color::BLACK, 0.0)
+        .stop_at(Color::WHITE, 10.0)
+        .with_repeating(true);
+    let goal = start.clone().stop_at(Color::BLACK, 12.0);
+    let _ = m.to(k, curve, start);
+    let handle = m.to(k, curve, goal.clone());
+    let endpoint = handle.target();
+    let stops = single(&endpoint)
+        .items()
+        .iter()
+        .filter(|item| matches!(item, Item::Stop { .. }))
+        .count();
+    assert_eq!(stops, 6);
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), endpoint);
+    let _ = m.to(k, curve, goal);
+    assert_eq!(handle.get(), endpoint);
+}
+
+#[test]
+fn a_returned_crossfade_can_recurve_toward_its_declaration() {
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let once = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let alternate = once.repeat(Repeat::times(2).alternate());
+    let start = linear(0.0, Color::BLACK, Color::WHITE);
+    let goal = radial(Color::WHITE, Color::BLACK);
+    let _ = m.to(k, alternate, start.clone());
+    let handle = m.to(k, alternate, goal.clone());
+    let _ = clock.run_until_settled();
+    assert_eq!(single(&handle.get()), &start);
+    let _ = m.to(k, once, goal.clone());
+    assert_eq!(single(&handle.target()), &goal);
+    let _ = clock.run_until_settled();
+    assert_eq!(single(&handle.get()), &goal);
 }

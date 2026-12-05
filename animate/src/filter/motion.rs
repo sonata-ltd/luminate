@@ -27,7 +27,7 @@
 //!   `iced::Color` is (R4.7's rules, shared with gradient stops).
 //! - **Hues** in degrees are never normalised: `hue-rotate(10deg)` to
 //!   `hue-rotate(1turn)` passes 185°.
-//! - **Exact rest.** A function whose leaves all rest shows its target
+//! - **Exact rest.** A function that reaches its declared target shows it
 //!   exactly, as authored.
 
 use iced_core::{Color, Vector};
@@ -143,7 +143,7 @@ struct Live {
 #[derive(Debug, Clone)]
 struct Function {
     kind: FilterKind,
-    /// What it shows once every leaf rests.
+    /// What it shows when every leaf reaches its declaration.
     target: Filter,
     leaves: Numbers,
 }
@@ -168,8 +168,8 @@ impl Reader for Now<'_, '_> {
         self.0.value(leaf)
     }
 
-    fn rests(&self, leaf: Leaf) -> bool {
-        self.0.rests_at(leaf, self.0.target(leaf))
+    fn at_declaration(&self, leaf: Leaf) -> bool {
+        self.0.rests_at_declaration(leaf)
     }
 
     fn clock(&self) -> u64 {
@@ -257,12 +257,14 @@ impl Function {
         }
     }
 
-    fn rests(&self, reader: &dyn Reader) -> bool {
-        self.leaves().iter().all(|leaf| reader.rests(*leaf))
+    fn at_declaration(&self, reader: &dyn Reader) -> bool {
+        self.leaves()
+            .iter()
+            .all(|leaf| reader.at_declaration(*leaf))
     }
 
     fn read(&self, reader: &dyn Reader) -> Filter {
-        if self.rests(reader) {
+        if self.at_declaration(reader) {
             return self.target;
         }
         used(match &self.leaves {
@@ -383,7 +385,7 @@ impl Live {
         self.target_len
             + padding
                 .iter()
-                .rposition(|f| !f.rests(reader))
+                .rposition(|f| !f.at_declaration(reader))
                 .map_or(0, |i| i + 1)
     }
 

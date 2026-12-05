@@ -1,7 +1,8 @@
 //! The composition-run evaluator on the CPU (design v4 §3, §4.5–§4.7; D93,
 //! D78, D82, D99, D85, D111): partition the pixel, composite each region
 //! exactly in its order, weight by area, quantise ONCE per store; refine
-//! the certified areas until the stored byte is decided.
+//! the certified areas until the stored byte is decided. Dense curved overlaps
+//! use the fixed joint visibility samples in `super::sampled`.
 
 use num_traits::{One, Zero};
 
@@ -11,7 +12,7 @@ use super::geometry::Footprint;
 pub(crate) use super::group::{Group, GroupMode, GroupRole};
 use super::interval::Iv;
 use super::partition::{CoverageError, Partition, Visible, partition};
-use super::table;
+use super::{sampled, table};
 
 /// The storage a run quantises into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,8 @@ pub(crate) enum Procedure {
     Exact,
     /// Certified refinement at this many bits.
     Refined(u128),
+    /// A dense overlap integrated over fixed subpixel strata.
+    Sampled,
 }
 
 /// A decided pixel.
@@ -415,16 +418,20 @@ fn grouped_full_order(
 }
 
 /// Whether two edge footprints have exactly the same covered subset of this
-/// pixel. Equal declared keys are identical globally. Otherwise only the
-/// straight case is certified: an affine half-plane is redundant over the
-/// complete pixel iff all four exact corners satisfy it, and the remaining
-/// positive half-plane sets must match in both directions. Any reaching arc
-/// stays on the exact partition path.
+/// pixel. Compare only constraints that can cut its interior. A clipped tile
+/// can carry the same rounded boundary as the uncut pane it came from.
 fn same_edge_coverage(a: &Footprint, b: &Footprint, px: i32, py: i32) -> bool {
     if a.key == b.key {
         return true;
     }
-    if a.arcs.iter().any(|arc| !arc.misses(px, py)) || b.arcs.iter().any(|arc| !arc.misses(px, py))
+    let mut a_arcs = a.arcs.iter().filter(|arc| !arc.misses(px, py)).peekable();
+    let b_arcs = b.arcs.iter().filter(|arc| !arc.misses(px, py));
+    if a_arcs.peek().is_some() && a.h.rows != b.h.rows {
+        return false;
+    }
+    if !a_arcs
+        .map(|arc| (&arc.centre, &arc.radii, arc.signs))
+        .eq(b_arcs.map(|arc| (&arc.centre, &arc.radii, arc.signs)))
     {
         return false;
     }
@@ -1029,7 +1036,6 @@ pub(crate) fn prepare_grouped_program<'a>(
 /// are the same as [`evaluate_pixel_grouped_masked`]; only invariant setup is
 /// omitted from the pixel loop.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
 pub(crate) fn evaluate_grouped_program(
     program: &GroupedProgram<'_>,
     samples: &[[Q; 4]],
@@ -1083,7 +1089,6 @@ pub(crate) fn evaluate_grouped_program_in_destination(
 /// destination are outward enclosures of their exact values. A byte is
 /// returned only when the enclosure decides it; edges, depth splits and
 /// threshold ties return `None` for the exact path.
-#[cfg(test)]
 pub(crate) fn evaluate_grouped_program_fast(
     program: &GroupedProgram<'_>,
     samples: &[[F; 4]],
@@ -1563,9 +1568,48 @@ fn evaluate_pixel_refining_prepared(
     {
         return Ok(decided);
     }
+    let fold_region = |order: &[usize]| {
+        let order = if let Some(marker) = marker {
+            let at = order
+                .iter()
+                .position(|&i| i == marker)
+                .ok_or(DecisionError::MissingBackdropMarker { px, py, marker })?;
+            &order[at + 1..]
+        } else {
+            order
+        };
+        let colour = match groups {
+            None => fold(order, ops, samples, fold_dst),
+            Some(groups) => super::group::fold_with_scope_underlay(
+                order,
+                ops,
+                samples,
+                group_masks.expect("group masks accompany group metadata"),
+                groups,
+                fold_dst,
+                outside,
+            )
+            .map_err(|identity| DecisionError::InconsistentGlassGroup { px, py, identity })?,
+        };
+        Ok(scope_over(colour, under))
+    };
+    if sampled::dense(visible.iter().map(|e| e.footprint), px, py) {
+        let mut total: [Q; 4] = std::array::from_fn(|_| Q::zero());
+        for (order, count) in sampled::regions(visible, px, py) {
+            let colour = fold_region(&order)?;
+            let area = Q::new(count.into(), sampled::SAMPLES.into());
+            for (sum, c) in total.iter_mut().zip(colour) {
+                *sum += c * &area;
+            }
+        }
+        return Ok(Decided {
+            byte: quantise(space, &total),
+            procedure: Procedure::Sampled,
+        });
+    }
     let mut p = FIRST_BITS;
     loop {
-        let mut part = match partition(visible, px, py, p) {
+        let part = match partition(visible, px, py, p) {
             Ok(part) => part,
             Err(CoverageError::Allocation) => {
                 return Err(DecisionError::Allocation { px, py });
@@ -1575,35 +1619,12 @@ fn evaluate_pixel_refining_prepared(
                 continue;
             }
         };
-        if let Some(marker) = marker {
-            for region in &mut part.regions {
-                let Some(at) = region.order.iter().position(|&i| i == marker) else {
-                    return Err(DecisionError::MissingBackdropMarker { px, py, marker });
-                };
-                region.order.drain(..=at);
-            }
-        }
-        // The regions tile the pixel (their areas sum to exactly 1), so
-        // when every region composites to the same value, that value is
-        // the pixel's EXACTLY, whatever the areas: no refinement can or
-        // need decide it (review GATE F-R4).
-        let folds: Vec<[Q; 4]> = part
+        // The regions tile the pixel. When every region composites to the
+        // same value, that value is exact independent of its areas.
+        let folds: Vec<_> = part
             .regions
             .iter()
-            .map(|r| match groups {
-                None => Ok(fold(&r.order, ops, samples, fold_dst)),
-                Some(groups) => super::group::fold_with_scope_underlay(
-                    &r.order,
-                    ops,
-                    samples,
-                    group_masks.expect("group masks accompany group metadata"),
-                    groups,
-                    fold_dst,
-                    outside,
-                )
-                .map_err(|identity| DecisionError::InconsistentGlassGroup { px, py, identity }),
-            })
-            .map(|fold| fold.map(|fold| scope_over(fold, under)))
+            .map(|r| fold_region(&r.order))
             .collect::<Result<_, _>>()?;
         if let Some(first) = folds.first()
             && folds.iter().all(|f| f == first)
@@ -1828,6 +1849,7 @@ pub(crate) struct ImageStats {
     pub(crate) pixels: u64,
     pub(crate) exact: u64,
     pub(crate) refined: u64,
+    pub(crate) sampled: u64,
     pub(crate) interior: u64,
 }
 
@@ -1903,6 +1925,7 @@ pub(crate) fn evaluate_image(
             match d.procedure {
                 Procedure::Exact | Procedure::Fast => stats.exact += 1,
                 Procedure::Refined(_) => stats.refined += 1,
+                Procedure::Sampled => stats.sampled += 1,
             }
             if classes.iter().all(|c| *c != super::geometry::Class::Edge) {
                 stats.interior += 1;

@@ -4,14 +4,10 @@
 use std::sync::Arc;
 
 use iced_core::Size;
+use wgpu::util::DeviceExt as _;
 
-/// The halving step, with `blend.wgsl` appended: an sRGB cache's step is
-/// its exact `blend_resolve` (D85, D101).
-const SHADER: &str = concat!(
-    include_str!("shader/reduce.wgsl"),
-    "\n",
-    include_str!("shader/blend.wgsl")
-);
+/// Per-level halving, resolving the four samples in their original storage format.
+const SHADER: &str = include_str!("shader/reduce.wgsl");
 
 /// The WGSL `Params`.
 #[repr(C)]
@@ -19,9 +15,8 @@ const SHADER: &str = concat!(
 struct Params {
     origin: [i32; 2],
     source: [u32; 2],
-    gamma: u32,
     gated: u32,
-    pad: [u32; 2],
+    pad: [u32; 3],
 }
 
 /// The pipeline, its layout and the linear table, built once per store.
@@ -32,8 +27,6 @@ pub(crate) struct ReducePipeline {
     format: wgpu::TextureFormat,
     /// Bound when a pass is not gated.
     ungated: wgpu::Buffer,
-    /// `blend.wgsl`'s tables (`blend::Tables`).
-    blend_tables: wgpu::Buffer,
 }
 
 impl std::fmt::Debug for ReducePipeline {
@@ -45,11 +38,7 @@ impl std::fmt::Debug for ReducePipeline {
 impl ReducePipeline {
     /// Builds the pipeline for textures of `format`.
     #[allow(clippy::too_many_lines)] // one descriptor after another
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-    ) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache reduce shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -97,16 +86,6 @@ impl ReducePipeline {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(crate::blend::TABLES_SIZE),
-                    },
-                    count: None,
-                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -125,7 +104,11 @@ impl ReducePipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if format.is_srgb() {
+                    "fs_native"
+                } else {
+                    "fs_main"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -139,22 +122,23 @@ impl ReducePipeline {
             multiview: None,
             cache: None,
         });
-        let table = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache reduce table"),
-            size: 256 * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let values = if format.is_srgb() {
+            crate::blend::Tables::new().identity_levels()
+        } else {
+            crate::reduce::linear().to_vec()
+        };
+        let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iced_texture_cache reduction colour levels"),
+            contents: bytemuck::cast_slice(&values),
+            usage: wgpu::BufferUsages::STORAGE,
         });
-        queue.write_buffer(&table, 0, bytemuck::cast_slice(crate::reduce::linear()));
         let ungated = crate::hash_gpu::HashPipeline::slot(device);
-        let blend_tables = crate::blend::Tables::buffer(device);
         Self {
             pipeline,
             layout,
             table,
             format,
             ungated,
-            blend_tables,
         }
     }
 
@@ -185,6 +169,7 @@ impl ReducePipeline {
         )
     }
 
+    #[cfg(all(test, feature = "tiny-skia"))]
     fn texture(&self, device: &wgpu::Device, size: Size<u32>) -> Arc<wgpu::TextureView> {
         self.stored_texture(device, size).render().clone()
     }
@@ -194,7 +179,7 @@ impl ReducePipeline {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: &Arc<wgpu::TextureView>,
+        source: &crate::stored_view::StoredView,
         source_size: Size<u32>,
         levels: u32,
         target: Option<crate::stored_view::StoredView>,
@@ -204,10 +189,12 @@ impl ReducePipeline {
     ) -> crate::stored_view::StoredView {
         let fresh = target.is_none();
         let target = target.unwrap_or_else(|| self.stored_texture(device, target_size));
+        let (read, encoded) = source.read().into_parts();
+        debug_assert_eq!(encoded, self.format.is_srgb());
         self.run_into(
             device,
             queue,
-            source,
+            &read,
             source_size,
             levels,
             target.render().clone(),
@@ -273,7 +260,6 @@ impl ReducePipeline {
         offset: (i32, i32),
         gate: Option<&wgpu::Buffer>,
     ) -> Arc<wgpu::TextureView> {
-        let gamma = u32::from(self.format.is_srgb());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iced_texture_cache reduce"),
         });
@@ -323,15 +309,17 @@ impl ReducePipeline {
                 size.height.div_ceil(2).max(1),
             );
             let last = step + 1 >= levels;
-            let (view, origin, region, clear) = if last {
+            let (view, read, origin, region, clear) = if last {
                 // Clipped to the target; nothing to write if it misses it.
                 let Some(region) = clip(next) else {
                     break;
                 };
-                (target.clone(), offset, region, fresh)
+                (target.clone(), None, offset, region, fresh)
             } else {
+                let intermediate = self.stored_texture(device, next);
                 (
-                    self.texture(device, next),
+                    intermediate.render().clone(),
+                    Some(intermediate.read().into_parts().0),
                     (0, 0),
                     (0, 0, next.width, next.height),
                     true,
@@ -340,9 +328,8 @@ impl ReducePipeline {
             let params = Params {
                 origin: [origin.0, origin.1],
                 source: [size.width, size.height],
-                gamma,
                 gated: u32::from(gate.is_some()),
-                pad: [0; 2],
+                pad: [0; 3],
             };
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iced_texture_cache reduce params"),
@@ -370,10 +357,6 @@ impl ReducePipeline {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: gate.unwrap_or(&self.ungated).as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.blend_tables.as_entire_binding(),
                     },
                 ],
             });
@@ -410,7 +393,9 @@ impl ReducePipeline {
                 pass.set_scissor_rect(region.0, region.1, region.2, region.3);
                 pass.draw(0..3, 0..1);
             }
-            current = view;
+            if let Some(read) = read {
+                current = read;
+            }
             size = next;
         }
         queue.submit(Some(encoder.finish()));
@@ -443,7 +428,7 @@ mod tests {
         // encodes, which the software backend cannot match (`reduce.rs`).
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let pipeline = ReducePipeline::new(device, queue, format);
+        let pipeline = ReducePipeline::new(device, format);
         // A deterministic generator: premultiplied texels, alpha first.
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut next = move || {
@@ -599,7 +584,7 @@ mod tests {
         let format = crate::CACHE_FORMAT;
         assert!(format.is_srgb(), "the cache format is sRGB-typed");
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let pipeline = ReducePipeline::new(device, queue, format);
+        let pipeline = ReducePipeline::new(device, format);
         let cap = iced_animate::premultiplied::srgb_cap();
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
@@ -608,6 +593,7 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        let tables = crate::blend::Tables::new();
         let (mut wrong, mut ambiguous, mut compared) = (Vec::new(), 0_usize, 0_usize);
         for (width, height, levels) in [(255, 255, 1), (64, 64, 3), (101, 7, 2), (1, 1, 1)] {
             let mut texels = vec![0_u8; width * height * 4];
@@ -630,40 +616,42 @@ mod tests {
                 texel[3] = alpha;
             }
             let size = Size::new(width as u32, height as u32);
-            let source = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
+            let source = crate::stored_view::StoredView::create(
+                device,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: size.width,
+                        height: size.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+            );
             queue.write_texture(
-                source.as_image_copy(),
+                source.render().texture().as_image_copy(),
                 &texels,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(size.width * 4),
                     rows_per_image: None,
                 },
-                source.size(),
+                source.render().texture().size(),
             );
-            let view = Arc::new(source.create_view(&wgpu::TextureViewDescriptor::default()));
             // Stage by stage: each halving on the GPU from the GPU's level
             // before, held to the reference of THAT level's bytes.
-            let (mut current, mut bytes, mut reduced) = (Arc::clone(&view), texels.clone(), size);
+            let (mut current, mut bytes, mut reduced) = (source.clone(), texels.clone(), size);
             for level in 0..levels {
                 let next_size = Size::new(
                     reduced.width.div_ceil(2).max(1),
                     reduced.height.div_ceil(2).max(1),
                 );
-                let target = pipeline.run(
+                let target = pipeline.run_stored(
                     device,
                     queue,
                     &current,
@@ -674,7 +662,7 @@ mod tests {
                     (0, 0),
                     None,
                 );
-                let read = crate::renderer::read_back_for_tests(gpu, &target, next_size);
+                let read = crate::renderer::read_back_for_tests(gpu, target.render(), next_size);
                 let at = |x: u32, y: u32| -> [u8; 4] {
                     if x >= reduced.width || y >= reduced.height {
                         return [0; 4];
@@ -684,14 +672,20 @@ mod tests {
                 };
                 for y in 0..next_size.height {
                     for x in 0..next_size.width {
-                        let (want, alternative) = reference([
+                        let samples = [
                             at(2 * x, 2 * y),
                             at(2 * x + 1, 2 * y),
                             at(2 * x, 2 * y + 1),
                             at(2 * x + 1, 2 * y + 1),
-                        ]);
+                        ];
+                        let (want, alternative) = reference(samples);
                         let i = ((y * next_size.width + x) * 4) as usize;
                         let got = [read[i], read[i + 1], read[i + 2], read[i + 3]];
+                        assert_eq!(
+                            got,
+                            tables.resolve(samples),
+                            "fixed-point resolve {x},{y} level {level}"
+                        );
                         ambiguous += alternative.iter().flatten().count();
                         let allowed = got[3] == want[3]
                             && (0..3).all(|c| got[c] == want[c] || alternative[c] == Some(got[c]));
@@ -709,10 +703,10 @@ mod tests {
             // All levels in one run, into a larger target at an offset: the
             // stages' bytes, and transparent around them.
             let target_size = Size::new(reduced.width + 3, reduced.height + 2);
-            let target = pipeline.run(
+            let target = pipeline.run_stored(
                 device,
                 queue,
-                &view,
+                &source,
                 size,
                 levels,
                 None,
@@ -720,7 +714,7 @@ mod tests {
                 (2, 1),
                 None,
             );
-            let read = crate::renderer::read_back_for_tests(gpu, &target, target_size);
+            let read = crate::renderer::read_back_for_tests(gpu, target.render(), target_size);
             for y in 0..target_size.height {
                 for x in 0..target_size.width {
                     let at = ((y * target_size.width + x) * 4) as usize;

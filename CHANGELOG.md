@@ -2224,17 +2224,19 @@ The first release. What each crate provides:
   refuses devices past 64 in one process, past about 103 across processes,
   and when its memory runs short (nine devices failed while a game held
   3.2 GiB), so two GPU test binaries run side by side (the ignored suite and
-  the differential sweep) failed renderer creation. On by default;
-  `LUMINATE_GPU_PERMITS` sets the device slots (default 48, or `off` to opt
-  out), `LUMINATE_GPU_VRAM_MIB` the memory (default 3 072 MiB, or `off`),
-  `LUMINATE_GPU_DEVICE_MIB` what a device is expected to use (default 32);
-  a heavy test builds its renderer inside `testing::gpu_permit::with_device_mib`
+  the differential sweep) failed renderer creation. GPU workflows set
+  `LUMINATE_GPU_PERMITS=on` (48 slots) or a positive slot count. The pool
+  is off when unset or explicitly disabled with `off`.
+  `LUMINATE_GPU_VRAM_MIB` sets the memory budget (default 3 072 MiB, or
+  `off`), and `LUMINATE_GPU_DEVICE_MIB` sets a device’s estimate (default
+  32 MiB).
+  A heavy test builds its renderer inside `testing::gpu_permit::with_device_mib`
   (or its file's helper inside `weighted`, by test name; the heavy tests
   here carry their measured use, up to 3 200 MiB for `lod`'s perspective
   group, which so runs alone),
   a test requesting its own device holds `testing::gpu_permit::acquire()`
   (`tests/shader_algebra.rs` does). `LUMINATE_GPU_PERMIT_TIMEOUT` bounds a
-  wait (default 30 min, then a panic naming the cause) and
+  wait (default 30 min, then headless creation logs the cause and returns `None`) and
   `LUMINATE_GPU_PERMIT_LOG` records every acquisition and release.
   `tests/gpu_permits.rs` shows slots and memory shared between processes
   and a SIGKILLed holder's coming back.

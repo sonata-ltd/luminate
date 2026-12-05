@@ -1,13 +1,18 @@
-//! Exact Over for one native identity texel per fully covered pixel.
-//! Both transfers and the dispatch share the surrounding command stream.
+//! Exact Over for a single native identity plane. Whole pixels stay on
+//! the GPU. A sparse transfer carries the original operands of partial
+//! pixels to the same-frame exact decision before later segments draw.
+use super::{GpuPlan, correction::Corrector, single};
 use crate::blend::counts;
+use crate::coverage::run::{ElementOp, RunElement};
 use iced_core::Rectangle;
 use iced_wgpu::wgpu::{self, util::DeviceExt as _};
+use std::sync::{Arc, Weak};
 
 pub(super) struct Pipeline {
     compute: wgpu::ComputePipeline,
     levels: wgpu::Buffer,
     scratch: Option<wgpu::Buffer>,
+    covered: Option<(Weak<GpuPlan>, Arc<Coverage>)>,
 }
 
 pub(super) struct Draw {
@@ -15,6 +20,7 @@ pub(super) struct Draw {
     pitch: u32,
     scratch: wgpu::Buffer,
     group: wgpu::BindGroup,
+    covered: Option<Arc<Coverage>>,
 }
 
 pub(super) fn transferable(target: &wgpu::Texture) -> bool {
@@ -25,16 +31,28 @@ pub(super) fn transferable(target: &wgpu::Texture) -> bool {
             .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
 }
 
-pub(super) fn pitch(device: &wgpu::Device, shown: Rectangle<u32>, budget: u64) -> Option<u32> {
+pub(super) fn pitch(
+    device: &wgpu::Device,
+    shown: Rectangle<u32>,
+    budget: u64,
+    cuts: usize,
+) -> Option<u32> {
     let pitch = shown
         .width
         .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4);
-    let bytes = u64::from(pitch) * 4 * u64::from(shown.height);
+    let bytes = u64::from(pitch) * 4 * u64::from(shown.height) + 20 * cuts as u64;
+    let coverage_words = if cuts == 0 {
+        1
+    } else {
+        u64::from(shown.width) * u64::from(shown.height)
+    };
+    let level_bytes = (4096 + 3 * 256 + coverage_words) * 4;
     let limits = device.limits();
     (limits.max_storage_buffers_per_shader_stage >= 2
         && limits.max_compute_workgroup_size_x >= 8
         && limits.max_compute_invocations_per_workgroup >= 8
-        && limits.max_storage_buffer_binding_size >= (4096 + 3 * 256) * 4
+        && level_bytes <= u64::from(limits.max_storage_buffer_binding_size)
+        && level_bytes <= limits.max_buffer_size
         && bytes <= u64::from(limits.max_storage_buffer_binding_size)
         && bytes <= limits.max_buffer_size
         && bytes <= budget.saturating_mul(16)
@@ -64,15 +82,18 @@ impl Pipeline {
             },
             cache: None,
         });
+        let mut table = crate::blend::Tables::new().identity_levels();
+        table.push(0); // Minimum size of the trailing runtime array.
         let levels = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("whole identity colour levels"),
-            contents: bytemuck::cast_slice(&crate::blend::Tables::new().identity_levels()),
+            contents: bytemuck::cast_slice(&table),
             usage: wgpu::BufferUsages::STORAGE,
         });
         Self {
             compute: pipeline,
             levels,
             scratch: None,
+            covered: None,
         }
     }
 
@@ -83,8 +104,21 @@ impl Pipeline {
         origin: [i32; 2],
         shown: Rectangle<u32>,
         pitch: u32,
+        cut_plan: Option<&Arc<GpuPlan>>,
     ) -> Draw {
-        let bytes = u64::from(pitch) * 4 * u64::from(shown.height);
+        let covered = cut_plan.map(|plan| {
+            let key = Arc::downgrade(plan);
+            if let Some((cached, coverage)) = &self.covered
+                && cached.ptr_eq(&key)
+            {
+                return coverage.clone();
+            }
+            let coverage = Arc::new(Coverage::new(plan, device));
+            self.covered = Some((key, coverage.clone()));
+            coverage
+        });
+        let cuts = covered.as_ref().map_or(0, |c| c.edges.len());
+        let bytes = u64::from(pitch) * 4 * u64::from(shown.height) + 20 * cuts as u64;
         if self.scratch.as_ref().is_none_or(|b| b.size() < bytes) {
             self.scratch = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("whole identity destination bytes"),
@@ -104,14 +138,21 @@ impl Pipeline {
                 shown.width,
                 shown.height,
                 pitch,
-                0,
+                if covered.is_some() {
+                    pitch * shown.height
+                } else {
+                    0
+                },
             ]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let bindings = [
             wgpu::BindingResource::TextureView(source),
             uniform.as_entire_binding(),
-            self.levels.as_entire_binding(),
+            covered
+                .as_ref()
+                .map_or(&self.levels, |c| &c.levels)
+                .as_entire_binding(),
             scratch.as_entire_binding(),
         ];
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -127,6 +168,7 @@ impl Pipeline {
             pitch,
             scratch: scratch.clone(),
             group,
+            covered,
         }
     }
 
@@ -181,5 +223,153 @@ impl Pipeline {
         drop(pass);
         crate::timing::finish(stamp, encoder);
         encoder.copy_buffer_to_texture(buf, tex, size);
+    }
+}
+
+/// Whole and empty samples can be decided by the existing native Over.
+/// Keep only the remaining edge pixels for the exact same-frame decision.
+struct Coverage {
+    levels: wgpu::Buffer,
+    edges: Vec<([u32; 2], [u32; 4])>,
+}
+
+impl Coverage {
+    fn new(plan: &GpuPlan, device: &wgpu::Device) -> Self {
+        let mut data = crate::blend::Tables::new().identity_levels();
+        let mut edges = Vec::new();
+        let [left, top, right, bottom] = plan.elements[0].1;
+        for y in 0..plan.size[1] {
+            for x in 0..plan.size[0] {
+                let area = single::coverage(plan, x, y);
+                let class = if x < left
+                    || y < top
+                    || x >= right
+                    || y >= bottom
+                    || area[1] == 0 && area[3] == 0
+                {
+                    1
+                } else if area == [1 << 31, 1 << 31, 1, 0] {
+                    0
+                } else {
+                    edges.push(([x, y], area));
+                    edges.len() as u32 + 1
+                };
+                data.push(class);
+            }
+        }
+        let levels = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("identity levels and coverage"),
+            contents: bytemuck::cast_slice(&data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        Self { levels, edges }
+    }
+}
+
+pub(super) struct Edges {
+    corrector: Corrector,
+    plan: Arc<GpuPlan>,
+    covered: Arc<Coverage>,
+    staging: wgpu::Buffer,
+    target: wgpu::Texture,
+    shown: Rectangle<u32>,
+    clip: Rectangle<u32>,
+}
+
+impl Draw {
+    /// Encode the transfer beside its producing dispatch. Only the target
+    /// scissor was copied into the scratch buffer, so the decision below
+    /// must also ignore every edge outside it.
+    pub(super) fn read_edges(
+        &self,
+        corrector: &Corrector,
+        plan: &Arc<GpuPlan>,
+        target: &wgpu::TextureView,
+        clip: Rectangle<u32>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<Edges> {
+        let covered = self.covered.as_ref().filter(|c| !c.edges.is_empty())?;
+        let bytes = covered.edges.len() as u64 * 20;
+        let staging = corrector.staging(bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.scratch,
+            u64::from(self.pitch) * u64::from(self.shown.height) * 4,
+            &staging,
+            0,
+            bytes,
+        );
+        Some(Edges {
+            corrector: corrector.clone(),
+            plan: plan.clone(),
+            covered: covered.clone(),
+            staging,
+            target: target.texture().clone(),
+            shown: self.shown,
+            clip,
+        })
+    }
+}
+
+impl Edges {
+    pub(super) fn finish(self) {
+        let bytes = self
+            .corrector
+            .mapped(&self.staging, std::time::Instant::now());
+        let e = &self.plan.context.elements[0];
+        let element = RunElement {
+            footprint: &e.footprint,
+            block: e.block,
+            op: ElementOp::Over,
+        };
+        let bgra = self.target.format() == wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut output = Vec::<u8>::new();
+        let mut start = [0; 2];
+        let flush = |start: [u32; 2], out: &[u8]| {
+            if !out.is_empty() {
+                self.corrector.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d {
+                            x: start[0],
+                            y: start[1],
+                            z: 0,
+                        },
+                        ..self.target.as_image_copy()
+                    },
+                    out,
+                    wgpu::TexelCopyBufferLayout::default(),
+                    wgpu::Extent3d {
+                        width: out.len() as u32 / 4,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        };
+        for ((point, area), record) in self.covered.edges.iter().zip(bytes.as_chunks::<20>().0) {
+            let x = self.shown.x + point[0];
+            let y = self.shown.y + point[1];
+            if x < self.clip.x
+                || y < self.clip.y
+                || x >= self.clip.x + self.clip.width
+                || y >= self.clip.y + self.clip.height
+            {
+                continue;
+            }
+            if start[1] != y || start[0] + output.len() as u32 / 4 != x {
+                flush(start, &output);
+                output.clear();
+                start = [x, y];
+            }
+            let raw = std::array::from_fn(|i| {
+                u32::from_le_bytes(record[4 * i..4 * i + 4].try_into().unwrap())
+            });
+            let dst = record[16..20].try_into().unwrap();
+            let mut result = single::decide(&self.plan, &element, *point, raw, dst, *area);
+            if bgra {
+                result.swap(0, 2);
+            }
+            output.extend(result);
+        }
+        flush(start, &output);
     }
 }

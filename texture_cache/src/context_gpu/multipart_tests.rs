@@ -158,6 +158,7 @@ fn multipart_f_reads_match_whole_through_motion_and_correction() {
                         })
                         .collect();
                     let prepared = crate::context::prepare_gpu(
+                        &crate::context::gpu_plan::Cache::default(),
                         &planes,
                         &vec![true; planes.len()],
                         Affine::IDENTITY,
@@ -193,6 +194,7 @@ fn multipart_f_reads_match_whole_through_motion_and_correction() {
                         canonical[0].as_ref(),
                     );
                     let prepared = crate::context::prepare_gpu(
+                        &crate::context::gpu_plan::Cache::default(),
                         &[role.clone()],
                         &[true],
                         Affine::IDENTITY,

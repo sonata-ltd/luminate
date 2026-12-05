@@ -88,9 +88,15 @@ fn nested_flat_context_depth_is_local_and_matches_hit_testing() {
         );
         #[cfg(not(feature = "tiny-skia"))]
         let _ = colours;
-        let gpu = prepare_gpu(&planes, &[true; 3], Affine::IDENTITY, bounds)
-            .unwrap()
-            .plan;
+        let gpu = prepare_gpu(
+            &crate::context::gpu_plan::Cache::default(),
+            &planes,
+            &[true; 3],
+            Affine::IDENTITY,
+            bounds,
+        )
+        .unwrap()
+        .plan;
         let gpu_plan::PlanPixel::Whole(order) = gpu.at(4 - gpu.origin[0], 4 - gpu.origin[1]) else {
             panic!("unit pixel is wholly covered");
         };
@@ -242,7 +248,12 @@ fn draw(planes: &[ContextPlane], colours: &[[u8; 4]], clip: Rectangle) -> Vec<Op
     let Some(prepared) = prepare(planes, Affine::IDENTITY, 1.0, clip) else {
         return out;
     };
-    let rgba = rasterise(&prepared, planes, &textures);
+    let rgba = rasterise(
+        &crate::context::gpu_plan::Cache::default(),
+        &prepared,
+        planes,
+        &textures,
+    );
     let device = prepared.device;
     for y in 0..device.height as usize {
         for x in 0..device.width as usize {
@@ -909,7 +920,12 @@ fn the_cpu_context_stores_the_exact_evaluators_bytes() {
         .collect();
     let clip = Rectangle::new(Point::ORIGIN, Size::new(64.0, 64.0));
     let prepared = prepare(&planes, Affine::IDENTITY, 1.0, clip).expect("drawn");
-    let rgba = rasterise(&prepared, &planes, &textures);
+    let rgba = rasterise(
+        &crate::context::gpu_plan::Cache::default(),
+        &prepared,
+        &planes,
+        &textures,
+    );
     let exact = certified::Context::new(exact_elements(&planes, Affine::IDENTITY));
     assert_eq!(exact.elements.len(), 2);
     let device = prepared.device;
@@ -1004,7 +1020,12 @@ fn time_the_cpu_context() {
     let clip = Rectangle::new(Point::ORIGIN, Size::new(512.0, 512.0));
     let prepared = prepare(&planes, Affine::IDENTITY, 1.0, clip).expect("drawn");
     let start = std::time::Instant::now();
-    let rgba = rasterise(&prepared, &planes, &textures);
+    let rgba = rasterise(
+        &crate::context::gpu_plan::Cache::default(),
+        &prepared,
+        &planes,
+        &textures,
+    );
     let certified = start.elapsed();
     // (Finish pass RUNSON: the build round's chord/f64 path this was timed
     // against is gone from the CPU; certified 231 ms vs 116 ms, CONTEXT.)
@@ -1049,9 +1070,15 @@ fn a_later_block_is_in_front_whatever_the_depth() {
         }
     }
     // The GPU's plan (finish pass GPUK) puts the later block in front.
-    let plan = prepare_gpu(&planes, &[true, true], Affine::IDENTITY, clip)
-        .expect("a plan")
-        .plan;
+    let plan = prepare_gpu(
+        &crate::context::gpu_plan::Cache::default(),
+        &planes,
+        &[true, true],
+        Affine::IDENTITY,
+        clip,
+    )
+    .expect("a plan")
+    .plan;
     let gpu_plan::PlanPixel::Whole(members) = plan.at(16 - plan.origin[0], 16 - plan.origin[1])
     else {
         panic!("(16, 16) is covered wholly");
@@ -1064,6 +1091,62 @@ fn a_later_block_is_in_front_whatever_the_depth() {
     // And the hit is the plane drawn.
     let hit = front_most(&planes, 1.0, Point::new(16.0, 16.0), |_, _| true);
     assert_eq!(hit.map(|(index, _)| index), Some(1));
+}
+
+#[test]
+#[cfg(feature = "tiny-skia")]
+fn split_snapshot_samples_the_area_prepared_for_each_piece() {
+    use crate::SnapshotRenderer as _;
+    use iced_core::{Font, Pixels};
+
+    let mut renderer = crate::renderer::TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.));
+    let size = Size::new(4, 1);
+    let bytes = [2, 6, 20, 100].map(|v| [v, v, v, 255]).concat();
+    let cache = renderer
+        .import_transfer_image(&crate::TransferImage {
+            size,
+            scale: 1.,
+            encoding: crate::TransferEncoding::EncodedSrgbPremultipliedRgba8,
+            bytes: bytes.clone().into(),
+        })
+        .unwrap();
+    let snapshot =
+        crate::snapshot_mip::Sampling::filtered(size, vec![(cache.clone(), (0, 0), size)]).unwrap();
+    let bounds = Rectangle::with_size(Size::new(4., 1.));
+    let transform = Matrix3d::with_scale(0.5, 1., 1.);
+    let family = crate::sampling::fresh_family();
+    let planes = [0, 1].map(|x| {
+        let content = Rectangle {
+            x: (2 * x) as f32,
+            width: 2.,
+            ..bounds
+        };
+        let mut plane = ContextPlane::new(cache.clone(), bounds, content, transform);
+        plane.sample_family = family;
+        plane.filter = crate::FilterQuality::Snap;
+        plane.snapshot = Some(snapshot.clone());
+        let read = crate::sampling::WindowRead::new(&plane, Affine::IDENTITY, size).unwrap();
+        plane.snapshot_prepared = Some(std::sync::Arc::new(
+            snapshot
+                .pixels
+                .prepare_cpu_read(&mut renderer, &snapshot, read.read, (x, 0), Size::new(1, 1))
+                .unwrap(),
+        ));
+        plane
+    });
+    let textures = [Some(Texels {
+        bytes: &bytes,
+        size,
+    }); 2];
+    let prepared = prepare(&planes, Affine::IDENTITY, 1., bounds).unwrap();
+    // Both pieces can supply either point sample from the same physical
+    // texture. Each prepared area holds only its own pair of source texels.
+    for (index, expected) in [(0, 4.), (1, 60.)] {
+        assert_eq!(
+            sample_at(&prepared, &planes, &textures, index, index as i32, 0),
+            [expected, expected, expected, 255.]
+        );
+    }
 }
 
 /// D83/D96: a pixel has one source sample even when storage pieces split
@@ -1263,9 +1346,15 @@ fn planned_over_certifies_the_same_nonwhite_destination_as_the_exact_tier() {
     for bounds in [shown, Rectangle::new(Point::ORIGIN, Size::new(0.5, 1.))] {
         let planes = [plane(bounds, Matrix3d::IDENTITY)];
         let prepared = prepare(&planes, Affine::IDENTITY, 1., shown).unwrap();
-        let plan = prepare_gpu(&planes, &[true], Affine::IDENTITY, shown)
-            .unwrap()
-            .plan;
+        let plan = prepare_gpu(
+            &crate::context::gpu_plan::Cache::default(),
+            &planes,
+            &[true],
+            Affine::IDENTITY,
+            shown,
+        )
+        .unwrap()
+        .plan;
         let Planned::Decided(planned) = planned_over(&plan, 0, 0, &|_| held, dst) else {
             panic!("the certified plan must decide this rational rectangle")
         };
@@ -1471,4 +1560,103 @@ fn fallible_context_boundaries_map_only_typed_backend_capacity() {
         exactly(&prepared.context, 0, 0, &|_| [64., 0., 0., 255.]).unwrap(),
         [64, 0, 0, 255]
     );
+}
+
+/// A dense stack of intersecting translucent disks in a single pixel. Check
+/// the plan read by both backends and the evaluator used for pixel corrections
+/// against an independent fine integration of circle and depth membership.
+#[test]
+#[cfg(feature = "tiny-skia")]
+fn dense_rounded_overlaps_bound_work_and_preserve_depth_and_colour() {
+    use crate::coverage::run::{ElementOp, Procedure, RunElement, Space, evaluate_pixel};
+    use crate::coverage::{Q, sampled};
+    const COUNT: usize = 16;
+    let bounds = Rectangle::with_size(Size::new(8., 8.));
+    let mut centres = Vec::new();
+    let mut colours = Vec::new();
+    let planes: Vec<_> = (0..COUNT)
+        .map(|i| {
+            // Cross the rounded boundaries as well as the depth planes.
+            let tx = -0.7 + i as f32 * 0.015;
+            let ty = -0.7 - i as f32 * 0.012;
+            let slope = i as f32;
+            let mut m = Matrix3d::with_translation(tx, ty, slope * (tx - 0.5)).to_array();
+            m[2] = slope;
+            let mut p = plane(bounds, Matrix3d::new(m));
+            p.corners = 4.0.into();
+            centres.push((4.0 + f64::from(tx), 4.0 + f64::from(ty)));
+            colours.push(if i < COUNT / 2 {
+                [128., 0., 0., 128.]
+            } else {
+                [0., 0., 128., 128.]
+            });
+            p
+        })
+        .collect();
+    let context = certified::Context::new(exact_elements(&planes, Affine::IDENTITY));
+    let plan = gpu_plan::build(&context, [0, 0], [1, 1]);
+    let gpu_plan::PlanPixel::Cut(regions, slack) = plan.at(0, 0) else {
+        panic!("expected a cut pixel")
+    };
+    assert_eq!(slack, 0);
+    assert!(regions.len() <= sampled::SAMPLES as usize);
+    assert!(regions.iter().all(|(area, _)| area[0] == area[1]));
+    assert_eq!(
+        regions.iter().map(|(area, _)| area[0]).sum::<u64>(),
+        1 << 62
+    );
+    let Planned::Decided(planned) = planned(&plan, 0, 0, &|i| colours[i]) else {
+        panic!("plan should decide")
+    };
+    let elements: Vec<_> = context
+        .elements
+        .iter()
+        .map(|e| RunElement {
+            footprint: &e.footprint,
+            block: e.block,
+            op: ElementOp::Over,
+        })
+        .collect();
+    let samples: Vec<_> = colours
+        .iter()
+        .map(|c| c.map(|v| Q::new((v as u32).into(), 255.into())))
+        .collect();
+    let corrected = evaluate_pixel(
+        &elements,
+        &samples,
+        &std::array::from_fn(|_| Q::from_integer(0.into())),
+        Space::Encoded,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(corrected.procedure, Procedure::Sampled);
+    assert_eq!(corrected.byte, planned);
+    let mut expected = [0.; 4];
+    let n = 256;
+    for row in 0..n {
+        for col in 0..n {
+            let x = (f64::from(col) + 0.5) / f64::from(n);
+            let y = (f64::from(row) + 0.5) / f64::from(n);
+            let mut colour = [0.; 4];
+            for k in 0..COUNT {
+                let i = if x > 0.5 { k } else { COUNT - 1 - k };
+                let (cx, cy) = centres[i];
+                if (x - cx).powi(2) + (y - cy).powi(2) <= 16. {
+                    for (c, s) in colour.iter_mut().zip(colours[i]) {
+                        *c = s + *c * (1. - 128. / 255.);
+                    }
+                }
+            }
+            for (sum, c) in expected.iter_mut().zip(colour) {
+                *sum += c / f64::from(n * n);
+            }
+        }
+    }
+    for (got, want) in planned.into_iter().zip(expected) {
+        assert!(
+            (f64::from(got) - want).abs() <= 2.,
+            "{planned:?} vs {expected:?}"
+        );
+    }
 }

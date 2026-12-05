@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt as _;
 #[derive(Clone)]
 pub(super) struct Corrector {
     device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) queue: wgpu::Queue,
     format: wgpu::TextureFormat,
     pipeline: Arc<OnceLock<wgpu::RenderPipeline>>,
     #[cfg(test)]
@@ -30,6 +30,7 @@ impl Corrector {
         drawn: &Drawn,
         band: &Band,
         target: &wgpu::TextureView,
+        clip: iced_core::Rectangle<u32>,
     ) {
         let _span = crate::timing::cpu_span("context correction total");
         let mut encoder = self
@@ -37,6 +38,10 @@ impl Corrector {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("post-segment exact pixel decisions"),
             });
+        if drawn.host {
+            super::single::finish(self, primitive, drawn, band, target, clip, &mut encoder);
+            return;
+        }
         self.trace_pixel(primitive, drawn, band, &mut encoder);
         self.correct(primitive, drawn, band, &mut encoder, target);
         {
@@ -126,7 +131,7 @@ impl Corrector {
             })
     }
 
-    fn staging(&self, size: u64) -> wgpu::Buffer {
+    pub(super) fn staging(&self, size: u64) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flagged context readback"),
             size,
@@ -137,10 +142,19 @@ impl Corrector {
 
     /// The only wait is explicit and counted, including the zero-count
     /// probe. Prefix submission preserves previous draws and uploads.
-    fn read(&self, encoder: &mut wgpu::CommandEncoder, staging: &wgpu::Buffer) -> Vec<u8> {
+    pub(super) fn read(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+    ) -> Vec<u8> {
         let _span = crate::timing::cpu_span("correction readback submit wait copy");
         let started = std::time::Instant::now();
         submit_prefix(&self.device, &self.queue, encoder);
+        self.mapped(staging, started)
+    }
+
+    /// Read a transfer already submitted with its producing command stream.
+    pub(super) fn mapped(&self, staging: &wgpu::Buffer, started: std::time::Instant) -> Vec<u8> {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         staging
             .slice(..)

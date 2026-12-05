@@ -45,6 +45,11 @@ type LpState = <LengthPercentage as Structure>::State;
 /// it the oldest are frozen into one [`Snapshot`] (N3).
 pub const MAX_TERMS: usize = 8;
 
+/// Maximum distinct gradients an interrupted animation freezes for the
+/// renderer. With 257 candidates, even the second lightest has at most
+/// 1/256 of the weight (one 8-bit step of a unit-range channel).
+const MAX_SNAPSHOT_GRADIENTS: usize = 256;
+
 /// A leaving term whose displayed weight is below this — a quarter of an
 /// 8-bit step of influence on any channel — is dropped (N3).
 pub const PRUNE_WEIGHT: f32 = 0.25 / 255.0;
@@ -77,15 +82,17 @@ pub struct Snapshot(Arc<SnapshotInner>);
 struct SnapshotInner {
     id: u64,
     terms: Vec<(f32, Gradient)>,
+    /// Sampled difference between this snapshot and its uncompacted mix.
+    error: Option<Box<ColorSamples>>,
 }
 
 /// Snapshots taken since the process started: diagnostics.
 pub static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
 impl Snapshot {
-    fn new(terms: Vec<(f32, Gradient)>) -> Self {
+    fn new(terms: Vec<(f32, Gradient)>, error: Option<Box<ColorSamples>>) -> Self {
         let id = SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
-        Self(Arc::new(SnapshotInner { id, terms }))
+        Self(Arc::new(SnapshotInner { id, terms, error }))
     }
 
     /// Identifies the snapshot: a renderer's cache key.
@@ -107,6 +114,7 @@ impl Snapshot {
         Self(Arc::new(SnapshotInner {
             id: 0,
             terms: Vec::new(),
+            error: None,
         }))
     }
 }
@@ -165,7 +173,7 @@ impl GradientMix {
             })
             .collect();
         Self {
-            terms: Arc::from([(1.0, MixTerm::Snapshot(Snapshot::new(terms)))]),
+            terms: Arc::from([(1.0, MixTerm::Snapshot(Snapshot::new(terms, None)))]),
         }
     }
 
@@ -373,7 +381,9 @@ enum Fixed {
 struct Explicit {
     family: Family,
     geometry: Geometry,
-    stops: Vec<(LengthPercentage, StopColor)>,
+    colors: Vec<StopColor>,
+    /// Empty for D4: these positions are always read as authored.
+    positions: Vec<LengthPercentage>,
     /// One per interval: the hint, or the interval's midpoint.
     hints: Vec<LengthPercentage>,
     /// (some position px-only, some %-only, some both): D4.
@@ -403,10 +413,11 @@ fn family_of(gradient: &Gradient, geometry: &Geometry, count: usize) -> Family {
     }
 }
 
-/// Stops (position and colour), a hint per interval, and D4's units
+/// Stop colours, stop positions, hints, and D4's units
 /// (px-only, %-only, both).
 type ExplicitStops = (
-    Vec<(LengthPercentage, StopColor)>,
+    Vec<StopColor>,
+    Vec<LengthPercentage>,
     Vec<LengthPercentage>,
     (bool, bool, bool),
 );
@@ -444,6 +455,29 @@ fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
             }
         }
     }
+    // A list that already mixes units switches discretely to every other
+    // gradient. Its placement never moves, even when a change of animation
+    // options moves geometry or colour. Leave the CSS fix-up to the
+    // ordinary resolver at the actual box size. Expanding every prefix max
+    // here would duplicate its operands in every later stop and midpoint.
+    if mixes_units(units, units)
+        && positions
+            .iter()
+            .chain(&authored_hints)
+            .flatten()
+            .all(LengthPercentage::is_finite)
+    {
+        return (colors, Vec::new(), Vec::new(), units);
+    }
+    let (positions, hints) = fix_up_positions(positions, authored_hints);
+    (colors, positions, hints, units)
+}
+
+/// §3.5.3 in symbolic lengths for the positions that can interpolate.
+fn fix_up_positions(
+    mut positions: Vec<Option<LengthPercentage>>,
+    mut authored_hints: Vec<Option<LengthPercentage>>,
+) -> (Vec<LengthPercentage>, Vec<LengthPercentage>) {
     let count = positions.len();
     if count > 0 {
         if positions[0].is_none() {
@@ -519,7 +553,7 @@ fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
             }
         })
         .collect();
-    (positions.into_iter().zip(colors).collect(), hints, units)
+    (positions, hints)
 }
 
 /// `max(at, before)`: compared at once when both are plain pixels or plain
@@ -566,7 +600,7 @@ fn at_most(at: LengthPercentage, after: LengthPercentage) -> LengthPercentage {
 }
 
 fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
-    let (stops, hints, units) = explicit_stops(gradient);
+    let (colors, positions, hints, units) = explicit_stops(gradient);
     let geometry = match gradient.shape() {
         Shape::Linear(direction) => match direction {
             Direction::Angle(angle) => Geometry::Linear {
@@ -595,9 +629,10 @@ fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
         },
     };
     Explicit {
-        family: family_of(gradient, &geometry, stops.len()),
+        family: family_of(gradient, &geometry, colors.len()),
         geometry,
-        stops,
+        colors,
+        positions,
         hints,
         units,
     }
@@ -651,8 +686,8 @@ fn now(leaves: &Leaves<'_>, state: &LpState) -> LengthPercentage {
     LengthPercentage::read(state, &Live_Now(leaves))
 }
 
-/// Stops (position and colour) and a hint per interval.
-type StopList = (Vec<(LengthPercentage, StopColor)>, Vec<LengthPercentage>);
+/// Stop positions and a hint per interval.
+type StopList = (Vec<LengthPercentage>, Vec<LengthPercentage>);
 
 /// The stop list of a repeating `explicit` form indexed through `count`
 /// stops: stop k is stop k mod n shifted by ⌊k/n⌋ periods (§7.4).
@@ -662,11 +697,11 @@ type StopList = (Vec<(LengthPercentage, StopColor)>, Vec<LengthPercentage>);
 /// a value itself past `f32` counts). A period past `f32` draws as not
 /// repeating (`resolve`), and such a cycle has no copies to show.
 fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
-    let n = form.stops.len();
+    let n = form.colors.len();
     if n == 0 || count == n {
-        return Some((form.stops.clone(), form.hints.clone()));
+        return Some((form.positions.clone(), form.hints.clone()));
     }
-    let period = form.stops[n - 1].0.clone() - form.stops[0].0.clone();
+    let period = form.positions[n - 1].clone() - form.positions[0].clone();
     if !period.is_finite() {
         return None;
     }
@@ -678,10 +713,7 @@ fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
         }
     };
     let stops: Vec<_> = (0..count)
-        .map(|k| {
-            let (at, color) = &form.stops[k % n];
-            (shifted(at, (k / n) as f32), *color)
-        })
+        .map(|k| shifted(&form.positions[k % n], (k / n) as f32))
         .collect();
     let hints: Vec<_> = (0..count.saturating_sub(1))
         .map(|k| {
@@ -689,12 +721,12 @@ fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
             if i + 1 < n {
                 shifted(&form.hints[i], (k / n) as f32)
             } else {
-                crate::transform::Interpolate::interpolate(&stops[k].0, &stops[k + 1].0, 0.5)
+                crate::transform::Interpolate::interpolate(&stops[k], &stops[k + 1], 0.5)
             }
         })
         .collect();
-    let finite =
-        stops.iter().all(|(at, _)| at.is_finite()) && hints.iter().all(LengthPercentage::is_finite);
+    let finite = stops.iter().all(LengthPercentage::is_finite)
+        && hints.iter().all(LengthPercentage::is_finite);
     finite.then_some((stops, hints))
 }
 
@@ -812,6 +844,7 @@ fn color_of(space: LeafSpace, leaves: [f32; 4]) -> StopColor {
 #[derive(Debug, Clone)]
 pub(crate) struct MixState {
     terms: Vec<Term>,
+    sampling_state: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -883,8 +916,7 @@ enum SizeState {
 }
 
 #[derive(Debug, Clone)]
-struct StopState {
-    at: LpState,
+struct StopColorState {
     color: [Leaf; 4],
     space: LeafSpace,
 }
@@ -893,12 +925,14 @@ struct StopState {
 #[derive(Debug, Clone)]
 struct Live {
     /// The last gradient it was pointed at, as authored: what it shows
-    /// once every leaf rests.
+    /// when every leaf reaches its declaration.
     target: Gradient,
     units: (bool, bool, bool),
     family: Family,
     geometry: GeometryState,
-    stops: Vec<StopState>,
+    stops: Vec<StopColorState>,
+    /// Empty for discrete placement, which stays in `target.items`.
+    positions: Vec<LpState>,
     hints: Vec<LpState>,
     options: GradientAnimation,
 }
@@ -980,9 +1014,9 @@ impl Live {
         leaves: &mut Leaves<'_>,
     ) -> Option<Self> {
         let colors: Vec<(LeafSpace, [f32; 4])> = form
-            .stops
+            .colors
             .iter()
-            .map(|(_, color)| {
+            .map(|color| {
                 let space = leaf_space(options.stops, color.is_legacy(), color.is_legacy());
                 let (c, alpha) = components(color, space.space);
                 let values = premultiply(
@@ -1009,7 +1043,7 @@ impl Live {
             }
         };
         let representable = geometry_finite
-            && form.stops.iter().all(|(at, _)| at.is_finite())
+            && form.positions.iter().all(LengthPercentage::is_finite)
             && form.hints.iter().all(LengthPercentage::is_finite)
             && colors
                 .iter()
@@ -1037,12 +1071,9 @@ impl Live {
                 y: center.y.rest(leaves),
             },
         };
-        let stops = form
-            .stops
-            .iter()
-            .zip(colors)
-            .map(|((at, _), (space, values))| StopState {
-                at: at.rest(leaves),
+        let stops = colors
+            .into_iter()
+            .map(|(space, values)| StopColorState {
                 color: values.map(|v| leaves.rest(v)),
                 space,
             })
@@ -1053,6 +1084,7 @@ impl Live {
             family: form.family.clone(),
             geometry,
             stops,
+            positions: form.positions.iter().map(|at| at.rest(leaves)).collect(),
             hints: form.hints.iter().map(|hint| hint.rest(leaves)).collect(),
             options,
         })
@@ -1087,8 +1119,8 @@ impl Live {
                 prune(y, leaves);
             }
         }
-        for stop in &mut self.stops {
-            prune(&mut stop.at, leaves);
+        for at in &mut self.positions {
+            prune(at, leaves);
         }
         for hint in &mut self.hints {
             prune(hint, leaves);
@@ -1115,8 +1147,10 @@ impl Live {
                 lp(y, &mut out);
             }
         }
+        for at in &self.positions {
+            lp(at, &mut out);
+        }
         for stop in &self.stops {
-            lp(&stop.at, &mut out);
             out.extend(stop.color);
         }
         for hint in &self.hints {
@@ -1139,7 +1173,7 @@ impl Live {
             return false;
         }
         if a.repeating {
-            let (n, m) = (self.stops.len(), form.stops.len());
+            let (n, m) = (self.stops.len(), form.colors.len());
             if n == 0 || m == 0 {
                 return n == m;
             }
@@ -1167,26 +1201,22 @@ impl Live {
         if n == 0 || count <= n {
             return true;
         }
-        let period = now(leaves, &self.stops[n - 1].at) - now(leaves, &self.stops[0].at);
+        let period = now(leaves, &self.positions[n - 1]) - now(leaves, &self.positions[0]);
         if !period.is_finite() {
             return false;
         }
         // Copies made so far, released if one is not representable.
         let mut made: Vec<LpState> = Vec::new();
-        let mut stops: Vec<StopState> = self.stops.clone();
+        let mut positions = self.positions.clone();
         let mut hints = Vec::with_capacity(count - 1);
         let mut fits = true;
         for k in n..count {
-            let source = &self.stops[k % n];
-            let Some(at) = self.copy(&source.at, (k / n) as f32, &period, &mut made, leaves) else {
+            let source = &self.positions[k % n];
+            let Some(at) = self.copy(source, (k / n) as f32, &period, &mut made, leaves) else {
                 fits = false;
                 break;
             };
-            stops.push(StopState {
-                at,
-                color: source.color,
-                space: source.space,
-            });
+            positions.push(at);
         }
         for k in 0..count - 1 {
             if !fits {
@@ -1202,17 +1232,16 @@ impl Live {
                 // The boundary between two periods: the midpoint of its
                 // two stops, moving as their mean.
                 let mid = crate::transform::Interpolate::interpolate(
-                    &now(leaves, &stops[k].at),
-                    &now(leaves, &stops[k + 1].at),
+                    &now(leaves, &positions[k]),
+                    &now(leaves, &positions[k + 1]),
                     0.5,
                 );
                 mid.is_finite()
                     .then(|| {
                         let state = mid.rest(leaves);
                         made.push(state.clone());
-                        stops[k]
-                            .at
-                            .mean_motion(&stops[k + 1].at, &state, leaves)
+                        positions[k]
+                            .mean_motion(&positions[k + 1], &state, leaves)
                             .then_some(state)
                     })
                     .flatten()
@@ -1229,7 +1258,8 @@ impl Live {
             return false;
         }
         // Each copy's colour: its own leaves, moving as its source's.
-        for stop in &mut stops[n..] {
+        for k in n..count {
+            let mut stop = self.stops[k % n].clone();
             stop.color = stop.color.map(|leaf| {
                 let (value, velocity, target) = (
                     leaves.value(leaf),
@@ -1240,9 +1270,10 @@ impl Live {
                 leaves.reseat(copy, value, velocity, target);
                 copy
             });
+            self.stops.push(stop);
         }
         // The old boundary interval (n − 1 → n) had no hint state.
-        self.stops = stops;
+        self.positions = positions;
         self.hints = hints;
         true
     }
@@ -1270,8 +1301,8 @@ impl Live {
                 &state,
                 leaves,
                 turns,
-                &self.stops[0].at,
-                &self.stops[n - 1].at,
+                &self.positions[0],
+                &self.positions[n - 1],
             )
             .then_some(state)
     }
@@ -1283,21 +1314,21 @@ impl Live {
     fn retarget(&mut self, form: &Explicit, target: &Gradient, leaves: &mut Leaves<'_>) -> bool {
         // Stops, through the common cycle when repeating: first, as they
         // may not be representable, and nothing changes until all is.
-        let repeating = self.family.repeating && !form.stops.is_empty() && !self.stops.is_empty();
+        let repeating = self.family.repeating && !form.colors.is_empty() && !self.stops.is_empty();
         let n = self.stops.len();
-        let (count, (stops, hints)) = if repeating {
-            let count = n / gcd(n, form.stops.len()) * form.stops.len();
+        let (count, (positions, hints)) = if repeating {
+            let count = n / gcd(n, form.colors.len()) * form.colors.len();
             let Some(cycle) = cycle(form, count) else {
                 return false;
             };
             (count, cycle)
         } else {
-            (n, (form.stops.clone(), form.hints.clone()))
+            (n, (form.positions.clone(), form.hints.clone()))
         };
         // Each colour's retarget, against the stop it will be: a copy is
         // its source's leaves, moving as they do.
-        let mut plans = Vec::with_capacity(stops.len());
-        for (k, (_, color)) in stops.iter().enumerate().take(count) {
+        let mut plans = Vec::with_capacity(count);
+        for (k, color) in form.colors.iter().cycle().take(count).enumerate() {
             let source = &self.stops[k % n];
             match plan_color(
                 &source.color,
@@ -1363,8 +1394,10 @@ impl Live {
             }
             _ => {}
         }
-        for ((stop, (at, _)), plan) in self.stops.iter_mut().zip(&stops).zip(plans) {
-            at.retarget(&mut stop.at, leaves);
+        for (at, to) in self.positions.iter_mut().zip(&positions) {
+            to.retarget(at, leaves);
+        }
+        for (stop, plan) in self.stops.iter_mut().zip(plans) {
             apply_color(&stop.color, &mut stop.space, plan, leaves);
         }
         for (hint, to) in self.hints.iter_mut().zip(&hints) {
@@ -1399,18 +1432,18 @@ impl Live {
         out
     }
 
-    /// What it shows. Each part at rest — the geometry, the positions (with
-    /// the hints), each stop's colour — is the target's part as authored
-    /// (keywords, omitted positions, missing components kept), so the
-    /// conversion to leaves changes nothing that has not moved; a part in
-    /// motion is read from its leaves.
+    /// Each part that has reached its declaration keeps the authored geometry,
+    /// placement or colour, including keywords and missing components.
+    /// Other parts are read from their leaves, including parts an alternating
+    /// cycle returns to its start.
     fn read(&self, reader: &dyn Reader) -> Gradient {
-        let rests = |leaves: &[Leaf]| leaves.iter().all(|leaf| reader.rests(*leaf));
-        if rests(&self.leaves()) {
+        let at_declaration =
+            |leaves: &[Leaf]| leaves.iter().all(|leaf| reader.at_declaration(*leaf));
+        if at_declaration(&self.leaves()) {
             return self.target.clone();
         }
         let lp = |state: &LpState| LengthPercentage::read(state, reader);
-        let shape = if rests(&self.geometry_leaves()) {
+        let shape = if at_declaration(&self.geometry_leaves()) {
             self.target.shape.clone()
         } else {
             match &self.geometry {
@@ -1450,22 +1483,22 @@ impl Live {
             })
             .collect();
         let aligned = authored.len() == self.stops.len();
-        let color = |i: usize, stop: &StopState| {
-            if aligned && rests(&stop.color) {
+        let color = |i: usize, stop: &StopColorState| {
+            if aligned && at_declaration(&stop.color) {
                 authored[i]
             } else {
                 color_of(stop.space, stop.color.map(|leaf| reader.at(leaf)))
             }
         };
         let mut placement = Vec::new();
-        for stop in &self.stops {
-            stop.at.collect(&mut placement);
+        for at in &self.positions {
+            at.collect(&mut placement);
         }
         for hint in &self.hints {
             hint.collect(&mut placement);
         }
         let mut items = Vec::with_capacity(self.stops.len() * 2);
-        if aligned && rests(&placement) {
+        if aligned && at_declaration(&placement) {
             let mut index = 0;
             for item in self.target.items() {
                 items.push(match item {
@@ -1488,7 +1521,7 @@ impl Live {
                 }
                 items.push(Item::Stop {
                     color: color(i, stop),
-                    at: Some(LineOffset(lp(&stop.at))),
+                    at: Some(LineOffset(lp(&self.positions[i]))),
                 });
             }
         }
@@ -1536,8 +1569,8 @@ impl Reader for Ahead<'_, '_> {
         self.0.value(leaf) + self.1 * self.0.velocity(leaf)
     }
 
-    fn rests(&self, leaf: Leaf) -> bool {
-        self.0.rests_at(leaf, self.0.value(leaf))
+    fn at_declaration(&self, leaf: Leaf) -> bool {
+        self.0.rests_at_declaration(leaf)
     }
 
     fn clock(&self) -> u64 {
@@ -1554,8 +1587,8 @@ impl Reader for Live_Now<'_, '_> {
         self.0.value(leaf)
     }
 
-    fn rests(&self, leaf: Leaf) -> bool {
-        self.0.rests_at(leaf, self.0.value(leaf))
+    fn at_declaration(&self, leaf: Leaf) -> bool {
+        self.0.rests_at_declaration(leaf)
     }
 
     fn clock(&self) -> u64 {
@@ -1680,6 +1713,7 @@ impl Structure for Animated {
     fn rest(&self, leaves: &mut Leaves<'_>) -> MixState {
         let form = explicit(&self.gradient, self.options.reference);
         MixState {
+            sampling_state: 1,
             terms: vec![Term {
                 weight: leaves.rest(1.0),
                 body: body_of(&form, &self.gradient, self.options, leaves),
@@ -1772,16 +1806,16 @@ impl Structure for Animated {
                 leaves.release(switch.timeline);
                 term.body = Body::Live(switch.next);
             }
-            // A materialised common cycle at rest is its target again.
+            // Collapse a materialised common cycle once it reaches the declaration.
             if let Body::Live(live) = &term.body
                 && live.family.repeating
                 && live
                     .leaves()
                     .iter()
-                    .all(|leaf| leaves.rests_at(*leaf, leaves.value(*leaf)))
+                    .all(|leaf| leaves.rests_at_declaration(*leaf))
             {
                 let form = explicit(&live.target, live.options.reference);
-                if form.stops.len() != live.stops.len() {
+                if form.colors.len() != live.stops.len() {
                     let Body::Live(live) =
                         std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()))
                     else {
@@ -1815,7 +1849,7 @@ impl Structure for Animated {
             let leaving = leaves.target(term.weight) == 0.0;
             let negligible = total > 0.0 && shown / total <= PRUNE_WEIGHT;
             if leaves.rests_at(term.weight, 0.0)
-                || (leaving && negligible && leaves.is_settled(term.weight))
+                || (leaving && negligible && leaves.rests_at_declaration(term.weight))
             {
                 release_term(term, leaves);
             } else {
@@ -2117,6 +2151,7 @@ fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
         .collect();
     let total: f32 = weights.iter().sum();
     let mut terms = Vec::new();
+    let mut error = None;
     for (term, w) in group.iter().zip(&weights) {
         let share = if total > 0.0 {
             w / total
@@ -2127,14 +2162,33 @@ fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
             continue;
         }
         match read_body(&term.body, &Live_Now(leaves)) {
-            MixTerm::Gradient(gradient) => terms.push((share, gradient)),
+            MixTerm::Gradient(gradient) => {
+                if let Some((weight, _)) = terms.iter_mut().find(|(_, g)| *g == gradient) {
+                    *weight += share;
+                } else {
+                    terms.push((share, gradient));
+                }
+            }
             MixTerm::Snapshot(snapshot) => {
+                // The previous snapshot is always the oldest term. Its
+                // retained gradients are already distinct.
+                error.clone_from(&snapshot.0.error);
+                if let Some(error) = error.as_mut() {
+                    for value in error.iter_mut().flatten() {
+                        *value *= share;
+                    }
+                }
                 for (inner, gradient) in snapshot.terms() {
-                    terms.push((share * inner, gradient.clone()));
+                    let weight = share * inner;
+                    if weight > 0.0 {
+                        terms.push((weight, gradient.clone()));
+                    }
                 }
             }
         }
     }
+    compact_snapshot(&mut terms, &mut error, &mut state.sampling_state);
+    normalise(&mut terms);
     // Summed in `f64`: finite weights, however many, sum representably.
     let (mut position, mut velocity, mut target) = (0.0_f64, 0.0_f64, 0.0_f64);
     for term in &group {
@@ -2158,9 +2212,95 @@ fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
         0,
         Term {
             weight,
-            body: Body::Snapshot(Snapshot::new(terms)),
+            body: Body::Snapshot(Snapshot::new(terms, error)),
         },
     );
+}
+
+/// Sample points used to balance errors from successive compactions.
+/// Several extents distinguish relative from fixed lengths.
+/// These samples guide the choice only, never supply a rendered pixel.
+type ColorSamples = [[f32; 4]; 48];
+
+fn color_samples(g: &Gradient) -> ColorSamples {
+    let mut samples = [[0.0; 4]; 48];
+    for (grid, size) in samples.as_chunks_mut::<16>().0.iter_mut().zip([
+        Size::new(64.0, 128.0),
+        Size::new(256.0, 256.0),
+        Size::new(1024.0, 512.0),
+    ]) {
+        if let Ok(resolved) = g.resolve(size) {
+            for (i, pixel) in grid.iter_mut().enumerate() {
+                // A rank-1 lattice covers 16 distinct rows and columns.
+                let p = [
+                    (i as f32 + 0.5) * size.width / 16.0,
+                    (((i * 7) % 16) as f32 + 0.5) * size.height / 16.0,
+                ];
+                let field = resolved.field();
+                *pixel = resolved.sample(field.t_at(field.relative(p)));
+            }
+        }
+    }
+    samples
+}
+
+/// Replace the two lightest contributions by one of their gradients,
+/// with their combined weight. Choose the smaller accumulated squared
+/// colour error. Where the sampled colours tie, choose by weight.
+/// Keep original gradient definitions so each resolves at the actual
+/// draw size, including hard stops and absolute lengths.
+fn compact_snapshot(
+    terms: &mut Vec<(f32, Gradient)>,
+    error: &mut Option<Box<ColorSamples>>,
+    sampling_state: &mut u64,
+) {
+    if terms.len() <= MAX_SNAPSHOT_GRADIENTS {
+        return;
+    }
+    // A retarget adds at most one new gradient to an existing snapshot.
+    debug_assert_eq!(terms.len(), MAX_SNAPSHOT_GRADIENTS + 1);
+    terms.select_nth_unstable_by(1, |a, b| a.0.total_cmp(&b.0));
+    // xorshift64*: deterministic per animation, independent of other
+    // keys, draws and reads. Only a new compaction advances it.
+    *sampling_state ^= *sampling_state >> 12;
+    *sampling_state ^= *sampling_state << 25;
+    *sampling_state ^= *sampling_state >> 27;
+    let bits = sampling_state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let sample = (bits >> 11) as f64 / (1_u64 << 53) as f64;
+    let sum = terms[0].0 + terms[1].0;
+    let mut delta = color_samples(&terms[0].1);
+    for (d, b) in delta
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(color_samples(&terms[1].1).as_flattened())
+    {
+        *d -= b;
+    }
+    let error = error.get_or_insert_with(|| Box::new([[0.0; 4]; 48]));
+    // Keeping a shifts the displayed colour by weight_b * (a - b);
+    // keeping b shifts it by -weight_a * (a - b).
+    let coefficients = [terms[1].0, -terms[0].0];
+    let costs = coefficients.map(|coefficient| {
+        error
+            .as_flattened()
+            .iter()
+            .zip(delta.as_flattened())
+            .map(|(e, d)| f64::from(e + coefficient * d).powi(2))
+            .sum::<f64>()
+    });
+    let keep = usize::from(
+        costs[1] < costs[0]
+            || (costs[0] == costs[1] && sample * f64::from(sum) >= f64::from(terms[0].0)),
+    );
+    for (e, d) in error
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(delta.as_flattened())
+    {
+        *e += coefficients[keep] * d;
+    }
+    terms[keep].0 = sum;
+    terms.swap_remove(1 - keep);
 }
 
 #[cfg(test)]
@@ -2186,8 +2326,8 @@ impl MixState {
         };
         (
             px(&live.hints[0]),
-            px(&live.stops[0].at),
-            px(&live.stops[live.stops.len() - 1].at),
+            px(&live.positions[0]),
+            px(&live.positions[live.positions.len() - 1]),
         )
     }
 
@@ -2218,10 +2358,7 @@ impl MixState {
         }) else {
             return (Vec::new(), Vec::new());
         };
-        (
-            live.stops.iter().map(|stop| stop.at.clone()).collect(),
-            live.hints.clone(),
-        )
+        (live.positions.clone(), live.hints.clone())
     }
 
     /// Every hint's pixel leaf, in order.
@@ -2240,11 +2377,11 @@ impl MixState {
     /// Every stop's pixel leaf, in order.
     pub(crate) fn stop_probe(&self) -> Vec<Leaf> {
         self.first_live()
-            .stops
+            .positions
             .iter()
-            .map(|stop| {
+            .map(|at| {
                 let mut out = Vec::new();
-                stop.at.collect(&mut out);
+                at.collect(&mut out);
                 out[0]
             })
             .collect()

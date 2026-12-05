@@ -1846,7 +1846,7 @@ pub(crate) fn resolve_run<R: TextureRenderer>(
 }
 
 /// Frames a cached backdrop is kept unused.
-const KEEP: u64 = 16;
+pub(crate) const KEEP: u64 = 16;
 
 /// A set of glass identities: a bitset, kept canonical (no trailing zero
 /// word) so equal sets compare and hash equal.

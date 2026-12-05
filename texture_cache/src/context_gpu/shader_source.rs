@@ -8,7 +8,8 @@
 
 pub(super) const SAMPLE_AUXILIARY: usize = 1 << 3;
 pub(super) const SAMPLE_IDENTITY: usize = 1 << 4;
-pub(super) const SAMPLE_VARIANTS: usize = SAMPLE_IDENTITY + 1;
+pub(super) const SAMPLE_CUBIC: usize = SAMPLE_IDENTITY + 1;
+pub(super) const SAMPLE_VARIANTS: usize = SAMPLE_CUBIC + 1;
 pub(crate) const SAMPLE_GENERAL: usize = SAMPLE_IDENTITY - 1;
 pub(super) const COMPOSE_SCOPE_HISTORY: usize = 1 << 5;
 
@@ -19,6 +20,7 @@ enum Feature {
     Decoded,
     Auxiliary,
     Identity,
+    Cubic,
     Groups,
     Depth,
     Marker,
@@ -35,6 +37,7 @@ impl Feature {
             "sample_decoded" => Self::Decoded,
             "sample_auxiliary" => Self::Auxiliary,
             "sample_identity" => Self::Identity,
+            "sample_cubic" => Self::Cubic,
             "compose_groups" => Self::Groups,
             "compose_depth" => Self::Depth,
             "compose_marker" => Self::Marker,
@@ -46,11 +49,13 @@ impl Feature {
     }
 
     fn enabled(self, sample: usize, compose: usize) -> bool {
+        let bits = if sample == SAMPLE_CUBIC { 0 } else { sample };
         match self {
-            Self::Warp => sample & 1 != 0,
-            Self::Projective => sample & 2 != 0,
-            Self::Decoded => sample & 4 != 0,
-            Self::Auxiliary => sample & SAMPLE_AUXILIARY != 0,
+            Self::Cubic => sample == SAMPLE_CUBIC,
+            Self::Warp => bits & 1 != 0,
+            Self::Projective => bits & 2 != 0,
+            Self::Decoded => bits & 4 != 0,
+            Self::Auxiliary => bits & SAMPLE_AUXILIARY != 0,
             Self::Identity => sample == SAMPLE_IDENTITY,
             Self::Groups => compose & 1 != 0,
             Self::Depth => compose & 2 != 0,

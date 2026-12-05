@@ -1,6 +1,5 @@
 //! A budget of `wgpu` devices, and of the video memory they use, shared by
-//! every process on the machine that builds headless renderers (test
-//! binaries, mostly, this crate's and downstream `iced_test` runs alike).
+//! test processes that opt in through `LUMINATE_GPU_PERMITS`.
 //!
 //! Some drivers refuse a device once too many exist at once, or once video
 //! memory runs short: the NVIDIA driver on an RTX 3050 laptop GPU (4 GiB)
@@ -31,19 +30,19 @@
 //!
 //! Configured by the environment, read on each acquisition:
 //!
-//! - `LUMINATE_GPU_PERMITS`: device slots (default [`DEFAULT_PERMITS`]), or
-//!   `off` for no budget at all, devices nor memory.
+//! - `LUMINATE_GPU_PERMITS`: a positive device slot count, or `on` for
+//!   [`DEFAULT_PERMITS`]. Unset or `off` disables the budget.
 //! - `LUMINATE_GPU_VRAM_MIB`: the video memory budget in MiB (default
 //!   [`DEFAULT_VRAM_MIB`]), or `off` to count devices only.
 //! - `LUMINATE_GPU_DEVICE_MIB`: what a device is expected to use when its
 //!   thread did not say (default [`DEFAULT_DEVICE_MIB`]).
 //! - `LUMINATE_GPU_PERMIT_DIR`: the directory of the lock files; by default
-//!   `$XDG_RUNTIME_DIR/luminate-gpu-permits`, or `luminate-gpu-permits` in
-//!   the temporary directory when that is unset.
-//! - `LUMINATE_GPU_PERMIT_TIMEOUT`: seconds to wait before panicking
+//!   `$XDG_RUNTIME_DIR/luminate-gpu-permits`, or `~/.cache/luminate-gpu-permits`
+//!   when the runtime directory is unset.
+//! - `LUMINATE_GPU_PERMIT_TIMEOUT`: seconds to wait for a permit
 //!   (default 1 800). A test that holds a renderer while it builds another
-//!   can wait for itself once the budget is spent; the panic names that
-//!   instead of hanging.
+//!   can wait for itself once the budget is spent; the timeout reports that
+//!   condition.
 //! - `LUMINATE_GPU_PERMIT_LOG`: a file each acquisition and release is
 //!   appended to (`<unix ms> <pid> acquire|release <slot> <waited ms>
 //!   <MiB>`), to check afterwards how much was held at once.
@@ -53,14 +52,14 @@
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Device slots when `LUMINATE_GPU_PERMITS` is unset: under half the devices
+/// Device slots when `LUMINATE_GPU_PERMITS=on`: under half the devices
 /// the RTX 3050 laptop GPU (driver 615.78.08) was measured to hold, 64 in
 /// one process and 103 across three, leaving room for what else uses it.
 pub const DEFAULT_PERMITS: usize = 48;
@@ -178,10 +177,19 @@ impl Drop for GpuPermit {
 ///
 /// # Panics
 ///
-/// If `LUMINATE_GPU_PERMITS` is neither `off` nor a positive number.
+/// If `LUMINATE_GPU_PERMITS` is set to an invalid value.
 #[must_use]
 pub fn permits() -> Option<usize> {
-    parse_env("LUMINATE_GPU_PERMITS", DEFAULT_PERMITS)
+    configured_slots().unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn configured_slots() -> io::Result<Option<usize>> {
+    let name = "LUMINATE_GPU_PERMITS";
+    match env_value(name)?.as_deref() {
+        Some(value) if value.trim().eq_ignore_ascii_case("on") => Ok(Some(DEFAULT_PERMITS)),
+        Some(value) => positive_or_off(name, value),
+        None => Ok(None),
+    }
 }
 
 /// The configured video memory budget in MiB, `None` to count devices only.
@@ -191,42 +199,91 @@ pub fn permits() -> Option<usize> {
 /// If `LUMINATE_GPU_VRAM_MIB` is neither `off` nor a positive number.
 #[must_use]
 pub fn vram_mib() -> Option<u64> {
-    parse_env("LUMINATE_GPU_VRAM_MIB", DEFAULT_VRAM_MIB)
+    configured_mib("LUMINATE_GPU_VRAM_MIB", DEFAULT_VRAM_MIB)
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// What a device requested on this thread now is expected to use, in MiB.
 ///
 /// # Panics
 ///
-/// If `LUMINATE_GPU_DEVICE_MIB` is set but not a positive number.
+/// If `LUMINATE_GPU_DEVICE_MIB` is set to an invalid value.
 #[must_use]
 pub fn device_mib() -> u64 {
-    DEVICE_MIB
-        .with(Cell::get)
-        .or_else(|| parse_env("LUMINATE_GPU_DEVICE_MIB", DEFAULT_DEVICE_MIB))
-        .unwrap_or(DEFAULT_DEVICE_MIB)
+    configured_device_mib().unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn parse_env<T: std::str::FromStr + PartialOrd + Default>(name: &str, default: T) -> Option<T> {
-    match std::env::var(name) {
-        Err(_) => Some(default),
-        Ok(value) if value.trim().eq_ignore_ascii_case("off") => None,
-        Ok(value) => match value.trim().parse::<T>() {
-            Ok(count) if count > T::default() => Some(count),
-            _ => panic!("{name} must be `off` or a positive number, not {value:?}"),
-        },
+fn configured_device_mib() -> io::Result<u64> {
+    if let Some(mib) = DEVICE_MIB.with(Cell::get) {
+        return Ok(mib);
     }
+    Ok(
+        configured_mib("LUMINATE_GPU_DEVICE_MIB", DEFAULT_DEVICE_MIB)?
+            .unwrap_or(DEFAULT_DEVICE_MIB),
+    )
+}
+
+fn configured_mib(name: &str, default: u64) -> io::Result<Option<u64>> {
+    env_value(name)?.map_or(Ok(Some(default)), |value| positive_or_off(name, &value))
+}
+
+fn env_value(name: &str) -> io::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name}: {error}"),
+        )),
+    }
+}
+
+fn positive_or_off<T: std::str::FromStr + PartialOrd + Default>(
+    name: &str,
+    value: &str,
+) -> io::Result<Option<T>> {
+    if value.trim().eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    value
+        .trim()
+        .parse::<T>()
+        .ok()
+        .filter(|count| *count > T::default())
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {name}: {value:?}"),
+            )
+        })
 }
 
 /// The directory of the lock files.
+///
+/// # Panics
+///
+/// If no permit directory, runtime directory or home directory is available.
 #[must_use]
 pub fn directory() -> PathBuf {
+    configured_directory().unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn configured_directory() -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("LUMINATE_GPU_PERMIT_DIR") {
-        return PathBuf::from(dir);
+        return Ok(PathBuf::from(dir));
     }
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("luminate-gpu-permits")
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "set LUMINATE_GPU_PERMIT_DIR to a private directory for GPU tests",
+            )
+        })?;
+    Ok(base.join("luminate-gpu-permits"))
 }
 
 fn timeout() -> Duration {
@@ -242,11 +299,11 @@ fn timeout() -> Duration {
 ///
 /// # Panics
 ///
-/// If the directory cannot be made or a lock file opened, or the share does
-/// not free up within the timeout.
+/// If the configuration is invalid, the lock files cannot be accessed, or
+/// the share does not free up within the timeout.
 #[must_use]
 pub fn acquire() -> GpuPermit {
-    acquire_mib(device_mib())
+    try_acquire(None).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// [`acquire`], for a device expected to use `mib` MiB (more than the
@@ -257,24 +314,45 @@ pub fn acquire() -> GpuPermit {
 /// As [`acquire`].
 #[must_use]
 pub fn acquire_mib(mib: u64) -> GpuPermit {
-    let Some(slots) = permits() else {
-        return GpuPermit {
+    try_acquire(Some(mib)).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Keeps the store marked as headless even when its guard holds no locks.
+pub(crate) fn for_headless() -> Option<GpuPermit> {
+    try_acquire(None)
+        .inspect_err(|error| log::warn!("Headless GPU test budget: {error}"))
+        .ok()
+}
+
+fn try_acquire(mib: Option<u64>) -> io::Result<GpuPermit> {
+    let Some(slots) = configured_slots()? else {
+        return Ok(GpuPermit {
             slot: None,
             files: Vec::new(),
-            mib,
+            mib: 0,
             owner: std::thread::current().id(),
-        };
+        });
     };
-    let all_units = vram_mib().map_or(0, |budget| {
-        usize::try_from((budget / UNIT_MIB).max(1)).unwrap_or(usize::MAX)
-    });
+    let mib = mib.map_or_else(configured_device_mib, Ok)?;
+    let all_units = configured_mib("LUMINATE_GPU_VRAM_MIB", DEFAULT_VRAM_MIB)?
+        .map_or(0, |budget| {
+            usize::try_from((budget / UNIT_MIB).max(1)).unwrap_or(usize::MAX)
+        });
     let units = usize::try_from(mib.div_ceil(UNIT_MIB).max(1))
         .unwrap_or(usize::MAX)
         .min(all_units);
 
-    let dir = directory();
-    std::fs::create_dir_all(&dir)
-        .unwrap_or_else(|error| panic!("GPU permit directory {}: {error}", dir.display()));
+    acquire_share(slots, all_units, units, mib)
+}
+
+fn acquire_share(slots: usize, all_units: usize, units: usize, mib: u64) -> io::Result<GpuPermit> {
+    let dir = configured_directory()?;
+    std::fs::create_dir_all(&dir).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("GPU permit directory {}: {error}", dir.display()),
+        )
+    })?;
 
     let start = (std::process::id() as usize)
         .wrapping_mul(31)
@@ -282,16 +360,21 @@ pub fn acquire_mib(mib: u64) -> GpuPermit {
     let began = Instant::now();
     let limit = timeout();
     let expired = || {
-        assert!(
-            began.elapsed() < limit,
-            "no GPU permit ({slots} device slots, {units} of {all_units} memory units of \
+        if began.elapsed() >= limit {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "no GPU permit ({slots} device slots, {units} of {all_units} memory units of \
              {UNIT_MIB} MiB) in {} freed up within {limit:?}: other processes hold them, or \
              this test holds a renderer while it builds another and the budget is spent \
              (raise LUMINATE_GPU_PERMITS or LUMINATE_GPU_VRAM_MIB, or \
              LUMINATE_GPU_PERMIT_TIMEOUT)",
-            dir.display(),
-        );
+                    dir.display(),
+                ),
+            ));
+        }
         std::thread::sleep(RETRY);
+        Ok(())
     };
 
     // One requester gathers at a time (the gate), keeping what it found
@@ -308,10 +391,10 @@ pub fn acquire_mib(mib: u64) -> GpuPermit {
             None
         } else {
             loop {
-                if let Some(gate) = try_lock(&dir.join("gate")) {
+                if let Some(gate) = try_lock(&dir.join("gate"))? {
                     break Some(gate);
                 }
-                expired();
+                expired()?;
             }
         };
         let window = Instant::now();
@@ -320,13 +403,13 @@ pub fn acquire_mib(mib: u64) -> GpuPermit {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map_or(GATHER_WINDOW, Duration::from_millis);
         let mut slot = None;
-        let mut files = Vec::with_capacity(1 + units);
-        let mut unit_files = Vec::with_capacity(units);
+        let mut files = Vec::new();
+        let mut unit_files = Vec::new();
         while window.elapsed() < gather_window {
             if slot.is_none() {
                 for offset in 0..slots {
-                    let candidate = (start + offset) % slots;
-                    if let Some(file) = try_lock(&dir.join(format!("slot-{candidate}"))) {
+                    let candidate = start.wrapping_add(offset) % slots;
+                    if let Some(file) = try_lock(&dir.join(format!("slot-{candidate}")))? {
                         slot = Some(candidate);
                         files.push(file);
                         break;
@@ -335,11 +418,11 @@ pub fn acquire_mib(mib: u64) -> GpuPermit {
             }
             if unit_files.len() < units {
                 for offset in 0..all_units {
-                    let unit = (start + offset) % all_units;
+                    let unit = start.wrapping_add(offset) % all_units;
                     if unit_files.iter().any(|(held, _)| *held == unit) {
                         continue;
                     }
-                    if let Some(file) = try_lock(&dir.join(format!("vram-{unit}"))) {
+                    if let Some(file) = try_lock(&dir.join(format!("vram-{unit}")))? {
                         unit_files.push((unit, file));
                         if unit_files.len() == units {
                             break;
@@ -355,19 +438,19 @@ pub fn acquire_mib(mib: u64) -> GpuPermit {
                 log_event("acquire", slot, began.elapsed().as_millis(), mib);
                 let owner = std::thread::current().id();
                 note_held(owner, 1);
-                return GpuPermit {
+                return Ok(GpuPermit {
                     slot: Some(slot),
                     files,
                     mib,
                     owner,
-                };
+                });
             }
-            expired();
+            expired()?;
         }
         // The window passed: give back what was found (dropping the files
         // releases their locks), then queue again.
         drop((files, unit_files, gate));
-        expired();
+        expired()?;
     }
 }
 
@@ -401,17 +484,23 @@ fn held_by_this_thread() -> usize {
 }
 
 /// The lock on `path`, if no one else holds it.
-fn try_lock(path: &Path) -> Option<File> {
+fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let at_path = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("GPU permit {}: {error}", path.display()),
+        )
+    };
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-        .unwrap_or_else(|error| panic!("GPU permit {}: {error}", path.display()));
+        .map_err(at_path)?;
     match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(TryLockError::WouldBlock) => None,
-        Err(TryLockError::Error(error)) => panic!("GPU permit {}: {error}", path.display()),
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(at_path(error)),
     }
 }
 

@@ -61,11 +61,12 @@ fn main() -> iced::Result {
 }
 ```
 
-Add to `Cargo.toml`:
+Disable iced defaults to keep `web-colors` off for the gamma-correct cache
+renderer. Add the following to `Cargo.toml`:
 
 ```toml
 [dependencies]
-iced = "0.14"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
 iced_texture_cache = "0.1"
 ```
 
@@ -120,16 +121,17 @@ members.
 
 `perspective(distance)` and `perspective_origin` set the perspective a
 layer's members are seen through. `transform_style(TransformStyle::Preserve3d)`
-keeps the members in 3D: the layer's own plane and its members' share one 3D
-rendering context, drawn in the exact order of depth from
-`transform::scene::order`, intersecting planes cut where they meet, every
-edge inside resolved by four coverage samples per pixel at the standard 4×
-positions (a multisampled offscreen target on wgpu, the same algorithm on
-the CPU), translucent planes blended back to front per sample.
-`backface_visibility(Hidden)` drops a plane whose back faces the viewer. The
-pointer finds the plane in front by `scene::front_most` over the same
-geometry. As in CSS, opacity below one, corners, a warp or a morph force a
-layer flat: its members are flattened into its plane. The `transform3d`
+keeps the members in 3D. Within their shared context, the layer's own plane
+and its members blend back to front wherever their projected footprints
+overlap. Each plane supplies one colour per device pixel. The pixel weights
+each blend by the area it covers, including where two planes cross.
+For dense overlaps of curved edges, tiny-skia and wgpu estimate those areas
+using the same 1,024 visibility samples per pixel.
+`backface_visibility(Hidden)` drops a plane whose back faces the viewer. At
+the pointer position, hit testing selects the front-most eligible plane
+whose clipped footprint contains that point. Coplanar ties follow painting
+order, and filter overflow is outside the hit box. As in CSS, opacity below
+one, corners, a warp or a morph flatten the members into the layer’s plane. The `transform3d`
 example shows two crossing cards.
 
 ### Crispness
@@ -473,6 +475,13 @@ code that draws a `Layer`, `Frosted`, `ContentStack`, or `Pager` needs
 this sealed capability, which retains immutable pixels across frame boundaries,
 recordings, and window transfers.
 
+A custom renderer can keep its own command type in a display list.
+`capture` returns `DisplayList::from_payload(commands)` for a complete
+recording and `DisplayList::unreplayable()` if any operation could not be
+retained. In `replay`, `list.payload::<MyCommands>()` borrows a complete
+recording of that type. If it returns `None`, return `false` before drawing.
+Use a private payload type for each incompatible command format.
+
 `TextureRenderer::record` returns
 `Record::{Fresh, Reused, Uncacheable}`; `fits` tells a widget beforehand
 whether a texture of a size is allowed, and a layer records content too
@@ -500,17 +509,18 @@ iced's default features; see "Feature flags" below). With `web-colors` on,
 iced writes sRGB-encoded values that the cache textures would encode a
 second time; such a build fails to compile, with a message naming the fix.
 
-The compositor takes the adapter's first sRGB surface format (`Bgra8UnormSrgb`
-on most), else its first usable one with a warning. Cache textures never
-take the surface's format: every cache on wgpu is `CACHE_FORMAT`
-(`Rgba8UnormSrgb`), recorded through an engine and pipelines of that
-format, so a window presenting to `Bgra8UnormSrgb`, `Rgb10a2Unorm` or a
-float format holds the same cache bytes; the format changes only the last
-composite onto the window. When the surface is not `Rgba8UnormSrgb`, the
-store builds a second `iced_wgpu` engine for recordings (its own glyph
-atlas and pipelines). `RUST_LOG=info` prints the adapter's format list and
-the choice once the application installs a `log` backend (the examples use
-`env_logger`).
+The compositor selects an sRGB surface when available. If the adapter
+offers both BGRA and RGBA sRGB with the same sample counts and supports
+copies in both directions on the surface, the compositor prefers RGBA.
+It can then draw the canonical frame directly into the window, saving an
+offscreen texture and a full-window conversion pass. Otherwise the
+adapter's first usable sRGB format takes priority, falling back to the
+first usable format with a warning.
+
+Every wgpu cache uses `CACHE_FORMAT` (`Rgba8UnormSrgb`). The window and
+cache share an `iced_wgpu` engine when their drawing formats and sample
+counts match. `RUST_LOG=info` prints the adapter's formats and the selected
+surface format once the application installs a `log` backend.
 
 ### Headless GPU renderers in tests
 
@@ -518,22 +528,25 @@ Some drivers refuse a device once too many exist at once, or once video
 memory runs short, counted over every process: the NVIDIA driver of an RTX
 3050 laptop GPU (4 GiB, 615.78.08) reports "Parent device is lost" past 64
 headless renderers in one process, past about 103 across processes, and
-with as few as nine while another program held 3.2 GiB of its memory. A
+with as few as nine while another program held 3.2 GiB of its memory.
+Set `LUMINATE_GPU_PERMITS=on` for GPU test runs. Each participating
 headless `wgpu` renderer (what `iced_test` builds, and what
-`Headless::new` returns, downstream crates' tests included) therefore
-first takes its share of a budget shared by all processes on the machine,
+`Headless::new` returns, downstream crates' tests included)
+first takes its share of a budget shared by processes using the same pool,
 and keeps it until its device is gone: a device slot, and units of video
 memory for what the device is expected to use. Each is an exclusive
 `flock` on a lock file in `$XDG_RUNTIME_DIR/luminate-gpu-permits`
-(`LUMINATE_GPU_PERMIT_DIR` overrides it); the kernel releases them when
+(with `~/.cache/luminate-gpu-permits` as the fallback when the runtime
+directory is unset, or `LUMINATE_GPU_PERMIT_DIR` as an override); the kernel releases them when
 their process exits, killed or crashed included. Two test binaries run
 side by side (the ignored GPU suite and a differential sweep, say) thus
 wait for each other instead of failing. Windowed renderers (the
 compositor's) take no share.
 
-The budget is on by default; `LUMINATE_GPU_PERMITS=off` opts out.
-`LUMINATE_GPU_PERMITS` sets the device slots (default 48), and
-`LUMINATE_GPU_VRAM_MIB` the memory (default 3 072 MiB, in units of 32; `off`
+By default, headless construction skips the budget and its lock files.
+`LUMINATE_GPU_PERMITS` accepts `on` for 48 device slots, a positive slot
+count, or `off` to disable it. Set
+`LUMINATE_GPU_VRAM_MIB` to limit the memory (default 3 072 MiB, in units of 32; `off`
 counts devices only). A device is expected to use 32 MiB
 (`LUMINATE_GPU_DEVICE_MIB`); a test whose renderer draws large textures
 builds it inside `testing::gpu_permit::with_device_mib(mib, ..)`, or a test
@@ -544,7 +557,8 @@ cannot see what other programs use: lower `LUMINATE_GPU_VRAM_MIB` on a GPU
 that is busy otherwise. Processes sharing the directory should agree on the
 numbers. `LUMINATE_GPU_PERMIT_TIMEOUT` (seconds, default 1 800) bounds a
 wait: a test that holds a renderer while it builds another can wait for
-itself once the budget is spent, and panics saying so instead of hanging.
+itself once the budget is spent. If acquisition fails, headless construction
+logs the cause and returns `None`. The explicit test helper `acquire` panics.
 `LUMINATE_GPU_PERMIT_LOG` names a file each acquisition and release is
 appended to. A test that requests its own `wgpu` device holds
 `testing::gpu_permit::acquire()` (or `acquire_mib`) until the device has
@@ -717,9 +731,8 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   layer in one texture.
 * The texture covers the whole layout box, not the visible part: a `Cached`
   around a long list inside a `scrollable` records the entire list.
-* Only the cursor is mapped through `translate`, `scale` and `transform`;
-  positions carried by events reach the content untransformed, and overlays
-  of scaled, rotated or skewed content open at the layout origin.
+* Pointer positions in cursors and events follow the layer transform.
+  Overlays of scaled, rotated or skewed content open at the layout origin.
 * The software backend resamples a composite on the CPU over the pixels it
   covers that the frame's target shows: once while it rests, once per
   frame while it moves.
@@ -771,9 +784,11 @@ iced_texture_cache = { version = "0.1", default-features = false, features = ["w
   working bytes. The wgpu boundary converts its native sRGB cache bytes to
   that representation exactly once on load and back once on store. More
   generally the two backends still blend translucent colour in different spaces
-  (wgpu in linear light, iced's `tiny_skia` in sRGB-encoded bytes, D62);
-  each is exact within itself, and no cross-backend byte equality is
-  claimed.
+  (wgpu in linear light, iced's `tiny_skia` in sRGB-encoded bytes, D62).
+  Even on one backend, nested `frosted` content can differ from the
+  equivalent named backdrop by a code in the final RGB when the glass
+  passes through an extra 8-bit layer recording. The full-frame
+  `glass_reach` regression pins the observed differences.
 * iced's `web-colors` must be off in the application's `iced` line; a
   build with it on fails to compile, with a message naming the fix.
 

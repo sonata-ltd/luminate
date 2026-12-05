@@ -34,9 +34,10 @@ const WINDOW: Size = Size::new(100.0, 80.0);
 
 type El<'a> = iced_texture_cache::Element<'a, Message>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Message {
     Pressed,
+    Edited(String),
 }
 
 struct Harness {
@@ -125,6 +126,99 @@ impl Harness {
         );
         published.extend(released);
         published
+    }
+}
+
+/// `TextInput` starts selection from the cursor but extends it from each
+/// event's position. The move is delivered with an unavailable cursor,
+/// as can happen during a captured drag or an event batch.
+#[test]
+fn dragging_a_transformed_text_selection_uses_each_event_position() {
+    use iced::keyboard::{self, Key, key};
+    use iced::touch;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let mut upright = None;
+    let turn = TransformList::new().rotate(Degrees(90.0));
+    let projected = TransformList::new()
+        .perspective(200.0)
+        .rotate_y(Degrees(-40.0))
+        .rotate(Degrees(90.0));
+    for (transform, style) in [
+        (TransformList::new(), TransformStyle::Flat),
+        (turn, TransformStyle::Flat),
+        (projected.clone(), TransformStyle::Flat),
+        (projected, TransformStyle::Preserve3d),
+    ] {
+        for touch in [false, true] {
+            let mut harness = Harness::new(headless_tiny_skia());
+            let outer = TextureCache::new();
+            let inner = TextureCache::new();
+            let view = || {
+                let input = iced::widget::text_input("", "abcdefghijk")
+                    .on_input(Message::Edited)
+                    .size(14)
+                    .width(80);
+                let content = container(input).width(80).height(80);
+                let layer = cached(inner.clone(), content).transform(transform.clone());
+                cached(outer.clone(), layer)
+                    .translate(iced::Vector::new(5.0, 0.0))
+                    .transform_style(style)
+            };
+            let map = transform
+                .to_matrix(Size::new(80.0, 80.0))
+                .around([40.0, 40.0, 0.0])
+                .flatten();
+            let point =
+                |x| map.map_point(Point::new(x, 12.0)).unwrap() + iced::Vector::new(5.0, 0.0);
+            let start = point(8.0);
+            let end = point(30.0);
+            let id = touch::Finger(9);
+            let (press, movement, release) = if touch {
+                (
+                    Event::Touch(touch::Event::FingerPressed {
+                        id,
+                        position: start,
+                    }),
+                    Event::Touch(touch::Event::FingerMoved { id, position: end }),
+                    Event::Touch(touch::Event::FingerLifted { id, position: end }),
+                )
+            } else {
+                (
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::CursorMoved { position: end }),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                )
+            };
+            let backspace = Key::Named(key::Named::Backspace);
+            let delete = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: backspace.clone(),
+                modified_key: backspace,
+                physical_key: key::Physical::Code(key::Code::Backspace),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            harness.frame(view());
+            harness.run(view(), mouse::Cursor::Available(start), &[press]);
+            let (_, messages) = harness.run(
+                view(),
+                mouse::Cursor::Unavailable,
+                &[movement, release, delete],
+            );
+            let [Message::Edited(value)] = messages.as_slice() else {
+                panic!("drag and Backspace should publish one edit: {messages:?}");
+            };
+            // Font metrics vary. The upright selection removes a proper
+            // prefix, and every transformed drag must select that prefix.
+            assert!(!value.is_empty() && value.len() < "abcdefghijk".len());
+            assert_eq!(
+                value,
+                upright.get_or_insert_with(|| value.clone()),
+                "{transform:?}, {style:?}, touch={touch}"
+            );
+        }
     }
 }
 

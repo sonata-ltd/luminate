@@ -25,11 +25,12 @@ use crate::ancestors;
 use crate::discovery;
 use crate::filter::FilterQuality;
 use crate::geometry;
-use crate::layer_context::{self, Frame, Hit, Role};
+use crate::layer_context::{self, Frame, Hit, PointerHits, Role};
 #[cfg(doc)]
 use crate::morph::Morph;
 use crate::morph::{MorphFrame, MorphPath};
 use crate::node::{self as scene_node, Node, Picture};
+use crate::pointer::Pointer;
 use crate::reaction::{Activity, observe};
 use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::renderer::Backend;
@@ -188,13 +189,12 @@ pub enum PixelSnap {
 ///
 /// # Hit-testing and overlays
 ///
-/// Only the `cursor` handed to the content is mapped through
-/// [`translate`](Self::translate), [`scale`](Self::scale) and
-/// [`transform`](Self::transform) — through the inverse of the whole map, so
-/// a rotated or skewed button is pressed where it is drawn; positions
-/// carried *by events* (`CursorMoved`, touch) reach the content untransformed,
-/// and so do the bounds seen by operations (`focus`, scroll-to). An overlay
-/// (pick list menu, tooltip) of translated content opens where the image
+/// The cursor and the positions carried by mouse and touch events are mapped
+/// through the inverse of the layer's transform, so pressing and dragging
+/// follow the drawn content. A move with no corresponding point on the
+/// layer signals cursor departure. A touch ending there signals finger loss.
+/// Operations (focus, scroll-to) see layout bounds. An overlay (pick list
+/// menu, tooltip) of translated content opens where the image
 /// is; iced's overlay API can only translate, so the overlay of *scaled*,
 /// rotated or skewed content opens at the layout origin. A map that
 /// collapses the content (a scale within `1e-4` of zero, a skew of 90°)
@@ -440,12 +440,11 @@ where
 
     /// CSS `transform-style`. [`TransformStyle::Flat`], the default, draws
     /// the members flattened into this layer's plane.
-    /// [`TransformStyle::Preserve3d`] keeps them in 3D: this layer's own
-    /// plane and its members' share one 3D rendering context — established
-    /// by the outermost such layer, extended by each one inside — drawn in
-    /// the exact order of depth, intersecting planes cut along the line
-    /// where they meet, every edge inside resolved by four coverage samples
-    /// per pixel, and hit-tested by that same order.
+    /// With [`TransformStyle::Preserve3d`], this layer's plane and its
+    /// members share the 3D rendering context of the outermost preserving
+    /// layer. Each pixel blends planes in depth order and weights the blends
+    /// by their visible areas (see [`TextureRenderer::draw_context`](crate::TextureRenderer::draw_context)).
+    /// Hit testing selects the front-most eligible plane at the pointer.
     ///
     /// As in CSS, a grouping property forces flat: a layer with an opacity
     /// below one, rounded corners, a running warp or a morph draws its
@@ -2224,43 +2223,60 @@ where
         &self,
         state: &State,
         cursor: mouse::Cursor,
+        event: Option<(Pointer, Point)>,
         bounds: Rectangle,
         renderer: &Renderer,
-    ) -> (mouse::Cursor, Frame) {
-        let (perspective, hit) = layer_context::updating();
-        let own = self.perspective_matrix(bounds);
-        match hit {
-            // A plane of a 3D rendering context: the context says where the
-            // pointer is.
-            Some(hit) => {
-                self.inherited.set(None);
-                let frame = Frame::Updating {
-                    perspective: own,
-                    hit: self.preserves().then_some(hit),
+    ) -> (mouse::Cursor, Option<Event>, Frame) {
+        let (perspective, inherited_hits) = layer_context::updating();
+        self.inherited.set(if inherited_hits.is_some() {
+            None
+        } else {
+            perspective
+        });
+        let preserves = self.preserves();
+        let hits = inherited_hits.or_else(|| {
+            preserves.then(|| {
+                let hit = |point| scene_node::context_hit(&state.node, point);
+                let cursor_hit = cursor.position().and_then(hit);
+                let event_hit = event.map(|(pointer, point)| {
+                    let target = if cursor.position() == Some(point) {
+                        cursor_hit
+                    } else {
+                        hit(point)
+                    };
+                    (pointer, target)
+                });
+                PointerHits {
+                    cursor: cursor_hit,
+                    event: event_hit,
+                }
+            })
+        });
+        // Carry both hits through the context, including intervening
+        // planes whose own content the cursor or event is outside.
+        let frame = Frame::Updating {
+            perspective: self.perspective_matrix(bounds),
+            hit: hits.filter(|_| preserves),
+        };
+        if let Some(hits) = hits {
+            let event = hits.event.map(|(pointer, hit)| match hit {
+                Some((id, point)) if id == self.cache.id() => pointer.at(point),
+                _ => pointer.outside(bounds.position()),
+            });
+            (self.hit_cursor(cursor, hits.cursor), event, frame)
+        } else {
+            let transform = self.flat_map(bounds, renderer.scale_factor());
+            let map = |cursor| self.content_cursor(cursor, bounds, transform, state, renderer);
+            let local = map(cursor);
+            let event = event.map(|(pointer, point)| {
+                let position = if cursor.land().position() == Some(point) {
+                    local.land().position()
+                } else {
+                    map(mouse::Cursor::Available(point)).position()
                 };
-                (self.hit_cursor(cursor, hit), frame)
-            }
-            None if self.preserves() => {
-                self.inherited.set(perspective);
-                let hit = cursor
-                    .position()
-                    .and_then(|point| scene_node::context_hit(&state.node, point));
-                let frame = Frame::Updating {
-                    perspective: own,
-                    hit: Some(hit),
-                };
-                (self.hit_cursor(cursor, hit), frame)
-            }
-            None => {
-                self.inherited.set(perspective);
-                let transform = self.flat_map(bounds, renderer.scale_factor());
-                let cursor = self.content_cursor(cursor, bounds, transform, state, renderer);
-                let frame = Frame::Updating {
-                    perspective: own,
-                    hit: None,
-                };
-                (cursor, frame)
-            }
+                position.map_or_else(|| pointer.outside(bounds.position()), |p| pointer.at(p))
+            });
+            (local, event, frame)
         }
     }
 
@@ -2926,8 +2942,13 @@ where
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let (cursor, frame) =
-            self.update_frame(tree.state.downcast_ref::<State>(), cursor, bounds, renderer);
+        let (cursor, local_event, frame) = self.update_frame(
+            tree.state.downcast_ref::<State>(),
+            cursor,
+            Pointer::read(event),
+            bounds,
+            renderer,
+        );
         let user_transform = self.flat_map(bounds, renderer.scale_factor());
 
         let redraw_now = match event {
@@ -3069,7 +3090,7 @@ where
                 layer_context::with_frame(frame.clone(), || {
                     self.content.as_widget_mut().update(
                         content_tree,
-                        event,
+                        local_event.as_ref().unwrap_or(event),
                         layout,
                         cursor,
                         renderer,
@@ -3237,8 +3258,13 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let (cursor, frame) =
-            self.update_frame(tree.state.downcast_ref::<State>(), cursor, bounds, renderer);
+        let (cursor, _, frame) = self.update_frame(
+            tree.state.downcast_ref::<State>(),
+            cursor,
+            None,
+            bounds,
+            renderer,
+        );
 
         layer_context::with_frame(frame, || {
             self.content.as_widget().mouse_interaction(

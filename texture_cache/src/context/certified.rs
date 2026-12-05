@@ -1,6 +1,7 @@
 //! Finish pass (A1, A2): a 3D context's pixels from D71-CORE's exact
 //! geometry, valued by a certified `f64` tier and decided exactly when that
-//! tier cannot (`coverage::run::evaluate_pixel`).
+//! tier cannot (`coverage::run::evaluate_pixel`). Dense curved overlaps use
+//! the fixed stratified coverage rule in `coverage::sampled`.
 //!
 //! **Geometry.** Each plane is a `coverage::geometry::Footprint`: its exact
 //! box, near line and clips as exact device half-planes, and its rounded
@@ -17,8 +18,8 @@
 //! cell of that arrangement has one membership and one order: a plane is in
 //! it (inside all its lines and chords), out of it (outside a line or a
 //! tangent), or undecided between its chords and tangents (then both
-//! outcomes are enclosed). No subset of planes is enumerated, so the cost is
-//! polynomial in the lines that cross the pixel, with no cap.
+//! outcomes are enclosed). The analytic walk bounds joint areas of up to
+//! three distinct partial curves.
 //!
 //! **Why the enclosure holds.**
 //! - Every line is known in `f64` with a bound `δ` on its value over the
@@ -394,7 +395,7 @@ impl Element {
     /// the meeting point of their tangents, which holds the arc between
     /// them). The parameter is halved while a cap's device height is over
     /// `sagitta` pixels (at most 16 times; a cap seen partly behind the
-    /// eye is halved to that depth, its pixels found by clipping at `W`).
+    /// eye is refined only where it may reach positive `W`).
     pub(crate) fn chords(&self, arc: &fast::ArcF, sagitta: f64) -> Vec<Chord> {
         let (sx, sy) = arc.signs;
         let (rx, ry) = arc.radii;
@@ -409,12 +410,34 @@ impl Element {
                 plane(b),
             ]
         };
+        // In unit-circle coordinates W = c + x·cos + y·sin. The tangent
+        // intersection of parameters s,t is ((1−st)/(1+st), (s+t)/(1+st)).
+        // Taking s=t gives the endpoint. Build the exact W polynomial only
+        // if a cap cannot project.
+        let eye = std::cell::LazyCell::new(|| {
+            let exact = &self.footprint.arcs[arc.index];
+            let [u, v, w] = &self.footprint.h.rows[2];
+            let c = u * &exact.centre.0 + v * &exact.centre.1 + w;
+            let x = u * &exact.radii.0 * Q::from_integer(exact.signs.0.into());
+            let y = v * &exact.radii.1 * Q::from_integer(exact.signs.1.into());
+            [&c + &x, y, c - x]
+        });
+        let hidden = |ta: f64, tb: f64| {
+            let [k, l, m] = &*eye;
+            let a = Q::from_float(ta).expect("finite arc parameter");
+            let b = Q::from_float(tb).expect("finite arc parameter");
+            let behind = |s: &Q, t: &Q| k + l * (s + t) + m * s * t <= Q::zero();
+            behind(&a, &a) && behind(&a, &b) && behind(&b, &b)
+        };
         let mut out = Vec::new();
         let mut stack = vec![(0.0_f64, 1.0_f64, 0_u32)];
         while let Some((ta, tb, depth)) = stack.pop() {
             let points = cap(ta, tb);
             let mapped: Option<Vec<(f64, f64)>> =
                 points.iter().map(|p| self.rough(p.0, p.1)).collect();
+            // W is affine over the cap triangle. Replacing its subchords
+            // by one chord changes the polygon only inside this cap.
+            let behind_eye = mapped.is_none() && hidden(ta, tb);
             let height = mapped.map_or(f64::INFINITY, |m| {
                 let (p, t, q) = (m[0], m[1], m[2]);
                 let base = (q.0 - p.0).hypot(q.1 - p.1);
@@ -426,7 +449,7 @@ impl Element {
                 height.partial_cmp(&sagitta),
                 Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
             );
-            if depth < 16 && !small {
+            if depth < 16 && !small && !behind_eye {
                 let mid = f64::midpoint(ta, tb);
                 // Depth first, in increasing parameter order.
                 stack.push((mid, tb, depth + 1));
@@ -558,7 +581,7 @@ struct Present {
 /// The most elements of one cell whose arcs are bracketed together (their
 /// joint areas, `2^n` of them); more, and the exact evaluator decides the
 /// pixel (not a cap: an exact fallback, D82).
-const MAX_ARC_PARTIAL: usize = 8;
+const MAX_ARC_PARTIAL: usize = crate::coverage::sampled::MAX_ANALYTIC_CURVES;
 
 /// A context's elements, ready to value pixels.
 #[derive(Debug, Clone)]
@@ -574,6 +597,26 @@ pub(crate) struct Context {
 type Order = Option<bool>;
 
 impl Context {
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn cloned_heap_bytes(&self) -> usize {
+        // This table is cloned immediately after construction, before any
+        // removals. At most twice the reported capacity covers all buckets,
+        // plus the trailing control group and alignment.
+        let buckets = 2 * self.pairs.capacity();
+        let table = if buckets == 0 {
+            0
+        } else {
+            buckets * (size_of::<((usize, usize), Option<Wide>)>() + 1) + 64
+        };
+        self.elements.capacity() * size_of::<Element>()
+            + table
+            + self
+                .elements
+                .iter()
+                .map(|e| e.lines.capacity() * size_of::<Wide>() + e.footprint.cloned_heap_bytes())
+                .sum::<usize>()
+    }
+
     pub(crate) fn new(elements: Vec<Element>) -> Self {
         let mut pairs = HashMap::new();
         let one = Q::from_integer(1.into());
@@ -646,8 +689,34 @@ impl Context {
     /// folds): each region's area enclosed, its elements (indices into
     /// `elements`) front to back; `slack` encloses the area of cells found
     /// empty after rounding (`[0, Σ strips]`, valued at most one per
-    /// channel). `None`: not cut here (the exact partition decides).
+    /// channel). Dense curved overlaps return exact sample counts divided by
+    /// the fixed number of strata. `None` defers to the exact partition.
     pub(crate) fn regions(&self, px: i32, py: i32, tol: f64) -> Option<Regions> {
+        use crate::coverage::{partition::Visible, sampled};
+        if sampled::dense(self.elements.iter().map(|e| &e.footprint), px, py) {
+            let visible: Vec<_> = self
+                .elements
+                .iter()
+                .map(|e| Visible {
+                    footprint: &e.footprint,
+                    block: e.block,
+                    painting: Some(e.painting),
+                })
+                .collect();
+            let list = sampled::regions(&visible, px, py)
+                .into_iter()
+                .map(|(members, count)| {
+                    (
+                        F::point(f64::from(count) / f64::from(sampled::SAMPLES)),
+                        members,
+                    )
+                })
+                .collect();
+            return Some(Regions {
+                list,
+                slack: F::ZERO,
+            });
+        }
         let mut present: Vec<Present> = Vec::new();
         let mut cuts: Vec<Cut> = Vec::new();
         for (index, element) in self.elements.iter().enumerate() {
@@ -849,9 +918,10 @@ fn arc_lines(
                     let cap = ((q.0 - p.0) * (t.1 - p.1) - (t.0 - p.0) * (q.1 - p.1)).abs() / 2.0;
                     meets && cap > tol
                 }
-                // Behind the eye or unknown: the coarse lines are still
-                // valid bounds (the near line cuts the footprint).
-                _ => false,
+                // This corner square reaches the pixel. A cap crossing the
+                // eye can project an unbounded visible branch. Use the
+                // exact clipped conic for this pixel.
+                _ => return None,
             }
         };
         if refine {

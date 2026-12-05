@@ -1367,7 +1367,8 @@ development check under an hour. Nothing here is verified as harmless.
   context's shader has the same gap is unknown. If it has, it needs a fix
   with a fail-first test on both backends.
 - **GPU permits, overlap validation.** Not done on the final tree. The
-  cross-process pool (`gpu_permit.rs`, VRAM-weighted) is on by default.
+  cross-process pool (`gpu_permit.rs`, VRAM-weighted) is enabled for GPU
+  test runs with `LUMINATE_GPU_PERMITS=on`.
   Still to do: a fresh snapshot, at least three runs of the ignored suite
   and sweep overlapped and one run sequential, with timings; and a recheck
   of the 7 mismatches seen overlapped, which also failed alone on an older

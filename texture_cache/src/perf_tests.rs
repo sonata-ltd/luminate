@@ -14,7 +14,7 @@
 //! pass pays (rasterisation, the store, the timestamps themselves).
 //!
 //! Run by hand, one adapter at a time:
-//! `cargo test -p iced_texture_cache --lib perf_tests -- --ignored
+//! `LUMINATE_GPU_PERMITS=on cargo test -p iced_texture_cache --lib perf_tests -- --ignored
 //! --nocapture --test-threads=1`.
 #![allow(
     clippy::cast_possible_truncation,

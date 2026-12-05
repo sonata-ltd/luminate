@@ -1264,10 +1264,12 @@ macro_rules! replay_half {
     ($renderer:expr, $list:expr) => {{
         use crate::display_list::Command;
         let renderer = $renderer;
-        match $list.get() {
-            Some(captured) if captured.replayable => {
-                let captured: &crate::display_list::Captured<_, _> = captured;
-                for command in &captured.commands {
+        match $list.payload::<(Backend, Vec<Command<_, _>>)>() {
+            Some((backend, commands)) if *backend == renderer.backend() => {
+                if renderer.capture.is_empty() && renderer.draws() && $list.directly_reads() {
+                    renderer.store.mark_reader();
+                }
+                for command in commands {
                     match command.clone() {
                         Command::StartLayer(bounds) => renderer.start_layer(bounds),
                         Command::EndLayer => renderer.end_layer(),
@@ -1672,16 +1674,27 @@ macro_rules! half {
                     return Err(crate::FrameError::NotBegun);
                 }
                 let finished = self.finish_frame(target.physical(), target.scale_factor());
-                self.store.begin_frame();
                 if let Err(error) = finished {
                     frame_mismatch(&error);
                     return Err(error);
                 }
-                Ok(self.capture_backend(
+                Ok(self.capture_and_advance(
                     target.physical(),
                     target.scale_factor(),
                     background,
                 ))
+            }
+
+            /// Age cached resources after deferred draws have used them.
+            pub(crate) fn capture_and_advance(
+                &mut self,
+                size: Size<u32>,
+                scale_factor: f32,
+                background: Color,
+            ) -> Vec<u8> {
+                let pixels = self.capture_backend(size, scale_factor, background);
+                self.store.begin_frame();
+                pixels
             }
 
             /// See [`TextureRenderer::begin_frame`].
@@ -1786,14 +1799,14 @@ macro_rules! half {
 
         impl renderer::Renderer for $name {
             fn start_layer(&mut self, bounds: Rectangle) {
+                // A flush can open its own layers. Reserve this layer's
+                // clip kind before drawing those layers.
+                let kind = self.next_kind.take().unwrap_or(ClipKind::Clip);
                 // No run boundary (D93), unless the layer would cut the run.
                 if !self.run.fits_in(bounds, Affine::from(self.transformations.current())) {
                     self.flush_run();
                 }
                 let root = bounds * self.transformations.current();
-                // Every layer is a clip, but one opened to stack a child
-                // over others (`with_stacking_layer`), which says so.
-                let kind = self.next_kind.take().unwrap_or(ClipKind::Clip);
                 self.clips.push((root, kind));
                 if !self.keep_structure(crate::display_list::Command::StartLayer(bounds)) {
                     self.opening.push(Opening::Layer(bounds));
@@ -2109,10 +2122,9 @@ macro_rules! half {
                 background_color: Color,
             ) -> Vec<u8> {
                 let finished = self.finish_frame(size, scale_factor);
-                self.store.begin_frame();
                 match finished {
                     Ok(()) | Err(crate::FrameError::InvalidScale(_)) => {
-                        self.capture_backend(size, scale_factor, background_color)
+                        self.capture_and_advance(size, scale_factor, background_color)
                     }
                     Err(error) => {
                         frame_mismatch(&error);
@@ -2437,8 +2449,13 @@ impl WgpuRenderer {
         let textured: Vec<bool> = shaded.iter().map(Option::is_some).collect();
         // Only what the target shows: see `bounded`. Finish pass GPUK: the
         // certified plan, kept at rest (`context/gpu_plan.rs`).
-        let Some(prepared) = crate::context::prepare_gpu(&planes, &textured, to_device, shown)
-        else {
+        let Some(prepared) = crate::context::prepare_gpu(
+            &self.store.geometry_plans,
+            &planes,
+            &textured,
+            to_device,
+            shown,
+        ) else {
             return;
         };
         if trace_reader_stage {
@@ -2548,7 +2565,7 @@ impl WgpuRenderer {
         // A share of the cross-process device budget, before the probe lock
         // (a wait for it must not stall this process's other probes); the
         // store keeps it while the device lives.
-        let permit = crate::gpu_permit::acquire();
+        let permit = crate::gpu_permit::for_headless()?;
         // One probe at a time in the process: see `ProbeLock`.
         let _probe = ProbeLock::acquire();
 
@@ -2719,14 +2736,11 @@ impl TextureRenderer for WgpuRenderer {
         f(self);
         let _ = self.primitives.pop();
         let captured = self.capture.pop().unwrap_or_default();
-        crate::DisplayList::new(captured)
+        captured.finish(self.backend())
     }
 
     fn replay(&mut self, list: &crate::DisplayList) -> bool {
         // Drawn again from the list: no widget drew text.
-        if self.capture.is_empty() && self.draws() && list.directly_reads() {
-            self.store.mark_reader();
-        }
         crate::discovery::replaying(|| replay_half!(self, list))
     }
 
@@ -4685,14 +4699,11 @@ impl TextureRenderer for TinySkiaRenderer {
         f(self);
         let _ = self.primitives.pop();
         let captured = self.capture.pop().unwrap_or_default();
-        crate::DisplayList::new(captured)
+        captured.finish(self.backend())
     }
 
     fn replay(&mut self, list: &crate::DisplayList) -> bool {
         // Drawn again from the list: no widget drew text.
-        if self.capture.is_empty() && self.draws() && list.directly_reads() {
-            self.store.mark_reader();
-        }
         crate::discovery::replaying(|| replay_half!(self, list))
     }
 
@@ -6165,11 +6176,19 @@ impl TextureRenderer for Renderer {
         match self {
             Self::Primary(renderer) => {
                 let _ = renderer.primitives.pop();
-                crate::DisplayList::new(renderer.capture.pop().unwrap_or_default())
+                renderer
+                    .capture
+                    .pop()
+                    .unwrap_or_default()
+                    .finish(renderer.backend())
             }
             Self::Secondary(renderer) => {
                 let _ = renderer.primitives.pop();
-                crate::DisplayList::new(renderer.capture.pop().unwrap_or_default())
+                renderer
+                    .capture
+                    .pop()
+                    .unwrap_or_default()
+                    .finish(renderer.backend())
             }
         }
     }
@@ -6473,14 +6492,12 @@ pub(crate) fn present_software(
     #[cfg(not(feature = "wgpu"))]
     let half = renderer;
 
-    let finished = half.finish_frame(viewport.physical_size(), viewport.scale_factor());
-    finished?;
+    half.finish_frame(viewport.physical_size(), viewport.scale_factor())?;
     half.finish_soft_segments(
         viewport.physical_size(),
         viewport.scale_factor(),
         background,
     );
-    half.store.begin_frame();
     let _ = history.draw(
         half.inner_mut().real(),
         pixels,
@@ -6489,6 +6506,7 @@ pub(crate) fn present_software(
         viewport,
         background,
     );
+    half.store_frame_boundary();
     Ok(())
 }
 
@@ -6663,7 +6681,6 @@ pub(crate) fn present_to(
         return None;
     };
     let finished = renderer.finish_frame(size, scale_factor);
-    renderer.store.begin_frame();
     match finished {
         Ok(()) | Err(crate::FrameError::InvalidScale(_)) => {}
         Err(error) => {
@@ -6684,7 +6701,10 @@ pub(crate) fn present_to(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        // Match a copyable window, including exact destination corrections.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let viewport = iced_graphics::Viewport::with_physical_size(size, scale_factor);
@@ -6697,6 +6717,7 @@ pub(crate) fn present_to(
         &viewport,
         background,
     );
+    renderer.store_frame_boundary();
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     Some(read_back(gpu, &view, size))
 }
@@ -7276,7 +7297,12 @@ impl TinySkiaRenderer {
     }
 
     fn reset_segments(&mut self) {
+        let discarded = !self.soft_segments.is_empty();
         self.soft_segments.reset();
+        if discarded {
+            // A rejected frame drops its deferred source copies on redraw.
+            self.store.retire_frozen();
+        }
     }
 
     /// Resolves held software runs only after the real initial destination
@@ -7751,6 +7777,10 @@ impl TinySkiaRenderer {
         scale: f32,
     ) -> Result<(crate::glass_graph::soft::Picture, TextureCache), crate::glass_graph::ResolveError>
     {
+        use crate::coverage::fast::F;
+        use crate::coverage::run::{
+            Space, evaluate_grouped_program, evaluate_grouped_program_fast,
+        };
         use crate::coverage::{Q, q64};
         use crate::glass_graph::{ResolveError, Tile, soft};
         use crate::resample::Kernel;
@@ -7834,10 +7864,14 @@ impl TinySkiaRenderer {
             filtered_parts.push((texture, read, part));
         }
         let g = self.store.with_textures(&caches, |textures| {
+            let program = crate::context::prepare_grouped_pixels(&prepared, &roles, 0, 0)
+                .map_err(soft::Error::Decision)?;
+            let zero = std::array::from_fn(|_| Q::from_integer(0.into()));
+            let unit = Q::from_integer(255.into());
             let pixel = |px, py| {
                 let sample = |plane: usize| {
                     if plane != 0 {
-                        let mut value = crate::context::sample_at_exact(
+                        let mut value = crate::context::sample_at(
                             &prepared,
                             &planes,
                             &textures[..planes.len()],
@@ -7865,7 +7899,7 @@ impl TinySkiaRenderer {
                             }
                         })
                     else {
-                        return std::array::from_fn(|_| Q::from_integer(0.into()));
+                        return [0.0; 4];
                     };
                     let mut value = filtered_texels.sample_window(
                         Kernel::Bilinear,
@@ -7875,23 +7909,45 @@ impl TinySkiaRenderer {
                         (part.size.width as f32, part.size.height as f32),
                     );
                     value.swap(0, 2);
-                    value.map(|channel| {
-                        q64(f64::from(channel)).expect("finite post-C F sample")
-                            / Q::from_integer(255.into())
-                    })
+                    value.map(f64::from)
                 };
-                let zero = std::array::from_fn(|_| Q::from_integer(0.into()));
-                crate::context::pixel_over_grouped(
-                    &prepared,
-                    &planes,
-                    &roles,
+                let samples: Vec<_> = prepared
+                    .context
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        if element.footprint.classify(px, py)
+                            == crate::coverage::geometry::Class::Outside
+                        {
+                            [0.0; 4]
+                        } else {
+                            sample(element.plane)
+                        }
+                    })
+                    .collect();
+                let fast: Vec<_> = samples
+                    .iter()
+                    .map(|v| v.map(|c| F::ratio(c, 255.0)))
+                    .collect();
+                if let Some(byte) = evaluate_grouped_program_fast(
+                    &program,
+                    &fast,
+                    &[F::ZERO; 4],
+                    Space::Encoded,
                     px,
                     py,
-                    &sample,
-                    &zero,
-                    crate::coverage::run::Space::Encoded,
                 )
-                .map_err(soft::Error::Decision)
+                .map_err(soft::Error::Decision)?
+                {
+                    return Ok(byte);
+                }
+                let exact: Vec<_> = samples
+                    .into_iter()
+                    .map(|v| v.map(|c| q64(c).expect("finite post-C sample") / &unit))
+                    .collect();
+                evaluate_grouped_program(&program, &exact, &zero, Space::Encoded, px, py)
+                    .map(|decided| decided.byte)
+                    .map_err(soft::Error::Decision)
             };
             if !part.streamed {
                 return soft::filter_job(&soft::picture(region, &pixel)?, job);
@@ -8065,7 +8121,13 @@ impl TinySkiaRenderer {
                         .iter()
                         .map(Option::is_some)
                         .collect();
-                    crate::context::prepare_gpu(&planes, &textured, to_device, shown)
+                    crate::context::prepare_gpu(
+                        &self.store.geometry_plans,
+                        &planes,
+                        &textured,
+                        to_device,
+                        shown,
+                    )
                 })
                 .flatten()
                 .map(|prepared| prepared.plan);

@@ -2,13 +2,14 @@
 //! depth-ordered block, each device pixel partitioned by visibility and
 //! valued once, on both backends.
 //!
-//! Every plane covers the exact area of its footprint in each pixel (its
+//! Each plane covers its footprint in device space (its
 //! box, rounded shape, clip and the near cut; see `context/visibility.rs`),
 //! and where two planes overlap, the one nearer the eye at each point is in
 //! front (D78): post-projective depth from the plane's exact supporting
 //! plane (D110), planes of one supporting plane tied by painting order. A
 //! pixel is the area-weighted `over` of its visibility regions, quantised
-//! once at the store (D77, D93). Each plane is shaded once per pixel, at the
+//! once at the store (D77, D93). Dense curved overlaps use the same bounded
+//! subpixel sampling rule on both backends. Each plane is shaded once per pixel, at the
 //! pixel's centre through its own original map, clamped to its own picture
 //! when the centre falls outside it (D83, D96).
 //!
@@ -350,8 +351,9 @@ pub(crate) struct PreparedGpu {
 /// Lays out `planes` for the GPU over the device pixels they may touch
 /// within `shown` (device pixels): only the planes `textured` (one without
 /// a texture shows nothing and hides nothing). The plan depends on the
-/// geometry alone and is kept at rest (`gpu_plan::cached`).
+/// geometry alone and is kept at rest in the window store.
 pub(crate) fn prepare_gpu(
+    cache: &gpu_plan::Cache,
     planes: &[ContextPlane],
     textured: &[bool],
     to_device: Affine,
@@ -363,7 +365,7 @@ pub(crate) fn prepare_gpu(
         return None;
     }
     let key = gpu_plan::key(planes, textured, to_device, shown);
-    let plan = gpu_plan::cached(key, || {
+    let plan = cache.cached(key, || {
         let elements: Vec<certified::Element> = exact_elements(planes, to_device)
             .into_iter()
             .filter(|e| textured.get(e.plane).copied().unwrap_or(false))
@@ -428,6 +430,7 @@ fn whole_pixels(rect: Rectangle) -> Rectangle {
 #[cfg(feature = "tiny-skia")]
 #[allow(clippy::cast_possible_wrap)] // pixel counts far below i32::MAX
 pub(crate) fn rasterise(
+    cache: &gpu_plan::Cache,
     prepared: &Prepared,
     planes: &[ContextPlane],
     textures: &[Option<crate::resample::Texels<'_>>],
@@ -441,7 +444,7 @@ pub(crate) fn rasterise(
     // elements cover a pixel and how (whole or cut into regions); its
     // certified fold decides most pixels without the per-pixel walk below.
     let textured: Vec<bool> = textures.iter().map(Option::is_some).collect();
-    let plan = prepare_gpu(planes, &textured, prepared.to_device, device).map(|p| p.plan);
+    let plan = prepare_gpu(cache, planes, &textured, prepared.to_device, device).map(|p| p.plan);
     for row in 0..height {
         for column in 0..width {
             let (px, py) = (origin[0] + column as i32, origin[1] + row as i32);
@@ -705,35 +708,20 @@ fn sample_at_with_point_coverage(
         }
     }
     let pixel = (i64::from(px), i64::from(py));
-    let owned = crate::sampling::owner(
-        index,
-        pixel,
-        |i| planes[i].sample_family,
-        |i| reads[i].and_then(|(_, read)| read),
-        planes.len(),
-    );
-    // Ownership chooses a physical D43 centre. A minified footprint can
-    // retain visible source area while that centre is behind the near cut;
-    // its immutable logical owner is shared by all storage witnesses.
-    let index = owned.or_else(|| {
-        let snapshot = planes[index].snapshot_prepared.as_deref()?;
-        let read = reads[index].as_ref()?.1?.read;
-        matches!(
-            snapshot.sample_read(read, pixel)?,
-            crate::snapshot_mip::ReadSample::Area(_)
-        )
-        .then_some(index)
-    });
-    let Some(index) = index else {
-        return [0.0; 4];
-    };
-    let (Some(texels), Some(plane)) = (&textures[index], planes.get(index)) else {
-        return [0.0; 4];
-    };
-    let Some(read) = reads[index].and_then(|(_, read)| read) else {
-        return [0.0; 4];
-    };
+    let plane = &planes[index];
+    // Each geometric piece prepares the area samples for its own destination
+    // pixels. Only D43 point reconstruction needs the physical centre owner,
+    // which can be a different piece of this same logical source.
     let point = || {
+        let owner = crate::sampling::owner(
+            index,
+            pixel,
+            |i| planes[i].sample_family,
+            |i| reads[i].and_then(|(_, read)| read),
+            planes.len(),
+        )?;
+        let texels = textures[owner].as_ref()?;
+        let read = reads[owner]?.1?;
         let (x, y) = read.point(pixel, plane.filter == crate::FilterQuality::Snap)?;
         let value = texels.sample_domain(
             Kernel::for_filter(plane.filter),
@@ -763,6 +751,9 @@ fn sample_at_with_point_coverage(
     };
     let colour = match plane.snapshot_prepared.as_deref() {
         Some(snapshot) => {
+            let Some(read) = reads[index].and_then(|(_, read)| read) else {
+                return [0.0; 4];
+            };
             let footprint = read.read.area_footprint(pixel);
             let sampled = snapshot.sample_read(read.read, pixel);
             if trace_cpu_area_pixel(px, py) {
@@ -947,6 +938,7 @@ pub(crate) fn pixel_over(
         #[cfg(feature = "tiny-skia")]
         if trace_cpu_area_pixel(px, py) {
             let plan = prepare_gpu(
+                &gpu_plan::Cache::default(),
                 planes,
                 &vec![true; planes.len()],
                 prepared.to_device,
@@ -966,7 +958,7 @@ pub(crate) fn pixel_over(
 /// their shared painting rank. Geometry and samples remain independent:
 /// Reader supplies F, Picture supplies P, and the exact evaluator chooses
 /// reader-only, overlap, picture-only or neither from their footprints.
-#[cfg(feature = "tiny-skia")]
+#[cfg(all(feature = "tiny-skia", test))]
 #[allow(
     clippy::too_many_arguments,
     reason = "mirror the shared exact grouped evaluator"
@@ -995,8 +987,7 @@ pub(crate) fn pixel_over_grouped(
 }
 
 /// Builds the invariant exact program for the unmasked grouped CPU path.
-/// Plane samples and destination bytes remain per-pixel; D93's independent
-/// dynamic masks continue through [`pixel_over_grouped_masked`].
+/// Plane samples and destination bytes remain per-pixel.
 #[cfg(feature = "tiny-skia")]
 pub(crate) fn prepare_grouped_pixels<'a>(
     prepared: &'a Prepared,
@@ -1063,7 +1054,7 @@ pub(crate) fn pixel_over_prepared_grouped(
 /// per-role coverage masks. Picture supplies outer mask `m`; Reader supplies
 /// inverse-warp membership `r`. Keeping these separate from operand alpha is
 /// required by Replace when a filter produces transparent output.
-#[cfg(feature = "tiny-skia")]
+#[cfg(all(feature = "tiny-skia", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pixel_over_grouped_masked(
     prepared: &Prepared,

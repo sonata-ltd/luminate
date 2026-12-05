@@ -40,8 +40,8 @@ use crate::record::SnapshotRenderer;
 ///   it. The handoff has nothing to give itself away with.
 ///
 /// The price is paid where a `Pager` pays nothing. Everything that asks
-/// "where is this page?" has to be told about the offset by hand: the cursor
-/// is translated on the way in, overlays are opened against a shifted
+/// "where is this page?" has to be told about the offset by hand: cursor and
+/// event positions are translated on the way in, overlays are opened against a shifted
 /// translation, and an operation walking the tree sees pages in their
 /// unshifted row. Pick this widget when the transition has to be flawless and
 /// that correction is acceptable; pick [`Pager`](crate::Pager) when it is not.
@@ -514,6 +514,8 @@ where
         let sliding = slide.is_animating();
         let offset_x = slide.get() * width;
         let cursor = shift_cursor(cursor, offset_x);
+        let local_event =
+            crate::pointer::translate_pointer_event(event, Vector::new(offset_x, 0.0));
 
         let visible = visible.clone();
         for (i, child_layout) in visible_pages(&visible, layout) {
@@ -531,7 +533,7 @@ where
             }
             self.pages_mut()[i].as_widget_mut().update(
                 &mut trees[i],
-                event,
+                local_event.as_ref().unwrap_or(event),
                 child_layout,
                 cursor,
                 renderer,

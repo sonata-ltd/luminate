@@ -30,13 +30,14 @@ iced_animate = "0.1"
 
 ### Cache and animate widget subtrees
 
-This crate provides the iced renderer, so views return
+The cache requires gamma-correct colour, so disable iced defaults to keep
+`web-colors` off. This crate provides the iced renderer, so views return
 `iced_texture_cache::Element`. It re-exports `iced_animate` as
 `iced_texture_cache::iced_animate`:
 
 ```toml
 [dependencies]
-iced = "0.14"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
 iced_texture_cache = "0.1"
 ```
 

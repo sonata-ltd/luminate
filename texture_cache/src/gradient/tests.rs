@@ -35,23 +35,33 @@ fn invalid_and_empty_paint_is_not_drawable() {
 #[test]
 fn parallel_raster_matches_each_pixels_local_square() {
     let size = Size::new(270.0, 270.0);
-    let resolved = Gradient::linear(Side::Right)
-        .stop(Color::WHITE)
-        .stop(Color::BLACK)
-        .resolve(size)
-        .unwrap();
-    let paint = GradientPaint::new(
-        Arc::new(resolved),
-        Rectangle::new(Point::new(-9.25, -17.5), size),
-    )
-    .with_corners(4.25);
-    let device = paint.device(1.0, [0.0; 2]).unwrap();
-    let rect = [-9, 230, 261, 253];
-    let expected: Vec<_> = (rect[1]..rect[3])
-        .flat_map(|y| (rect[0]..rect[2]).map(move |x| (x, y)))
-        .map(|(x, y)| device.shade(paint.terms(), x, y))
-        .collect();
-    assert_eq!(device.shade_rect(paint.terms(), rect), expected);
+    for (side, dither, storage) in [
+        (Side::Right, true, paint::Storage::AsComputed),
+        (Side::Left, false, paint::Storage::Srgb),
+        (Side::Bottom, true, paint::Storage::Srgb),
+        (Side::Top, false, paint::Storage::AsComputed),
+    ] {
+        let resolved = Gradient::linear(side)
+            .stop(Color::WHITE)
+            .stop(Color::BLACK)
+            .resolve(size)
+            .unwrap();
+        let paint = GradientPaint::new(
+            Arc::new(resolved),
+            Rectangle::new(Point::new(-9.25, -17.5), size),
+        )
+        .with_corners(4.25)
+        .with_dither(dither)
+        .with_opacity(0.73);
+        let mut device = paint.device(1.0, [0.0; 2]).unwrap();
+        device.storage = storage;
+        let rect = [-9, 230, 261, 253];
+        let expected: Vec<_> = (rect[1]..rect[3])
+            .flat_map(|y| (rect[0]..rect[2]).map(move |x| (x, y)))
+            .map(|(x, y)| device.shade(paint.terms(), x, y))
+            .collect();
+        assert_eq!(device.shade_rect(paint.terms(), rect), expected);
+    }
 }
 
 /// The device placement covers whole pixels outwards, and fractional

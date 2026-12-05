@@ -316,6 +316,21 @@ shifts!(BigUint;u128,usize,i32);
 #[derive(Clone, Default)]
 pub(crate) struct Q(num_rational::BigRational);
 impl Q {
+    /// Heap bytes in a fresh clone. Pinned num-bigint 0.4.8 clones a digit
+    /// slice of length 0 or 1 inline, and longer slices to an exact-size Vec.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn cloned_heap_bytes(&self) -> usize {
+        [self.0.numer(), self.0.denom()]
+            .into_iter()
+            .map(|n| {
+                let words = n.magnitude().iter_u32_digits().len();
+                let limb = size_of::<usize>();
+                let bytes = (words * 4).next_multiple_of(limb);
+                if bytes <= limb { 0 } else { bytes }
+            })
+            .sum()
+    }
+
     pub(crate) fn new(n: BigInt, d: BigInt) -> Self {
         normalize_plan(n.limbs(), d.limbs());
         Self(num_rational::BigRational::new(n.0, d.0))

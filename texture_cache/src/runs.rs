@@ -231,10 +231,6 @@ pub(crate) enum GlassBackdrop {
     /// The prior immutable F captured with its exact source and placement
     /// epochs. Used while another backdrop capture is in progress; it
     /// bypasses source selection and filtering.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by retained replay tests")
-    )]
     Prepared(PublishedGlass),
     /// A named source captured through a prior immutable publication. The
     /// pixels are prepared, but the external-source provenance remains.

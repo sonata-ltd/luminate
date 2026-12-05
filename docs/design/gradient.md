@@ -1151,7 +1151,14 @@ timed (`Discrete`).
       spring is discarded, so repeated retargets cannot accumulate hidden
       state.
     - **Bounded** (N3): a leaving term below a quarter step of influence is
-      dropped; past 8 terms the oldest freeze into one snapshot term. A
+      dropped; past 8 terms the oldest freeze into one snapshot term.
+      Repeated gradients in an animated snapshot share one weight. When a
+      257th distinct gradient enters, one of the two lightest takes their
+      combined weight. The choice minimises accumulated colour error at
+      sample points over three reference sizes. Equal errors break in
+      proportion to the two weights, reproducibly per animation. Each
+      approximation changes a unit-range premultiplied channel by at most
+      1/256 at any point. The retained gradients resolve at the draw size. A
       renderer rasterises a snapshot once — one texel per device pixel of
       the gradient box at its first draw, however large the box,
       premultiplied, rounded to half floats (`Rgba16Float` on the GPU) — in

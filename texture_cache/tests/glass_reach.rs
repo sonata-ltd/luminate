@@ -775,6 +775,7 @@ fn an_oversized_texture_is_read_in_cells() {
 }
 
 fn compare_wide(a: &[u8], b: &[u8]) -> (u8, usize) {
+    assert_eq!(a.len(), b.len());
     let mut worst = (0, 0);
     for (pa, pb) in a.chunks(4).zip(b.chunks(4)) {
         let diff = pixel_diff(pa, pb);
@@ -820,7 +821,7 @@ fn grouped(pane: El<'static>) -> El<'static> {
 /// D56 inside a recording (assumption G5, review round GLASS): a pane of
 /// glass drawn into a group surface, against the layer's named read drawn
 /// there too, the source at whole and fractional positions, every chain:
-/// byte for byte outside the wrapper's corners.
+/// byte for byte across the full window, including the wrapper's corners.
 ///
 /// Green since the finish pass (GLASS, G5). It was RED (review round GLASS,
 /// `rvg/ff7-g5-group.log`, 19–139 steps over ~4 000 px, both backends):
@@ -909,26 +910,17 @@ fn check_in_group(
     got: &[u8],
     want: &[u8],
 ) {
-    {
-        {
-            let all = compare(got, want, |x, y| {
-                let near = |v: usize| {
-                    v < WRAP_CORNER as usize || v >= WINDOW.width as usize - WRAP_CORNER as usize
-                };
-                !(near(x) && near(y))
-            });
-            let (glass, grid) = (spill(want, at), spill(got, at));
-            println!(
-                "G5 {name} at {at}, source in the group {with_source}: glass vs grid {all:?}; \
-                 spill drawn: glass {glass}, grid {grid}"
-            );
-            if glass == 0 || grid == 0 || all.0 != 0 {
-                failures.push(format!(
-                    "{name} at {at}, source in the group {with_source}: differ by {all:?}, \
-                     spill glass {glass} grid {grid}"
-                ));
-            }
-        }
+    let all = compare_wide(got, want);
+    let (glass, grid) = (spill(want, at), spill(got, at));
+    println!(
+        "G5 {name} at {at}, source in the group {with_source}: glass vs grid {all:?}; \
+         spill drawn: glass {glass}, grid {grid}"
+    );
+    if glass == 0 || grid == 0 || all.0 != 0 {
+        failures.push(format!(
+            "{name} at {at}, source in the group {with_source}: differ by {all:?}, \
+             spill glass {glass} grid {grid}"
+        ));
     }
 }
 
@@ -939,10 +931,10 @@ fn glass_in_a_group_agrees_with_the_grid() {
 
 /// G5 at scales 1.25 and 2: [`assert_glass_in_a_group_agrees_with_the_grid`]'s
 /// scenes (the blur), the source at a whole and a fractional position.
-/// Compare outside the scaled wrapper corners. The nested frosted widget
+/// Compare the full presented frame. The nested frosted widget
 /// samples into an additional layer recording. At 1.25× with the source at
 /// 20.25, its RGBA8 result can round one level away from the grid at the
-/// listed interior pixels. Every other compared pixel must agree exactly.
+/// listed interior pixels. Accept only the measured RGBA pairs or equality.
 /// Fail-first (finish pass GLASS, `rvg/f20-scale-dbg.log`): glass in the
 /// group's own record differed from the grid, and from the same pane bare,
 /// by 1 step over 32 px at 1.25 — its blur's reductions were anchored at
@@ -950,7 +942,7 @@ fn glass_in_a_group_agrees_with_the_grid() {
 /// (`glass::lattice_shift`).
 fn assert_glass_in_a_group_agrees_at_every_scale(
     renderer: fn() -> Renderer,
-    rounding_pixels: &[(usize, usize)],
+    rounding_pixels: &[GroupDifference],
 ) {
     let mut failures = Vec::new();
     let radius = 6.0;
@@ -1009,8 +1001,6 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
                     scale,
                 );
                 let width = (WINDOW.width * scale).round() as usize;
-                let corner = (WRAP_CORNER * scale).ceil() as usize;
-                let near = |v: usize| v < corner || v >= width - corner;
                 assert_eq!(want.len(), width * width * 4);
                 assert_eq!(got.len(), want.len());
                 let mut worst = (0, 0);
@@ -1018,7 +1008,7 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
                 let pixels = got.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0);
                 for (index, (a, b)) in pixels.enumerate() {
                     let (x, y) = (index % width, index / width);
-                    if a == b || (near(x) && near(y)) {
+                    if a == b {
                         continue;
                     }
                     let diff = pixel_diff(a, b);
@@ -1026,11 +1016,9 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
                     let allowed = scale == 1.25
                         && at == 20.25
                         && with_source
-                        && a[3] == b[3]
-                        && diff == 1
-                        && rounding_pixels.contains(&(x, y));
+                        && rounding_pixels.contains(&(x, y, *b, *a));
                     if !allowed {
-                        unexpected.get_or_insert((x, y, diff));
+                        unexpected.get_or_insert((x, y, *b, *a));
                     }
                 }
                 let drawn = want.chunks(4).filter(|p| p[..3] != [255, 255, 255]).count();
@@ -1052,7 +1040,10 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
 #[test]
 fn glass_in_a_group_agrees_at_every_scale() {
     let _runs = CompositionRuns::select(true);
-    assert_glass_in_a_group_agrees_at_every_scale(headless_tiny_skia, &[(62, 64)]);
+    assert_glass_in_a_group_agrees_at_every_scale(
+        headless_tiny_skia,
+        &[(62, 64, [144, 41, 151, 255], [144, 41, 152, 255])],
+    );
 }
 
 /// D77 at the allocation/provenance boundary. The pane's authored top is
@@ -1294,12 +1285,7 @@ fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
             );
         }
         for frame in 2..FRAMES {
-            let all = compare(&glass[frame as usize].0, &grid[frame as usize].0, |x, y| {
-                let near = |v: usize| {
-                    v < WRAP_CORNER as usize || v >= WINDOW.width as usize - WRAP_CORNER as usize
-                };
-                !(near(x) && near(y))
-            });
+            let all = compare_wide(&glass[frame as usize].0, &grid[frame as usize].0);
             let first = first_group_difference(&glass[frame as usize].0, &grid[frame as usize].0);
             println!(
                 "G5 moving, source in the group {with_source}, frame {frame}: {all:?}, first {first:?}"
@@ -1585,8 +1571,12 @@ mod gpu {
             .expect("a GPU adapter")
             .adapter()
             == "Intel(R) Graphics (ARL) (Vulkan)";
-        let rounding_pixels: &[(usize, usize)] = if intel_arl {
-            &[(75, 74), (73, 75), (74, 75)]
+        let rounding_pixels: &[GroupDifference] = if intel_arl {
+            &[
+                (75, 74, [203, 202, 251, 255], [203, 203, 251, 255]),
+                (73, 75, [201, 200, 249, 255], [202, 201, 249, 255]),
+                (74, 75, [203, 202, 250, 255], [203, 203, 250, 255]),
+            ]
         } else {
             &[]
         };
@@ -1624,6 +1614,7 @@ mod gpu {
     }
 }
 
+/// Device x, device y, frosted RGBA, grid RGBA.
 type GroupDifference = (usize, usize, [u8; 4], [u8; 4]);
 
 fn first_group_difference(glass: &[u8], grid: &[u8]) -> Option<GroupDifference> {
@@ -1631,13 +1622,7 @@ fn first_group_difference(glass: &[u8], grid: &[u8]) -> Option<GroupDifference> 
         .chunks(4)
         .zip(grid.chunks(4))
         .enumerate()
-        .find(|(index, (a, b))| {
-            let (x, y) = (index % WINDOW.width as usize, index / WINDOW.width as usize);
-            let near = |v: usize| {
-                v < WRAP_CORNER as usize || v >= WINDOW.width as usize - WRAP_CORNER as usize
-            };
-            !(near(x) && near(y)) && a != b
-        })
+        .find(|(_, (a, b))| a != b)
         .map(|(index, (a, b))| {
             (
                 index % WINDOW.width as usize,

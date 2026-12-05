@@ -38,6 +38,7 @@ mod node;
 mod pager;
 #[cfg(all(test, feature = "wgpu"))]
 mod perf_tests;
+mod pointer;
 mod publication;
 mod reaction;
 mod read;
@@ -160,6 +161,7 @@ pub mod keyed {
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::pointer::translate_pointer_event;
     pub use iced_core::Element;
 }
 pub use gradient::{
@@ -867,6 +869,9 @@ pub mod testing {
     pub fn retained_versions(renderer: &crate::Renderer) -> (u64, usize) {
         crate::renderer::retained_versions(renderer)
     }
+
+    /// Idle frames before an unused glass graph entry expires.
+    pub const GLASS_CACHE_IDLE_FRAMES: u64 = crate::glass_graph::KEEP;
 
     /// Textures the renderer's store is holding: layers', tiles', surfaces'.
     /// Diagnostics only, for tests that assert resources stay bounded.
@@ -2211,7 +2216,7 @@ pub mod testing {
         }
 
         fn with_format(format: wgpu::TextureFormat) -> Option<Self> {
-            let permit = gpu_permit::acquire();
+            let permit = gpu_permit::for_headless()?;
             let instance = probing_wgpu(|| {
                 wgpu::Instance::new(&wgpu::InstanceDescriptor {
                     backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
@@ -2375,31 +2380,6 @@ pub mod testing {
         }
     }
 
-    /// The cross-process budget of `wgpu` devices, and of the video memory
-    /// they use, that headless renderers keep to: pools of `flock`ed lock
-    /// files, which the kernel releases when a holder exits. On by default
-    /// for every headless renderer (downstream `iced_test` runs included);
-    /// `LUMINATE_GPU_PERMITS=off` opts out.
-    ///
-    /// A test whose renderer draws large textures builds it inside
-    /// [`gpu_permit::with_device_mib`], or its file's renderer helper inside
-    /// [`gpu_permit::weighted`] (MiB by test name); a test that requests its
-    /// own device
-    /// holds a [`GpuPermit`](gpu_permit::GpuPermit) from
-    /// [`gpu_permit::acquire`] (or [`gpu_permit::acquire_mib`]) until the
-    /// device has dropped.
-    ///
-    /// Set by `LUMINATE_GPU_PERMITS` (device slots, default
-    /// [`DEFAULT_PERMITS`](gpu_permit::DEFAULT_PERMITS), or `off`),
-    /// `LUMINATE_GPU_VRAM_MIB` (default
-    /// [`DEFAULT_VRAM_MIB`](gpu_permit::DEFAULT_VRAM_MIB), or `off`),
-    /// `LUMINATE_GPU_DEVICE_MIB` (default
-    /// [`DEFAULT_DEVICE_MIB`](gpu_permit::DEFAULT_DEVICE_MIB)),
-    /// `LUMINATE_GPU_PERMIT_DIR` (default
-    /// `$XDG_RUNTIME_DIR/luminate-gpu-permits`),
-    /// `LUMINATE_GPU_PERMIT_TIMEOUT` (seconds, default 1 800) and
-    /// `LUMINATE_GPU_PERMIT_LOG` (a file each acquisition and release is
-    /// appended to).
     /// Waits until `publisher` has completed every immutable image of
     /// `source`. Tests use this to prove GPU transfer makes progress while
     /// publisher and reader windows are otherwise idle.
@@ -2411,6 +2391,32 @@ pub mod testing {
         scope.wait_for_complete(publisher, source).await;
     }
 
+    /// The cross-process budget of `wgpu` devices, and of the video memory
+    /// they use, that headless renderers keep to: pools of `flock`ed lock
+    /// files, which the kernel releases when a holder exits. Enabled by
+    /// `LUMINATE_GPU_PERMITS=on` or a positive slot count, including
+    /// for downstream `iced_test` runs. Unset or `off` disables the budget.
+    ///
+    /// A test whose renderer draws large textures builds it inside
+    /// [`gpu_permit::with_device_mib`], or its file's renderer helper inside
+    /// [`gpu_permit::weighted`] (MiB by test name); a test that requests its
+    /// own device
+    /// holds a [`GpuPermit`](gpu_permit::GpuPermit) from
+    /// [`gpu_permit::acquire`] (or [`gpu_permit::acquire_mib`]) until the
+    /// device has dropped.
+    ///
+    /// Set by `LUMINATE_GPU_PERMITS` (device slots, `on` selects
+    /// [`DEFAULT_PERMITS`](gpu_permit::DEFAULT_PERMITS), or `off`),
+    /// `LUMINATE_GPU_VRAM_MIB` (default
+    /// [`DEFAULT_VRAM_MIB`](gpu_permit::DEFAULT_VRAM_MIB), or `off`),
+    /// `LUMINATE_GPU_DEVICE_MIB` (default
+    /// [`DEFAULT_DEVICE_MIB`](gpu_permit::DEFAULT_DEVICE_MIB)),
+    /// `LUMINATE_GPU_PERMIT_DIR` (default
+    /// `$XDG_RUNTIME_DIR/luminate-gpu-permits`, falling back to
+    /// `~/.cache/luminate-gpu-permits`),
+    /// `LUMINATE_GPU_PERMIT_TIMEOUT` (seconds, default 1 800) and
+    /// `LUMINATE_GPU_PERMIT_LOG` (a file each acquisition and release is
+    /// appended to).
     #[cfg(feature = "wgpu")]
     pub mod gpu_permit {
         pub use crate::gpu_permit::*;

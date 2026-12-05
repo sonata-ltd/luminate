@@ -804,18 +804,17 @@ pub trait TextureRenderer: iced_core::Renderer {
         self.with_layer(bounds, f);
     }
 
-    /// Draws a 3D rendering context: `planes`, in the current space, in the
-    /// exact order [`scene::order`](iced_animate::transform::scene::order)
-    /// gives them — intersecting planes cut along the line where they meet,
-    /// hidden backs and whatever is behind the eye left out — clipped to
-    /// `clip`.
+    /// Draws `planes` as a 3D context in the current space, clipped to
+    /// `clip`. Projected footprints include rounded corners and the near
+    /// cut. Hidden back faces and planes without a recorded texture contribute
+    /// nothing. Within the context, planes blend back to front by depth at
+    /// each point, with painting order breaking coplanar ties.
     ///
-    /// Every edge inside the context is resolved by four coverage samples
-    /// per pixel at the standard 4× positions, with a GPU rasteriser's
-    /// top-left rule; each piece is shaded once per pixel through its
-    /// plane's inverse map, translucent planes blend back to front per
-    /// sample, and rounded corners are cut analytically. A plane whose
-    /// texture was never recorded draws nothing.
+    /// Each plane is shaded once per device pixel through its inverse map.
+    /// The pixel combines the resulting blends in proportion to the area
+    /// over which each applies, including where intersecting planes change
+    /// order. Both built-in backends estimate these areas for dense overlaps
+    /// of curved edges using 1,024 shared visibility samples per pixel.
     ///
     /// When every plane carries a [`piece`](crate::ContextPlane::piece),
     /// the planes are pieces already ordered: each is drawn cut to its
@@ -905,7 +904,9 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// Runs a CSS filter ([`Layer::filter`](crate::Layer::filter)) on the
     /// texture of `source` into `target`: `target` becomes a texture of
     /// [`job.size()`](crate::effect::FilterJob::size) texels at the job's
-    /// scale, its first texel the source's texel at the job's offset. Both
+    /// scale, its first texel the source's texel at the job's offset. The
+    /// [`anchor`](crate::effect::FilterJob::anchor) places source texel
+    /// `(0, 0)` in the filter plan's sampling grid. Both
     /// in-tree backends run the same arithmetic (`iced_animate::filter`'s
     /// plan, `f32` intermediates). `false` if `source` has no texture or the
     /// backend cannot filter.
@@ -1040,8 +1041,8 @@ pub trait TextureRenderer: iced_core::Renderer {
         self.with_layer(bounds, f);
     }
 
-    /// Frame boundaries so far (presents and screenshots): what tells one
-    /// frame from the next. The default never moves.
+    /// Completed presents and screenshots so far. A target mismatch ends
+    /// the pending draw without advancing this clock. The default never moves.
     fn frame(&self) -> u64 {
         0
     }
@@ -1060,12 +1061,19 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// [`Layer`](crate::Layer) keeps its content this way, to draw it again
     /// — live, or into the tiles of content too large for one texture —
     /// without visiting the widget.
+    ///
+    /// Custom renderers keep their commands in a private payload type with
+    /// [`DisplayList::from_payload`](crate::DisplayList::from_payload). Return
+    /// [`DisplayList::unreplayable`](crate::DisplayList::unreplayable) when
+    /// any operation cannot be retained.
     fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList;
 
     /// Draws `list` again, as captured, in the current space. Returns
     /// whether it could: `false` for a list another backend captured, or
     /// one holding a call that could not be kept (a text editor's buffer, a
     /// canvas's geometry), which then draws nothing.
+    /// [`DisplayList::payload`](crate::DisplayList::payload) checks for a
+    /// complete recording of the expected type before the first draw.
     fn replay(&mut self, list: &crate::DisplayList) -> bool;
 }
 
@@ -1559,6 +1567,12 @@ thread_local! {
     static PLACING_PAUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether composites describe new scene placements. Replaying a scene
+/// into a snapshot preserves the placements of its textures and layers.
+pub(crate) fn placing() -> bool {
+    PLACING_PAUSED.with(std::cell::Cell::get) == 0
+}
+
 /// Runs `f`, a capture of sources drawn where they lie (a backdrop's or a
 /// frame boundary's snapshot, `node::Behind::draw`), without noting where
 /// the textures it composites are placed: the capture is no new placement of
@@ -1997,7 +2011,7 @@ impl<T: Texture> Entries<T> {
         // Drawn into a capture of where it lies (`without_placing`): no new
         // placement, now or through the capture's texture when that is
         // composited.
-        if PLACING_PAUSED.with(std::cell::Cell::get) > 0 {
+        if !placing() {
             return;
         }
         let mut nesting = self.nesting();
@@ -2286,6 +2300,7 @@ mod gpu {
     type Slot = (std::sync::Weak<Inner>, Arc<wgpu::Buffer>);
 
     pub(crate) struct WgpuCacheStore {
+        pub(crate) geometry_plans: crate::context::gpu_plan::Cache,
         gpu: GpuContext,
         /// Application publication namespace shared by sibling windows.
         /// Their cache entries are deliberately not shared.
@@ -2500,6 +2515,7 @@ mod gpu {
                 gpu,
                 publication,
                 registration: OnceLock::new(),
+                geometry_plans: crate::context::gpu_plan::Cache::default(),
                 default_font,
                 default_text_size,
                 entries: Entries::new(),
@@ -2572,6 +2588,7 @@ mod gpu {
         /// Marks a frame boundary: drops the state of caches whose last
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
+            self.geometry_plans.begin_frame();
             self.entries.trim();
             // Snapshot tiles follow the same rule as textures.
             self.grids.frame_boundary();
@@ -2783,14 +2800,10 @@ mod gpu {
                     Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
                     _ => None,
                 };
-                (texture.stored.render().clone(), texture.size, existing)
+                (texture.stored.clone(), texture.size, existing)
             };
             let pipeline = self.reduce.get_or_init(|| {
-                crate::reduce_gpu::ReducePipeline::new(
-                    &self.gpu.device,
-                    &self.gpu.queue,
-                    crate::CACHE_FORMAT,
-                )
+                crate::reduce_gpu::ReducePipeline::new(&self.gpu.device, crate::CACHE_FORMAT)
             });
             let gate = gate.and_then(|gate| self.slot(gate));
             let view = pipeline.run_stored(
@@ -4471,6 +4484,7 @@ mod cpu {
     /// Cache storage of the software backend: one pixmap per live cache and
     /// a pool of nested renderers.
     pub(crate) struct TinySkiaCacheStore {
+        pub(crate) geometry_plans: crate::context::gpu_plan::Cache,
         default_font: Font,
         default_text_size: Pixels,
         /// Application publication namespace shared by sibling windows.
@@ -4637,6 +4651,7 @@ mod cpu {
                 default_text_size,
                 publication,
                 registration: OnceLock::new(),
+                geometry_plans: crate::context::gpu_plan::Cache::default(),
                 entries: Entries::new(),
                 frozen: Mutex::new(Vec::new()),
                 pool: Pool::new(),
@@ -4674,6 +4689,7 @@ mod cpu {
         /// Marks a frame boundary: drops the state of caches whose last
         /// handle died. Called once per `present`/`screenshot`.
         pub(crate) fn begin_frame(&self) {
+            self.geometry_plans.begin_frame();
             self.entries.trim();
             self.retire_frozen();
             // Snapshot tiles follow the same rule as textures.
@@ -5192,7 +5208,7 @@ mod cpu {
             planes: &[crate::ContextPlane],
         ) -> Vec<u8> {
             self.with_context_textures(planes, |textures| {
-                crate::context::rasterise(prepared, planes, textures)
+                crate::context::rasterise(&self.geometry_plans, prepared, planes, textures)
             })
         }
 

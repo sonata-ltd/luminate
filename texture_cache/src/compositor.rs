@@ -497,11 +497,8 @@ mod gpu {
             // (`blend::Destination`); a surface without COPY_SRC (or not in
             // the frame format) gets an offscreen frame (D70).
             let available = surface.get_capabilities(&self.adapter).usages;
-            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | (available & wgpu::TextureUsages::COPY_SRC);
-            if gpu.is_lavapipe {
-                usage |= available & wgpu::TextureUsages::COPY_DST;
-            }
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (available & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST));
             surface.configure(
                 &gpu.device,
                 &wgpu::SurfaceConfiguration {
@@ -569,8 +566,30 @@ mod gpu {
                 capabilities.alpha_modes
             );
 
-            let format = choose_format(&capabilities.formats)
+            let preferred = choose_format(&capabilities.formats)
                 .ok_or_else(|| request_failed("no compatible surface format"))?;
+
+            // Rendering directly into a copyable RGBA surface saves a full-frame
+            // conversion and its submission. Keep the selected window AA and
+            // the copy directions used by the exact composite paths.
+            let sample_counts = |format| {
+                adapter
+                    .get_texture_format_features(format)
+                    .flags
+                    .supported_sample_counts()
+            };
+            let format = if preferred == wgpu::TextureFormat::Bgra8UnormSrgb
+                && capabilities.formats.contains(&crate::CACHE_FORMAT)
+                && capabilities
+                    .usages
+                    .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
+                && !crate::diagnostics::settings().legacy_frame_format
+                && sample_counts(preferred) == sample_counts(crate::CACHE_FORMAT)
+            {
+                crate::CACHE_FORMAT
+            } else {
+                preferred
+            };
 
             // `PostMultiplied` first, mirroring `iced_wgpu`, although every
             // iced pipeline (and the composite pipeline) blends premultiplied.
@@ -739,7 +758,7 @@ mod gpu {
                 // redraw.
                 return Vec::new();
             }
-            renderer.capture_backend(
+            renderer.capture_and_advance(
                 viewport.physical_size(),
                 viewport.scale_factor(),
                 background_color,
@@ -900,6 +919,23 @@ mod cpu {
         }
     }
 
+    /// Finish the draw even on a target mismatch so the next redraw uses the
+    /// new scale. Only completed output advances the window's cache ages.
+    pub(super) fn output_frame<T>(
+        renderer: &mut TinySkiaRenderer,
+        viewport: &Viewport,
+        background: Color,
+        output: impl FnOnce(&mut iced_tiny_skia::Renderer) -> Result<T, SurfaceError>,
+    ) -> Result<T, SurfaceError> {
+        let physical = viewport.physical_size();
+        let scale = viewport.scale_factor();
+        super::skip_mismatch(renderer.finish_frame(physical, scale))?;
+        renderer.finish_soft_segments(physical, scale, background);
+        let result = output(renderer.inner_mut().real())?;
+        renderer.store_frame_boundary();
+        Ok(result)
+    }
+
     impl iced_graphics::Compositor for TinySkiaCompositor {
         type Renderer = TinySkiaRenderer;
         type Surface = TinySkiaSurface;
@@ -997,41 +1033,31 @@ mod cpu {
             background_color: Color,
             on_pre_present: impl FnOnce(),
         ) -> Result<(), SurfaceError> {
-            // Adopts the viewport's scale factor too, before replaying.
-            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            renderer.store_frame_boundary();
-            super::skip_mismatch(finished)?;
-
-            renderer.finish_soft_segments(
-                viewport.physical_size(),
-                viewport.scale_factor(),
-                background_color,
-            );
-            renderer.store_frame_boundary();
-
-            // `iced_tiny_skia::window::compositor::present`, with luminate's
-            // damage (`soft_present`).
-            let mut buffer = surface
-                .window
-                .buffer_mut()
-                .map_err(|_| SurfaceError::Lost)?;
-            let age = buffer.age();
-            let start = std::time::Instant::now();
-            let drawn = surface.history.draw(
-                renderer.inner_mut().real(),
-                &mut buffer,
-                &mut surface.clip_mask,
-                age,
-                viewport,
-                background_color,
-            );
-            log::trace!(
-                "software present: drawn={} us={}",
-                u8::from(drawn),
-                start.elapsed().as_micros()
-            );
-            on_pre_present();
-            buffer.present().map_err(|_| SurfaceError::Lost)
+            output_frame(renderer, viewport, background_color, |inner| {
+                // `iced_tiny_skia::window::compositor::present`, with luminate's
+                // damage (`soft_present`).
+                let mut buffer = surface
+                    .window
+                    .buffer_mut()
+                    .map_err(|_| SurfaceError::Lost)?;
+                let age = buffer.age();
+                let start = std::time::Instant::now();
+                let drawn = surface.history.draw(
+                    inner,
+                    &mut buffer,
+                    &mut surface.clip_mask,
+                    age,
+                    viewport,
+                    background_color,
+                );
+                log::trace!(
+                    "software present: drawn={} us={}",
+                    u8::from(drawn),
+                    start.elapsed().as_micros()
+                );
+                on_pre_present();
+                buffer.present().map_err(|_| SurfaceError::Lost)
+            })
         }
 
         fn screenshot(
@@ -1040,22 +1066,10 @@ mod cpu {
             viewport: &Viewport,
             background_color: Color,
         ) -> Vec<u8> {
-            // Adopts the viewport's scale factor too, before replaying.
-            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            renderer.store_frame_boundary();
-            if super::skip_mismatch(finished).is_err() {
-                // Never an image of a frame drawn for another scale: iced
-                // takes this one from the last frame drawn, without a
-                // redraw.
-                return Vec::new();
-            }
-            renderer.finish_soft_segments(
-                viewport.physical_size(),
-                viewport.scale_factor(),
-                background_color,
-            );
-            self.inner
-                .screenshot(renderer.inner_mut().real(), viewport, background_color)
+            output_frame(renderer, viewport, background_color, |inner| {
+                Ok(self.inner.screenshot(inner, viewport, background_color))
+            })
+            .unwrap_or_default()
         }
     }
 }
@@ -1093,7 +1107,97 @@ mod tests {
     /// `scale`, short of the surface.
     fn present(renderer: &mut TinySkiaRenderer, scale: f32) -> Result<(), SurfaceError> {
         iced_core::Renderer::reset(renderer, Rectangle::with_size(Size::new(10.0, 10.0)));
-        super::skip_mismatch(renderer.finish_frame(Size::new(20, 20), scale))
+        let viewport = iced_graphics::Viewport::with_physical_size(Size::new(20, 20), scale);
+        super::cpu::output_frame(renderer, &viewport, Color::BLACK, |_| Ok(()))
+    }
+
+    #[test]
+    fn software_cache_ages_once_per_completed_output() {
+        use crate::context::{certified::Context, gpu_plan};
+        use iced_core::renderer::Headless;
+
+        let store = Arc::new(TinySkiaCacheStore::new(Font::DEFAULT, Pixels(16.0)));
+        let mut renderer = TinySkiaRenderer::new(store.new_renderer(), Arc::clone(&store), 1.0);
+        let plan = Arc::downgrade(
+            &store
+                .geometry_plans
+                .cached(vec![1], || {
+                    Some(gpu_plan::build(&Context::new(vec![]), [0, 0], [1, 1]))
+                })
+                .unwrap(),
+        );
+        let size = Size::new(20, 20);
+        let target = crate::FrameTarget::new(size, 1.0).unwrap();
+        let other = crate::FrameTarget::new(Size::new(21, 20), 1.0).unwrap();
+        let viewport = iced_graphics::Viewport::with_physical_size(size, 1.0);
+        let frame = store.frame();
+
+        renderer.begin_frame(other).unwrap();
+        let source = TextureCache::new();
+        let _ = renderer.record(&source, size, 1.0, |_| {});
+        let bounds = Rectangle::with_size(Size::new(20.0, 20.0));
+        renderer.draw_context(
+            &[crate::ContextPlane::new(
+                source.clone(),
+                bounds,
+                bounds,
+                iced_animate::transform::Matrix3d::IDENTITY,
+            )],
+            bounds,
+        );
+        assert_eq!(
+            super::cpu::output_frame(
+                &mut renderer,
+                &viewport,
+                Color::BLACK,
+                |_| -> Result<(), _> { panic!("a mismatched frame reached the surface") }
+            ),
+            Err(SurfaceError::Outdated)
+        );
+        assert!(
+            store.texture_count() > 1,
+            "the rejected run owns a frozen source"
+        );
+        renderer.begin_frame(other).unwrap();
+        assert_eq!(
+            store.texture_count(),
+            1,
+            "redraw releases the discarded run"
+        );
+        assert!(renderer.screenshot_frame(target, Color::BLACK).is_err());
+        renderer.begin_frame(other).unwrap();
+        assert_eq!(
+            renderer.screenshot(size, 1.0, Color::BLACK),
+            Vec::<u8>::new()
+        );
+        renderer.begin_frame(target).unwrap();
+        assert_eq!(
+            super::cpu::output_frame(&mut renderer, &viewport, Color::BLACK, |_| Err::<(), _>(
+                SurfaceError::Lost
+            )),
+            Err(SurfaceError::Lost)
+        );
+
+        assert_eq!(store.frame(), frame);
+        assert_eq!(present(&mut renderer, 1.0), Ok(()));
+        assert_eq!(store.frame(), frame + 1);
+        assert!(
+            plan.upgrade().is_some(),
+            "the adjacent frame can still reuse the plan"
+        );
+        renderer.begin_frame(target).unwrap();
+        assert_eq!(
+            renderer
+                .screenshot_frame(target, Color::BLACK)
+                .unwrap()
+                .len(),
+            20 * 20 * 4
+        );
+        assert_eq!(store.frame(), frame + 2);
+        assert!(
+            plan.upgrade().is_none(),
+            "two completed outputs retire an idle plan"
+        );
     }
 
     #[test]

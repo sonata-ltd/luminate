@@ -18,10 +18,10 @@ final-status-level = "slow"
 
 # The `#[ignore]`d tests are the GPU tests ("needs a GPU adapter", the
 # driver probes and the wgpu known issues). For now they stay on libtest
-# (`cargo test --workspace --all-features -- --ignored`). This profile is the
+# (`LUMINATE_GPU_PERMITS=on cargo test --workspace --all-features -- --ignored`). This profile is the
 # nextest candidate, to be measured against that at max-threads 1, 2 and 4
 # before it is adopted:
-#   cargo nextest run --profile gpu --workspace --all-features --run-ignored only
+#   LUMINATE_GPU_PERMITS=on cargo nextest run --profile gpu --workspace --all-features --run-ignored only
 # The `gpu` profile puts every test it runs in the `gpu` group, which runs
 # `max-threads` test processes at a time. The cross-process permits
 # (`texture_cache/README.md`, "Headless GPU renderers in tests") still apply

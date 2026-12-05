@@ -7,7 +7,8 @@
 //! added, moved and removed, members added and removed — the retained
 //! window's frame must equal, byte for byte, the same state built afresh
 //! (new caches) and rendered once with every layer traversing its content
-//! in full (`testing::cull_members(false)`), on both backends: retained,
+//! in full (`testing::cull_members(false)`). Named reads use the preceding
+//! full pass's source pictures. On both backends this compares retained,
 //! culled output against a full traversal. The scene's containers switch
 //! between luminate's (which report how they draw, so layers draw culled)
 //! and iced's (which make them traverse in full), and a clipping button
@@ -480,13 +481,14 @@ fn pane_group(
 }
 
 fn scene(state: State, caches: &Caches) -> El<'static> {
-    scene_with_named_input(state, caches, &caches.b)
+    scene_with_named_inputs(state, caches, &caches.a, &caches.b)
 }
 
 #[allow(clippy::too_many_lines)] // one scene, every mutation's part of it
-fn scene_with_named_input(
+fn scene_with_named_inputs(
     state: State,
     caches: &Caches,
+    glass_source: &TextureCache,
     named_source: &TextureCache,
 ) -> El<'static> {
     OWN.with(|own| own.set(state.own));
@@ -782,7 +784,7 @@ fn scene_with_named_input(
     }
     if let Some((x, y)) = state.glass {
         layers.push(at(
-            frosted(caches.a.clone())
+            frosted(glass_source.clone())
                 .radius(3.0)
                 .width(40.0)
                 .height(30.0),
@@ -813,6 +815,23 @@ impl Window {
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
         self.frame_over(root, Color::WHITE)
+    }
+
+    /// Rebuild every widget and cache. Named readers point to the source
+    /// drawn by the preceding full pass, including any reads it contained.
+    fn fresh_frame(&mut self, state: State, previous: &mut Option<Caches>) -> Vec<u8> {
+        // Keep the previous owners alive through current update and reset,
+        // when new readers register interest and the renderer publishes.
+        let _previous_tree = self.cache.replace(user_interface::Cache::default());
+        let current = Caches::new();
+        let sources = previous.as_ref().unwrap_or(&current);
+        iced_texture_cache::testing::cull_members(false);
+        let shot = self.frame(scene_with_named_inputs(
+            state, &current, &sources.a, &sources.b,
+        ));
+        iced_texture_cache::testing::cull_members(true);
+        *previous = Some(current);
+        shot
     }
 
     fn frame_over(&mut self, root: El<'_>, clear: Color) -> Vec<u8> {
@@ -1098,11 +1117,12 @@ fn fresh_with_previous_b(
     let primed = window.frame(
         stack![
             scene(previous, &prime),
+            // A visible reader requests B. This first frame has no prior
+            // publication, so the pane samples transparent input.
             frosted(current.b.clone())
                 .radius(2.0)
                 .width(1.0)
-                .height(1.0)
-                .opacity(0.0),
+                .height(1.0),
         ]
         .into(),
     );
@@ -1130,7 +1150,7 @@ fn fresh_with_previous_b(
     assert_eq!(
         prime_runs,
         named_reference_filter_runs() - before,
-        "the zero-opacity companion executes no additional F; original Root work is preserved"
+        "the missing-source companion preserves the original filter work"
     );
     shot
 }
@@ -1206,7 +1226,13 @@ fn assert_named_source_starts_missing(renderer: fn() -> Renderer, state: State) 
     let orphan = TextureCache::new();
     let mut absent_window = Window::new(renderer());
     let before = named_reference_filter_runs();
-    let absent = absent_window.frame(scene_with_named_input(state, &Caches::new(), &orphan));
+    let absent_caches = Caches::new();
+    let absent = absent_window.frame(scene_with_named_inputs(
+        state,
+        &absent_caches,
+        &absent_caches.a,
+        &orphan,
+    ));
     assert!(testing::hold_snapshot_version(&absent_window.renderer, &orphan).is_none());
     assert!(!testing::holds_texture(
         &absent_window.renderer,
@@ -1246,6 +1272,8 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let caches = Caches::new();
     let mut window = Window::new(renderer());
+    let mut reference_window = Window::new(renderer());
+    let mut previous_sources = None;
     let mut state = START;
     let mut history = Vec::new();
     for frame in 0..frames {
@@ -1268,7 +1296,7 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
             totals[at][4] += after.texture_records - before.texture_records;
             totals[at][5] += after.whole_in_view - before.whole_in_view;
         });
-        let reference = fresh(renderer, state);
+        let reference = reference_window.fresh_frame(state, &mut previous_sources);
         let (difference, pixels) = worst(&retained, &reference);
         if difference != 0 {
             let w = SIZE.width as usize;
@@ -1295,6 +1323,8 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
             ));
         }
     }
+    drop(previous_sources);
+    drop(reference_window);
     // At rest, nothing is recorded or blurred again: glass over a static
     // source (in a context or not) is cached. Two frames settle first: an
     // invalidation is taken in the frame's update and re-recorded as it is
@@ -1325,7 +1355,11 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
     // contexts and members, surfaces no longer drawn and textures no way
     // of drawing uses any more are freed; clips are held by what carries
     // them alone.
-    for _ in 0..5 {
+    // A final capture can still read the previous picture on the first
+    // boundary. Let its graph entry expire and the store trim its texture
+    // on the following boundary before comparing steady-state counts.
+    let settle_frames = iced_texture_cache::testing::GLASS_CACHE_IDLE_FRAMES + 2;
+    for _ in 0..settle_frames {
         let _ = window.frame(scene(START, &caches));
     }
     let settled = iced_texture_cache::testing::texture_count(&window.renderer);
@@ -1342,7 +1376,7 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
         iced_texture_cache::testing::cull_members(culled);
         let caches = Caches::new();
         let mut window = Window::new(renderer());
-        for _ in 0..5 {
+        for _ in 0..settle_frames {
             let _ = window.frame(scene(START, &caches));
         }
         iced_texture_cache::testing::cull_members(true);
@@ -1490,6 +1524,148 @@ fn assert_retained_equals_fresh(renderer: fn() -> Renderer, most: usize) {
 #[test]
 fn retained_equals_fresh() {
     assert_retained_equals_fresh(headless_tiny_skia, usize::MAX);
+}
+
+/// Seed 12: a named source loses its reader while tiled, then shrinks.
+#[test]
+fn shrinking_a_dormant_tiled_source_releases_its_snapshot_parts() {
+    force_tiles(true);
+    let caches = Caches::new();
+    let mut window = Window::new(headless_tiny_skia());
+    let tiled = State {
+        a_large: true,
+        ..START
+    };
+    let read = State {
+        glass: Some((60.0, 40.0)),
+        ..tiled
+    };
+    for state in [START, read, read] {
+        let _ = window.frame(scene(state, &caches));
+    }
+    // Keep only identities so the test cannot extend the publication's lifetime.
+    let parts: Vec<_> = iced_texture_cache::testing::hold_snapshot(&window.renderer, &caches.a)
+        .iter()
+        .map(TextureCache::id)
+        .collect();
+    assert!(parts.len() > 1);
+    for _ in 0..3 {
+        let _ = window.frame(scene(tiled, &caches));
+    }
+    assert!(iced_texture_cache::testing::snapshot_version(&window.renderer, &caches.a).is_none());
+    for _ in 0..iced_texture_cache::testing::GLASS_CACHE_IDLE_FRAMES + 2 {
+        let _ = window.frame(scene(START, &caches));
+    }
+    assert!(
+        parts
+            .iter()
+            .all(|&id| !iced_texture_cache::testing::holds_texture(&window.renderer, id))
+    );
+    assert!(
+        (7..=8).contains(&iced_texture_cache::testing::texture_count(
+            &window.renderer
+        ))
+    );
+    force_tiles(false);
+}
+
+/// Replay the parent at `begin_frame` before requesting the child at reset.
+/// Both captures must see the child's original window placement.
+fn assert_parent_capture_preserves_child_placement(renderer: fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::TextureRenderer as _;
+    use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+
+    let parent = TextureCache::new();
+    let child = TextureCache::new();
+    let scene = |read_child: bool| {
+        let mut members: Vec<El<'static>> = vec![
+            cached(
+                parent.clone(),
+                stack![
+                    space().width(80.0).height(48.0),
+                    cached(
+                        child.clone(),
+                        solid(Color::from_rgb(1.0, 0.0, 0.0), 24.0, 24.0)
+                    )
+                    .translate(Vector::new(20.0, 12.0))
+                ],
+            )
+            .into(),
+            frosted(parent.clone())
+                .radius(2.0)
+                .width(1.0)
+                .height(1.0)
+                .into(),
+        ];
+        if read_child {
+            members.push(
+                layer(solid(Color::TRANSPARENT, 16.0, 16.0))
+                    .translate(Vector::new(24.0, 16.0))
+                    .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
+                    .backdrop(Backdrop::of(child.clone()).with_edge(BackdropEdge::Mirror))
+                    .into(),
+            );
+        }
+        stack(members).into()
+    };
+    let mut window = Window::new(renderer());
+    let probe = (22 * SIZE.width as usize + 30) * 4;
+    let first = window.frame(scene(false));
+    assert_eq!(&first[probe..probe + 4], &[255, 0, 0, 255]);
+    let target =
+        iced_texture_cache::FrameTarget::new(Size::new(SIZE.width as u32, SIZE.height as u32), 1.0)
+            .unwrap();
+    window.renderer.begin_frame(target).unwrap();
+    assert!(
+        iced_texture_cache::testing::hold_snapshot_version(&window.renderer, &parent).is_some()
+    );
+    let second = window.frame(scene(true));
+    assert_eq!(&second[probe..probe + 4], &[0, 255, 255, 255]);
+}
+
+#[test]
+fn parent_capture_preserves_child_placement() {
+    assert_parent_capture_preserves_child_placement(headless_tiny_skia);
+}
+
+/// A pane first appears as its source changes from red to green, then
+/// reads that green on the frame the actual source changes to blue.
+fn assert_fresh_glass_reads_previous_colour(renderer: fn() -> Renderer) {
+    let mut reference = Window::new(renderer());
+    let mut previous = None;
+    let mut retained = Window::new(renderer());
+    let caches = Caches::new();
+    let first = reference.fresh_frame(START, &mut previous);
+    assert_eq!(first, retained.frame(scene(START, &caches)));
+
+    for (prior_channel, current_channel) in [(0, 1), (1, 2)] {
+        let current = State {
+            a_colour: current_channel,
+            glass: Some((45.0, 8.0)),
+            ..START
+        };
+        caches.a.invalidate();
+        let expected = retained.frame(scene(current, &caches));
+        let actual = reference.fresh_frame(current, &mut previous);
+        assert_eq!(actual, expected);
+
+        // The interior of the pane is over A's opaque striped background.
+        // Its dominant channel follows the authored previous colour. Just
+        // below the pane A visibly draws the current colour in the same shot.
+        let dominant = |y| {
+            let index = (y * SIZE.width as usize + 65) * 4;
+            let rgb = &actual[index..index + 3];
+            (0..3).max_by_key(|&channel| rgb[channel]).unwrap()
+        };
+        assert_eq!(dominant(20), prior_channel);
+        assert_eq!(dominant(43), current_channel);
+    }
+}
+
+#[test]
+fn fresh_glass_reads_previous_colour() {
+    assert_fresh_glass_reads_previous_colour(headless_tiny_skia);
 }
 
 /// Draws `states` one frame each in one retained window, then the last one
@@ -2232,6 +2408,55 @@ mod gpu {
 
     #[test]
     #[ignore = "needs a GPU adapter"]
+    fn parent_capture_preserves_child_placement() {
+        assert_parent_capture_preserves_child_placement(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn pending_run_preserves_stacking_layer_overflow() {
+        let mut window = Window::new(headless_wgpu());
+        let blue = Color::from_rgb(0.0, 0.0, 1.0);
+        let red = Color::from_rgb(1.0, 0.0, 0.0);
+        let scene = || {
+            stack![
+                space().width(SIZE.width).height(SIZE.height),
+                layer(solid(red, 12.0, 12.0)).translate(Vector::new(90.0, 40.0)),
+                at(
+                    layer(stack![
+                        solid(Color::BLACK, 20.0, 20.0),
+                        layer(solid(blue, 15.0, 15.0)).translate(Vector::new(60.0, 0.0)),
+                    ])
+                    .translate(Vector::new(-40.0, 0.0))
+                    .live_at_rest(true),
+                    0.0,
+                    100.0,
+                ),
+            ]
+            .into()
+        };
+        // The first draw warms the member tree. On the next frame the
+        // visible child uses the attachment found by a single traversal.
+        let _ = window.frame(scene());
+        let shot = window.frame(scene());
+        // The narrow stacking layer flushes the pending red square. Its
+        // parent is offscreen, but the blue member overflows into view.
+        assert_eq!(shot.len(), SIZE.width as usize * SIZE.height as usize * 4);
+        for (index, &pixel) in shot.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index % SIZE.width as usize, index / SIZE.width as usize);
+            let expected = if (90..102).contains(&x) && (40..52).contains(&y) {
+                [255, 0, 0, 255]
+            } else if (20..35).contains(&x) && (100..115).contains(&y) {
+                [0, 0, 255, 255]
+            } else {
+                [255; 4]
+            };
+            assert_eq!(pixel, expected, "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
     fn grouped_root_composites_the_picture_over_the_filtered_prefix() {
         use iced_texture_cache::effect::{Backdrop, BackdropEdge};
 
@@ -2271,6 +2496,12 @@ mod gpu {
         // to the same bytes for Root and Named.
         assert_eq!(&published[pixel..pixel + 4], &[195, 139, 97, 255]);
         assert_eq!(&root[pixel..pixel + 4], &[195, 139, 97, 255]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn fresh_glass_reads_previous_colour() {
+        assert_fresh_glass_reads_previous_colour(headless_wgpu);
     }
 
     #[test]

@@ -178,7 +178,7 @@ impl<'a> Region<'a> {
             polys.push(uvs[2].clone());
             for (c, arc) in p.arcs.iter().enumerate() {
                 // Own plane: its other corners' squares are disjoint.
-                if skip_arc.is_some_and(|(sk, _)| sk == k) {
+                if skip_arc.is_some_and(|(sk, _)| sk == k) || arc.misses(self.px, self.py) {
                     continue;
                 }
                 for side in &arc.square {
@@ -398,6 +398,9 @@ impl<'a> Region<'a> {
         }
         for (k, plane) in self.planes.iter().enumerate() {
             for (c, arc) in plane.arcs.iter().enumerate() {
+                if arc.misses(self.px, self.py) {
+                    continue;
+                }
                 let xyw = arc_polys(&plane.h, arc);
                 let pieces = self.pieces(
                     self.critical(&xyw, None, Some((k, c))),
@@ -452,6 +455,9 @@ impl<'a> Region<'a> {
         let mut arcs = crate::coverage::backend::BigUint::zero();
         for (k, plane) in self.planes.iter().enumerate() {
             for (c, arc) in plane.arcs.iter().enumerate() {
+                if arc.misses(self.px, self.py) {
+                    continue;
+                }
                 let xyw = arc_polys(&plane.h, arc);
                 let polys = self.critical(&xyw, None, Some((k, c)));
                 let point = |t: &Q| {

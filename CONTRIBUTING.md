@@ -68,13 +68,17 @@ See `RELEASING.md` for the publish order.
 
 ## GPU tests
 
-GPU tests are `#[ignore]`d ("needs a GPU adapter"); run them with
-`cargo test --workspace --all-features -- --ignored` (libtest, not
-nextest). Every headless `wgpu` renderer takes its share of a budget
-shared by all processes: a device slot
-and units of video memory (`LUMINATE_GPU_PERMITS`, default 48 devices, or
-`off`; `LUMINATE_GPU_VRAM_MIB`, default 3 072; see "Headless GPU renderers
-in tests" in `texture_cache/README.md`). A test whose renderer draws large
+Run the ignored GPU suite with libtest:
+
+```sh
+LUMINATE_GPU_PERMITS=on cargo test --workspace --all-features -- --ignored
+```
+
+Each participating headless `wgpu` renderer reserves one device slot and
+its estimated video memory. The `on` setting allows 48 devices sharing
+3 072 MiB. Set a positive slot count or adjust `LUMINATE_GPU_VRAM_MIB`
+for another limit (see "Headless GPU renderers in tests" in
+`texture_cache/README.md`). A test whose renderer draws large
 textures builds it inside
 `iced_texture_cache::testing::gpu_permit::with_device_mib`; a test that
 requests its own `wgpu` device holds

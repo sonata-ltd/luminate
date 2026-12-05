@@ -4,7 +4,7 @@
 //! collected asynchronously by `testing::take_gpu_timings`). Measurements
 //! only: every test is `#[ignore]`d and asserts nothing but that timings
 //! arrive. Run one adapter at a time:
-//! `cargo test -p iced_texture_cache --test perf -- --ignored --nocapture
+//! `LUMINATE_GPU_PERMITS=on cargo test -p iced_texture_cache --test perf -- --ignored --nocapture
 //! --test-threads=1`.
 //!
 //! Each workload is measured on a renderer WITHOUT timestamps (the wall

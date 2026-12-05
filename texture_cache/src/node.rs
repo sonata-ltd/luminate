@@ -554,7 +554,7 @@ pub(crate) struct Node {
     /// Last successfully evaluated immutable F for the composition-run
     /// form of this pane. Pixels and source placement are published as one
     /// token for retained/capture reads.
-    glass_publication: crate::runs::GlassPublication,
+    glass_publication: RefCell<Option<crate::runs::GlassPublication>>,
     /// For a backdrop filter over a named source read as its snapshot (D8,
     /// D11): which snapshot it reads (`Reader`, `Snapshot`, D19).
     backdrop_history: RefCell<Option<Reader>>,
@@ -588,9 +588,6 @@ pub(crate) struct Node {
     /// Its tiles were let go of (see [`Node::release_unused`]): the next
     /// tiling starts over.
     pub(crate) tiles_released: Cell<bool>,
-    /// The last completed native parts of a tiled source whose viewport tiles can be evicted.
-    /// A returning reader can republish these without keeping a reader lease or mip pyramid.
-    dormant_source: RefCell<Option<Box<(usize, Previous)>>>,
     /// What of a tiled layer longer than one grid was last in view: the
     /// window of its grid it addresses lies around it (see [`addressed`]).
     pub(crate) grid_aim: Cell<Option<Rectangle>>,
@@ -783,7 +780,7 @@ impl Node {
             backdrop_mip: RefCell::new(None),
             backdrop_logged: Cell::new(false),
             glass_input: RefCell::new(TextureCache::new()),
-            glass_publication: crate::runs::GlassPublication::default(),
+            glass_publication: RefCell::default(),
             backdrop_history: RefCell::new(None),
             source_read: RefCell::new(ReadInstance::default()),
             drawn_by: Cell::new(0),
@@ -794,7 +791,6 @@ impl Node {
             glass_used: Cell::new(false),
             dropped: Cell::new(false),
             tiles_released: Cell::new(false),
-            dormant_source: RefCell::new(None),
             grid_aim: Cell::new(None),
             surface_in_tiles: Cell::new(false),
             picture: PictureCell::default(),
@@ -1084,13 +1080,14 @@ impl Node {
     pub(crate) fn set_picture(&self, picture: Option<&Picture>, frame: u64) {
         {
             let mut before = self.before.borrow_mut();
-            if before.as_ref().is_none_or(|(at, _, _, _)| *at != frame) {
-                *before = Some((
+            if before.as_ref().is_none_or(|before| before.frame != frame) {
+                *before = Some(Before {
                     frame,
-                    self.picture.get(),
-                    self.version.get(),
-                    self.content_version.get(),
-                ));
+                    picture: self.picture.get(),
+                    version: self.version.get(),
+                    content_version: self.content_version.get(),
+                    publication: self.glass_publication.borrow().clone(),
+                });
             }
         }
         let (differs, content_differs) = match (self.picture.get(), picture.cloned()) {
@@ -1109,6 +1106,15 @@ impl Node {
                     .checked_add(1)
                     .unwrap_or_else(|| panic!("node version space exhausted")),
             );
+        }
+        // A widget can outlive its backdrop. Deferred runs and this frame's
+        // previous picture keep the old slot through their own lifetimes.
+        if picture.is_some_and(|picture| picture.backdrop.is_some()) {
+            self.glass_publication
+                .borrow_mut()
+                .get_or_insert_with(Default::default);
+        } else {
+            self.glass_publication.borrow_mut().take();
         }
         self.picture.set(picture.cloned());
     }
@@ -1151,7 +1157,7 @@ impl Node {
 fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
     /// Each layer swapped, its picture now, and its version and content
     /// version now and as the frame before left them.
-    type Swapped = Vec<(Rc<Node>, Option<Picture>, (u64, u64), (u64, u64))>;
+    type Swapped = Vec<(Rc<Node>, Before, (u64, u64))>;
     /// Layers whose members were changed since their content was last drawn
     /// (`members_drawn`), with their members now.
     type Listed = Vec<(Rc<Node>, Vec<Rc<Node>>)>;
@@ -1166,18 +1172,22 @@ fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
             .before
             .borrow()
             .as_ref()
-            .filter(|(at, _, _, _)| *at == frame)
-            .map(|(_, picture, version, content)| (picture.clone(), *version, *content));
-        if let Some((picture, version, content)) = earlier {
+            .filter(|before| before.frame == frame)
+            .cloned();
+        if let Some(earlier) = earlier {
+            let now = Before {
+                frame,
+                picture: node.picture.get(),
+                publication: node.glass_publication.replace(earlier.publication),
+                version: node.version.replace(earlier.version),
+                content_version: node.content_version.replace(earlier.content_version),
+            };
+            node.picture.set(earlier.picture);
             swapped.push((
                 Rc::clone(node),
-                node.picture.get(),
-                (node.version.get(), node.content_version.get()),
-                (version, content),
+                now,
+                (earlier.version, earlier.content_version),
             ));
-            node.picture.set(picture);
-            node.version.set(version);
-            node.content_version.set(content);
         }
         let members = node.members.borrow().clone();
         for member in &members {
@@ -1188,8 +1198,9 @@ fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
     let mut listed = Vec::new();
     swap(source, frame, &mut swapped, &mut listed);
     let out = f();
-    for (node, picture, current, earlier) in swapped.into_iter().rev() {
-        node.picture.set(picture);
+    for (node, current, earlier) in swapped.into_iter().rev() {
+        node.picture.set(current.picture);
+        node.glass_publication.replace(current.publication);
         // A change made meanwhile is kept.
         let meanwhile = node
             .version
@@ -1198,7 +1209,7 @@ fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
             .expect("a temporarily restored node version decreased");
         node.version.set(
             current
-                .0
+                .version
                 .checked_add(meanwhile)
                 .unwrap_or_else(|| panic!("node version space exhausted")),
         );
@@ -1209,7 +1220,7 @@ fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
             .expect("a temporarily restored node content version decreased");
         node.content_version.set(
             current
-                .1
+                .content_version
                 .checked_add(meanwhile)
                 .unwrap_or_else(|| panic!("node content version space exhausted")),
         );
@@ -1306,7 +1317,14 @@ impl Node {
 
 /// `Node::before`: the frame, and the picture, version and content version
 /// as that frame found them.
-type Before = (u64, Option<Picture>, u64, u64);
+#[derive(Debug, Clone)]
+struct Before {
+    frame: u64,
+    picture: Option<Picture>,
+    version: u64,
+    content_version: u64,
+    publication: Option<crate::runs::GlassPublication>,
+}
 
 fn same_picture(a: &Picture, b: &Picture) -> bool {
     a.composite == b.composite && a.children == b.children && same_content(a, b)
@@ -2696,7 +2714,9 @@ fn render_source<R: SnapshotRenderer>(
     if picture.hidden {
         return;
     }
-    let own = picture.composite.clone().opacity(1.0);
+    let mut own = picture.composite.clone().opacity(1.0);
+    // A snapshot part reads the source's own tiles as one picture.
+    own.sample_family = crate::sampling::fresh_family();
     let to_own = map * own.transform.to_matrix();
     let drawn = own.transform(Transform::from(to_own)).clip(None);
     draw_own_plane(node, &picture, renderer, Some(drawn), viewport);
@@ -3361,6 +3381,9 @@ pub(crate) struct Registry {
     id: usize,
     /// The snapshots, by their source's texture.
     snapshots: std::collections::HashMap<TextureCacheId, Snapshot>,
+    /// Native parts of tiled layers whose last reader left. Kept only while
+    /// they still describe the completed source, even if its viewport tiles go.
+    dormant_sources: std::collections::HashMap<TextureCacheId, Previous>,
     /// Largest version component of any evicted snapshot. A returning source
     /// starts above this even if an older transfer is still in flight.
     retired_version: u64,
@@ -4326,13 +4349,9 @@ pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) 
     if !read {
         return false;
     }
-    let changed = node
-        .before
-        .borrow()
-        .as_ref()
-        .is_some_and(|(at, picture, version, _)| {
-            *at == frame && (picture.is_none() || *version != node.version.get())
-        });
+    let changed = node.before.borrow().as_ref().is_some_and(|before| {
+        before.frame == frame && (before.picture.is_none() || before.version != node.version.get())
+    });
     changed || node.own.borrow().is_invalidated()
 }
 
@@ -4831,6 +4850,9 @@ fn take_snapshot<R: SnapshotRenderer>(
 ) -> (Taken, bool) {
     let holds = previous.holds.as_ref();
     let store = renderer.frames_of();
+    let dormant = lock(&registry_of(renderer))
+        .dormant_sources
+        .remove(&source.id());
     // A 3D context's root (noted in `CONTEXTS`, not as a layer): its planes,
     // when this renderer drew it.
     let context = CONTEXTS.with(|contexts| {
@@ -4860,9 +4882,8 @@ fn take_snapshot<R: SnapshotRenderer>(
         // gone from the next boundary on.
         Some(entry) => match entry.node.upgrade() {
             Some(node) => {
-                let dormant = node.dormant_source.borrow_mut().take();
-                let dormant = dormant.filter(|prior| previous.holds.is_none() && prior.0 == store);
-                let previous = dormant.as_deref().map_or(previous, |(_, prior)| prior);
+                let dormant = dormant.filter(|_| previous.holds.is_none());
+                let previous = dormant.as_ref().unwrap_or(previous);
                 let outcome = if restored {
                     take_layer(renderer, &node, &entry, previous, spares)
                 } else {
@@ -4873,17 +4894,14 @@ fn take_snapshot<R: SnapshotRenderer>(
                 // A new reader lifetime gets a new version, even when it can use
                 // exactly the native source parts the previous lifetime completed.
                 let outcome = match (outcome, dormant) {
-                    (Taken::Unchanged(held), Some(source)) => {
-                        let (_, prior) = *source;
-                        Taken::Anew {
-                            held,
-                            reused: prior.published.len() as u64,
-                            textures: prior.published,
-                            cacheable: true,
-                            elements: prior.elements.map(Box::new),
-                            policy: Some(prior.policy),
-                        }
-                    }
+                    (Taken::Unchanged(held), Some(prior)) => Taken::Anew {
+                        held,
+                        reused: prior.published.len() as u64,
+                        textures: prior.published,
+                        cacheable: true,
+                        elements: prior.elements.map(Box::new),
+                        policy: Some(prior.policy),
+                    },
                     (outcome, _) => outcome,
                 };
                 (outcome, true)
@@ -4939,6 +4957,32 @@ fn same_completed_layer(before: &LayerSnapshotContent, now: &LayerSnapshotConten
             .all(|((old_clip, old), (clip, member))| {
                 old_clip == clip && same_completed_layer(old, member)
             })
+}
+
+/// An idle source may lose viewport tiles or move without replacing its
+/// completed pixels. Use the same source-local evidence as a returning reader.
+fn dormant_source_matches(node: &Rc<Node>, previous: &Previous) -> bool {
+    let Some(held) = &previous.holds else {
+        return false;
+    };
+    let SnapshotContent::Layer(before) = &held.content else {
+        return false;
+    };
+    if node.strategy.get() != Strategy::Tiled {
+        return false;
+    }
+    let Some(picture) = node.picture.get() else {
+        return false;
+    };
+    let Some(own) = picture.composite.transform.flatten().inverse() else {
+        return false;
+    };
+    held.extent == overflowing(node, &picture)
+        && held.scale.to_bits() == picture.geometry.texture_scale.to_bits()
+        && same_completed_layer(
+            before,
+            &layer_snapshot_content(node, matrix_of_homography(own)),
+        )
 }
 
 /// Whether two snapshots hold the same projected content. Placement is a
@@ -5677,32 +5721,35 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
         let mut registry = lock(&shared);
         let Registry {
             snapshots,
+            dormant_sources,
             retired_version,
             ..
         } = &mut *registry;
         snapshots.retain(|_, snapshot| {
             let wanted = snapshot.wanted.saturating_add(1) >= frame;
             if !wanted {
-                if let Some(node) =
-                    layer_entry(store, snapshot.source.id()).and_then(|entry| entry.node.upgrade())
-                    && node.strategy.get() == Strategy::Tiled
-                    && snapshot.holds.is_some()
-                {
-                    *node.dormant_source.borrow_mut() = Some(Box::new((
-                        store,
-                        Previous {
-                            holds: snapshot.holds.take(),
-                            published: std::mem::take(&mut snapshot.published),
-                            elements: snapshot.elements.take(),
-                            policy: snapshot.policy,
-                        },
-                    )));
+                if snapshot.holds.as_ref().is_some_and(|held| {
+                    matches!(&held.content, SnapshotContent::Layer(layer) if layer.strategy == Strategy::Tiled)
+                }) {
+                    dormant_sources.insert(snapshot.source.id(), Previous {
+                        holds: snapshot.holds.take(),
+                        published: std::mem::take(&mut snapshot.published),
+                        elements: snapshot.elements.take(),
+                        policy: snapshot.policy,
+                    });
                 }
                 *retired_version = (*retired_version)
                     .max(snapshot.content_version)
                     .max(snapshot.placement_version);
             }
             wanted
+        });
+        dormant_sources.retain(|id, previous| {
+            layer_entry(store, *id)
+                .and_then(|entry| entry.node.upgrade())
+                .is_some_and(|node| {
+                    as_last_drawn(&node, frame, || dormant_source_matches(&node, previous))
+                })
         });
         registry.snapshots.keys().copied().collect()
     };
@@ -6570,6 +6617,7 @@ enum GroupedGlassRead {
     Root,
     Named(Vec<crate::node::NamedGlassSource>),
     NamedTransparent,
+    Prepared(crate::runs::PublishedGlass),
     NamedPrepared(crate::runs::PublishedGlass),
     Unavailable,
 }
@@ -6604,6 +6652,10 @@ fn grouped_backdrops(
         }
         GroupedGlassRead::NamedTransparent => (
             vec![crate::runs::GlassBackdrop::NamedTransparent],
+            other_source(),
+        ),
+        GroupedGlassRead::Prepared(published) => (
+            vec![crate::runs::GlassBackdrop::Prepared(published)],
             other_source(),
         ),
         GroupedGlassRead::NamedPrepared(published) => (
@@ -6769,7 +6821,7 @@ fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
             picture: Some(plane.cache.clone()),
             post_filter: post_filter.clone(),
             picture_version: node.picture_version(),
-            publication: Some(node.glass_publication.clone()),
+            publication: node.glass_publication.borrow().clone(),
             frost: frost.clone(),
             mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
             filtered: None,
@@ -6797,7 +6849,7 @@ fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
                 picture: None,
                 post_filter: post_filter.clone(),
                 picture_version: node.picture_version(),
-                publication: Some(node.glass_publication.clone()),
+                publication: node.glass_publication.borrow().clone(),
                 frost: frost.clone(),
                 mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
                 filtered: None,
@@ -6819,13 +6871,30 @@ fn prepare_grouped_glass_read<R: SnapshotRenderer>(
         return GroupedGlassRead::Unavailable;
     };
     let Some(named) = backdrop.source() else {
+        // A capture of the completed frame must sample the Root pane as it
+        // was drawn. Re-filtering the current destination would turn each
+        // snapshot part's storage boundary into an edge of its backdrop.
+        if CAPTURING.with(Cell::get) > 0
+            && let Some(published) = node
+                .glass_publication
+                .borrow()
+                .as_ref()
+                .and_then(crate::runs::GlassPublication::snapshot)
+        {
+            return GroupedGlassRead::Prepared(published);
+        }
         return GroupedGlassRead::Root;
     };
     if CAPTURING.with(Cell::get) > 0 {
-        return node.glass_publication.snapshot().map_or_else(
-            named_transparent_grouped_read,
-            GroupedGlassRead::NamedPrepared,
-        );
+        return node
+            .glass_publication
+            .borrow()
+            .as_ref()
+            .and_then(crate::runs::GlassPublication::snapshot)
+            .map_or_else(
+                named_transparent_grouped_read,
+                GroupedGlassRead::NamedPrepared,
+            );
     }
     let Some(drawn) = drawn else {
         return named_transparent_grouped_read();
@@ -6889,7 +6958,10 @@ fn draw_grouped_backdrop<R: SnapshotRenderer>(
         let backdrop = backdrops.remove(0);
         let scope = authored_scope(node, &backdrop);
         let mut input = crate::record::GroupedGlassInput::new(
-            node.glass_publication.clone(),
+            node.glass_publication
+                .borrow()
+                .clone()
+                .expect("a backdrop pane has a publication slot"),
             node.picture_version(),
             backdrop,
         )
@@ -6936,6 +7008,14 @@ fn draw_grouped_backdrop<R: SnapshotRenderer>(
         }
         GroupedGlassRead::NamedTransparent => {
             if !call(renderer, vec![crate::runs::GlassBackdrop::NamedTransparent]) {
+                ordinary(renderer);
+            }
+        }
+        GroupedGlassRead::Prepared(published) => {
+            if !call(
+                renderer,
+                vec![crate::runs::GlassBackdrop::Prepared(published)],
+            ) {
                 ordinary(renderer);
             }
         }
@@ -8041,6 +8121,11 @@ fn note_for_glass<R: SnapshotRenderer>(
     keeps: bool,
     in_chunks: bool,
 ) {
+    // A snapshot can replay this layer before its own snapshot is taken
+    // at the same boundary. Its recording has no window placement.
+    if !crate::record::placing() {
+        return;
+    }
     node.drawn_by.set(renderer.frames_of());
     let scale = renderer.scale_factor();
     let to_device = in_own_pixels(
@@ -8149,6 +8234,9 @@ pub(crate) fn glass_registrations(store: usize) -> usize {
 /// drew it nowhere this frame. Another renderer's notings of it stand
 /// (D27).
 fn forget_for_glass(own: &TextureCache, store: usize) {
+    if !crate::record::placing() {
+        return;
+    }
     let key = (store, own.id());
     TILED.with(|registry| {
         let _ = registry.borrow_mut().remove(&key);
@@ -8167,6 +8255,9 @@ fn forget_for_glass(own: &TextureCache, store: usize) {
 /// glass over it reads or what the pointer hits. Another renderer's context
 /// of the same cache stands (D27).
 fn forget_context(node: &Node, store: usize) {
+    if !crate::record::placing() {
+        return;
+    }
     node.context_parts.borrow_mut().clear();
     if node.context.borrow_mut().take().is_some() {
         let own = node.own.borrow().id();
@@ -9675,14 +9766,70 @@ pub(crate) fn tile_of(picture: &Picture, (level, x, y): TileKey) -> Option<Tile>
     Some(Tile {
         key: (level, x, y),
         scale: tile_scale,
-        texture: anchored(
-            rect.expand(GUTTER_TEXELS / tile_scale),
-            picture.grown_from.map(|extent| extent.position()),
-            tile_scale,
-        ),
+        texture: tile_texture(picture, (level, x, y), rect, tile_scale),
         owned: owned_rect(edges, content.expand(side as f32)),
         edges,
     })
+}
+
+/// The recorded window of one tile, including its reconstruction gutters.
+fn tile_texture(
+    picture: &Picture,
+    (level, x, y): TileKey,
+    rect: Rectangle,
+    scale: f32,
+) -> Rectangle {
+    let texture = anchored(
+        rect.expand(GUTTER_TEXELS / scale),
+        picture.grown_from.map(|extent| extent.position()),
+        scale,
+    );
+    let (Some(anchor), Some(limit)) = (
+        picture.grown_from,
+        crate::diagnostics::settings().max_texture_size,
+    ) else {
+        return texture;
+    };
+    // Outward rounding can add an extra cell when a layout edge lies
+    // between texels, or when f32 rounds a grid-aligned edge just past
+    // its texel. If it would exceed the cap, use the native texel centres
+    // the tile owns plus the full reconstruction gutter on both sides.
+    let fit = |window: (f32, f32), origin: f32, anchor: f32, cell: i32, physical: u32| {
+        if (window.1 * scale).round() <= limit as f32 {
+            return window;
+        }
+        let scale = f64::from(scale);
+        let side = f64::from(tile_side(picture));
+        let phase = ((f64::from(origin) - f64::from(anchor)) * scale).fract();
+        let start = f64::from(cell) * side;
+        let end = (start + side).min(f64::from(physical) / f64::from(1 << level));
+        // The half-open interval owns centres at its near edge. Work
+        // relative to this cell, even when the anchor is far away.
+        let shift = (phase - 0.5).ceil() - phase;
+        let first = start + shift - f64::from(GUTTER_TEXELS);
+        let owned = (end - start - shift - 0.5).ceil();
+        (
+            (f64::from(origin) + first / scale).clamp(-f64::from(f32::MAX), f64::from(f32::MAX))
+                as f32,
+            ((owned + f64::from(TILE_GUTTER_TEXELS)) / scale).min(f64::from(f32::MAX)) as f32,
+        )
+    };
+    let geometry = picture.geometry;
+    let (left, width) = fit(
+        (texture.x, texture.width),
+        geometry.cache_bounds.x,
+        anchor.x,
+        x,
+        geometry.physical.width,
+    );
+    let (top, height) = fit(
+        (texture.y, texture.height),
+        geometry.cache_bounds.y,
+        anchor.y,
+        y,
+        geometry.physical.height,
+    );
+    Rectangle::new(Point::new(left, top), Size::new(width, height))
 }
 
 /// A tile's `texture` (what it records) with its near edges moved out to
@@ -10469,8 +10616,10 @@ fn surface_tiles<R: SnapshotRenderer>(
     want(node, &own_visible);
     let own_texture = node.own.borrow().clone();
     let draw = |r: &mut R, tile: &Tile, own: &[(TextureCache, Tile)]| {
-        let flat = Composite::new(FilterQuality::Bilinear).warp(warp);
+        let mut flat = Composite::new(FilterQuality::Bilinear).warp(warp);
         if tiled {
+            // All own tiles contributing to this surface tile share its centre read.
+            flat.sample_family = crate::sampling::fresh_family();
             for (texture, part) in own {
                 if !warp.is_live() && part.texture.intersection(&tile.texture).is_none() {
                     continue;
@@ -12705,65 +12854,68 @@ fn render_context<R: SnapshotRenderer>(
     // resolved here through the same immutable SourceRead boundary as flat
     // grouped glass.
     context_grouped_backdrops(node, renderer, &mut planes, &mut ids);
-    let frame = renderer.frame();
-    let space = renderer.recording();
-    let device_scale = renderer.scale_factor();
-    let to_device = in_own_pixels(
-        renderer,
-        Homography::from(
-            iced_animate::transform::Affine::with_scale(device_scale, device_scale)
-                * iced_animate::transform::Affine::from(renderer.transformation()),
-        ),
-    );
-    // Drawn into several textures in one frame (the surface tiles of a
-    // group around it), each a window on part of the picture: each part is
-    // noted, and glass reads the one under the pane. Hit testing reads the
-    // planes drawn straight to the device, else the first part's.
-    {
-        let mut parts = node.context_parts.borrow_mut();
-        // The same space's part of an earlier frame lends its surface and
-        // stamp (an unchanged part is not recorded again); parts of earlier
-        // frames not drawn again go.
-        let surface = parts
-            .iter()
-            .position(|part| part.space.map(|(id, _)| id) == space.map(|(id, _)| id))
-            .map(|at| parts.remove(at));
-        let (surface, stamp) = surface.map_or_else(
-            || (TextureCache::new(), None),
-            |part| (part.surface, part.stamp),
+    let placing = crate::record::placing();
+    if placing {
+        let frame = renderer.frame();
+        let space = renderer.recording();
+        let device_scale = renderer.scale_factor();
+        let to_device = in_own_pixels(
+            renderer,
+            Homography::from(
+                iced_animate::transform::Affine::with_scale(device_scale, device_scale)
+                    * iced_animate::transform::Affine::from(renderer.transformation()),
+            ),
         );
-        parts.retain(|part| part.frame == frame);
-        let first = parts.is_empty();
-        parts.push(ContextPart {
-            frame,
-            planes: planes.clone(),
-            viewport,
-            scale: device_scale,
-            to_device,
-            space,
-            surface,
-            stamp,
-        });
-        if first || space.is_none() {
-            let scale = renderer.scale_factor() * renderer.transformation().scale_factor();
-            *node.context.borrow_mut() = Some((scale, planes.clone(), ids.clone()));
+        // Drawn into several textures in one frame (the surface tiles of a
+        // group around it), each a window on part of the picture: each part is
+        // noted, and glass reads the one under the pane. Hit testing reads the
+        // planes drawn straight to the device, else the first part's.
+        {
+            let mut parts = node.context_parts.borrow_mut();
+            // The same space's part of an earlier frame lends its surface and
+            // stamp (an unchanged part is not recorded again); parts of earlier
+            // frames not drawn again go.
+            let surface = parts
+                .iter()
+                .position(|part| part.space.map(|(id, _)| id) == space.map(|(id, _)| id))
+                .map(|at| parts.remove(at));
+            let (surface, stamp) = surface.map_or_else(
+                || (TextureCache::new(), None),
+                |part| (part.surface, part.stamp),
+            );
+            parts.retain(|part| part.frame == frame);
+            let first = parts.is_empty();
+            parts.push(ContextPart {
+                frame,
+                planes: planes.clone(),
+                viewport,
+                scale: device_scale,
+                to_device,
+                space,
+                surface,
+                stamp,
+            });
+            if first || space.is_none() {
+                let scale = renderer.scale_factor() * renderer.transformation().scale_factor();
+                *node.context.borrow_mut() = Some((scale, planes.clone(), ids.clone()));
+            }
         }
+        // What a pane of glass over it reads is its whole picture, drawn into its
+        // surface when a pane asks (`flatten_for_glass`); how it draws never
+        // depends on that.
+        let own = node.own.borrow().clone();
+        let _ = renderer.note_flattened(&own, None);
+        CONTEXTS.with(|contexts| {
+            let mut contexts = contexts.borrow_mut();
+            contexts.retain(|_, context| context.node.strong_count() > 0);
+            let _ = contexts.insert(
+                (renderer.frames_of(), own.id()),
+                ContextSource {
+                    node: Rc::downgrade(node),
+                },
+            );
+        });
     }
-    // What a pane of glass over it reads is its whole picture, drawn into its
-    // surface when a pane asks (`flatten_for_glass`); how it draws never
-    // depends on that.
-    let own = node.own.borrow().clone();
-    let _ = renderer.note_flattened(&own, None);
-    CONTEXTS.with(|contexts| {
-        let mut contexts = contexts.borrow_mut();
-        contexts.retain(|_, context| context.node.strong_count() > 0);
-        let _ = contexts.insert(
-            (renderer.frames_of(), own.id()),
-            ContextSource {
-                node: Rc::downgrade(node),
-            },
-        );
-    });
     // With backdrop filters on planes: drawn piece by piece, each piece of a
     // filtered plane over what is painted before it (`context_with_backdrops`).
     let drawn = if planes.iter().any(|plane| plane.glass.is_some()) {
@@ -12773,7 +12925,8 @@ fn render_context<R: SnapshotRenderer>(
     };
     // Glass over it reads its pieces as drawn, their backdrops in them (the
     // class of review r1 finding 6); hit testing keeps the planes.
-    if let Some(drawn) = &drawn
+    if placing
+        && let Some(drawn) = &drawn
         && let Some(part) = node.context_parts.borrow_mut().last_mut()
     {
         part.planes.clone_from(drawn);
@@ -12880,7 +13033,7 @@ fn context_grouped_backdrops<R: SnapshotRenderer>(
                 picture: Some(output.cache.clone()),
                 post_filter: post_filter.clone(),
                 picture_version: pane.picture_version(),
-                publication: Some(pane.glass_publication.clone()),
+                publication: pane.glass_publication.borrow().clone(),
                 frost: frost.clone(),
                 mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
                 filtered: None,
@@ -12908,7 +13061,7 @@ fn context_grouped_backdrops<R: SnapshotRenderer>(
                     picture: None,
                     post_filter: post_filter.clone(),
                     picture_version: pane.picture_version(),
-                    publication: Some(pane.glass_publication.clone()),
+                    publication: pane.glass_publication.borrow().clone(),
                     frost: frost.clone(),
                     mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
                     filtered: None,

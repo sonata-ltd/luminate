@@ -161,7 +161,7 @@ impl Tables {
 
     /// `blend.wgsl`'s `blend_resolve`, on the CPU.
     #[cfg(test)]
-    fn resolve(&self, samples: [[u8; 4]; 4]) -> [u8; 4] {
+    pub(crate) fn resolve(&self, samples: [[u8; 4]; 4]) -> [u8; 4] {
         let mut out = [0; 4];
         let alpha = (samples.iter().map(|s| u32::from(s[3])).sum::<u32>() + 2) >> 2;
         for i in 0..3 {
@@ -178,7 +178,7 @@ impl Tables {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iced_texture_cache blend tables"),
             contents: bytemuck::bytes_of(&Self::new()),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
         })
     }
 }

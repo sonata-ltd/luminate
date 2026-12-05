@@ -528,7 +528,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Const(_) => {}
             Inner::Live(track, _) | Inner::Derived(track, _) => track.mark_tier(tier),
-            Inner::Group(source, _) => crate::structured::mark_tier(&**source, tier),
+            Inner::Group(source, _) => source.mark_tier(tier),
         }
     }
 
@@ -540,7 +540,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Const(_) => None,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.tier(),
-            Inner::Group(source, _) => crate::structured::tier(&**source),
+            Inner::Group(source, _) => source.tier(),
         }
     }
 }

@@ -614,6 +614,7 @@ fn checker_image(side: u32) -> iced::widget::image::Handle {
 /// Whether every pixel of the window's middle is linear-light half grey
 /// (sRGB 188), within a level: what the area average of a one-pixel black
 /// and white checkerboard is, at any minification.
+#[cfg(feature = "image")]
 fn is_area_filtered(shot: &[u8]) -> Result<(), String> {
     let (w, h) = (WINDOW.width as usize, WINDOW.height as usize);
     for y in h / 4..3 * h / 4 {

@@ -1,38 +1,27 @@
 // One halving step of `reduce.rs`: every target texel the 2×2 area average,
 // in linear light and premultiplied, of the four source texels under it.
 // Integer arithmetic. On a unorm texture (the byte path) step for step as
-// `reduce::average`; on an sRGB cache (`gamma`) the exact average of the
-// stored texels under D85 (`blend.wgsl`'s `blend_resolve`). Appended with
-// `blend.wgsl` (`reduce_gpu.rs`).
+// `reduce::average`. An sRGB cache reads its native encoded bytes through a
+// UNORM view and resolves them in linear light under D85.
 
 struct Params {
     // Where the step writes in its target, in texels: the viewport's origin.
     origin: vec2<i32>,
     // The source's size in texels; a texel past it is transparent.
     source: vec2<u32>,
-    // 1 when the textures are sRGB-typed (`CACHE_FORMAT`, every wgpu
-    // cache since D60), holding `encode(c·a)` and linear alpha: each texel's
-    // stored bytes are recovered from the hardware's decode
-    // (`blend_stored_bytes`, exact), averaged as `blend_resolve` averages
-    // four samples (alpha half up; each colour its linear mean, the nearest
-    // byte VALID at that alpha, D85/D101) and written through the target's
-    // encode as the exact decode of those bytes (`blend_store_srgb`), which
-    // stores them back unchanged.
-    gamma: u32,
     // 1 when the pass writes only if `gate`'s changed flag is set: an area
     // whose new hash equals its kept one keeps its old reduction.
     gated: u32,
     pad1: u32,
     pad2: u32,
+    pad3: u32,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var<storage, read> linear: array<u32, 256>;
+@group(0) @binding(1) var<storage, read> linear: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 // A hash slot (`shader/hash.wgsl`): word 8 is its changed flag.
 @group(0) @binding(3) var<storage, read> gate: array<u32>;
-// `blend.wgsl`'s tables (the exact decode, encode and D85's cap).
-@group(0) @binding(4) var<uniform> blend_tables: BlendTables;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -92,16 +81,6 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         read(base + vec2<u32>(1u, 1u)),
     );
 
-    if (params.gamma == 1u) {
-        // A texel past the source's edge reads as zero: stored bytes 0.
-        return blend_store_srgb(blend_resolve(
-            blend_stored_bytes(texels[0]),
-            blend_stored_bytes(texels[1]),
-            blend_stored_bytes(texels[2]),
-            blend_stored_bytes(texels[3]),
-        ));
-    }
-
     var alpha_sum = 0u;
     for (var i = 0; i < 4; i++) {
         alpha_sum = alpha_sum + byte(texels[i].a);
@@ -125,4 +104,29 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         colour[channel] = f32((straight * alpha + 127u) / 255u) / 255.0;
     }
     return vec4<f32>(colour, f32(alpha) / 255.0);
+}
+
+// Owned sRGB cache levels expose their original bytes through their UNORM
+// view. Decode each channel in fixed24 before the average. The 12-bit
+// prefix of the mean spans at most one encode midpoint.
+fn native_linear(at: vec2<u32>) -> vec4<u32> {
+    let b = vec4<u32>(floor(read(at) * 255.0 + vec4<f32>(0.5)));
+    return vec4<u32>(linear[b.r], linear[b.g], linear[b.b], b.a);
+}
+
+@fragment
+fn fs_native(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if (params.gated == 1u && gate[8] == 0u) { discard; }
+    let p = 2u * vec2<u32>(vec2<i32>(position.xy) - params.origin);
+    let sum = native_linear(p) + native_linear(p + vec2<u32>(1u,0u))
+        + native_linear(p + vec2<u32>(0u,1u)) + native_linear(p + vec2<u32>(1u,1u));
+    let mean = (sum + vec4<u32>(2u)) >> vec4<u32>(2u);
+    let cap = linear[512u + mean.a];
+    var out = vec4<f32>(0.0, 0.0, 0.0, f32(mean.a) / 255.0);
+    for (var c = 0; c < 3; c++) {
+        let base = linear[768u + min(mean[c] >> 12u, 4095u)];
+        let byte = min(cap, base + u32(mean[c] >= linear[256u + base]));
+        out[c] = f32(linear[byte]) / 16777216.0;
+    }
+    return out;
 }

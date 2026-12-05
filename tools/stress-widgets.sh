@@ -15,6 +15,7 @@
 #   GDB=/path/to/gdb (default: `gdb` on PATH, else `nix-shell -p gdb`)
 #   LUMINATE_TEST_TIMEOUT_SECS overrides the tests' limit.
 set -euo pipefail
+export LUMINATE_GPU_PERMITS="${LUMINATE_GPU_PERMITS:-on}"
 cd "$(dirname "$0")/.."
 OUT=${1:?output directory}
 SECONDS_BUDGET=${2:-3600}

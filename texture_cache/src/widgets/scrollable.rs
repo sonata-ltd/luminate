@@ -878,11 +878,12 @@ where
                     _ => cursor.levitate() + translation,
                 };
 
+                let local_event = crate::pointer::translate_pointer_event(event, translation);
                 let had_input_method = shell.input_method().is_enabled();
 
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
-                    event,
+                    local_event.as_ref().unwrap_or(event),
                     content,
                     cursor,
                     renderer,

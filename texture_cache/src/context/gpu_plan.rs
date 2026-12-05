@@ -11,7 +11,9 @@
 //!   one covering set and one order and encloses each region's area: exactly
 //!   (dyadic fixed point) where every edge in it is an axis-aligned dyadic
 //!   line, else by the certified tier (`certified::Context::regions`), else
-//!   by the exact partition (`coverage::partition`). The GPU folds the
+//!   by the exact partition (`coverage::partition`). For dense curved
+//!   overlaps, the CPU supplies the fraction of fixed subpixel samples
+//!   belonging to each region (`coverage::sampled`). The GPU folds the
 //!   regions with the samples and the destination.
 //! - Every other pixel is covered wholly or not at all by each element, in
 //!   one order. The GPU finds which, and the order, by testing the pixel's
@@ -45,8 +47,7 @@
     clippy::too_many_lines // one plan, built top to bottom
 )]
 
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use num_traits::{ToPrimitive, Zero};
 
@@ -968,56 +969,110 @@ pub(crate) fn key(
     key
 }
 
-/// Plans kept at rest, by [`key`]: as many as a few frames of a busy window
-/// draw (every run of a frame is one), the least recently used dropped
-/// past that.
-const KEPT: usize = 1024;
+/// Window-local working set. Metadata is bounded even for empty draws.
+const PLAN_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENTRIES: usize = 64;
 
 type Kept = Option<Arc<GpuPlan>>;
 
+struct Entry {
+    key: Box<[u32]>,
+    plan: Kept,
+    bytes: usize,
+    idle: u8,
+}
+
 #[derive(Default)]
-struct Cache {
-    plans: std::collections::HashMap<Vec<u32>, (Kept, u64)>,
-    clock: u64,
+struct Entries {
+    // Least recently used first. A short list also avoids keeping a hash
+    // table's high-water allocation after a scene closes.
+    plans: Vec<Entry>,
+    bytes: usize,
 }
 
-thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
-}
-
-/// The plan for `key`, built by `make` unless kept from an earlier frame
-/// (`None`, nothing to draw, is kept too).
-pub(crate) fn cached(key: Vec<u32>, make: impl FnOnce() -> Option<GpuPlan>) -> Kept {
-    if let Some(plan) = CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        cache.clock += 1;
-        let clock = cache.clock;
-        let entry = cache.plans.get_mut(&key)?;
-        entry.1 = clock;
-        Some(entry.0.clone())
-    }) {
-        return plan;
+impl Entries {
+    fn get(&mut self, key: &[u32]) -> Option<Kept> {
+        let index = self.plans.iter().rposition(|e| e.key.as_ref() == key)?;
+        let mut entry = self.plans.remove(index);
+        entry.idle = 0;
+        let plan = entry.plan.clone();
+        self.plans.push(entry);
+        Some(plan)
     }
-    let started = std::time::Instant::now();
-    let plan = make().map(Arc::new);
-    log::debug!(
-        "a context plan built in {:.2} ms: {} cut pixels",
-        started.elapsed().as_secs_f64() * 1e3,
-        plan.as_ref().map_or(0, |p| p.cut)
-    );
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.plans.len() >= KEPT {
-            // Drop the older half.
-            let mut stamps: Vec<u64> = cache.plans.values().map(|(_, s)| *s).collect();
-            stamps.sort_unstable();
-            let cut = stamps[stamps.len() / 2];
-            cache.plans.retain(|_, (_, s)| *s >= cut);
+}
+
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<Entries>);
+
+impl Cache {
+    /// Keep a plan across adjacent frames, and retire a departed scene
+    /// after two boundaries even when the next scene draws no contexts.
+    pub(crate) fn begin_frame(&self) {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Entries { plans, bytes } = &mut *entries;
+        plans.retain_mut(|entry| {
+            entry.idle += 1;
+            if entry.idle >= 2 {
+                *bytes -= entry.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        if plans.is_empty() {
+            *plans = Vec::new();
         }
-        let clock = cache.clock;
-        let _ = cache.plans.insert(key, (plan.clone(), clock));
-    });
-    plan
+    }
+
+    pub(crate) fn cached(&self, key: Vec<u32>, make: impl FnOnce() -> Option<GpuPlan>) -> Kept {
+        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = lock().get(&key) {
+            return hit;
+        }
+        let started = std::time::Instant::now();
+        let plan = make().map(Arc::new);
+        log::debug!(
+            "a context plan built in {:.2} ms: {} cut pixels",
+            started.elapsed().as_secs_f64() * 1e3,
+            plan.as_ref().map_or(0, |p| p.cut)
+        );
+        // The key is compacted at insertion. Reserve space for the full
+        // metadata array, including vacant slots.
+        let budget = PLAN_BYTES - MAX_ENTRIES * size_of::<Entry>();
+        let bytes = key.len() * size_of::<u32>() + plan.as_ref().map_or(0, |p| p.retained_bytes());
+        if bytes > budget {
+            return plan;
+        }
+        let mut entries = lock();
+        // Building outside the lock lets independent nested draws proceed.
+        if let Some(hit) = entries.get(&key) {
+            return hit;
+        }
+        while entries.plans.len() >= MAX_ENTRIES || bytes > budget - entries.bytes {
+            entries.bytes -= entries.plans.remove(0).bytes;
+        }
+        entries.plans.push(Entry {
+            key: key.into_boxed_slice(),
+            plan: plan.clone(),
+            bytes,
+            idle: 0,
+        });
+        entries.bytes += bytes;
+        plan
+    }
+}
+
+impl GpuPlan {
+    fn retained_bytes(&self) -> usize {
+        // The two Arc reference counts, the plan, and its owned allocations.
+        let bytes = 2 * size_of::<usize>()
+            + size_of::<Self>()
+            + self.texels.capacity() * size_of::<[u32; 4]>()
+            + self.elements.capacity() * size_of::<(usize, [u32; 4])>();
+        #[cfg(feature = "wgpu")]
+        let bytes = bytes + self.context.cloned_heap_bytes();
+        bytes
+    }
 }
 
 /// What a plan says of one pixel (the CPU's use of the plan: `rasterise`).
@@ -1128,5 +1183,132 @@ impl GpuPlan {
             .collect();
         ranked.sort_unstable();
         PlanPixel::Whole(ranked.iter().map(|&(_, i)| entry(i)[0]).collect())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use iced_animate::transform::{Affine, Matrix3d};
+    use iced_core::{Rectangle, Size};
+
+    fn usage(cache: &Cache) -> (usize, usize) {
+        let entries = cache.0.lock().unwrap();
+        let charge: usize = entries
+            .plans
+            .iter()
+            .map(|e| {
+                e.key.len() * size_of::<u32>() + e.plan.as_ref().map_or(0, |p| p.retained_bytes())
+            })
+            .sum();
+        assert_eq!(entries.bytes, charge);
+        let bytes = charge + entries.plans.capacity() * size_of::<Entry>();
+        assert!(bytes <= PLAN_BYTES, "{bytes} bytes retained");
+        (entries.plans.len(), bytes)
+    }
+
+    #[test]
+    fn animated_placements_stay_within_budget_and_static_frames_reuse() {
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            let cache = Cache::default();
+            let shown = Rectangle::with_size(Size::new(width as f32, height as f32));
+            let mut plane =
+                ContextPlane::new(crate::TextureCache::new(), shown, shown, Matrix3d::IDENTITY);
+            let prepare = |plane: &ContextPlane| {
+                super::super::prepare_gpu(
+                    &cache,
+                    std::slice::from_ref(plane),
+                    &[true],
+                    Affine::IDENTITY,
+                    shown,
+                )
+                .unwrap()
+                .plan
+            };
+            let first = Arc::downgrade(&prepare(&plane));
+            let mut peak = 0;
+            for x in 1..40 {
+                plane.transform = Matrix3d::with_translation(x as f32, 0., 0.);
+                let _ = prepare(&plane);
+                peak = peak.max(usage(&cache).1);
+            }
+            assert!(first.upgrade().is_none());
+            eprintln!(
+                "{width}x{height} peak cache charge {peak} bytes; {} recent plans",
+                usage(&cache).0
+            );
+            let warm = Arc::downgrade(&prepare(&plane));
+            cache.begin_frame();
+            let live = prepare(&plane);
+            assert!(Arc::ptr_eq(&live, &warm.upgrade().unwrap()));
+            drop(live);
+            cache.begin_frame();
+            cache.begin_frame();
+            assert_eq!(usage(&cache), (0, 0));
+            assert!(warm.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_payloads_and_negative_keys_respect_the_budget() {
+        let cache = Cache::default();
+        let huge = || vec![0; PLAN_BYTES / size_of::<u32>() + 1];
+        assert!(cache.cached(huge(), || None).is_none());
+        assert_eq!(usage(&cache), (0, 0));
+        let plan = cache
+            .cached(vec![1], || {
+                let mut plan = build(&Context::new(vec![]), [0, 0], [1, 1]);
+                plan.texels
+                    .reserve_exact(PLAN_BYTES / size_of::<[u32; 4]>());
+                Some(plan)
+            })
+            .unwrap();
+        assert_eq!(usage(&cache), (0, 0));
+        assert_eq!(Arc::strong_count(&plan), 1);
+        for x in 0..200 {
+            let _ = cache.cached(vec![x; 65536], || None);
+            let _ = usage(&cache);
+        }
+        assert!(
+            cache
+                .cached(vec![199; 65536], || panic!("warm negative entry"))
+                .is_none()
+        );
+        assert!(usage(&cache).0 < MAX_ENTRIES);
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn plans_follow_the_window_store() {
+        use crate::record::TinySkiaCacheStore;
+        let store = TinySkiaCacheStore::new(iced_core::Font::DEFAULT, iced_core::Pixels(16.));
+        let sibling = store.fork_window();
+        let shown = Rectangle::with_size(Size::new(8., 8.));
+        let plane = ContextPlane::new(crate::TextureCache::new(), shown, shown, Matrix3d::IDENTITY);
+        let prepare = |owner: &TinySkiaCacheStore| {
+            super::super::prepare_gpu(
+                &owner.geometry_plans,
+                std::slice::from_ref(&plane),
+                &[true],
+                Affine::IDENTITY,
+                shown,
+            )
+            .unwrap()
+            .plan
+        };
+        let live = prepare(&store);
+        let sibling_plan = Arc::downgrade(&prepare(&sibling));
+        assert!(!Arc::ptr_eq(&live, &sibling_plan.upgrade().unwrap()));
+        drop(sibling);
+        assert!(sibling_plan.upgrade().is_none());
+        store.begin_frame();
+        assert!(Arc::ptr_eq(&live, &prepare(&store)));
+        store.begin_frame();
+        store.begin_frame();
+        assert_eq!(
+            Arc::strong_count(&live),
+            1,
+            "an in-flight draw remains usable"
+        );
     }
 }

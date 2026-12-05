@@ -98,6 +98,7 @@ fn native_identity_copy_preserves_valid_storage_bytes() {
             iced_animate::transform::Matrix3d::IDENTITY,
         );
         let prepared = crate::context::prepare_gpu(
+            &crate::context::gpu_plan::Cache::default(),
             std::slice::from_ref(&plane),
             &[true],
             iced_animate::transform::Affine::IDENTITY,

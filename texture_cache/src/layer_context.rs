@@ -94,13 +94,21 @@ pub(crate) enum Frame {
     /// pointer is over.
     Updating {
         perspective: Option<Matrix3d>,
-        hit: Option<Hit>,
+        hit: Option<PointerHits>,
     },
 }
 
 /// Which plane of a 3D rendering context the pointer is over, and where on
 /// its box; `None` when it is over none.
 pub(crate) type Hit = Option<(TextureCacheId, Point)>;
+
+/// The current cursor and the independent sample carried by a positional
+/// event can be over different planes of the context.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PointerHits {
+    pub(crate) cursor: Hit,
+    pub(crate) event: Option<(crate::pointer::Pointer, Hit)>,
+}
 
 /// How a layer is to draw itself, from the frame it is drawn in.
 #[derive(Debug, Clone)]
@@ -185,7 +193,7 @@ pub(crate) fn to_layer<R: TextureRenderer>(renderer: &R) -> Option<Transformatio
 
 /// During `update` and `mouse_interaction`: the perspective of the layer
 /// around, and the hit of the 3D rendering context it extends, if any.
-pub(crate) fn updating() -> (Option<Matrix3d>, Option<Hit>) {
+pub(crate) fn updating() -> (Option<Matrix3d>, Option<PointerHits>) {
     FRAMES.with(|frames| match frames.borrow().last() {
         Some(Frame::Updating {
             perspective, hit, ..

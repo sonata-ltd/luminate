@@ -294,7 +294,7 @@ pub(crate) fn partition(
                     .iter()
                     .all(|l| l.eval(&fx, &fy).is_positive())
             };
-            let full: Vec<usize> = order
+            let mut full: Vec<usize> = order
                 .iter()
                 .copied()
                 .filter(|&i| classes[i] == Class::Inside || (straight.contains(&i) && inside(i)))
@@ -319,6 +319,13 @@ pub(crate) fn partition(
                     continue;
                 }
                 let fi = elements[i].footprint;
+                // A projected rounded box clipped to the visible half-space
+                // is convex. Its closed boundary can contain face vertices
+                // exactly, even when an arc's square reaches this pixel.
+                if face.poly.iter().all(|(x, y)| fi.contains(x, y)) {
+                    full.push(i);
+                    continue;
+                }
                 match partial
                     .iter()
                     .find(|&&k| elements[k].footprint.key == fi.key)

@@ -43,6 +43,7 @@ pub(crate) mod partition;
 pub(crate) mod poly;
 mod precision;
 pub(crate) mod run;
+pub(crate) mod sampled;
 mod separation;
 pub(crate) mod table;
 
