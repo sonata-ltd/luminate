@@ -338,6 +338,151 @@ fn half_steps_on_the_software_paths() {
     assert_eq!(context[1], WIDTH * HEIGHT * 3, "the context rounds ties up");
 }
 
+fn check_sparse_root_shadow(mut renderer: Renderer) {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_texture_cache::{FrameTarget, Frost, GroupedGlassInput, SnapshotRenderer as _};
+    let bounds = Rectangle::with_size(Size::new(1., 1.));
+    let physical = Size::new(1, 1);
+    let target = FrameTarget::new(physical, 1.).unwrap();
+    let draw = |renderer: &mut Renderer, offset: f32| {
+        renderer.begin_frame(target).unwrap();
+        let mut planes = Vec::new();
+        for (at, color) in [
+            (0., Color::from_rgba(0., 0., 1., 0.5)),
+            (-offset, Color::WHITE),
+        ] {
+            let cache = TextureCache::new();
+            let _ = renderer.record(&cache, physical, 1., |r| {
+                r.fill_quad(
+                    Quad {
+                        bounds,
+                        ..Quad::default()
+                    },
+                    color,
+                );
+            });
+            planes.push(ContextPlane::new(
+                cache,
+                bounds,
+                bounds,
+                Matrix3d::with_translation(at, at, 0.),
+            ));
+        }
+        let clip = Rectangle::new(
+            Point::new(-offset, -offset),
+            Size::new(offset + 1., offset + 1.),
+        );
+        renderer.draw_context(&planes, clip);
+        let picture = TextureCache::new();
+        let _ = renderer.record(&picture, physical, 1., |_| {});
+        assert!(renderer.draw_grouped_glass(
+            TextureCache::new().id(),
+            GroupedGlassInput::default(),
+            &picture,
+            bounds,
+            bounds,
+            bounds,
+            bounds,
+            Composite::new(FilterQuality::Bilinear),
+            Frost {
+                radius: 0.,
+                corners: iced_core::border::Radius::default(),
+                filter: FilterList::new([Filter::DropShadow(DropShadow::new(
+                    iced_core::Vector::new(offset, offset),
+                    Color::from_rgb8(0, 255, 0)
+                ))])
+            },
+            false,
+        ));
+        renderer
+            .screenshot_frame(target, Color::TRANSPARENT)
+            .unwrap()
+    };
+    let expected = draw(&mut renderer, 4.);
+    assert!(
+        expected[1] > 0 && expected[2] > 0 && expected[3] == 255,
+        "{expected:?}"
+    );
+    assert_eq!(draw(&mut renderer, 32768.), expected);
+}
+
+#[test]
+fn sparse_root_shadow() {
+    check_sparse_root_shadow(headless_tiny_skia());
+}
+
+fn check_reused_plane_under_root_glass(mut renderer: Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::{
+        FrameTarget, Frost, GroupedGlassInput, Record, SnapshotRenderer as _,
+    };
+
+    let bounds = Rectangle::with_size(Size::new(1.0, 1.0));
+    let physical = Size::new(1, 1);
+    let target = FrameTarget::new(physical, 1.0).unwrap();
+    let picture = TextureCache::new();
+    let identity = TextureCache::new();
+    let input = GroupedGlassInput::default();
+    let mut plane = ContextPlane::new(TextureCache::new(), bounds, bounds, Matrix3d::IDENTITY);
+    let mut draw = |plane: &ContextPlane, source: Color| {
+        renderer.begin_frame(target).unwrap();
+        assert_eq!(
+            renderer.record(&plane.cache, physical, 1.0, |r| {
+                r.fill_quad(
+                    Quad {
+                        bounds,
+                        ..Quad::default()
+                    },
+                    source,
+                );
+            }),
+            Record::Fresh
+        );
+        let _ = renderer.record(&picture, physical, 1.0, |_| {});
+        renderer.draw_context(std::slice::from_ref(plane), bounds);
+        assert!(renderer.draw_grouped_glass(
+            identity.id(),
+            input.clone(),
+            &picture,
+            bounds,
+            bounds,
+            bounds,
+            bounds,
+            Composite::new(FilterQuality::Bilinear),
+            Frost {
+                radius: 0.0,
+                corners: iced_core::border::Radius::default(),
+                filter: FilterList::new([Filter::Invert(1.0)]),
+            },
+            false,
+        ));
+        renderer.screenshot_frame(target, Color::BLACK).unwrap()
+    };
+
+    assert_eq!(
+        draw(&plane, Color::from_rgb8(255, 0, 0)),
+        [0, 255, 255, 255]
+    );
+    plane.cache.invalidate();
+    assert_eq!(
+        draw(&plane, Color::from_rgb8(0, 0, 255)),
+        [255, 255, 0, 255]
+    );
+
+    // Match the preceding generation so only the cache identity changes.
+    plane.cache = TextureCache::new();
+    plane.cache.invalidate();
+    assert_eq!(
+        draw(&plane, Color::from_rgb8(0, 255, 0)),
+        [255, 0, 255, 255]
+    );
+}
+
+#[test]
+fn reused_plane_under_root_glass() {
+    check_reused_plane_under_root_glass(headless_tiny_skia());
+}
+
 #[cfg(feature = "wgpu")]
 #[path = "space/mod.rs"]
 mod space;
@@ -718,6 +863,18 @@ mod gpu {
         assert_eq!(alphas(&flat), 0, "flat: alpha other than 128");
         assert_eq!(alphas(&three_d), 0, "context: alpha other than 128");
         assert_eq!(flat, three_d, "flat vs context");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn reused_plane_under_root_glass() {
+        check_reused_plane_under_root_glass(headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn sparse_root_shadow() {
+        check_sparse_root_shadow(headless_wgpu());
     }
 
     fn headless_wgpu() -> Renderer {

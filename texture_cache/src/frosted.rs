@@ -170,6 +170,14 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             && (self.radius > 0.0 || !self.filter.filters().is_empty())
     }
 
+    fn frost(&self) -> crate::Frost {
+        crate::Frost {
+            radius: self.radius,
+            corners: self.corners,
+            filter: self.filter.clone(),
+        }
+    }
+
     fn visible_clip(
         &self,
         bounds: Rectangle,
@@ -303,14 +311,15 @@ where
         // and every layer inside it, draws its content in full from now on,
         // for the blur reads past what is in view (`crate::discovery`).
         self.source.mark_glass_source();
-        if self.has_effect() {
-            crate::layer_context::declare_reader(crate::node::ReaderDeclaration {
-                source: self.source.id(),
-                publisher: self.publisher,
-                mapping: self.mapping,
-                opacity: self.opacity.clone(),
-            });
-        }
+        // Keep a slot even for an inactive pane: two panes can trade
+        // visibility while reading the same source with the same paint.
+        crate::layer_context::declare_reader(crate::node::ReaderDeclaration {
+            source: self.source.id(),
+            publisher: self.publisher,
+            mapping: self.mapping,
+            opacity: self.opacity.clone(),
+            frost: self.has_effect().then(|| self.frost()),
+        });
         layout::atomic(limits, self.width, self.height)
     }
 
@@ -388,11 +397,7 @@ where
             clip,
             Transform::IDENTITY,
             opacity.min(1.0),
-            crate::Frost {
-                radius: self.radius,
-                corners: self.corners,
-                filter: self.filter.clone(),
-            },
+            self.frost(),
         );
     }
 }

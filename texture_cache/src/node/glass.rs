@@ -186,8 +186,8 @@ pub struct NamedSource {
     /// immutable mip owner and retain the established point/filter path.
     pub(crate) snapshot: Option<crate::snapshot_mip::Sampling>,
     /// R2-F results in the reader's device lattice. D43 pixels still sample
-    /// `cache`; this secondary raster is selected per pixel by the backend.
-    pub(crate) snapshot_area: Option<crate::context::SnapshotArea>,
+    /// `cache`; the backend selects the matching AREA window per pixel.
+    pub(crate) snapshot_areas: Vec<crate::context::SnapshotArea>,
     /// Input crop in the canonical source plane, applied before Frost.
     pub(crate) source_clip: Option<Rectangle>,
     /// Output crop in the current target, applied after Frost.
@@ -267,7 +267,7 @@ pub(crate) fn named_source(
         sample_owned: None,
         sample_read: None,
         snapshot: None,
-        snapshot_area: None,
+        snapshot_areas: Vec::new(),
         source_clip: None,
         destination_clip: None,
         epoch,
@@ -437,7 +437,7 @@ pub(crate) fn snapshot_sources(
                             [clip.x, clip.y, clip.x + clip.width, clip.y + clip.height]
                         }),
                     }),
-                    snapshot_area: None,
+                    snapshot_areas: Vec::new(),
                     source_clip,
                     destination_clip: destination_clip.clone(),
                     epoch,

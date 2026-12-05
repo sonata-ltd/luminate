@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::ArcSwap;
 
-use crate::key::MotionKey;
+use crate::key::{MotionKey, TrackKey};
 use crate::track::{Curve, Tier, Track};
 
 /// A leaf: an index into the state's tracks.
@@ -77,7 +77,7 @@ pub(crate) struct Leaves<'a> {
     pub(crate) tier: Option<Tier>,
     /// The engine's clock, in nanoseconds, at this declaration.
     pub(crate) clock: u64,
-    pub(crate) map: &'a mut HashMap<MotionKey, Arc<Track>>,
+    pub(crate) map: &'a mut HashMap<TrackKey, Arc<Track>>,
     pub(crate) tracks: &'a mut Vec<Option<Arc<Track>>>,
     pub(crate) free: &'a mut Vec<Leaf>,
     pub(crate) salt: &'a mut u64,
@@ -92,7 +92,10 @@ impl Leaves<'_> {
     /// A new leaf resting at `value`.
     pub(crate) fn rest(&mut self, value: f32) -> Leaf {
         *self.salt += 1;
-        let key = self.key.with(&("leaf", *self.salt));
+        let key = TrackKey::Leaf {
+            parent: self.key,
+            ordinal: *self.salt,
+        };
         let track = Arc::new(Track::new(self.curve, &[value], None, self.build));
         if let Some(tier) = self.tier {
             track.mark_tier(tier);

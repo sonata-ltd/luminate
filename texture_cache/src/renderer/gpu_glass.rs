@@ -41,8 +41,11 @@ fn named_snapshot_groups(run: &crate::runs::Run) -> Vec<NamedGroup> {
     groups
 }
 
-fn snapshot_reach(run: &crate::runs::Run, pieces: &[usize]) -> Result<Option<i32>, ResolveError> {
-    let mut reach = None;
+fn snapshot_plan(
+    run: &crate::runs::Run,
+    pieces: &[usize],
+) -> Result<Option<crate::effect::FrostPlan>, ResolveError> {
+    let mut plan = None::<crate::effect::FrostPlan>;
     for &piece in pieces {
         let glass = run.elements[piece]
             .plane
@@ -54,17 +57,37 @@ fn snapshot_reach(run: &crate::runs::Run, pieces: &[usize]) -> Result<Option<i32
         };
         if named.snapshot.is_some() {
             let current = crate::effect::FrostPlan::resolve(&glass.frost, named.filter_scale)
-                .and_then(|plan| i32::try_from(plan.reach()).ok())
                 .ok_or(ResolveError::InvalidFilter)?;
-            if reach
-                .replace(current)
-                .is_some_and(|previous| previous != current)
+            if plan
+                .as_ref()
+                .is_some_and(|previous| previous.key(named.source) != current.key(named.source))
             {
                 return Err(ResolveError::InvalidFilter);
             }
+            plan = Some(current);
         }
     }
-    Ok(reach)
+    Ok(plan)
+}
+
+fn snapshot_windows(
+    run: &crate::runs::Run,
+    pieces: &[usize],
+    to_device: Affine,
+    regions: &[(usize, Tile)],
+    plan: &crate::effect::FrostPlan,
+) -> Result<Vec<Tile>, ResolveError> {
+    let pane = crate::glass_graph::reader_region(run, pieces, to_device)?;
+    let glass = run.elements[regions[0].0]
+        .plane
+        .glass
+        .as_ref()
+        .expect("named reader");
+    if glass.mirror {
+        return Ok(vec![pane]);
+    }
+    let sources: Vec<_> = regions.iter().map(|(_, region)| *region).collect();
+    Ok(crate::glass_graph::storage_windows(pane, plan, &sources))
 }
 
 fn apply_snapshot_areas(
@@ -105,7 +128,7 @@ fn apply_snapshot_areas(
             named.snapshot = None;
             named.source_clip = None;
         } else {
-            named.snapshot_area = Some(area);
+            named.snapshot_areas.push(area);
         }
     }
     true
@@ -484,13 +507,23 @@ impl WgpuRenderer {
         pieces: &[usize],
         budget: &mut ReaderBudget,
     ) -> Result<(), ResolveError> {
-        let Some(reach) = snapshot_reach(run, pieces)? else {
+        let Some(plan) = snapshot_plan(run, pieces)? else {
             return Ok(());
         };
-        let regions = crate::glass_graph::reader_piece_regions(run, pieces, to_device, reach)?;
-        let active_readers = regions.len();
-        let mut jobs = Vec::with_capacity(active_readers);
-        for (piece, region) in regions {
+        let regions =
+            crate::glass_graph::reader_piece_regions(run, pieces, to_device, Some(&plan))?;
+        let inputs = snapshot_windows(run, pieces, to_device, &regions, &plan)?;
+        // Every storage window keeps its own immutable AREA result. A sparse
+        // input therefore retains its original point-sampling map throughout.
+        let active_readers = inputs.len().saturating_mul(regions.len());
+        let sparse = inputs.len() > 1;
+        let windows = inputs.iter().flat_map(|input| {
+            regions
+                .iter()
+                .map(move |&(piece, region)| (piece, if sparse { *input } else { region }))
+        });
+        let mut jobs = Vec::new();
+        for (piece, region) in windows {
             let Some(crate::runs::GlassBackdrop::Named(named)) = run.elements[piece]
                 .plane
                 .glass
@@ -626,7 +659,7 @@ impl WgpuRenderer {
                 }
                 if let crate::runs::GlassBackdrop::Named(read) = &glass.backdrop {
                     caches.push(read.cache.clone());
-                    if let Some(area) = &read.snapshot_area {
+                    for area in &read.snapshot_areas {
                         caches.push(area.cache.clone());
                     }
                     frozen.scales.insert(glass.source.id(), read.source_scale);
@@ -1141,7 +1174,7 @@ mod tests {
                         sample_owned: Some([x as f32, 0., (x + 16) as f32, 16.]),
                         sample_read: Some(read),
                         snapshot: Some(sampling.clone()),
-                        snapshot_area: None,
+                        snapshot_areas: Vec::new(),
                         source_clip: None,
                         destination_clip: None,
                         epoch: 1,
@@ -1192,10 +1225,10 @@ mod tests {
         let groups = named_snapshot_groups(&run);
         assert_eq!(groups.len(), 1);
         let (group, pieces) = &groups[0];
-        let reach = super::snapshot_reach(&run, pieces).unwrap().unwrap();
+        let plan = super::snapshot_plan(&run, pieces).unwrap().unwrap();
         assert_eq!(*group, identity.id());
         let regions =
-            crate::glass_graph::reader_piece_regions(&run, pieces, Affine::IDENTITY, reach)
+            crate::glass_graph::reader_piece_regions(&run, pieces, Affine::IDENTITY, Some(&plan))
                 .unwrap();
         assert_eq!(regions.len(), 2);
 
@@ -1220,7 +1253,7 @@ mod tests {
             };
             assert_eq!(source.window, Some([x, 0., 32., 16.]));
             assert_eq!(source.sample_read, Some(read));
-            assert!(source.snapshot_area.is_some());
+            assert_eq!(source.snapshot_areas.len(), 1);
         }
     }
 }

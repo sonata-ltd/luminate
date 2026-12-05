@@ -1485,6 +1485,12 @@ fn white() -> El<'static> {
     solid(Color::WHITE, 100.0, 100.0)
 }
 
+fn overflowing_first_child() -> iced_texture_cache::Stack<'static, ()> {
+    stack![overflowing_member(), space().width(100).height(100)]
+        .width(100)
+        .height(100)
+}
+
 /// A named scene (content of a 100 px layer at (10, 10)), and for each
 /// window pixel to check whether the member's blue shows there.
 type Provenance = (
@@ -1499,7 +1505,7 @@ fn assert_only_luminate_stacks_pass_through(renderer: fn() -> Renderer) {
     const IN_NOT_PAST: [((usize, usize), bool); 2] = [((100, 100), true), ((130, 130), false)];
     set_up();
     let size = Size::new(200.0, 200.0);
-    let cases: [Provenance; 9] = [
+    let cases: [Provenance; 11] = [
         (
             "luminate stack",
             || stack![white(), overflowing_member()].into(),
@@ -1513,6 +1519,16 @@ fn assert_only_luminate_stacks_pass_through(renderer: fn() -> Renderer) {
         (
             "luminate stack, clip",
             || stack![white(), overflowing_member()].clip(true).into(),
+            &IN_NOT_PAST,
+        ),
+        (
+            "luminate stack, overflowing first child",
+            || overflowing_first_child().into(),
+            &IN_AND_PAST,
+        ),
+        (
+            "luminate stack, clipped first child",
+            || overflowing_first_child().clip(true).into(),
             &IN_NOT_PAST,
         ),
         (

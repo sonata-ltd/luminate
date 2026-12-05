@@ -42,6 +42,15 @@ pub(crate) struct ContextSourceEvidence {
     pub(crate) generation: u64,
 }
 
+impl From<&TextureCache> for ContextSourceEvidence {
+    fn from(cache: &TextureCache) -> Self {
+        Self {
+            id: cache.id(),
+            generation: cache.generation(),
+        }
+    }
+}
+
 /// One device-lattice raster containing only R2-F footprint results. The
 /// original plane remains bound for D43 point pixels; the sample shader
 /// selects this cache only where the canonical `ReadMap` is minifying.
@@ -147,11 +156,20 @@ impl ContextPlane {
     /// retained picture). Backend freezing must replace `cache` directly so
     /// this evidence continues to name the accepted source version.
     pub(crate) fn set_source(&mut self, cache: TextureCache) {
-        self.source_evidence = ContextSourceEvidence {
-            id: cache.id(),
-            generation: cache.generation(),
-        };
+        self.source_evidence = ContextSourceEvidence::from(&cache);
         self.cache = cache;
+    }
+
+    /// Captures a public plane for this draw. The caller may have rerecorded
+    /// or replaced its cache since construction. Deferred storage aliases
+    /// keep the evidence captured here.
+    pub(crate) fn for_draw(&self, root: crate::TextureCacheId) -> Self {
+        let mut plane = self.clone();
+        plane.source_evidence = ContextSourceEvidence::from(&self.cache);
+        if let Some(glass) = plane.glass.as_mut() {
+            glass.root = root;
+        }
+        plane
     }
 
     /// Carries the drawing and every level of its ordering geometry.
@@ -185,10 +203,7 @@ impl ContextPlane {
         content: Rectangle,
         transform: Matrix3d,
     ) -> Self {
-        let source_evidence = ContextSourceEvidence {
-            id: cache.id(),
-            generation: cache.generation(),
-        };
+        let source_evidence = ContextSourceEvidence::from(&cache);
         Self {
             cache,
             source_evidence,

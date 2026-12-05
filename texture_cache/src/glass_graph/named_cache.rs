@@ -78,7 +78,7 @@ pub(crate) fn available(
                 .views
                 .get(&named.cache.id())
                 .is_some_and(|(_, size)| *size == named.size)
-            && named.snapshot_area.as_ref().is_none_or(|area| {
+            && named.snapshot_areas.iter().all(|area| {
                 frozen
                     .views
                     .get(&area.cache.id())
@@ -168,12 +168,10 @@ fn key(
         return None;
     };
     let resolved = crate::effect::FrostPlan::resolve(&payload.frost, first.filter_scale)?;
-    let reach = i32::try_from(resolved.reach()).ok()?;
-    let regions = glass_graph::reader_piece_regions(run, pieces, to_device, reach).ok()?;
+    let regions =
+        glass_graph::reader_piece_regions(run, pieces, to_device, Some(&resolved)).ok()?;
     let input = regions.iter().map(|(_, tile)| *tile).reduce(Tile::union)?;
-    // All pieces received the same reach, so unpadding the union restores
-    // the exact union of the original Reader footprints.
-    let pane = input.grown(-reach).ok()?;
+    let pane = glass_graph::reader_region(run, pieces, to_device).ok()?;
     let origin = (pane.x0, pane.y0);
     let mut exact = glass_graph::ExactHasher::default();
     // A changed diagnostic partition/allocation regime must execute its own
@@ -202,7 +200,7 @@ fn key(
         // Existing prepared reads and clip/near-plane coverage require their
         // own equivalence proof. They continue through the full evaluator.
         if named.sample_read.is_some()
-            || named.snapshot_area.is_some()
+            || !named.snapshot_areas.is_empty()
             || named.source_clip.is_some()
             || named.destination_clip.is_some()
             || glass.reader.clip.is_some()

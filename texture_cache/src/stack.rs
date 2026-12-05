@@ -156,8 +156,8 @@ impl<'a, Message, Theme, Renderer> Stack<'a, Message, Theme, Renderer>
 where
     Renderer: iced_core::Renderer + TextureRenderer,
 {
-    /// Draws the children, each after the first on a layer of its own, for
-    /// `viewport` (already cut to the stack's bounds when it clips).
+    /// Draws each child inside a clip when clipping is enabled. Otherwise
+    /// only children after the first need a stacking layer.
     #[allow(clippy::too_many_arguments)]
     fn draw_layers(
         &self,
@@ -197,12 +197,11 @@ where
                     .as_widget()
                     .draw(tree, renderer, theme, style, layout, cursor, viewport);
             };
-            if i == 0 {
-                draw(renderer);
-            } else if clip {
-                // Asked to clip: a real clip, over the viewport a full
-                // traversal hands it (`report::clip_to_viewport`).
+            if clip {
+                // Even the first child can paint past its layout bounds.
                 crate::report::clip_to_viewport(renderer, viewport, draw);
+            } else if i == 0 {
+                draw(renderer);
             } else {
                 // Only to order the child over those before it.
                 renderer.with_stacking_layer(*viewport, draw);
@@ -416,19 +415,17 @@ impl<Message, Theme, Renderer> crate::report::DrawReporting<Renderer>
 where
     Renderer: iced_core::Renderer + TextureRenderer,
 {
-    /// Nothing where its bounds miss the viewport; each child handed the
-    /// viewport (cut to its bounds when it clips): its layers only stack,
-    /// and a clipping stack's clip is that viewport itself, which
-    /// [`report::clip_to_viewport`](crate::report::clip_to_viewport) opens
-    /// as a full traversal would.
+    /// A clipping stack draws every child inside the intersection of its
+    /// bounds and the viewport. An overflowing stack only tests whether
+    /// its bounds meet the viewport before drawing the children.
     fn draw_report(&self, _tree: &Tree, layout: Layout<'_>) -> crate::report::DrawReport {
         let bounds = layout.bounds();
         crate::report::DrawReport::new().children(layout.children().map(|_| {
-            let child = crate::report::ChildReport::new().culled_by(bounds);
+            let child = crate::report::ChildReport::new();
             if self.clip {
-                child.narrowed_to(bounds)
+                child.clipped_to(bounds)
             } else {
-                child
+                child.culled_by(bounds)
             }
         }))
     }

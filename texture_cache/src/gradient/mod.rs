@@ -117,6 +117,14 @@ pub struct GradientPaint {
     visible: Option<Rectangle>,
 }
 
+fn drawable_bounds(rect: Rectangle) -> bool {
+    [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|value| value.is_finite())
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
 impl GradientPaint {
     /// `resolved` filling `shape`, with the gradient box the shape itself,
     /// square corners, full opacity and dithering on.
@@ -228,16 +236,13 @@ impl GradientPaint {
 
     /// Whether anything is painted at all.
     pub(crate) fn drawable(&self) -> bool {
-        let finite = |r: Rectangle| [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite());
         self.terms.iter().any(|(_, term)| match term {
             PaintTerm::Gradient(resolved) => !resolved.is_empty(),
             PaintTerm::Snapshot(_) => true,
         }) && self.opacity.is_finite()
             && self.opacity > 0.0
-            && finite(self.shape)
-            && finite(self.gradient_box)
-            && self.shape.width > 0.0
-            && self.shape.height > 0.0
+            && drawable_bounds(self.shape)
+            && drawable_bounds(self.gradient_box)
     }
 
     /// The paint in device pixels, the logical rectangle `logical` mapping
@@ -485,6 +490,17 @@ impl Device {
     #[allow(clippy::many_single_char_names)] // pixel coordinates, the CSS-style geometry
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
     pub(crate) fn shade_local(&self, local: &Local, x: i32, y: i32) -> [u8; 4] {
+        self.shade_sampled(local, x, y, &mut mix::SnapshotSampler::default())
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn shade_sampled(
+        &self,
+        local: &Local,
+        x: i32,
+        y: i32,
+        sampler: &mut mix::SnapshotSampler,
+    ) -> [u8; 4] {
         let terms = &local.terms;
         let centre = [x as f32 + 0.5, y as f32 + 0.5];
         let cover = self.cover(centre, 1.0);
@@ -512,12 +528,9 @@ impl Device {
             let mut color = [0.0_f32; 4];
             for ((weight, term), origin) in terms.iter().zip(&local.origins) {
                 let value = match term {
-                    PaintTerm::Snapshot(raster) => raster.grid(self.scale).sample_device(
-                        centre,
-                        self.box_origin(),
-                        self.scale,
-                        self.box_size,
-                    ),
+                    PaintTerm::Snapshot(raster) => {
+                        sampler.sample(raster, centre, self.box_origin(), self.scale, self.box_size)
+                    }
                     PaintTerm::Gradient(resolved) => {
                         resolved.pixel_local(field_point(centre, *origin), jacobian)
                     }
@@ -541,7 +554,7 @@ impl Device {
             .unwrap_or(4);
         let mut depth = 0;
         loop {
-            let (color, bound) = self.cells(local, x, y, n, depth);
+            let (color, bound) = self.cells(local, x, y, n, depth, sampler);
             let color = color.map(|c| c * self.opacity);
             let bound = bound * self.opacity;
             if bound > 0.0 && depth < REFINE_LEVELS {
@@ -579,16 +592,20 @@ impl Device {
     /// left, top right, bottom left, bottom right). (CPU only: the shader
     /// takes no cells, `edges.rs`.)
     #[allow(clippy::many_single_char_names)] // pixel coordinates, as `shade_local`
-    fn cells(&self, local: &Local, x: i32, y: i32, n: i32, depth: u32) -> ([f32; 4], f32) {
+    fn cells(
+        &self,
+        local: &Local,
+        x: i32,
+        y: i32,
+        n: i32,
+        depth: u32,
+        sampler: &mut mix::SnapshotSampler,
+    ) -> ([f32; 4], f32) {
         let sub = 1.0 / n as f32;
         let mut color = [0.0_f32; 4];
         let mut bound = 0.0_f32;
         let mut stack: Vec<([f32; 4], u32)> = Vec::with_capacity(4 + 3 * depth as usize);
         for ((weight, term), origin) in local.terms.iter().zip(&local.origins) {
-            let grid = match term {
-                PaintTerm::Snapshot(raster) => Some(raster.grid(self.scale)),
-                PaintTerm::Gradient(_) => None,
-            };
             let mut sum = [0.0_f32; 4];
             let mut b = 0.0_f32;
             for j in 0..n {
@@ -601,7 +618,7 @@ impl Device {
                     ];
                     stack.push((cell, 0));
                     while let Some((cell, level)) = stack.pop() {
-                        let (value, w, e) = self.cell_once(term, grid.as_deref(), *origin, cell);
+                        let (value, w, e) = self.cell_once(term, sampler, *origin, cell);
                         if e > 0.0 && level < depth {
                             count_refinement(|r| r.cells += 4);
                             let mx = 0.5 * cell[0] + 0.5 * cell[2];
@@ -640,7 +657,7 @@ impl Device {
     fn cell_once(
         &self,
         term: &PaintTerm,
-        grid: Option<&mix::Grid>,
+        sampler: &mut mix::SnapshotSampler,
         origin: [f32; 2],
         cell: [f32; 4],
     ) -> ([f32; 4], f32, f32) {
@@ -666,12 +683,12 @@ impl Device {
         }
         let area = w * h;
         let inverse = 1.0 / self.scale;
-        let (value, jumps) = match (term, grid) {
-            (_, Some(grid)) => (
-                grid.sample_device(c, self.box_origin(), self.scale, self.box_size),
+        let (value, jumps) = match term {
+            PaintTerm::Snapshot(raster) => (
+                sampler.sample(raster, c, self.box_origin(), self.scale, self.box_size),
                 0.0,
             ),
-            (PaintTerm::Gradient(resolved), None) => {
+            PaintTerm::Gradient(resolved) => {
                 let rel = [(c[0] - origin[0]) * inverse, (c[1] - origin[1]) * inverse];
                 let jacobian = [[inverse * w, 0.0], [0.0, inverse * h]];
                 let jumps = if k < 1.0 {
@@ -681,7 +698,6 @@ impl Device {
                 };
                 (resolved.pixel_local(rel, jacobian), jumps)
             }
-            (PaintTerm::Snapshot(_), None) => unreachable!("a snapshot has a grid"),
         };
         (value, k * area, area * k.min(1.0 - k) * jumps)
     }
@@ -795,6 +811,7 @@ impl Device {
         let shade = |index: usize, pixels: &mut [[u8; 4]]| {
             let mut x = left + (index % width) as i64;
             let mut y = top + (index / width) as i64;
+            let mut sampler = mix::SnapshotSampler::default();
             for pixel in pixels {
                 let square = ((y - y0) / SQUARE) as usize * columns + ((x - x0) / SQUARE) as usize;
                 let (local, samples) = &locals[square];
@@ -806,7 +823,7 @@ impl Device {
                     let noise = dither.then(|| self.noise(x as i32, y as i32));
                     paint::quantise(color, noise, self.storage)
                 } else {
-                    self.shade_local(local, x as i32, y as i32)
+                    self.shade_sampled(local, x as i32, y as i32, &mut sampler)
                 };
                 x += 1;
                 if x == right {
@@ -1208,6 +1225,10 @@ impl GradientLayer {
             y: bounds.y + local.y,
             ..local
         };
+        // Resolving a snapshot fixes its logical size for all later draws.
+        if !drawable_bounds(bounds) || !drawable_bounds(gradient_box) {
+            return None;
+        }
         let terms = state.resolve(&gradient, gradient_box.size(), encoding)?;
         let opacity = self.opacity.get();
         if !opacity.is_finite() || opacity <= 0.0 {

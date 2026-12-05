@@ -1630,6 +1630,7 @@ macro_rules! half {
                 crate::publication::finish_boundary(self.store.publication_domain(), self.frames_of());
                 let begun = self.frame.take();
                 let drawn = self.scale_factor;
+                self.snapshots().finish_window_frame(drawn);
                 self.set_scale_factor(scale_factor);
                 // What the backend holds of the frame reaches it now, at the
                 // scale it is presented at.
@@ -1785,6 +1786,7 @@ macro_rules! half {
             /// has no other way to learn how large a device pixel is.
             pub(crate) fn set_scale_factor(&mut self, scale_factor: f32) {
                 self.scale_factor = scale_factor;
+                self.snapshots().set_window_scale(scale_factor);
                 iced_animate::set_scale_factor(scale_factor);
             }
         }
@@ -2897,10 +2899,7 @@ impl TextureRenderer for WgpuRenderer {
         if crate::runs::enabled() && planes.iter().all(|p| p.piece.is_none()) {
             let block = self.run.next_block();
             for plane in planes {
-                let mut plane = plane.clone();
-                if let Some(glass) = plane.glass.as_mut() {
-                    glass.root = self.root.id();
-                }
+                let plane = plane.for_draw(self.root.id());
                 self.push_run_element(crate::runs::RunElement { plane, block }, clip);
             }
             return;
@@ -3863,9 +3862,13 @@ impl TextureRenderer for TinySkiaRenderer {
             .prefix
             .as_ref()
             .ok_or_else(|| crate::glass_graph::ResolveError::unsupported(Backend::TinySkia))?;
-        crate::glass_graph::prepare_run_scene(run, to_device, prefix.exact_version(), |source| {
-            self.store.glass_source_scale(source)
-        })
+        crate::glass_graph::prepare_run_scene(
+            run,
+            to_device,
+            crate::glass_graph::Tile::from_grid([prefix.grid.0, prefix.grid.1], prefix.size)?,
+            prefix.exact_version(),
+            |source| self.store.glass_source_scale(source),
+        )
     }
     #[allow(private_interfaces)]
     #[allow(
@@ -3986,51 +3989,62 @@ impl TextureRenderer for TinySkiaRenderer {
             };
             let resolved = crate::effect::FrostPlan::resolve(&payload.frost, named.filter_scale)
                 .ok_or(ResolveError::InvalidFilter)?;
-            let reach =
-                i32::try_from(resolved.reach()).map_err(|_| ResolveError::InvalidPicture {
-                    region: Tile::new(0, 0, 0, 0),
-                    bytes: 0,
-                })?;
-            let mut inputs = Vec::with_capacity(glass.pieces.len());
-            for (piece, region) in reader_piece_regions(run, &glass.pieces, to_device, reach)? {
-                let payload = run.elements[piece]
-                    .plane
-                    .glass
-                    .as_ref()
-                    .expect("validated glass piece");
-                let crate::runs::GlassBackdrop::Named(named) = &payload.backdrop else {
-                    return Err(ResolveError::InvalidPicture { region, bytes: 0 });
-                };
-                let mut plane = named_source_plane(named)?;
-                let prepared = crate::context::prepare(
-                    std::slice::from_ref(&plane),
-                    to_device,
-                    self.scale_factor,
-                    full,
-                );
-                let read = crate::sampling::WindowRead::new(&plane, to_device, named.size);
-                if let (Some(sampling), Some(read)) = (plane.snapshot.clone(), read) {
-                    let width = u32::try_from(region.x1 - region.x0)
-                        .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?;
-                    let height = u32::try_from(region.y1 - region.y0)
-                        .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?;
-                    let mip = sampling
-                        .pixels
-                        .prepare_cpu_read(
-                            self,
-                            &sampling,
-                            read.read,
-                            (region.x0, region.y0),
-                            Size::new(width, height),
-                        )
-                        .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
-                    plane.snapshot_prepared = Some(Arc::new(mip));
+            let regions = reader_piece_regions(run, &glass.pieces, to_device, Some(&resolved))?;
+            let mut windows = Vec::with_capacity(glass.inputs.len());
+            for &window in &glass.inputs {
+                let mut inputs = Vec::with_capacity(regions.len());
+                for &(piece, region) in &regions {
+                    let region = if glass.inputs.len() > 1 {
+                        window
+                    } else {
+                        region
+                    };
+                    let payload = run.elements[piece]
+                        .plane
+                        .glass
+                        .as_ref()
+                        .expect("validated glass piece");
+                    let crate::runs::GlassBackdrop::Named(named) = &payload.backdrop else {
+                        return Err(ResolveError::InvalidPicture { region, bytes: 0 });
+                    };
+                    let mut plane = named_source_plane(named)?;
+                    let prepared = crate::context::prepare(
+                        std::slice::from_ref(&plane),
+                        to_device,
+                        self.scale_factor,
+                        Rectangle::new(
+                            Point::new(region.x0 as f32, region.y0 as f32),
+                            Size::new(
+                                region.x0.abs_diff(region.x1) as f32,
+                                region.y0.abs_diff(region.y1) as f32,
+                            ),
+                        ),
+                    );
+                    let read = crate::sampling::WindowRead::new(&plane, to_device, named.size);
+                    if let (Some(sampling), Some(read)) = (plane.snapshot.clone(), read) {
+                        let width = u32::try_from(region.x1 - region.x0)
+                            .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?;
+                        let height = u32::try_from(region.y1 - region.y0)
+                            .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?;
+                        let mip = sampling
+                            .pixels
+                            .prepare_cpu_read(
+                                self,
+                                &sampling,
+                                read.read,
+                                (region.x0, region.y0),
+                                Size::new(width, height),
+                            )
+                            .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
+                        plane.snapshot_prepared = Some(Arc::new(mip));
+                    }
+                    let texture = texture_planes.len();
+                    texture_planes.push(plane.clone());
+                    inputs.push((piece, region, plane, prepared, texture, read));
                 }
-                let texture = texture_planes.len();
-                texture_planes.push(plane.clone());
-                inputs.push((piece, region, plane, prepared, texture, read));
+                windows.push(inputs);
             }
-            named_inputs.push(Some(inputs));
+            named_inputs.push(Some(windows));
         }
         let frame = self.soft_segments.frame();
         let mut cache = std::mem::take(&mut self.soft_segments.cache);
@@ -4232,54 +4246,49 @@ impl TextureRenderer for TinySkiaRenderer {
                     continue;
                 }
                 if let crate::runs::GlassBackdrop::Named(named) = &payload.backdrop {
-                    let inputs = named_inputs[node.glass]
+                    let windows = named_inputs[node.glass]
                         .as_ref()
-                        .expect("a named node has a named input");
-                    let backdrop = soft::picture(region, &|px, py| {
-                        let Some(owner) = crate::sampling::owner(
-                            0,
-                            (i64::from(px), i64::from(py)),
-                            |index| inputs[index].2.sample_family,
-                            |index| inputs[index].5,
-                            inputs.len(),
-                        ) else {
-                            return Ok([0; 4]);
-                        };
-                        let (_, _, source_plane, source_prepared, texture, read) = &inputs[owner];
-                        let Some(source_prepared) = source_prepared else {
-                            return Ok([0; 4]);
-                        };
-                        let mut bgra = crate::context::named_source_pixel(
-                            source_prepared,
-                            source_plane,
-                            textures[*texture],
-                            *read,
-                            px,
-                            py,
-                        )?;
-                        // The exact context evaluator follows tiny-skia's
-                        // BGRA storage; the graph's coherent pictures are
-                        // premultiplied RGBA.
-                        bgra.swap(0, 2);
-                        Ok(bgra)
-                    })?;
-                    let anchor = (
-                        i64::from(region.x0)
-                            .checked_add(named.lattice_shift.0)
-                            .ok_or(ResolveError::InvalidFilter)?,
-                        i64::from(region.y0)
-                            .checked_add(named.lattice_shift.1)
-                            .ok_or(ResolveError::InvalidFilter)?,
-                    );
+                        .expect("prepared named inputs");
+                    let mut backdrops = Vec::with_capacity(windows.len());
+                    for (&window, inputs) in glass.inputs.iter().zip(windows) {
+                        let backdrop = soft::picture(window, &|px, py| {
+                            let Some(owner) = crate::sampling::owner(
+                                0,
+                                (i64::from(px), i64::from(py)),
+                                |index| inputs[index].2.sample_family,
+                                |index| inputs[index].5,
+                                inputs.len(),
+                            ) else {
+                                return Ok([0; 4]);
+                            };
+                            let (_, _, source_plane, source_prepared, texture, read) = &inputs[owner];
+                            let Some(source_prepared) = source_prepared else {
+                                return Ok([0; 4]);
+                            };
+                            let mut bgra = crate::context::named_source_pixel(
+                                source_prepared,
+                                source_plane,
+                                textures[*texture],
+                                *read,
+                                px,
+                                py,
+                            )?;
+                            // The exact context evaluator follows tiny-skia's
+                            // BGRA storage; the graph's coherent pictures are
+                            // premultiplied RGBA.
+                            bgra.swap(0, 2);
+                            Ok(bgra)
+                        })?;
+                        backdrops.push(backdrop);
+                    }
                     let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                    let mirror = payload.mirror.then_some(pane);
-                    let filtered = soft::filter_region_at_mirror(
-                        &backdrop,
+                    let filtered = soft::filter_inputs(
+                        &backdrops,
                         &payload.frost,
                         named.filter_scale,
-                        anchor,
                         pane,
-                        mirror,
+                        payload.mirror,
+                        named.lattice_shift,
                     )?;
                     cache.insert(
                         root,
@@ -4431,25 +4440,30 @@ impl TextureRenderer for TinySkiaRenderer {
                         .try_into()
                         .expect("one prefix texel")
                 };
-                let backdrop = soft::backdrop(
-                    region,
-                    &elements,
-                    marker_index,
-                    &node.excluded,
-                    &sample,
-                    &nested,
-                    &destination,
-                )?;
+                let backdrops = glass
+                    .inputs
+                    .iter()
+                    .map(|&input| {
+                        soft::backdrop(
+                            input,
+                            &elements,
+                            marker_index,
+                            &node.excluded,
+                            &sample,
+                            &nested,
+                            &destination,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let source_scale = filter_scales[node.glass];
                 let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                let mirror = payload.mirror.then_some(pane);
-                let filtered = soft::filter_region_at_mirror(
-                    &backdrop,
+                let filtered = soft::filter_inputs(
+                    &backdrops,
                     &payload.frost,
                     source_scale,
-                    (i64::from(backdrop.region.x0), i64::from(backdrop.region.y0)),
                     pane,
-                    mirror,
+                    payload.mirror,
+                    (0, 0),
                 )?;
                 if let Some((x, y)) = root_findings_point() {
                     eprintln!(
@@ -4459,7 +4473,7 @@ impl TextureRenderer for TinySkiaRenderer {
                         node.excluded,
                         node.children,
                         destination(x, y),
-                        backdrop.sample(x, y),
+                        backdrops.iter().find_map(|part| part.sample(x, y)),
                         filtered.sample(x, y)
                     );
                 }
@@ -4518,19 +4532,24 @@ impl TextureRenderer for TinySkiaRenderer {
                 // fold as the final target. This is the software counterpart
                 // of `glass_graph::gpu::root_backdrop`; the legacy P-over-F
                 // adapter cannot represent a nested post-C G operand.
-                let backdrop = self.nested_root_backdrop_soft(
-                    run, scene, plan, node.glass, node, to_device, &prefix, &cache,
-                )?;
                 let glass = &scene.glasses[node.glass];
+                let backdrops = glass
+                    .inputs
+                    .iter()
+                    .map(|&region| {
+                        self.nested_root_backdrop_soft(
+                            run, scene, plan, node.glass, node, to_device, &prefix, &cache, region,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                let mirror = payload.mirror.then_some(pane);
-                filtered = crate::glass_graph::soft::filter_region_at_mirror(
-                    &backdrop,
+                filtered = crate::glass_graph::soft::filter_inputs(
+                    &backdrops,
                     &payload.frost,
                     filter_scales[node.glass],
-                    (i64::from(backdrop.region.x0), i64::from(backdrop.region.y0)),
                     pane,
-                    mirror,
+                    payload.mirror,
+                    (0, 0),
                 )?;
                 if let Some((x, y)) = root_findings_point() {
                     eprintln!(
@@ -4539,7 +4558,7 @@ impl TextureRenderer for TinySkiaRenderer {
                         scene.glasses[node.glass].identity,
                         node.excluded,
                         node.children,
-                        backdrop.sample(x, y),
+                        backdrops.iter().find_map(|part| part.sample(x, y)),
                         filtered.sample(x, y)
                     );
                 }
@@ -4858,10 +4877,7 @@ impl TextureRenderer for TinySkiaRenderer {
         if crate::runs::enabled() && planes.iter().all(|p| p.piece.is_none()) {
             let block = self.run.next_block();
             for plane in planes {
-                let mut plane = plane.clone();
-                if let Some(glass) = plane.glass.as_mut() {
-                    glass.root = self.root.id();
-                }
+                let plane = plane.for_draw(self.root.id());
                 self.push_run_element(crate::runs::RunElement { plane, block }, clip);
             }
             return;
@@ -7447,28 +7463,12 @@ impl TinySkiaRenderer {
         to_device: Affine,
         prefix: &crate::runs::SoftPrefix,
         cache: &crate::glass_graph::RunCache<crate::glass_graph::soft::CachedPicture>,
+        region: crate::glass_graph::Tile,
     ) -> Result<crate::glass_graph::soft::Picture, crate::glass_graph::ResolveError> {
         use crate::coverage::{Q, q64};
-        use crate::glass_graph::{ResolveError, Tile, soft};
+        use crate::glass_graph::{ResolveError, soft};
         use crate::resample::Kernel;
 
-        let region = node
-            .tiles
-            .iter()
-            .fold(None, |bounds, (tile, _)| {
-                Some(bounds.map_or(*tile, |bounds: Tile| {
-                    Tile::new(
-                        bounds.x0.min(tile.x0),
-                        bounds.y0.min(tile.y0),
-                        bounds.x1.max(tile.x1),
-                        bounds.y1.max(tile.y1),
-                    )
-                }))
-            })
-            .ok_or(ResolveError::InvalidPicture {
-                region: Tile::new(0, 0, 0, 0),
-                bytes: 0,
-            })?;
         let grouped = crate::glass_graph::prepare_group_planes(run)?;
         let mut planes = grouped.planes;
 
@@ -8942,6 +8942,7 @@ mod tests {
                 extent: Rectangle::with_size(Size::new(1.6, 0.8)),
                 layout_origin: Point::ORIGIN,
                 scale: 1.25,
+                window_scale: 1.0,
                 parts: vec![crate::node::Part {
                     rect: Rectangle::with_size(Size::new(1.6, 0.8)),
                     size,

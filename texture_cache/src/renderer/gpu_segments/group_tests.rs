@@ -2053,7 +2053,7 @@ fn gpu_reader_budget_keeps_ordinary_planes_and_other_readers() {
             sample_owned: None,
             sample_read: None,
             snapshot: snapshot.then(|| sampling.clone()),
-            snapshot_area: None,
+            snapshot_areas: Vec::new(),
             source_clip: None,
             destination_clip: None,
             epoch: 1,

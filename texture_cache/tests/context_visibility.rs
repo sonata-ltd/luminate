@@ -227,10 +227,27 @@ fn bands_change_no_byte() {
     ];
     let whole = draw(&mut renderer, &planes);
     iced_texture_cache::testing::context_atlas_budget(4096 * 3);
+    let before = iced_texture_cache::testing::context_sample_preparation_metrics();
+    let (segments_before, presents_before, ..) =
+        iced_texture_cache::testing::context_segment_metrics();
     let banded = draw(&mut renderer, &planes);
+    let after = iced_texture_cache::testing::context_sample_preparation_metrics();
+    let (segments_after, presents_after, ..) =
+        iced_texture_cache::testing::context_segment_metrics();
     iced_texture_cache::testing::context_atlas_budget(0);
-    let differing = whole.iter().zip(&banded).filter(|(a, b)| a != b).count();
-    assert_eq!(differing, 0, "pixels differing between one band and many");
+    // Each segment has a first present. Every extra present draws one more band.
+    let extra_bands = (presents_after - presents_before) - (segments_after - segments_before);
+    assert!(
+        extra_bands > 0,
+        "the atlas budget triggered spatial streaming"
+    );
+    assert_eq!(after.0 - before.0, 2, "one vertex upload per frame");
+    assert_eq!(
+        after.1 - before.1,
+        (2 + extra_bands) * 2 * 6,
+        "two quads per band"
+    );
+    assert_eq!(whole, banded, "pixels differing between one band and many");
     assert!(whole.iter().any(|p| p[0] > 100), "something is drawn");
 }
 

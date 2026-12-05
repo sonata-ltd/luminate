@@ -3,7 +3,7 @@
 //! and how a snapshot is rasterised once and sampled.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use iced_animate::gradient::{Encoding, Resolved, Snapshot};
 use iced_core::Size;
@@ -66,10 +66,61 @@ pub(crate) struct Grid {
     tiles: std::sync::RwLock<Tiles>,
     /// The frame (counted in frame boundaries) sampling happens in now.
     frame: AtomicU64,
+    #[cfg(test)]
+    initializations: AtomicU64,
 }
 
 /// A grid's rasterised tiles, by tile column and row, with their stamps.
-type Tiles = std::collections::HashMap<(u32, u32), (Arc<[[f32; 4]]>, AtomicU64)>;
+type Tiles = std::collections::HashMap<(u32, u32), Arc<Tile>>;
+
+#[derive(Debug, Default)]
+struct Tile {
+    texels: OnceLock<Arc<[[f32; 4]]>>,
+    stamp: AtomicU64,
+}
+
+/// Reuses the grid and tile of a chunk's last snapshot sample at this device scale.
+#[derive(Default)]
+pub(super) struct SnapshotSampler {
+    current: Option<(Arc<SnapshotRaster>, Arc<Grid>, TileCursor)>,
+}
+
+impl SnapshotSampler {
+    pub(super) fn sample(
+        &mut self,
+        raster: &Arc<SnapshotRaster>,
+        c: [f32; 2],
+        origin: [f64; 2],
+        scale: f32,
+        box_size: Size,
+    ) -> [f32; 4] {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(old, _, _)| !Arc::ptr_eq(old, raster))
+        {
+            self.current = Some((
+                Arc::clone(raster),
+                raster.grid(scale),
+                TileCursor::default(),
+            ));
+        }
+        let (_, grid, cursor) = self.current.as_mut().expect("installed above");
+        grid.sample_device(cursor, c, origin, scale, box_size)
+    }
+}
+
+/// Scoped to one grid. A frame change forces a fresh tile lookup and stamp.
+#[derive(Default)]
+struct TileCursor {
+    current: Option<CachedTile>,
+}
+
+struct CachedTile {
+    key: (u32, u32),
+    frame: u64,
+    texels: Arc<[[f32; 4]]>,
+}
 
 /// The snapshot rasters a store's renderers drew, for its frame
 /// boundaries: one per store. A raster drawn by two stores is in both, and
@@ -187,6 +238,8 @@ impl SnapshotRaster {
             terms: Arc::clone(&self.terms),
             tiles: std::sync::RwLock::new(std::collections::HashMap::new()),
             frame: AtomicU64::new(0),
+            #[cfg(test)]
+            initializations: AtomicU64::new(0),
         }
     }
 
@@ -201,11 +254,11 @@ impl Grid {
     /// The frame boundary for this grid: frees the tiles not sampled since
     /// the boundary before (throughout the frame that just ended).
     pub(crate) fn boundary(&self) {
+        let mut tiles = self.tiles.write().unwrap_or_else(PoisonError::into_inner);
         let ended = self.frame.fetch_add(1, Ordering::Relaxed);
-        self.tiles
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (_, stamp)| stamp.load(Ordering::Relaxed) >= ended);
+        tiles.retain(|_, tile| {
+            Arc::strong_count(tile) > 1 || tile.stamp.load(Ordering::Relaxed) >= ended
+        });
     }
 
     /// Tile `(tx, ty)` if it is rasterised: diagnostics and tests.
@@ -215,22 +268,33 @@ impl Grid {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(tx, ty))
-            .map(|(tile, _)| Arc::clone(tile))
+            .and_then(|tile| tile.texels.get().cloned())
     }
 
     /// Tile `(tx, ty)`, rasterised now if it was not (or was freed), and
     /// stamped with the frame now.
     fn tile(&self, tx: u32, ty: u32) -> Arc<[[f32; 4]]> {
-        let now = self.frame.load(Ordering::Relaxed);
-        if let Some((tile, stamp)) = self
+        let stamp = |tile: &Arc<Tile>| {
+            tile.stamp
+                .store(self.frame.load(Ordering::Relaxed), Ordering::Relaxed);
+            Arc::clone(tile)
+        };
+        let cached = self
             .tiles
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&(tx, ty))
-        {
-            stamp.store(now, Ordering::Relaxed);
-            return Arc::clone(tile);
-        }
+            .map(stamp);
+        let tile = cached.unwrap_or_else(|| {
+            let mut tiles = self.tiles.write().unwrap_or_else(PoisonError::into_inner);
+            stamp(tiles.entry((tx, ty)).or_default())
+        });
+        Arc::clone(tile.texels.get_or_init(|| self.rasterize(tx, ty)))
+    }
+
+    fn rasterize(&self, tx: u32, ty: u32) -> Arc<[[f32; 4]]> {
+        #[cfg(test)]
+        self.initializations.fetch_add(1, Ordering::Relaxed);
         let (x0, y0) = (
             tx.saturating_mul(SNAPSHOT_TILE).min(self.width),
             ty.saturating_mul(SNAPSHOT_TILE).min(self.height),
@@ -281,19 +345,25 @@ impl Grid {
                 texels.push(sum.map(half));
             }
         }
-        let tile: Arc<[[f32; 4]]> = texels.into();
-        let _ = self
-            .tiles
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((tx, ty), (Arc::clone(&tile), AtomicU64::new(now)));
-        tile
+        texels.into()
     }
 
     /// Texel `(x, y)` of the grid (within it).
-    fn texel(&self, x: u32, y: u32) -> [f32; 4] {
+    fn texel(&self, cursor: &mut TileCursor, x: u32, y: u32) -> [f32; 4] {
         let (tx, ty) = (x / SNAPSHOT_TILE, y / SNAPSHOT_TILE);
-        let tile = self.tile(tx, ty);
+        let frame = self.frame.load(Ordering::Relaxed);
+        if cursor
+            .current
+            .as_ref()
+            .is_none_or(|tile| tile.key != (tx, ty) || tile.frame != frame)
+        {
+            cursor.current = Some(CachedTile {
+                key: (tx, ty),
+                frame,
+                texels: self.tile(tx, ty),
+            });
+        }
+        let tile = &cursor.current.as_ref().expect("installed above").texels;
         let x0 = tx * SNAPSHOT_TILE;
         let width = x0.saturating_add(SNAPSHOT_TILE).min(self.width) - x0;
         tile[((y - ty * SNAPSHOT_TILE) * width + (x - x0)) as usize]
@@ -303,10 +373,13 @@ impl Grid {
     /// pixels), clamped to the edge texels.
     #[cfg(test)]
     pub(crate) fn sample(&self, p: [f32; 2], box_size: Size) -> [f32; 4] {
-        self.sample_texel([
-            f64::from(p[0]) / f64::from(box_size.width) * f64::from(self.extent[0]) - 0.5,
-            f64::from(p[1]) / f64::from(box_size.height) * f64::from(self.extent[1]) - 0.5,
-        ])
+        self.sample_texel(
+            &mut TileCursor::default(),
+            [
+                f64::from(p[0]) / f64::from(box_size.width) * f64::from(self.extent[0]) - 0.5,
+                f64::from(p[1]) / f64::from(box_size.height) * f64::from(self.extent[1]) - 0.5,
+            ],
+        )
     }
 
     /// The bilinear sample at device point `c` of a gradient box whose
@@ -316,8 +389,9 @@ impl Grid {
     /// past 2^24, far into a large box, keeps its fraction (review round
     /// 6). The shader samples the same, relative to the first texel it
     /// was given.
-    pub(crate) fn sample_device(
+    fn sample_device(
         &self,
+        cursor: &mut TileCursor,
         c: [f32; 2],
         origin: [f64; 2],
         scale: f32,
@@ -327,22 +401,25 @@ impl Grid {
             f64::from(self.extent[0]) / f64::from(box_size.width) / f64::from(scale),
             f64::from(self.extent[1]) / f64::from(box_size.height) / f64::from(scale),
         ];
-        self.sample_texel([
-            (f64::from(c[0]) - origin[0]) * k[0] - 0.5,
-            (f64::from(c[1]) - origin[1]) * k[1] - 0.5,
-        ])
+        self.sample_texel(
+            cursor,
+            [
+                (f64::from(c[0]) - origin[0]) * k[0] - 0.5,
+                (f64::from(c[1]) - origin[1]) * k[1] - 0.5,
+            ],
+        )
     }
 
     /// The bilinear sample at texel coordinates `[u, v]` (texel `(i, j)`'s
     /// centre at `(i, j)`), clamped to the edge texels.
     #[allow(clippy::many_single_char_names)] // the four texels, their weights
-    fn sample_texel(&self, [u, v]: [f64; 2]) -> [f32; 4] {
+    fn sample_texel(&self, cursor: &mut TileCursor, [u, v]: [f64; 2]) -> [f32; 4] {
         let (x0, y0) = (u.floor(), v.floor());
         let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
-        let at = |x: f64, y: f64| {
+        let mut at = |x: f64, y: f64| {
             let x = (x as i64).clamp(0, i64::from(self.width) - 1) as u32;
             let y = (y as i64).clamp(0, i64::from(self.height) - 1) as u32;
-            self.texel(x, y)
+            self.texel(cursor, x, y)
         };
         let (a, b, c, d) = (
             at(x0, y0),
@@ -391,9 +468,10 @@ impl Grid {
     #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     pub(crate) fn half_bits(&self, rect: [u32; 4]) -> Vec<u16> {
         let mut out = Vec::with_capacity(((rect[2] - rect[0]) * (rect[3] - rect[1]) * 4) as usize);
+        let mut cursor = TileCursor::default();
         for y in rect[1]..rect[3] {
             for x in rect[0]..rect[2] {
-                out.extend(self.texel(x, y).map(half_bits));
+                out.extend(self.texel(&mut cursor, x, y).map(half_bits));
             }
         }
         out
@@ -502,6 +580,40 @@ mod tests {
             panic!("a snapshot")
         };
         SnapshotRaster::new(snapshot, size, Encoding::Srgb).unwrap()
+    }
+
+    #[test]
+    fn parallel_chunks_rasterize_each_resident_tile_once() {
+        use crate::gradient::GradientPaint;
+        use iced_core::{Point, Rectangle};
+        let size = Size::new(270.0, 129.0);
+        let raster = Arc::new(striped(size));
+        let grid = raster.grid(1.0);
+        let paint = GradientPaint::mixed(
+            Arc::from([(1.0, PaintTerm::Snapshot(raster))]),
+            Rectangle::new(Point::ORIGIN, size),
+        )
+        .with_corners(7.0);
+        let device = paint.device(1.0, [0.25, 0.25]).unwrap();
+        let render = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| device.shade_rect(paint.terms(), device.pixels))
+        };
+
+        let expected = render(1);
+        assert_eq!(grid.initializations.load(Ordering::Relaxed), 2);
+        grid.boundary();
+        grid.boundary();
+        assert!(grid.cached_tile(0, 0).is_none());
+
+        assert_eq!(render(8), expected);
+        assert_eq!(grid.initializations.load(Ordering::Relaxed), 4);
+        grid.boundary();
+        assert_eq!(render(8), expected);
+        assert_eq!(grid.initializations.load(Ordering::Relaxed), 4);
     }
 
     /// Tiles left unused for a whole frame are freed at the frame boundary

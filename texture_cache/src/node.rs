@@ -690,10 +690,14 @@ pub(crate) struct Node {
     /// Its content, kept, for the live and tiled strategies.
     pub(crate) list: RefCell<Option<crate::DisplayList>>,
     /// Direct widget readers declared in this node's current layout.
-    /// IDs only: this does not retain source pixels or publication interest.
+    /// The source ID does not retain pixels or publication interest.
     pub(crate) reader_declarations: RefCell<Vec<ReaderDeclaration>>,
-    /// Publications whose pixels and placement the retained own plane reads.
-    reader_selections: RefCell<Vec<Option<(ImportedVersion, ResolvedPlacement)>>>,
+    /// The outermost layer's current renderer space in the window.
+    pub(crate) root_to_window: Cell<Option<Homography>>,
+    /// Where the padded own-plane texture lies for a window-anchored reader.
+    reader_to_window: Cell<Option<Homography>>,
+    /// Source selections and pane paint captured by the retained own plane.
+    reader_selections: RefCell<Vec<Option<ReaderSelection>>>,
     /// Bumped when the list is captured again: tiles older than it are
     /// recorded again.
     pub(crate) list_version: Cell<u64>,
@@ -823,6 +827,8 @@ impl Node {
             carried_moving: Cell::new(false),
             list: RefCell::new(None),
             reader_declarations: RefCell::new(Vec::new()),
+            root_to_window: Cell::new(None),
+            reader_to_window: Cell::new(None),
             reader_selections: RefCell::new(Vec::new()),
             list_version: Cell::new(0),
             list_recorded: Cell::new(None),
@@ -1283,12 +1289,15 @@ impl Node {
         })
     }
 
-    /// A retained list or texture holds the snapshot selected when its pane
-    /// last drew. Reach the widget again when planning sees a new boundary
-    /// selection, including a previously transparent read becoming available.
-    fn refresh_reader_selections<R: SnapshotRenderer>(self: &Rc<Self>, renderer: &R) {
+    /// A retained list or texture holds the snapshot and paint its pane last
+    /// drew. Reach the widget again when either changes, including a
+    /// previously transparent read becoming available.
+    pub(crate) fn refresh_reader_selections<R: SnapshotRenderer>(self: &Rc<Self>, renderer: &R) {
         let readers = self.reader_declarations.borrow();
         let mut previous = self.reader_selections.borrow_mut();
+        if readers.is_empty() && previous.is_empty() {
+            return;
+        }
         let mut changed = readers.len() != previous.len();
         previous.resize(readers.len(), None);
         for (reader, slot) in readers.iter().zip(previous.iter_mut()) {
@@ -1298,11 +1307,60 @@ impl Node {
                 changed = true;
             }
         }
+        let placed = previous
+            .iter()
+            .flatten()
+            .any(|read| read.placement.anchor == crate::effect::Anchor::Window)
+            .then(|| self.own_plane_to_window())
+            .flatten();
+        changed |= self.reader_to_window.replace(placed) != placed;
         if changed {
             self.own.borrow().invalidate_layer_recording();
             self.untold.set(self.untold.get().wrapping_add(1));
             self.mark_pending();
         }
+    }
+
+    /// Walk the same member attachments and transforms as the compositor.
+    /// A membership pass may reach this node through a scratch recording
+    /// or with primitives dropped, so its renderer cannot supply this map.
+    fn own_plane_to_window(self: &Rc<Self>) -> Option<Homography> {
+        let picture = self.picture.get()?;
+        let bounds = picture.geometry.cache_bounds;
+        let mut map = picture.composite.transform.to_matrix()
+            * Matrix3d::with_translation(bounds.x, bounds.y, 0.0);
+        let mut node = Rc::clone(self);
+        loop {
+            let parent = node.parent.borrow().upgrade();
+            let Some(parent) = parent else {
+                return Some(node.root_to_window.get()? * map.flatten());
+            };
+            let picture = parent.picture.get()?;
+            map = picture.children
+                * then(
+                    picture.perspective,
+                    matrix_of(node.attachment.get().relative),
+                )
+                * map;
+            node = parent;
+        }
+    }
+
+    /// Record the own plane or one of its tiles, offset from its padded corner.
+    pub(crate) fn record_own<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        cache: &TextureCache,
+        size: Size<u32>,
+        scale: f32,
+        offset: Vector,
+        draw: impl FnOnce(&mut R),
+    ) -> Record {
+        let placed = self
+            .reader_to_window
+            .get()
+            .map(|map| map * Homography::from(Affine::with_translation(offset)));
+        placing(cache, placed, || renderer.record(cache, size, scale, draw))
     }
 
     /// Marks this node and every ancestor as having a member to reach.
@@ -2070,6 +2128,13 @@ fn backdrop_stamp(node: &Node) -> u64 {
         return hasher.finish();
     };
     if let Some(named) = backdrop.source() {
+        // A retained group bakes the selected desktop placement into its
+        // surface. The local snapshot registry below covers only local sources.
+        if matches!(backdrop.mapping(), crate::effect::SourceMapping::Desktop(_))
+            && let Some(binding) = node.source_read.borrow().binding.as_ref()
+        {
+            binding.key.version.hash(&mut hasher);
+        }
         // Drawn in the pane's grid (`capture_named`): the source as
         // recorded and where it was drawn; where the pane's scene was drawn
         // (its outermost layer, noted before any surface in it is built);
@@ -2226,7 +2291,11 @@ fn prepare_backdrop<R: SnapshotRenderer>(
                 placement,
                 ..
             } = snapshot;
-            let map = matrix_of_homography(back * held.to_root);
+            let source_to_window = match backdrop.mapping() {
+                crate::effect::SourceMapping::Desktop(_) => placement.source_to_anchor,
+                _ => held.to_root,
+            };
+            let map = matrix_of_homography(back * source_to_window);
             Behind::Snapshot(
                 pixels,
                 held,
@@ -2598,7 +2667,7 @@ thread_local! {
 /// placement ([`PLACEMENTS`]); a recording no owner placed (or placed by
 /// earlier code) through where its texture was last composited
 /// ([`resolve`]). `None` when a map collapses or nothing placed it.
-fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> Option<Homography> {
+pub(crate) fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> Option<Homography> {
     use iced_animate::transform::Affine;
     let here = Homography::from(Affine::from(renderer.transformation())) * map;
     let Some(space) = renderer.recording() else {
@@ -2983,6 +3052,9 @@ pub(crate) struct Held {
     /// the stored snapshot coordinates used by `extent` and `parts`.
     pub(crate) layout_origin: Point,
     pub(crate) scale: f32,
+    /// Physical pixels per logical pixel of the completed source window.
+    /// Independent of the snapshot's texel density (`scale`).
+    pub(crate) window_scale: f32,
     pub(crate) parts: Vec<Part>,
     /// From its space (the source's layout space) to the window's logical
     /// pixels, where the frame it was taken from drew the source: logical,
@@ -3424,6 +3496,10 @@ type Shared = std::sync::Arc<std::sync::Mutex<Registry>>;
 pub struct SnapshotStore {
     id: usize,
     registry: Shared,
+    // Shared by the window renderer and every nested recording. A boundary
+    // publishes the preceding frame even after begin_frame adopts a new DPI.
+    window_scale: std::sync::atomic::AtomicU32,
+    completed_window_scale: std::sync::atomic::AtomicU32,
 }
 
 impl SnapshotStore {
@@ -3443,11 +3519,34 @@ impl SnapshotStore {
             .unwrap_or_else(|_| panic!("snapshot store identity space exhausted"));
         Self {
             id,
+            window_scale: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+            completed_window_scale: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             registry: std::sync::Arc::new(std::sync::Mutex::new(Registry {
                 id,
                 ..Registry::default()
             })),
         }
+    }
+
+    pub(crate) fn set_window_scale(&self, scale: f32) {
+        self.window_scale
+            .store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn finish_window_frame(&self, scale: f32) {
+        self.completed_window_scale
+            .store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn window_scale(&self) -> f32 {
+        f32::from_bits(self.window_scale.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn completed_window_scale(&self) -> f32 {
+        f32::from_bits(
+            self.completed_window_scale
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// The store's identity: unique within the process, never reused.
@@ -3625,14 +3724,25 @@ pub(crate) struct ReaderDeclaration {
     pub(crate) publisher: Option<crate::effect::Publisher>,
     pub(crate) mapping: crate::effect::SourceMapping,
     pub(crate) opacity: iced_animate::Anim<f32>,
+    pub(crate) frost: Option<crate::Frost>,
+}
+
+/// Inputs baked into the owner's recording when a pane draws a snapshot.
+/// The opacity handle is sampled during planning, even without a new layout.
+#[derive(Debug, Clone, PartialEq)]
+struct ReaderSelection {
+    version: ImportedVersion,
+    placement: ResolvedPlacement,
+    opacity: f32,
+    radius: f32,
+    corners: [u32; 4],
+    filter: iced_animate::filter::FilterList,
 }
 
 impl ReaderDeclaration {
-    fn selection<R: SnapshotRenderer>(
-        &self,
-        renderer: &R,
-    ) -> Option<(ImportedVersion, ResolvedPlacement)> {
+    fn selection<R: SnapshotRenderer>(&self, renderer: &R) -> Option<ReaderSelection> {
         use crate::effect::SourceMapping;
+        let frost = self.frost.as_ref()?;
         let opacity = self.opacity.get();
         if opacity.is_nan() || opacity <= 0.0 {
             return None;
@@ -3664,15 +3774,19 @@ impl ReaderDeclaration {
         if held.parts.is_empty() {
             return None;
         }
-        let placement = resolved_placement(self.mapping, held, renderer.scale_factor())?;
-        Some((
-            ImportedVersion::new(
+        let placement = resolved_placement(self.mapping, held, renderer.snapshots())?;
+        Some(ReaderSelection {
+            version: ImportedVersion::new(
                 self.source,
                 &transfer,
                 !matches!(self.mapping, SourceMapping::Explicit(_)),
             ),
             placement,
-        ))
+            opacity: opacity.min(1.0),
+            radius: frost.radius,
+            corners: <[f32; 4]>::from(frost.corners).map(f32::to_bits),
+            filter: frost.filter.clone(),
+        })
     }
 }
 
@@ -3829,7 +3943,7 @@ impl SourceRead {
             });
         }
         let binding = instance.binding.as_ref()?;
-        let placement = resolved_placement(self.mapping, &binding.held, renderer.scale_factor())?;
+        let placement = resolved_placement(self.mapping, &binding.held, renderer.snapshots())?;
         Some(SourceSnapshot {
             textures: binding.textures.clone(),
             held: binding.held.clone(),
@@ -4087,7 +4201,7 @@ pub(crate) struct ResolvedPlacement {
 fn resolved_placement(
     mapping: crate::effect::SourceMapping,
     held: &SourceHeld,
-    reader_scale: f32,
+    reader: &SnapshotStore,
 ) -> Option<ResolvedPlacement> {
     use crate::effect::{Anchor, SourceMapping};
     match mapping {
@@ -4121,16 +4235,21 @@ fn resolved_placement(
             })
         }
         SourceMapping::Desktop(origins) => {
-            if !reader_scale.is_finite() || reader_scale <= 0.0 || held.scale <= 0.0 {
+            let reader_scale = reader.window_scale();
+            if !reader_scale.is_finite()
+                || reader_scale <= 0.0
+                || !held.window_scale.is_finite()
+                || held.window_scale <= 0.0
+            {
                 return None;
             }
             #[allow(clippy::cast_possible_truncation)]
             // form the desktop offset before narrowing to layout coordinates
             let reader_window = Homography::from(Affine::new(
-                held.scale / reader_scale,
+                held.window_scale / reader_scale,
                 0.0,
                 0.0,
-                held.scale / reader_scale,
+                held.window_scale / reader_scale,
                 ((f64::from(origins.source.x) - f64::from(origins.reader.x))
                     / f64::from(reader_scale)) as f32,
                 ((f64::from(origins.source.y) - f64::from(origins.reader.y))
@@ -4154,6 +4273,9 @@ pub(crate) struct SourceHeld {
     pub(crate) extent: Rectangle,
     pub(crate) layout_origin: Point,
     pub(crate) scale: f32,
+    /// Physical pixels per logical pixel of the completed source window.
+    /// Independent of the snapshot's texel density (`scale`).
+    pub(crate) window_scale: f32,
     pub(crate) parts: Vec<Part>,
     pub(crate) to_root: Homography,
     pub(crate) placed: bool,
@@ -4166,6 +4288,7 @@ impl From<&Held> for SourceHeld {
             extent: held.extent,
             layout_origin: held.layout_origin,
             scale: held.scale,
+            window_scale: held.window_scale,
             parts: held.parts.clone(),
             to_root: held.to_root,
             placed: held.placed,
@@ -4996,7 +5119,9 @@ fn content_alike(a: &Held, b: &Held) -> bool {
 }
 
 fn placement_alike(a: &Held, b: &Held) -> bool {
-    a.to_root == b.to_root && a.layout_origin == b.layout_origin
+    a.to_root == b.to_root
+        && a.layout_origin == b.layout_origin
+        && a.window_scale.to_bits() == b.window_scale.to_bits()
 }
 
 /// The source subtree exactly as `render_source` places it in the snapshot's
@@ -5166,6 +5291,7 @@ fn take_layer<R: SnapshotRenderer>(
         return Taken::Unchanged(Held {
             extent,
             layout_origin: picture.layout_origin,
+            window_scale: renderer.snapshots().completed_window_scale(),
             scale,
             parts: holds.parts.clone(),
             to_root,
@@ -5197,6 +5323,7 @@ fn take_layer<R: SnapshotRenderer>(
     let held = Held {
         extent,
         layout_origin: picture.layout_origin,
+        window_scale: renderer.snapshots().completed_window_scale(),
         scale,
         parts,
         to_root,
@@ -5376,6 +5503,7 @@ fn take_context<R: SnapshotRenderer>(
     let held = Held {
         extent,
         layout_origin: Point::new(layout_origin.x - projected.x, layout_origin.y - projected.y),
+        window_scale: renderer.snapshots().completed_window_scale(),
         scale: device,
         parts,
         // Source-local projected pixels to the window's logical pixels.
@@ -5480,6 +5608,7 @@ fn take_texture<R: SnapshotRenderer>(
     let held = Held {
         extent,
         layout_origin: Point::ORIGIN,
+        window_scale: renderer.snapshots().completed_window_scale(),
         scale,
         parts: vec![Part {
             rect: extent,
@@ -7479,11 +7608,18 @@ fn record_list<R: SnapshotRenderer>(node: &Node, picture: &Picture, renderer: &m
         own.invalidate();
     }
     let origin = Vector::new(-geometry.cache_bounds.x, -geometry.cache_bounds.y);
-    let record = renderer.record(&own, geometry.physical, geometry.texture_scale, |r| {
-        r.with_translation(origin, |r| {
-            let _ = r.replay(&list);
-        });
-    });
+    let record = node.record_own(
+        renderer,
+        &own,
+        geometry.physical,
+        geometry.texture_scale,
+        Vector::ZERO,
+        |r| {
+            r.with_translation(origin, |r| {
+                let _ = r.replay(&list);
+            });
+        },
+    );
     if !matches!(record, Record::Uncacheable) {
         node.list_recorded.set(Some(version));
     }
@@ -13927,6 +14063,9 @@ fn collect<R: SnapshotRenderer>(
     if picture.hidden {
         return;
     }
+    if !root && PLANNING.with(Cell::get) {
+        node.refresh_reader_selections(renderer);
+    }
     let own = node.own.borrow().clone();
     let members = node.members.borrow().clone();
     // A flat boundary projects geometry into its supporting plane. Only
@@ -14515,11 +14654,18 @@ mod snapshot_damage_tests;
 mod resolved_placement_tests {
     use super::*;
 
-    fn held(to_root: Homography, scale: f32) -> SourceHeld {
+    fn reader(scale: f32) -> SnapshotStore {
+        let store = SnapshotStore::new();
+        store.set_window_scale(scale);
+        store
+    }
+
+    fn held(to_root: Homography, window_scale: f32) -> SourceHeld {
         SourceHeld {
             extent: Rectangle::with_size(Size::new(1.0, 1.0)),
             layout_origin: Point::ORIGIN,
-            scale,
+            window_scale,
+            scale: 3.0,
             parts: Vec::new(),
             to_root,
             placed: true,
@@ -14539,7 +14685,7 @@ mod resolved_placement_tests {
                 reader: Point::new(108.0, 212.0),
             }),
             &held,
-            4.0,
+            &reader(4.0),
         )
         .unwrap();
         assert_eq!(placement.anchor, crate::effect::Anchor::Window);
@@ -14547,6 +14693,38 @@ mod resolved_placement_tests {
             placement.source_to_anchor.map_point(Point::new(4.0, 7.0)),
             Some(Point::new(1.0, 2.0))
         );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn desktop_mapping_inside_nested_recordings_uses_window_dpi() {
+        use crate::TextureRenderer as _;
+        use crate::effect::{DesktopOrigins, SourceMapping};
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let size = Size::new(12, 12);
+        renderer
+            .begin_frame(crate::FrameTarget::new(size, 1.5).unwrap())
+            .unwrap();
+        let outer_record = renderer.record(&TextureCache::new(), size, 3.0, |outer| {
+            let inner_record = outer.record(&TextureCache::new(), size, 4.0, |inner| {
+                assert_eq!(inner.scale_factor(), 4.0);
+                let placement = resolved_placement(
+                    SourceMapping::Desktop(DesktopOrigins {
+                        source: Point::ORIGIN,
+                        reader: Point::ORIGIN,
+                    }),
+                    &held(Homography::IDENTITY, 2.0),
+                    inner.snapshots(),
+                )
+                .unwrap();
+                assert_eq!(
+                    placement.source_to_anchor.map_point(Point::new(3.0, 6.0)),
+                    Some(Point::new(4.0, 8.0))
+                );
+            });
+            assert_eq!(inner_record, crate::Record::Fresh);
+        });
+        assert_eq!(outer_record, crate::Record::Fresh);
     }
 
     #[test]
@@ -14560,7 +14738,7 @@ mod resolved_placement_tests {
         let placement = resolved_placement(
             crate::effect::SourceMapping::Explicit(mapping),
             &held(Homography::IDENTITY, 1.0),
-            1.0,
+            &reader(1.0),
         )
         .unwrap();
         assert_eq!(placement.source_to_anchor, Homography::IDENTITY);
@@ -14579,9 +14757,12 @@ mod resolved_placement_tests {
         held.extent = Rectangle::new(Point::new(-19.0, -23.0), Size::new(80.0, 90.0));
         held.layout_origin = Point::new(11.0, 13.0);
 
-        let placement =
-            resolved_placement(crate::effect::SourceMapping::Explicit(mapping), &held, 1.0)
-                .unwrap();
+        let placement = resolved_placement(
+            crate::effect::SourceMapping::Explicit(mapping),
+            &held,
+            &reader(1.0),
+        )
+        .unwrap();
 
         assert_eq!(
             placement.source_to_anchor.map_point(Point::new(13.0, 18.0)),

@@ -516,7 +516,7 @@ struct Compose {
     tiles_at: u32,
     entries_at: u32,
     lines_at: u32,
-    matrix_at: u32,
+    orders_at: u32,
     records_at: u32,
     regions_at: u32,
     members_at: u32,
@@ -787,20 +787,16 @@ fn covers(e: vec4<u32>, d: vec2<i32>) -> bool {
     return true;
 }
 
-// Whether the entry at position `l` is in front of the one at `m` at tile
-// pixel `d` (`matrix` the tile's order matrix, `n` its entry count).
-fn in_front(l: u32, m: u32, matrix: u32, n: u32, d: vec2<i32>) -> bool {
-    let a = min(l, m);
-    let b = max(l, m);
-    let at = matrix + a * n + b;
-    let code = datum(compose.matrix_at + at / 4u)[at % 4u];
-    var first = true;
-    if (code == 2u) {
-        first = false;
-    } else if (code >= 3u) {
-        first = line_holds(code - 3u, d);
-    }
-    return first == (l == a);
+fn order_word(at: u32) -> u32 {
+    return datum(compose.orders_at + at / 4u)[at % 4u];
+}
+
+// A mixed tile selects one shared rank vector at each whole pixel.
+fn in_front(l: u32, m: u32, orders: u32, n: u32, d: vec2<i32>) -> bool {
+    let pixel = u32(d.y * 16 + d.x);
+    let order = (order_word(orders + pixel / 4u) >> (8u * (pixel % 4u))) & 255u;
+    let base = orders + 64u + order * n;
+    return order_word(base + l) < order_word(base + m);
 }
 
 // Grouped paths retain no bounded per-pixel list. Both tile entries and
@@ -808,7 +804,7 @@ fn in_front(l: u32, m: u32, matrix: u32, n: u32, d: vec2<i32>) -> bool {
 struct RoleList {
     start: u32,
     count: u32,
-    matrix: u32,
+    orders: u32,
     kind: u32, // 0 tile entries; 1 exact region members
     has_depth: bool,
     d: vec2<i32>,
@@ -822,11 +818,11 @@ fn role_covers(list: RoleList, i: u32) -> bool {
     return list.kind != 0u || covers(datum(compose.entries_at + list.start + i), list.d);
 }
 fn role_front(list: RoleList, i: u32, j: u32) -> bool {
-    // A flat tile or certified region is already in painting order.
-    // The planner stores no matrix for either; its offset can point to
+    // A flat tile or certified region is already in front-to-back order.
+    // The planner stores no rank vectors for either; its offset can point to
     // the next tile's depth entries or to unrelated packed sections.
     if (!list.has_depth) { return i < j; }
-    return in_front(i, j, list.matrix, list.count, list.d);
+    return in_front(i, j, list.orders, list.count, list.d);
 }
 fn role_active(list: RoleList, i: u32, marker: u32) -> bool {
     if (!role_covers(list, i)) { return false; }

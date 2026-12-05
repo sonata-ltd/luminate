@@ -439,8 +439,22 @@ impl<Message, Theme, Renderer> Reported<'_, Message, Theme, Renderer> {
         self
     }
 
-    fn cursor(&self, cursor: mouse::Cursor) -> mouse::Cursor {
-        cursor - self.translation
+    fn visible_viewport(&self, bounds: Rectangle, viewport: Rectangle) -> Rectangle {
+        if self.clip {
+            bounds
+                .intersection(&viewport)
+                .unwrap_or_else(|| Rectangle::new(viewport.position(), Size::ZERO))
+        } else {
+            viewport
+        }
+    }
+
+    fn local_cursor(&self, cursor: mouse::Cursor, visible: Rectangle) -> mouse::Cursor {
+        if self.clip && !cursor.is_over(visible) {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor - self.translation
+        }
     }
 }
 
@@ -526,20 +540,18 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let cursor = if self.clip && !cursor.is_over(layout.bounds()) {
-            mouse::Cursor::Unavailable
-        } else {
-            self.cursor(cursor)
-        };
+        let visible = self.visible_viewport(layout.bounds(), *viewport);
+        let cursor = self.local_cursor(cursor, visible);
+        let local_event = crate::pointer::translate_pointer_event(event, -self.translation);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
-            event,
+            local_event.as_ref().unwrap_or(event),
             layout,
             cursor,
             renderer,
             clipboard,
             shell,
-            viewport,
+            &(visible - self.translation),
         );
     }
 
@@ -551,16 +563,13 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        let cursor = if self.clip && !cursor.is_over(layout.bounds()) {
-            mouse::Cursor::Unavailable
-        } else {
-            self.cursor(cursor)
-        };
+        let visible = self.visible_viewport(layout.bounds(), *viewport);
+        let cursor = self.local_cursor(cursor, visible);
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
             cursor,
-            viewport,
+            &(visible - self.translation),
             renderer,
         )
     }
@@ -575,7 +584,13 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let cursor = self.cursor(cursor);
+        let cursor = if self.clip {
+            // Culling may narrow the drawing viewport below the actual hit region.
+            let full = crate::discovery::viewports(viewport).map_or(*viewport, |(_, full)| full);
+            self.local_cursor(cursor, self.visible_viewport(layout.bounds(), full))
+        } else {
+            cursor - self.translation
+        };
         let translation = self.translation;
         let content = |renderer: &mut Renderer, viewport: &Rectangle| {
             if translation == Vector::ZERO {
@@ -624,11 +639,12 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let visible = self.visible_viewport(layout.bounds() + translation, *viewport);
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
             renderer,
-            viewport,
+            &visible,
             translation + self.translation,
         )
     }

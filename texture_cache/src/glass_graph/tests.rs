@@ -21,28 +21,51 @@ const CANVAS: Tile = Tile {
 };
 
 #[test]
+fn shadow_reader_charges_only_the_clipped_input_extent() {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    let frost = crate::Frost {
+        radius: 0.,
+        corners: iced_core::border::Radius::default(),
+        filter: FilterList::new([Filter::DropShadow(DropShadow::new(
+            iced_core::Vector::new(8192., 0.),
+            iced_core::Color::BLACK,
+        ))]),
+    };
+    let plan = crate::effect::FrostPlan::resolve(&frost, 1.).unwrap();
+    let pane = Tile::new(0, 0, 1, 1);
+    let remote = Tile::new(-8192, 0, -8191, 1);
+    assert_eq!(super::input_region(pane, &plan, &[pane]), pane);
+    assert_eq!(super::input_region(pane, &plan, &[remote]), remote);
+    // Both branches genuinely read source pixels on this same row.
+    assert_eq!(
+        super::input_region(pane, &plan, &[pane, remote]),
+        remote.union(pane)
+    );
+}
+
+#[test]
 fn reader_admission_accounts_for_a_run_before_enumerating_tiles() {
     use super::{READER_BUDGET_BYTES, ReaderBudget};
 
     let identity = crate::TextureCache::new().id();
     let region = Tile::new(0, 0, 20, 16);
     let mut budget = ReaderBudget::default();
-    let tiles = budget.tiles(region, identity).unwrap();
+    let tiles = budget.tiles(&[region], identity).unwrap();
     assert_eq!(tiles, [] as [RunTile; 0]);
     assert!(tiles.capacity() >= 2);
     let one_reader = budget.bytes;
     assert!(one_reader > 20 * 16 * 4);
 
     budget.bytes = READER_BUDGET_BYTES - one_reader;
-    assert!(budget.tiles(region, identity).is_ok());
+    assert!(budget.tiles(&[region], identity).is_ok());
     assert_eq!(budget.bytes, READER_BUDGET_BYTES);
     assert_eq!(
-        budget.tiles(region, identity),
+        budget.tiles(&[region], identity),
         Err(ResolveError::ReaderBudget { identity })
     );
     assert_eq!(budget.bytes, READER_BUDGET_BYTES);
     assert_eq!(
-        ReaderBudget::default().tiles(Tile::new(0, 0, 0, 16), identity),
+        ReaderBudget::default().tiles(&[Tile::new(0, 0, 0, 16)], identity),
         Err(ResolveError::EmptyReaderRegion { identity })
     );
 }
@@ -468,6 +491,8 @@ fn prepared(
     behind: Vec<usize>,
 ) -> RunGlass {
     RunGlass {
+        inputs: Vec::new(),
+        output_extra_bytes: 0,
         identity,
         pieces,
         tiles: vec![RunTile { tile, behind }],
@@ -494,6 +519,8 @@ fn production_scene_is_complete_canonical_and_spatial() {
         &run,
         vec![
             RunGlass {
+                inputs: Vec::new(),
+                output_extra_bytes: 0,
                 identity: a,
                 pieces: vec![0, 0],
                 tiles: vec![
@@ -571,6 +598,8 @@ fn production_scene_rejects_reader_grid_gaps_and_overlaps() {
         RunScene::new(
             &run,
             vec![RunGlass {
+                inputs: Vec::new(),
+                output_extra_bytes: 0,
                 identity,
                 pieces: vec![0],
                 tiles: tiles
@@ -617,6 +646,8 @@ fn production_cache_keys_survive_dense_reordering() {
     let a = crate::TextureCache::new().id();
     let b = crate::TextureCache::new().id();
     let glass = |identity, version| RunGlass {
+        inputs: Vec::new(),
+        output_extra_bytes: 0,
         identity,
         pieces: Vec::new(),
         tiles: Vec::new(),
@@ -686,6 +717,8 @@ fn production_cache_rejects_equal_digest_with_different_exact_semantics() {
     let identity = crate::TextureCache::new().id();
     let scene = |exact| RunScene {
         glasses: vec![RunGlass {
+            inputs: Vec::new(),
+            output_extra_bytes: 0,
             identity,
             pieces: Vec::new(),
             tiles: Vec::new(),
@@ -771,8 +804,10 @@ fn fresh_sample_family_ids_have_one_structural_equivalence_key() {
         .expect("glass fixture")
         .reader
         .sample_family = 7_001;
-    let first_scene = prepare_run_scene(&first, Affine::IDENTITY, 17, |_| Some(1.0)).unwrap();
-    let fresh_scene = prepare_run_scene(&fresh, Affine::IDENTITY, 17, |_| Some(1.0)).unwrap();
+    let first_scene =
+        prepare_run_scene(&first, Affine::IDENTITY, CANVAS, 17, |_| Some(1.0)).unwrap();
+    let fresh_scene =
+        prepare_run_scene(&fresh, Affine::IDENTITY, CANVAS, 17, |_| Some(1.0)).unwrap();
     let first_plan = Plan::build(&first_scene, &reach(&first_scene), None);
     let fresh_plan = Plan::build(&fresh_scene, &reach(&fresh_scene), None);
     let first_version = first_plan.exact_run_versions(&first_scene)[0].clone();
@@ -863,7 +898,7 @@ fn shared_prepare_builds_reader_grid_dependencies_and_versions() {
         elements: vec![run_piece(a, root.id()), run_piece(b, root.id())],
         clip: Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
     };
-    let prepared = prepare_run_scene(&run, Affine::IDENTITY, 17, |_| Some(1.0))
+    let prepared = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 17, |_| Some(1.0))
         .expect("backend-independent scene");
     assert_eq!(prepared.glasses.len(), 2);
     assert!(
@@ -901,7 +936,7 @@ fn shared_prepare_builds_reader_grid_dependencies_and_versions() {
         );
     }
 
-    let changed = prepare_run_scene(&run, Affine::IDENTITY, 18, |_| Some(1.0)).unwrap();
+    let changed = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 18, |_| Some(1.0)).unwrap();
     assert_ne!(
         prepared.glasses[0].version, changed.glasses[0].version,
         "the backend's exact root-prefix version invalidates B"
@@ -911,13 +946,13 @@ fn shared_prepare_builds_reader_grid_dependencies_and_versions() {
         .plane
         .nested_order
         .push((91, Matrix3d::IDENTITY));
-    let nested = prepare_run_scene(&nested, Affine::IDENTITY, 17, |_| Some(1.0)).unwrap();
+    let nested = prepare_run_scene(&nested, Affine::IDENTITY, CANVAS, 17, |_| Some(1.0)).unwrap();
     assert_ne!(
         prepared.glasses[0].version, nested.glasses[0].version,
         "nested context identity and map are semantic glass geometry"
     );
     assert!(matches!(
-        prepare_run_scene(&run, Affine::IDENTITY, 17, |_| None),
+        prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 17, |_| None),
         Err(ResolveError::InvalidFilter)
     ));
 }
@@ -950,7 +985,7 @@ fn named_glass_source(size: iced_core::Size<u32>) -> crate::node::NamedGlassSour
         sample_owned: None,
         sample_read: None,
         snapshot: None,
-        snapshot_area: None,
+        snapshot_areas: Vec::new(),
         source_clip: None,
         destination_clip: None,
         epoch: 7,
@@ -970,7 +1005,7 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
         elements: vec![run_piece(a, root.id()), named_run_piece(b, root.id())],
         clip: iced_core::Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
     };
-    let prepared = prepare_run_scene(&run, Affine::IDENTITY, 99, |_| Some(1.0)).unwrap();
+    let prepared = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 99, |_| Some(1.0)).unwrap();
     assert!(
         prepared.glasses[1]
             .tiles
@@ -978,7 +1013,8 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
             .all(|tile| tile.behind.is_empty()),
         "a named B samples only its selected source, never root glass behind it"
     );
-    let other_prefix = prepare_run_scene(&run, Affine::IDENTITY, 100, |_| Some(1.0)).unwrap();
+    let other_prefix =
+        prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 100, |_| Some(1.0)).unwrap();
     assert_eq!(
         prepared.glasses[1].version, other_prefix.glasses[1].version,
         "unrelated root-prefix pixels do not invalidate selected-source F"
@@ -994,7 +1030,8 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
         unreachable!()
     };
     named.cache = crate::TextureCache::new();
-    let reallocated = prepare_run_scene(&reallocated, Affine::IDENTITY, 99, |_| Some(1.0)).unwrap();
+    let reallocated =
+        prepare_run_scene(&reallocated, Affine::IDENTITY, CANVAS, 99, |_| Some(1.0)).unwrap();
     assert_eq!(
         prepared.glasses[1].version, reallocated.glasses[1].version,
         "a fresh frozen allocation is not a selected-source content version"
@@ -1006,7 +1043,7 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
         unreachable!()
     };
     named.epoch += 1;
-    let changed = prepare_run_scene(&changed, Affine::IDENTITY, 99, |_| Some(1.0)).unwrap();
+    let changed = prepare_run_scene(&changed, Affine::IDENTITY, CANVAS, 99, |_| Some(1.0)).unwrap();
     assert_ne!(
         prepared.glasses[1].version, changed.glasses[1].version,
         "the selected immutable source epoch invalidates F"
@@ -1047,7 +1084,8 @@ fn preexisting_target_grid_rejects_a_changed_outer_affine_inside_same_reader_til
     // The rightmost pixel is 1/8 versus 5/8 covered, though every
     // integer reader tile and target prefix is identical.
     assert!(areas[0].hi < 0.2 && areas[1].lo > 0.6, "{areas:?}");
-    let [before, after] = maps.map(|map| prepare_run_scene(&run, map, 17, |_| Some(1.)).unwrap());
+    let [before, after] =
+        maps.map(|map| prepare_run_scene(&run, map, CANVAS, 17, |_| Some(1.)).unwrap());
     let collisions: Vec<_> = before
         .glasses
         .iter()
@@ -1082,8 +1120,9 @@ fn root_frost_scale_changes_store_evidence_inside_same_filter_reach() {
         elements: vec![piece],
         clip: Rectangle::with_size(Size::new(24., 24.)),
     };
-    let [before, after] =
-        scales.map(|scale| prepare_run_scene(&run, Affine::IDENTITY, 17, |_| Some(scale)).unwrap());
+    let [before, after] = scales.map(|scale| {
+        prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 17, |_| Some(scale)).unwrap()
+    });
     assert_eq!(before.glasses[0].tiles, after.glasses[0].tiles);
     assert_ne!(
         before.glasses[0].exact_version,
@@ -1119,7 +1158,7 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         elements: vec![piece],
         clip: iced_core::Rectangle::with_size(Size::new(16.0, 16.0)),
     };
-    let first = prepare_run_scene(&run, Affine::IDENTITY, 31, |_| None).unwrap();
+    let first = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 31, |_| None).unwrap();
 
     let mut reallocated = run.clone();
     reallocated.elements[0]
@@ -1128,7 +1167,8 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         .as_mut()
         .unwrap()
         .backdrop = crate::runs::GlassBackdrop::Prepared(published(23));
-    let reallocated = prepare_run_scene(&reallocated, Affine::IDENTITY, 99, |_| None).unwrap();
+    let reallocated =
+        prepare_run_scene(&reallocated, Affine::IDENTITY, CANVAS, 99, |_| None).unwrap();
     assert_eq!(
         first.glasses[0].version, reallocated.glasses[0].version,
         "published F ignores both a fresh cache allocation and unrelated root prefix"
@@ -1143,7 +1183,8 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         .as_mut()
         .unwrap()
         .backdrop = crate::runs::GlassBackdrop::Prepared(moved_publication);
-    let moved_frame = prepare_run_scene(&moved_frame, Affine::IDENTITY, 31, |_| None).unwrap();
+    let moved_frame =
+        prepare_run_scene(&moved_frame, Affine::IDENTITY, CANVAS, 31, |_| None).unwrap();
     assert_ne!(
         first.glasses[0].version, moved_frame.glasses[0].version,
         "same immutable F in a different retained reader frame needs a different replay map"
@@ -1152,7 +1193,7 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
     let mut changed = run;
     changed.elements[0].plane.glass.as_mut().unwrap().backdrop =
         crate::runs::GlassBackdrop::Prepared(published(24));
-    let changed = prepare_run_scene(&changed, Affine::IDENTITY, 31, |_| None).unwrap();
+    let changed = prepare_run_scene(&changed, Affine::IDENTITY, CANVAS, 31, |_| None).unwrap();
     assert_ne!(
         first.glasses[0].version, changed.glasses[0].version,
         "a new published source/map/filter semantic version invalidates F"
@@ -1189,7 +1230,7 @@ fn shared_prepare_uses_the_reader_not_an_overflowing_picture_for_b() {
         elements: vec![piece],
         clip: Rectangle::new(Point::ORIGIN, Size::new(200.0, 160.0)),
     };
-    let scene = prepare_run_scene(&run, Affine::IDENTITY, 1, |_| Some(1.0)).unwrap();
+    let scene = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 1, |_| Some(1.0)).unwrap();
     let bounds = scene.glasses[0].tiles.iter().fold(
         Tile::new(i32::MAX, i32::MAX, i32::MIN, i32::MIN),
         |bounds, tile| {
@@ -1228,7 +1269,7 @@ fn shared_prepare_depends_on_nested_reader_not_picture_only_coverage() {
         elements: vec![earlier, later],
         clip: Rectangle::new(Point::ORIGIN, Size::new(1100.0, 32.0)),
     };
-    let picture_only = prepare_run_scene(&run, Affine::IDENTITY, 1, |_| Some(1.0)).unwrap();
+    let picture_only = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 1, |_| Some(1.0)).unwrap();
     assert!(
         picture_only.glasses[1]
             .tiles
@@ -1245,7 +1286,8 @@ fn shared_prepare_depends_on_nested_reader_not_picture_only_coverage() {
         bounds,
         Matrix3d::IDENTITY,
     );
-    let with_reader = prepare_run_scene(&with_reader, Affine::IDENTITY, 1, |_| Some(1.0)).unwrap();
+    let with_reader =
+        prepare_run_scene(&with_reader, Affine::IDENTITY, CANVAS, 1, |_| Some(1.0)).unwrap();
     assert!(
         with_reader.glasses[1]
             .tiles
@@ -1280,7 +1322,7 @@ fn an_appended_reader_keeps_its_original_group_order_for_dependencies() {
         elements: vec![earlier_picture, later_picture, earlier_reader, later_reader],
         clip: Rectangle::with_size(Size::new(16.0, 16.0)),
     };
-    let scene = prepare_run_scene(&run, Affine::IDENTITY, 1, |_| Some(1.0)).unwrap();
+    let scene = prepare_run_scene(&run, Affine::IDENTITY, CANVAS, 1, |_| Some(1.0)).unwrap();
     assert!(
         !scene.glasses[0]
             .tiles
@@ -1317,7 +1359,7 @@ fn reader_regions_skip_empty_picture_roles() {
         elements: vec![reader, picture],
         clip: Rectangle::with_size(Size::new(16.0, 16.0)),
     };
-    let regions = super::reader_piece_regions(&run, &[0, 1], Affine::IDENTITY, 3).unwrap();
+    let regions = super::reader_piece_regions(&run, &[0, 1], Affine::IDENTITY, None).unwrap();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].0, 0, "only the Reader-only role owns B");
 }
@@ -1504,7 +1546,7 @@ fn named_window_plane_samples_the_same_global_grid_at_fractional_scale() {
         sample_owned: None,
         sample_read: None,
         snapshot: None,
-        snapshot_area: None,
+        snapshot_areas: Vec::new(),
         source_clip: None,
         destination_clip: None,
         epoch: 1,
@@ -1840,6 +1882,8 @@ fn cache_lifetime_scene(
 ) -> (RunScene, Plan) {
     let scene = RunScene {
         glasses: vec![RunGlass {
+            inputs: Vec::new(),
+            output_extra_bytes: 0,
             identity: crate::TextureCache::new().id(),
             pieces: Vec::new(),
             tiles: Vec::new(),

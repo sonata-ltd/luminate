@@ -161,6 +161,89 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     [px[0], px[1], px[2], px[3]]
 }
 
+fn check_distant_shadow(renderer: Renderer) {
+    let _runs = CompositionRuns::enabled();
+    let source = TextureCache::new();
+    let mut window = Harness::with_renderer(Size::new(1.0, 1.0), renderer);
+    let scene = |mapping, filters| {
+        stack![
+            cached(source.clone(), shape().width(1.).height(1.).fill(RED)),
+            shape().width(1.).height(1.).fill(Color::WHITE),
+            frosted(source.clone())
+                .with_mapping(mapping)
+                .filter(filters)
+                .width(1.)
+                .height(1.),
+        ]
+    };
+    let origin = iced_texture_cache::effect::SourceMapping::AsDrawn;
+    let shadow = |offset| Filter::DropShadow(DropShadow::new(offset, Color::BLACK));
+    // A named source becomes readable at the next frame boundary.
+    window.frame(scene(
+        origin,
+        FilterList::new([shadow(Vector::new(16., 0.))]),
+    ));
+    for offset in [
+        Vector::new(16., 0.),
+        Vector::new(8192., 0.),
+        Vector::new(-8192., 8192.),
+        Vector::new(1_000_000., 1_000_000.),
+    ] {
+        let frame = window.frame(scene(origin, FilterList::new([shadow(offset)])));
+        assert_eq!(frame, [255, 0, 0, 255], "shadow offset {offset:?}");
+    }
+    // The original is outside the pane. Two shadows carry its alpha across
+    // the diagonal in separate stages. Only the final shadow reaches (0,0).
+    let filters = FilterList::new([
+        shadow(Vector::new(32768., 0.)),
+        Filter::DropShadow(DropShadow::new(
+            Vector::new(0., 32768.),
+            Color::from_rgb8(0, 255, 0),
+        )),
+    ]);
+    let remote =
+        iced_texture_cache::effect::Mapping::with_translation(Vector::new(-32768., -32768.));
+    let frame = window.frame(scene(remote.into(), filters));
+    assert_eq!(frame, [0, 255, 0, 255], "two contributing distant shadows");
+    // One magnified 1×1 source supplies both the translucent foreground and
+    // a genuinely contributing shadow sample far away in the device lattice.
+    let mapping =
+        iced_texture_cache::effect::Mapping::new(iced_animate::transform::Homography::from(
+            iced_animate::transform::Affine::new(1. / 65536., -1., 0., 1., 0.75, 0.5),
+        ))
+        .unwrap();
+    let shifted = |offset| {
+        FilterList::new([
+            Filter::Opacity(0.5),
+            Filter::DropShadow(DropShadow::new(
+                Vector::new(offset, offset),
+                Color::from_rgb8(0, 255, 0),
+            )),
+        ])
+    };
+    let near = window.frame(scene(mapping.into(), shifted(4.)));
+    assert!(near[1] > near[2] && near[0] > near[2], "{near:?}");
+    assert_eq!(window.frame(scene(mapping.into(), shifted(32768.))), near);
+}
+
+#[test]
+fn distant_shadow_preserves_foreground() {
+    check_distant_shadow(headless_tiny_skia());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_distant_shadow_preserves_foreground() {
+    let renderer = iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(16.0),
+        Some("wgpu"),
+    ))
+    .expect("a GPU adapter is available");
+    check_distant_shadow(renderer);
+}
+
 /// D20: Frosted consumes the same source-owned frame-boundary version as a
 /// named Backdrop read. The first unavailable version is transparent, and a
 /// source repaint becomes visible only after the following boundary; the
@@ -197,6 +280,117 @@ fn frosted_reads_the_boundary_snapshot_not_the_live_source() {
         [0, 0, 255, 255],
         "the next boundary publishes blue"
     );
+}
+
+#[test]
+fn retained_frosted_tracks_live_opacity_and_reuses_the_settled_frame() {
+    use iced_animate::{Curve, Motion, MotionKey, SpringParams};
+
+    let source = TextureCache::new();
+    let group = TextureCache::new();
+    let motion = Motion::new();
+    let key = MotionKey::unique();
+    let spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(160)));
+    let scene = |target| {
+        motion.host(stack![
+            cached(source.clone(), shape().width(1).height(1).fill(RED)),
+            shape().width(1).height(1).fill(Color::WHITE),
+            cached(
+                group.clone(),
+                frosted(source.clone())
+                    .filter(Filter::Brightness(1.0))
+                    .opacity(motion.to(key, spring, target))
+            )
+        ])
+    };
+
+    let mut harness = Harness::new(Size::new(1.0, 1.0));
+    harness.frame(scene(1.0));
+    assert_eq!(harness.frame(scene(1.0)), [255, 0, 0, 255]);
+    let mut saw_intermediate = false;
+    for _ in 0..64 {
+        let frame = harness.frame(scene(0.2));
+        let opacity = motion.to(key, spring, 0.2).get();
+        let white = ((1.0 - opacity) * 255.0).round() as u8;
+        assert!(
+            frame[1].abs_diff(white) <= 1 && frame[2].abs_diff(white) <= 1,
+            "opacity {opacity} over white produced {frame:?}"
+        );
+        saw_intermediate |= (0.21..0.99).contains(&opacity);
+    }
+    assert!(saw_intermediate);
+    let records = group.record_count();
+    assert_eq!(harness.frame(scene(0.2)), [255, 204, 204, 255]);
+    assert_eq!(group.record_count(), records);
+}
+
+#[test]
+fn retained_frosted_tracks_filter_radius_corners_and_effect_presence() {
+    let source = TextureCache::new();
+    let group = TextureCache::new();
+    let scene = |brightness: Option<f32>, radius, corners| {
+        let pane = frosted(source.clone())
+            .radius(radius)
+            .border_radius(corners);
+        let pane = match brightness {
+            Some(value) => pane.filter(Filter::Brightness(value)),
+            None => pane,
+        };
+        stack![
+            cached(source.clone(), shape().width(16).height(16).fill(RED)),
+            shape().width(16).height(16).fill(Color::WHITE),
+            cached(group.clone(), pane)
+        ]
+    };
+
+    let mut harness = Harness::new(Size::new(16.0, 16.0));
+    harness.frame(scene(Some(1.0), 0.0, 0.0));
+    let red = harness.frame(scene(Some(1.0), 0.0, 0.0));
+    assert_eq!(pixel(&red, 16, 0, 0), [255, 0, 0, 255]);
+    let black = harness.frame(scene(Some(0.0), 0.0, 0.0));
+    assert_eq!(pixel(&black, 16, 0, 0), [0, 0, 0, 255]);
+    let blurred = harness.frame(scene(Some(0.0), 2.0, 0.0));
+    let edge = pixel(&blurred, 16, 0, 0)[0];
+    assert!(edge > 0 && edge < 255);
+    let rounded = harness.frame(scene(Some(0.0), 2.0, 8.0));
+    assert_eq!(pixel(&rounded, 16, 0, 0), [255; 4]);
+    assert_eq!(pixel(&rounded, 16, 8, 8), pixel(&blurred, 16, 8, 8));
+    let records = group.record_count();
+    assert_eq!(harness.frame(scene(Some(0.0), 2.0, 8.0)), rounded);
+    assert_eq!(group.record_count(), records);
+    let empty = harness.frame(scene(None, 0.0, 8.0));
+    assert_eq!(pixel(&empty, 16, 8, 8), [255; 4]);
+    assert_eq!(harness.frame(scene(Some(1.0), 0.0, 0.0)), red);
+}
+
+#[test]
+fn retained_frosted_keeps_the_slots_of_two_panes_that_trade_visibility() {
+    let source = TextureCache::new();
+    let group = TextureCache::new();
+    let pane = |active| {
+        let pane = frosted(source.clone()).width(1).height(1);
+        if active {
+            pane.filter(Filter::Brightness(1.0))
+        } else {
+            pane
+        }
+    };
+    let scene = |left: bool| {
+        stack![
+            cached(source.clone(), shape().width(2).height(1).fill(RED)),
+            shape().width(2).height(1).fill(Color::WHITE),
+            cached(group.clone(), row![pane(left), pane(!left)])
+        ]
+    };
+
+    let mut harness = Harness::new(Size::new(2.0, 1.0));
+    harness.frame(scene(true));
+    let left = harness.frame(scene(true));
+    assert_eq!(pixel(&left, 2, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&left, 2, 1, 0), [255; 4]);
+    let right = harness.frame(scene(false));
+    assert_eq!(pixel(&right, 2, 0, 0), [255; 4]);
+    assert_eq!(pixel(&right, 2, 1, 0), [255, 0, 0, 255]);
 }
 
 /// D20 draw order cannot choose a source version. The white cover prevents

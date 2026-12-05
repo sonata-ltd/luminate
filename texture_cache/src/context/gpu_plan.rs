@@ -16,9 +16,9 @@
 //!   belonging to each region (`coverage::sampled`). The GPU folds the
 //!   regions with the samples and the destination.
 //! - Every other pixel is covered wholly or not at all by each element, in
-//!   one order. The GPU finds which, and the order, by testing the pixel's
-//!   centre against the element's lines and chords and against the depth
-//!   lines of its pairs, in fixed point. The test is exact for such a pixel:
+//!   one order. The GPU tests coverage at the pixel centre against each
+//!   element's lines and chords. The planner resolves the pairs' depth
+//!   lines in the same tile-local fixed point. Both tests are exact here:
 //!   - inside an element's chord polygon, every one of its lines is at
 //!     least half a pixel from the centre (the polygon is convex and no
 //!     boundary touches the pixel), so its value is at least ½;
@@ -47,6 +47,7 @@
     clippy::too_many_lines // one plan, built top to bottom
 )]
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use num_traits::{ToPrimitive, Zero};
@@ -103,10 +104,10 @@ pub(crate) struct GpuPlan {
     pub(crate) elements: Vec<(usize, [u32; 4])>,
     /// The data texture's texels, by section (`sections`).
     pub(crate) texels: Vec<[u32; 4]>,
-    /// Where each section starts: tiles, entries, lines, matrix, records,
+    /// Where each section starts: tiles, entries, lines, orders, records,
     /// regions, members.
     pub(crate) sections: [u32; 7],
-    /// Whether any captured tile has exact depth lines (tile flag2).
+    /// Whether any captured tile has pixel-dependent depth ranks (tile flag2).
     #[cfg(feature = "wgpu")]
     pub(crate) has_depth: bool,
     /// Every pixel has precisely one whole covering element.
@@ -601,6 +602,149 @@ fn exact_regions(context: &Context, px: i32, py: i32) -> Option<PixelRegions> {
     }
 }
 
+type TileEntry = (usize, Vec<[u32; 4]>);
+
+struct TileDepth<'a> {
+    context: &'a Context,
+    origin: [i32; 2],
+    corner: (f64, f64),
+    size: (i64, i64),
+}
+
+#[derive(Clone, Copy)]
+enum RelativeOrder {
+    Earlier,
+    Later,
+    Crossing([u32; 4]),
+}
+
+fn line_holds(line: [u32; 4], x: i32, y: i32) -> bool {
+    let [a, b, c, _] = line.map(|v| i64::from(v as i32));
+    a * i64::from(2 * x + 1) + b * i64::from(2 * y + 1) + c >= 0
+}
+
+// Distinct ranks prove a total order (a tournament with scores 0..n-1
+// is transitive). Validate before modifying the list.
+fn apply_ranks<T>(list: &mut [T], mut ranks: Vec<usize>) -> bool {
+    let mut seen = vec![false; list.len()];
+    for &rank in &ranks {
+        if std::mem::replace(&mut seen[rank], true) {
+            return false;
+        }
+    }
+    for i in 0..list.len() {
+        while ranks[i] != i {
+            let j = ranks[i];
+            list.swap(i, j);
+            ranks.swap(i, j);
+        }
+    }
+    true
+}
+
+impl TileDepth<'_> {
+    // a precedes b in painting order. Keep that tie break for coplanar
+    // elements, including independent painting blocks.
+    fn pair(&self, a: usize, b: usize) -> RelativeOrder {
+        let Some(w) = self.context.pair(a.min(b), a.max(b)) else {
+            return RelativeOrder::Earlier;
+        };
+        let line = to_plan(w.coefficients(), self.origin);
+        let oriented = if a < b { line } else { line.map(|v| -v) };
+        match normalised(oriented) {
+            Err(true) => RelativeOrder::Earlier,
+            Err(false) => RelativeOrder::Later,
+            Ok(line) => {
+                let (lo, hi) = range(
+                    line,
+                    self.corner.0,
+                    self.corner.1,
+                    self.size.0 as f64,
+                    self.size.1 as f64,
+                );
+                if lo > 1e-9 {
+                    RelativeOrder::Earlier
+                } else if hi < -1e-9 {
+                    RelativeOrder::Later
+                } else {
+                    RelativeOrder::Crossing(fixed(line, self.corner))
+                }
+            }
+        }
+    }
+
+    // Start with painting ranks. Every constant inversion moves its two
+    // endpoints one place. Disjoint footprints can make the tile-wide
+    // comparisons cyclic even though each pixel has a total order.
+    fn sort_constant(&self, list: &mut [TileEntry]) -> bool {
+        let mut ranks: Vec<usize> = (0..list.len()).collect();
+        for (a, &(ea, _)) in list.iter().enumerate() {
+            for (b, &(eb, _)) in list.iter().enumerate().skip(a + 1) {
+                if self.context.elements[ea].block != self.context.elements[eb].block {
+                    break;
+                }
+                match self.pair(ea, eb) {
+                    RelativeOrder::Earlier => {}
+                    RelativeOrder::Later => {
+                        ranks[a] += 1;
+                        ranks[b] -= 1;
+                    }
+                    RelativeOrder::Crossing(_) => return false,
+                }
+            }
+        }
+        apply_ranks(list, ranks)
+    }
+
+    // A tile has at most 256 different whole-pixel orders. A byte per
+    // pixel selects a shared rank vector, so storage is bounded by the
+    // number of entries times the fixed tile area, even for dense crossings.
+    fn mixed(
+        &self,
+        list: &[TileEntry],
+        marks: &Marks,
+        origin: (usize, usize),
+        orders: &mut Vec<u32>,
+    ) {
+        let start = orders.len();
+        orders.resize(start + 64, 0);
+        let mut distinct = HashMap::new();
+        for dy in 0..self.size.1 as i32 {
+            for dx in 0..self.size.0 as i32 {
+                if marks.get(origin.0 + dx as usize, origin.1 + dy as usize) {
+                    continue;
+                }
+                let mut present: Vec<usize> = (0..list.len())
+                    .filter(|&i| list[i].1.iter().all(|&line| line_holds(line, dx, dy)))
+                    .collect();
+                present.sort_unstable_by(|&l, &m| {
+                    if l == m {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    let (a, b) = (l.min(m), l.max(m));
+                    let earlier = match self.pair(list[a].0, list[b].0) {
+                        RelativeOrder::Earlier => true,
+                        RelativeOrder::Later => false,
+                        RelativeOrder::Crossing(line) => line_holds(line, dx, dy),
+                    };
+                    if earlier { l.cmp(&m) } else { m.cmp(&l) }
+                });
+                let next = distinct.len() as u32;
+                let order = *distinct.entry(present).or_insert_with_key(|present| {
+                    let base = orders.len();
+                    orders.resize(base + list.len(), 0);
+                    for (rank, &i) in present.iter().enumerate() {
+                        orders[base + i] = rank as u32;
+                    }
+                    next
+                });
+                let bit = (dy * TILE + dx) as usize;
+                orders[start + bit / 4] |= order << (8 * (bit % 4));
+            }
+        }
+    }
+}
+
 /// Builds the plan of `context`'s elements over the device pixels
 /// `origin`, `size`.
 pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuPlan {
@@ -644,11 +788,46 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
         }
     }
 
+    // Try one order for the entire view before considering individual
+    // tiles. Only prepared depth pairs can invert painting order.
+    let mut indices: Vec<_> = (0..shapes.len()).collect();
+    indices.sort_unstable_by_key(|&i| {
+        let e = &context.elements[i];
+        std::cmp::Reverse((e.block, e.painting, i))
+    });
+    let local_depth = has_depth_pairs && {
+        let view = TileDepth {
+            context,
+            origin,
+            corner: (0., 0.),
+            size: (width as i64, height as i64),
+        };
+        let mut paint = vec![0; indices.len()];
+        for (i, &element) in indices.iter().enumerate() {
+            paint[element] = i;
+        }
+        let mut rank: Vec<_> = (0..indices.len()).collect();
+        let constant = context.depth_pairs().all(|(i, j, _)| {
+            let (a, b) = (paint[i].min(paint[j]), paint[i].max(paint[j]));
+            match view.pair(indices[a], indices[b]) {
+                RelativeOrder::Earlier => {}
+                RelativeOrder::Later => {
+                    rank[a] += 1;
+                    rank[b] -= 1;
+                }
+                RelativeOrder::Crossing(_) => return false,
+            }
+            true
+        });
+        !constant || !apply_ranks(&mut indices, rank)
+    };
+
     let tiles_x = size[0].div_ceil(TILE as u32);
     let tiles_y = size[1].div_ceil(TILE as u32);
     // Per tile: the elements whose box meets it.
     let mut per_tile: Vec<Vec<usize>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
-    for (index, shape) in shapes.iter().enumerate() {
+    for index in indices {
+        let shape = &shapes[index];
         if shape.empty || shape.bbox[2] <= shape.bbox[0] || shape.bbox[3] <= shape.bbox[1] {
             continue;
         }
@@ -663,7 +842,7 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
     let mut tiles: Vec<[u32; 4]> = Vec::with_capacity(4 * per_tile.len());
     let mut entries: Vec<[u32; 4]> = Vec::new();
     let mut lines: Vec<[u32; 4]> = Vec::new();
-    let mut matrix: Vec<u32> = Vec::new();
+    let mut orders: Vec<u32> = Vec::new();
     let mut records: Vec<[u32; 4]> = Vec::new();
     let mut regions: Vec<[u32; 4]> = Vec::new();
     let mut members: Vec<u32> = Vec::new();
@@ -696,63 +875,17 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
                 }
                 list.push((index, kept));
             }
-            // Front to back by painting order; depth lines decide the rest.
-            list.sort_by(|(i, _), (j, _)| {
-                let (ei, ej) = (&context.elements[*i], &context.elements[*j]);
-                ej.block
-                    .cmp(&ei.block)
-                    .then(ej.painting.cmp(&ei.painting))
-                    .then(j.cmp(i))
-            });
             let count = list.len();
-            // A zero matrix entry keeps position order, 2 puts the later
-            // position in front, and 3 + k refers to depth line `k`.
-            // Only tiles where a depth pair can change position order need
-            // any matrix storage.
-            let matrix_start = matrix.len();
-            let depth_count = if has_depth_pairs { count } else { 0 };
-            for a in 0..depth_count {
-                for b in a + 1..count {
-                    let (ea, eb) = (list[a].0, list[b].0);
-                    if context.elements[ea].block != context.elements[eb].block {
-                        break;
-                    }
-                    let (lo_e, hi_e) = (ea.min(eb), ea.max(eb));
-                    if !context.has_pair(lo_e, hi_e) {
-                        continue;
-                    }
-                    // Oriented so that the earlier position is in front
-                    // where it is ≥ 0.
-                    let entry = match context.pair(lo_e, hi_e) {
-                        None => 1,
-                        Some(w) => {
-                            let line = to_plan(w.coefficients(), origin);
-                            let line = if ea == lo_e { line } else { line.map(|v| -v) };
-                            match normalised(line) {
-                                Err(true) => 1,
-                                Err(false) => 2,
-                                Ok(line) => {
-                                    let (lo, hi) = range(line, oxf, oyf, tw as f64, th as f64);
-                                    if lo > eps {
-                                        1
-                                    } else if hi < -eps {
-                                        2
-                                    } else {
-                                        lines.push(fixed(line, (oxf, oyf)));
-                                        3 + (lines.len() as u32 - 1)
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    if entry == 1 {
-                        continue;
-                    }
-                    if matrix.len() == matrix_start {
-                        matrix.resize(matrix_start + count * count, 0);
-                    }
-                    matrix[matrix_start + a * count + b] = entry;
-                }
+            let order_start = orders.len();
+            let depth = TileDepth {
+                context,
+                origin,
+                corner: (oxf, oyf),
+                size: (tw, th),
+            };
+            let any = local_depth && !depth.sort_constant(&mut list);
+            if any {
+                depth.mixed(&list, &marks, (ox as usize, oy as usize), &mut orders);
             }
             let entry_start = entries.len() as u32;
             let mut no_lines = true;
@@ -761,7 +894,6 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
                 entries.push([*index as u32, lines.len() as u32, kept.len() as u32, 0]);
                 lines.extend(kept.iter().copied());
             }
-            let any = matrix.len() != matrix_start;
             // The tile's cut pixels, in bit order.
             let record_start = records.len() as u32;
             let mut mask = [0_u32; 8];
@@ -822,7 +954,7 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
                 }
             }
             let simple = mask == [0; 8] && no_lines && !any;
-            tiles.push([entry_start, count as u32, matrix_start as u32, record_start]);
+            tiles.push([entry_start, count as u32, order_start as u32, record_start]);
             tiles.push([u32::from(simple) | (u32::from(any) << 1), 0, 0, 0]);
             tiles.push([mask[0], mask[1], mask[2], mask[3]]);
             tiles.push([mask[4], mask[5], mask[6], mask[7]]);
@@ -861,7 +993,7 @@ pub(crate) fn build(context: &Context, origin: [i32; 2], size: [u32; 2]) -> GpuP
         tiles,
         entries,
         lines,
-        pack(&matrix),
+        pack(&orders),
         records,
         regions,
         pack(&members),
@@ -1102,11 +1234,7 @@ impl GpuPlan {
     }
 
     fn holds(&self, line: u32, d: (i32, i32)) -> bool {
-        let l = self.datum(self.sections[2] + line).map(|v| v as i32);
-        i64::from(l[0]) * i64::from(2 * d.0 + 1)
-            + i64::from(l[1]) * i64::from(2 * d.1 + 1)
-            + i64::from(l[2])
-            >= 0
+        line_holds(self.datum(self.sections[2] + line), d.0, d.1)
     }
 
     /// Plan pixel `(x, y)` (from the plan's origin), as the GPU reads it
@@ -1160,29 +1288,12 @@ impl GpuPlan {
         if flags & 2 == 0 {
             return PlanPixel::Whole(present.iter().map(|&i| entry(i)[0]).collect());
         }
-        // Depth lines: order by how many of the others each is in front of.
-        let front = |l: u32, m: u32| {
-            let (a, b) = (l.min(m), l.max(m));
-            let at = tile[2] + a * count + b;
-            let code = self.datum(self.sections[3] + at / 4)[(at % 4) as usize];
-            let first = match code {
-                2 => false,
-                c if c >= 3 => self.holds(c - 3, d),
-                _ => true,
-            };
-            first == (l == a)
-        };
-        let mut ranked: Vec<(usize, u32)> = present
-            .iter()
-            .map(|&m| {
-                (
-                    present.iter().filter(|&&l| l != m && front(l, m)).count(),
-                    m,
-                )
-            })
-            .collect();
-        ranked.sort_unstable();
-        PlanPixel::Whole(ranked.iter().map(|&(_, i)| entry(i)[0]).collect())
+        let word = |at: u32| self.datum(self.sections[3] + at / 4)[(at % 4) as usize];
+        let order = (word(tile[2] + bit / 4) >> (8 * (bit % 4))) & 255;
+        let base = tile[2] + 64 + order * count;
+        let mut present = present;
+        present.sort_unstable_by_key(|&i| word(base + i));
+        PlanPixel::Whole(present.iter().map(|&i| entry(i)[0]).collect())
     }
 }
 

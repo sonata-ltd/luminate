@@ -318,7 +318,7 @@ mod tests {
                 sample_owned: None,
                 sample_read: None,
                 snapshot: None,
-                snapshot_area: None,
+                snapshot_areas: Vec::new(),
                 source_clip: None,
                 destination_clip: None,
                 epoch: 1,

@@ -57,9 +57,9 @@ pub(crate) struct TransformEnds {
     pub(crate) from: Start,
     pub(crate) to: TransformList,
     pub(crate) run: u64,
-    /// The progress this run comes to rest at — `1`, or `0` after an even
-    /// number of alternating repetitions — published with the ends so that
-    /// a target read never pairs these ends with another run's progress.
+    /// The progress this run comes to rest at: `1`, or the progress where
+    /// an even alternating cycle began. Published with the ends so that a
+    /// target read never pairs these ends with another run's progress.
     pub(crate) rest: f32,
 }
 

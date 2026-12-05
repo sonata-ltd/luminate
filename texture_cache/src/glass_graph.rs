@@ -410,7 +410,7 @@ pub(crate) enum ResolveError {
         glass: usize,
         tile: Tile,
     },
-    /// Every glass has one nonempty coherent reader rectangle.
+    /// Every glass needs a nonempty output footprint.
     EmptyReaderRegion {
         identity: crate::TextureCacheId,
     },
@@ -418,7 +418,7 @@ pub(crate) enum ResolveError {
     ReaderBudget {
         identity: crate::TextureCacheId,
     },
-    /// Prepared tiles must be precisely `Tile::grid(full_reader_bbox)`:
+    /// Prepared tiles must cover every declared filter input window exactly:
     /// neither a gap nor an overlap may silently alter filter input.
     NonCoherentTiles {
         glass: usize,
@@ -587,7 +587,6 @@ pub(crate) fn named_source_plane(
         plane.sample_owned = named.sample_owned;
         plane.sample_read = named.sample_read;
         plane.snapshot.clone_from(&named.snapshot);
-        plane.snapshot_area.clone_from(&named.snapshot_area);
         return Ok(plane);
     };
     if !(named.source_scale.is_finite()
@@ -640,11 +639,87 @@ pub(crate) fn named_source_plane(
     plane.sample_owned = named.sample_owned;
     plane.sample_read = named.sample_read;
     plane.snapshot.clone_from(&named.snapshot);
-    plane.snapshot_area.clone_from(&named.snapshot_area);
     Ok(plane)
 }
 
-/// Each split reader piece's device bbox grown by the complete filter reach.
+/// Clip each filter input branch before joining it to the coherent B picture.
+/// F has its own output region, so a shadow-only reader need not retain
+/// the empty span from the source to that reader.
+fn input_windows(pane: Tile, plan: &crate::effect::FrostPlan, sources: &[Tile]) -> Vec<Tile> {
+    // Plan returns nonoverlapping windows in the absolute reader lattice.
+    plan.inputs(pane.texels())
+        .into_iter()
+        .filter_map(|input| {
+            sources
+                .iter()
+                .filter_map(|source| {
+                    let x0 = input.x0.max(i64::from(source.x0));
+                    let y0 = input.y0.max(i64::from(source.y0));
+                    let x1 = input.x1.min(i64::from(source.x1));
+                    let y1 = input.y1.min(i64::from(source.y1));
+                    (x0 < x1 && y0 < y1)
+                        .then(|| Tile::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32))
+                })
+                .reduce(Tile::union)
+        })
+        .collect()
+}
+
+/// Choose contiguous storage for small gaps and stream widely separated
+/// windows. Both representations use the same absolute texel coordinates.
+pub(crate) fn storage_windows(
+    pane: Tile,
+    plan: &crate::effect::FrostPlan,
+    sources: &[Tile],
+) -> Vec<Tile> {
+    let windows = input_windows(pane, plan, sources);
+    let Some(region) = windows.iter().copied().reduce(Tile::union) else {
+        return vec![pane];
+    };
+    let retained = windows
+        .iter()
+        .try_fold(0_u64, |n, r| n.checked_add(r.rgba8_bytes()?));
+    if region
+        .rgba8_bytes()
+        .zip(retained)
+        .is_some_and(|(bytes, retained)| bytes.saturating_sub(retained) <= 16 * 1024)
+    {
+        vec![region]
+    } else {
+        windows
+    }
+}
+
+fn input_region(pane: Tile, plan: &crate::effect::FrostPlan, sources: &[Tile]) -> Tile {
+    input_windows(pane, plan, sources)
+        .into_iter()
+        .reduce(Tile::union)
+        .unwrap_or(pane)
+}
+
+/// The selected source placement maps its whole normalized grid, including
+/// when the storage window is only one part of that grid.
+fn named_input_region(
+    pane: Tile,
+    glass: &crate::runs::GlassPlane,
+    plan: &crate::effect::FrostPlan,
+    to_device: Affine,
+) -> Result<Tile, ResolveError> {
+    if glass.mirror || plan.reach() == 0 {
+        return Ok(pane);
+    }
+    let crate::runs::GlassBackdrop::Named(named) = &glass.backdrop else {
+        return Err(ResolveError::InvalidFilter);
+    };
+    let source = named_source_plane(named)?;
+    let sources = crate::context::exact_elements(&[source], to_device);
+    Ok(sources.first().map_or(pane, |source| {
+        let [x0, y0, x1, y1] = source.footprint.bbox;
+        input_region(pane, plan, &[Tile::new(x0, y0, x1, y1)])
+    }))
+}
+
+/// Each split reader piece's device footprint, or its required named input.
 /// Tiled named inputs use this to choose the selected cache window whose
 /// recorded gutter covers a coherent B texel; overlaps are the same global
 /// source texels and are resolved as replacement, never alpha-over twice.
@@ -652,7 +727,7 @@ pub(crate) fn reader_piece_regions(
     run: &Run,
     pieces: &[usize],
     to_device: Affine,
-    reach: i32,
+    plan: Option<&crate::effect::FrostPlan>,
 ) -> Result<Vec<(usize, Tile)>, ResolveError> {
     // The bounding box of a footprint does not depend on depth or the
     // other planes in the run. Certify only the requested Readers here.
@@ -686,9 +761,18 @@ pub(crate) fn reader_piece_regions(
         .map(|element| {
             let [x0, y0, x1, y1] = element.footprint.bbox;
             let region = Tile::new(x0, y0, x1, y1);
-            region
-                .grown(reach)
-                .map(|tile| (indices[element.plane], tile))
+            let index = indices[element.plane];
+            let region = if let Some(plan) = plan {
+                let glass = run.elements[index]
+                    .plane
+                    .glass
+                    .as_ref()
+                    .ok_or(ResolveError::InvalidFilter)?;
+                named_input_region(region, glass, plan, to_device)?
+            } else {
+                region
+            };
+            Ok::<_, ResolveError>((index, region))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if out.is_empty() {
@@ -720,7 +804,7 @@ pub(crate) fn reader_region(
     pieces: &[usize],
     to_device: Affine,
 ) -> Result<Tile, ResolveError> {
-    let mut regions = reader_piece_regions(run, pieces, to_device, 0)?.into_iter();
+    let mut regions = reader_piece_regions(run, pieces, to_device, None)?.into_iter();
     let (_, first) = regions.next().ok_or(ResolveError::InvalidPicture {
         region: Tile::new(0, 0, 0, 0),
         bytes: 0,
@@ -1025,16 +1109,20 @@ impl ReaderBudget {
 
     fn tiles(
         &mut self,
-        region: Tile,
+        regions: &[Tile],
         identity: crate::TextureCacheId,
     ) -> Result<Vec<RunTile>, ResolveError> {
-        let count = region.grid_count();
+        let count = regions
+            .iter()
+            .try_fold(0_u64, |n, r| n.checked_add(r.grid_count()))
+            .ok_or(ResolveError::ReaderBudget { identity })?;
         if count == 0 {
             return Err(ResolveError::EmptyReaderRegion { identity });
         }
         let tile_metadata = (size_of::<RunTile>() + size_of::<(Tile, Vec<usize>)>()) as u64;
-        let cost = region
-            .rgba8_bytes()
+        let cost = regions
+            .iter()
+            .try_fold(0_u64, |n, r| n.checked_add(r.rgba8_bytes()?))
             .zip(count.checked_mul(tile_metadata))
             .and_then(|(image, tiles)| image.checked_add(tiles));
         self.charge(cost, identity)?;
@@ -1055,9 +1143,13 @@ pub(crate) struct RunGlass {
     pub(crate) identity: crate::TextureCacheId,
     /// Painting-order indices in `Run::elements` belonging to this plane.
     pub(crate) pieces: Vec<usize>,
-    /// Its full reader-needed region (visible output grown by filter reach),
+    /// Its clipped filter input region,
     /// partitioned on the reader lattice's 16-texel grid.
     pub(crate) tiles: Vec<RunTile>,
+    /// Additional RGBA8 storage when F is larger than its clipped B input.
+    output_extra_bytes: u64,
+    /// Disjoint B input windows on the common reader lattice.
+    pub(crate) inputs: Vec<Tile>,
     /// Plane geometry/place, named source/root content and filter inputs
     /// condensed by the backend preparer. The graph hashes the effective
     /// exclusion members' versions separately for each plan node.
@@ -1182,14 +1274,20 @@ impl RunScene {
                     )
                 },
             );
-            let expected = bounds.grid_count();
+            let inputs = if prepared.inputs.is_empty() {
+                std::slice::from_ref(&bounds)
+            } else {
+                &prepared.inputs
+            };
+            let expected = inputs.iter().map(|input| input.grid_count()).sum();
             let actual = prepared.tiles.len();
-            // Duplicates were rejected above. One exact intersection per
-            // supplied cell and the full cell count prove complete coverage.
+            // Duplicates were rejected above. Each input is a disjoint rectangle.
             if actual as u64 != expected
                 || prepared.tiles.iter().any(|prepared| {
                     let tile = prepared.tile;
-                    tile != bounds.cut_cell(Tile::cell_start(tile.x0), Tile::cell_start(tile.y0))
+                    !inputs.iter().any(|input| {
+                        tile == input.cut_cell(Tile::cell_start(tile.x0), Tile::cell_start(tile.y0))
+                    })
                 })
             {
                 return Err(ResolveError::NonCoherentTiles {
@@ -1241,6 +1339,7 @@ impl RunScene {
 pub(crate) fn prepare_run_scene(
     run: &Run,
     to_device: Affine,
+    prefix: Tile,
     root_version: impl Into<RootVersion>,
     source_scale: impl Fn(crate::TextureCacheId) -> Option<f32>,
 ) -> Result<RunScene, ResolveError> {
@@ -1251,6 +1350,14 @@ pub(crate) fn prepare_run_scene(
     // coverage is an ordinary picture contribution and needs no nested F).
     let grouped = prepare_group_planes(run)?;
     let exact = crate::context::exact_elements(&grouped.planes, to_device);
+    // The root input includes both the captured destination and run planes
+    // that can draw beyond that destination's storage window.
+    let root_sources: Vec<_> = std::iter::once(prefix)
+        .chain(exact.iter().map(|element| {
+            let [x0, y0, x1, y1] = element.footprint.bbox;
+            Tile::new(x0, y0, x1, y1)
+        }))
+        .collect();
     // Reader roles can be appended after every Picture, but equal-depth
     // dependencies follow the group's original painting position.
     let mut painting_order: Vec<_> = (0..exact.len()).collect();
@@ -1428,17 +1535,18 @@ pub(crate) fn prepare_run_scene(
             | crate::runs::GlassBackdrop::NamedPrepared(_)
             | crate::runs::GlassBackdrop::NamedTransparent => 1.0,
         };
-        let reach = if matches!(
+        let plan = if matches!(
             payload.backdrop,
             crate::runs::GlassBackdrop::Prepared(_)
                 | crate::runs::GlassBackdrop::NamedPrepared(_)
                 | crate::runs::GlassBackdrop::NamedTransparent
         ) {
-            0
+            None
         } else {
-            crate::effect::FrostPlan::resolve(&payload.frost, scale)
-                .ok_or(ResolveError::InvalidFilter)?
-                .reach()
+            Some(
+                crate::effect::FrostPlan::resolve(&payload.frost, scale)
+                    .ok_or(ResolveError::InvalidFilter)?,
+            )
         };
         let piece_elements: Vec<_> = reader_exact
             .iter()
@@ -1498,35 +1606,53 @@ pub(crate) fn prepare_run_scene(
             }
             return Err(ResolveError::EmptyReaderRegion { identity });
         };
-        let mut bounds = pane.footprint.bbox;
-        for element in &piece_elements[1..] {
-            let bbox = element.footprint.bbox;
-            bounds = [
-                bounds[0].min(bbox[0]),
-                bounds[1].min(bbox[1]),
-                bounds[2].max(bbox[2]),
-                bounds[3].max(bbox[3]),
-            ];
+        let [x0, y0, x1, y1] = pane.footprint.bbox;
+        let mut output = Tile::new(x0, y0, x1, y1);
+        let mut piece_inputs = Vec::with_capacity(piece_elements.len());
+        for element in &piece_elements {
+            let [x0, y0, x1, y1] = element.footprint.bbox;
+            let tile = Tile::new(x0, y0, x1, y1);
+            output = output.union(tile);
+            let glass = run.elements[element.plane]
+                .plane
+                .glass
+                .as_ref()
+                .expect("collected reader");
+            let part = match &plan {
+                Some(plan) if matches!(glass.backdrop, crate::runs::GlassBackdrop::Named(_)) => {
+                    named_input_region(tile, glass, plan, to_device)?
+                }
+                _ => tile,
+            };
+            piece_inputs.push(part);
         }
-        let reach = i32::try_from(reach).map_err(|_| ResolveError::InvalidPicture {
-            region: Tile::new(bounds[0], bounds[1], bounds[2], bounds[3]),
-            bytes: 0,
-        })?;
-        let original = Tile::new(bounds[0], bounds[1], bounds[2], bounds[3]);
-        let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
-            bounds[0].checked_sub(reach),
-            bounds[1].checked_sub(reach),
-            bounds[2].checked_add(reach),
-            bounds[3].checked_add(reach),
-        ) else {
-            return Err(ResolveError::InvalidPicture {
-                region: original,
-                bytes: 0,
-            });
+        let inputs = match &plan {
+            Some(plan) if !payload.mirror => {
+                let sources = if matches!(payload.backdrop, crate::runs::GlassBackdrop::Root) {
+                    &root_sources
+                } else {
+                    &piece_inputs
+                };
+                storage_windows(output, plan, sources)
+            }
+            _ => vec![output],
         };
-        bounds = [x0, y0, x1, y1];
-        let region = Tile::new(x0, y0, x1, y1);
-        let mut tiles = budget.tiles(region, identity)?;
+        let region = inputs
+            .iter()
+            .copied()
+            .reduce(Tile::union)
+            .expect("reader inputs");
+        let bounds = [region.x0, region.y0, region.x1, region.y1];
+        let retained = inputs
+            .iter()
+            .try_fold(0_u64, |n, r| n.checked_add(r.rgba8_bytes()?))
+            .ok_or(ResolveError::ReaderBudget { identity })?;
+        let output_extra_bytes = output
+            .rgba8_bytes()
+            .ok_or(ResolveError::ReaderBudget { identity })?
+            .saturating_sub(retained);
+        budget.charge(Some(output_extra_bytes), identity)?;
+        let mut tiles = budget.tiles(&inputs, identity)?;
 
         // A named source is already one selected immutable D19/D20 picture.
         // It is sampled into X's reader lattice over transparent; unrelated
@@ -1538,10 +1664,16 @@ pub(crate) fn prepare_run_scene(
                 | crate::runs::GlassBackdrop::NamedTransparent
                 | crate::runs::GlassBackdrop::Prepared(_)
         ) {
-            tiles.extend(Tile::grid(region).map(|tile| RunTile {
-                tile,
-                behind: Vec::new(),
-            }));
+            tiles.extend(
+                inputs
+                    .iter()
+                    .copied()
+                    .flat_map(Tile::grid)
+                    .map(|tile| RunTile {
+                        tile,
+                        behind: Vec::new(),
+                    }),
+            );
             // Selected-source F is independent of the target prefix and of
             // unrelated run elements. Keep only this plane's exact geometry,
             // operation, filter, selected cache/version and resolved map.
@@ -1584,7 +1716,7 @@ pub(crate) fn prepare_run_scene(
             // Keep recently used standalone blur radii under the normal age
             // policy. Large or partitioned inputs use a single current slot.
             let standalone_blur_radius = (pieces.len() == 1
-                && region.rgba8_bytes().is_some_and(|bytes| bytes <= NAMED_F_BYTE_LIMIT)
+                && output.rgba8_bytes().is_some_and(|bytes| bytes <= NAMED_F_BYTE_LIMIT)
                 && matches!(&payload.backdrop, crate::runs::GlassBackdrop::Named(named) if named.snapshot.is_some())
                 && payload.picture.is_none()
                 && payload.publication.is_none()
@@ -1596,6 +1728,8 @@ pub(crate) fn prepare_run_scene(
                 identity,
                 pieces: pieces.clone(),
                 tiles,
+                inputs,
+                output_extra_bytes,
                 version: digest,
                 exact_version: ExactVersion {
                     standalone_blur_radius,
@@ -1652,7 +1786,7 @@ pub(crate) fn prepare_run_scene(
             index
         });
 
-        for tile in Tile::grid(region) {
+        for tile in inputs.iter().copied().flat_map(Tile::grid) {
             let candidates = behind_elements(
                 &elements,
                 marker_index,
@@ -1693,6 +1827,8 @@ pub(crate) fn prepare_run_scene(
             identity,
             pieces: pieces.clone(),
             tiles,
+            inputs,
+            output_extra_bytes,
             version: digest,
             exact_version: ExactVersion::new(
                 Some(root_version.clone()),
@@ -1920,6 +2056,22 @@ impl Tile {
         Self { x0, y0, x1, y1 }
     }
 
+    pub(crate) fn texels(self) -> iced_animate::filter::chain::TexelRect {
+        iced_animate::filter::chain::TexelRect::new(
+            i64::from(self.x0),
+            i64::from(self.y0),
+            i64::from(self.x1),
+            i64::from(self.y1),
+        )
+    }
+
+    pub(crate) fn contains(self, x: i64, y: i64) -> bool {
+        x >= i64::from(self.x0)
+            && y >= i64::from(self.y0)
+            && x < i64::from(self.x1)
+            && y < i64::from(self.y1)
+    }
+
     pub(crate) fn union(self, other: Self) -> Self {
         Self::new(
             self.x0.min(other.x0),
@@ -1929,19 +2081,24 @@ impl Tile {
         )
     }
 
-    pub(crate) fn grown(self, reach: i32) -> Result<Self, ResolveError> {
-        match (
-            self.x0.checked_sub(reach),
-            self.y0.checked_sub(reach),
-            self.x1.checked_add(reach),
-            self.y1.checked_add(reach),
-        ) {
-            (Some(x0), Some(y0), Some(x1), Some(y1)) => Ok(Self::new(x0, y0, x1, y1)),
-            _ => Err(ResolveError::InvalidPicture {
-                region: self,
-                bytes: 0,
-            }),
-        }
+    pub(crate) fn from_grid(
+        grid: [i32; 2],
+        size: iced_core::Size<u32>,
+    ) -> Result<Self, ResolveError> {
+        let end = |axis: usize, length: u32| {
+            i32::try_from(i64::from(grid[axis]) + i64::from(length)).map_err(|_| {
+                ResolveError::InvalidPicture {
+                    region: Self::new(grid[0], grid[1], grid[0], grid[1]),
+                    bytes: 0,
+                }
+            })
+        };
+        Ok(Self::new(
+            grid[0],
+            grid[1],
+            end(0, size.width)?,
+            end(1, size.height)?,
+        ))
     }
 
     fn rgba8_bytes(self) -> Option<u64> {
@@ -2159,17 +2316,19 @@ impl Plan {
             .glasses
             .iter()
             .map(|glass| {
-                glass
-                    .tiles
-                    .iter()
-                    .try_fold(size_of::<PlanNode>() as u64, |bytes, item| {
+                glass.tiles.iter().try_fold(
+                    glass
+                        .output_extra_bytes
+                        .checked_add(size_of::<PlanNode>() as u64)?,
+                    |bytes, item| {
                         let dependencies =
                             (item.behind.len() as u64).checked_mul(size_of::<usize>() as u64)?;
                         bytes
                             .checked_add(item.tile.rgba8_bytes()?)?
                             .checked_add(size_of::<(Tile, Vec<usize>)>() as u64)?
                             .checked_add(dependencies)
-                    })
+                    },
+                )
             })
             .collect();
         let mut budget = ReaderBudget::default();

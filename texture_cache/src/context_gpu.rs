@@ -100,6 +100,8 @@ pub(crate) struct SegmentStats {
     pub(crate) submissions: u64,
     pub(crate) readbacks: u64,
     pub(crate) wait_ns: u64,
+    pub(crate) sample_preparations: u64,
+    pub(crate) sample_vertices: u64,
     pub(crate) scope_companions: u64,
     pub(crate) scope_bounded_companions: u64,
     pub(crate) scope_native_replays: u64,
@@ -109,6 +111,7 @@ pub(crate) struct SegmentStats {
 thread_local! {
     static SEGMENT_STATS: std::cell::Cell<SegmentStats> = const { std::cell::Cell::new(SegmentStats {
         segments: 0, presents: 0, submissions: 0, readbacks: 0, wait_ns: 0,
+        sample_preparations: 0, sample_vertices: 0,
         scope_companions: 0, scope_bounded_companions: 0, scope_native_replays: 0, scope_native_tile_copies: 0,
     }) };
 }
@@ -128,7 +131,7 @@ pub(crate) fn segment_metrics() -> SegmentStats {
 struct Pending {
     corrector: correction::Corrector,
     primitive: ContextPrimitive,
-    drawn: Drawn,
+    drawn: Arc<Drawn>,
     band: usize,
     target: wgpu::TextureView,
     clip: Rectangle<u32>,
@@ -140,19 +143,21 @@ struct ActiveBand {
     index: usize,
     total: usize,
     pending: Vec<Pending>,
+    // Held across iced's per-present pipeline trim until the next spatial band.
+    prepared: Option<(u64, Arc<Drawn>)>,
 }
 
 impl ActiveBand {
     /// Complete this semantic segment before any later draw can read it.
-    fn finish(self) -> usize {
+    fn finish(&mut self) {
         assert!(
             self.pending.len() + usize::from(self.edges.is_some()) <= 1,
             "each context has its own semantic segment"
         );
-        if let Some(edges) = self.edges {
+        if let Some(edges) = self.edges.take() {
             edges.finish();
         }
-        for pending in self.pending {
+        for pending in self.pending.drain(..) {
             pending.corrector.finish(
                 &pending.primitive,
                 &pending.drawn,
@@ -161,7 +166,6 @@ impl ActiveBand {
                 pending.clip,
             );
         }
-        self.total
     }
 }
 
@@ -180,18 +184,8 @@ pub(crate) fn present_segment(
 ) {
     let _span = crate::timing::cpu_span("context segment present plus correction");
     segment_stats(|s| s.segments += 1);
-    let mut index = 0;
     let mut clear = clear;
-    loop {
-        ACTIVE_BAND.with(|active| {
-            active.borrow_mut().push(ActiveBand {
-                edges: None,
-                index,
-                transferable: identity::transferable(target.texture()),
-                total: 0,
-                pending: Vec::new(),
-            });
-        });
+    for_each_band(target, || {
         {
             let _span = crate::timing::cpu_span("stock segment prepare encode submit");
             renderer.present(clear.take(), target.texture().format(), target, viewport);
@@ -200,10 +194,25 @@ pub(crate) fn present_segment(
             s.presents += 1;
             s.submissions += 1;
         });
-        let active = ACTIVE_BAND.with(|active| active.borrow_mut().pop().expect("active segment"));
-        let total = active.finish();
-        index += 1;
-        if index >= total {
+    });
+}
+
+fn for_each_band(target: &wgpu::TextureView, mut present: impl FnMut()) {
+    let mut band = ActiveBand {
+        edges: None,
+        index: 0,
+        transferable: identity::transferable(target.texture()),
+        total: 0,
+        pending: Vec::new(),
+        prepared: None,
+    };
+    loop {
+        ACTIVE_BAND.with(|active| active.borrow_mut().push(band));
+        present();
+        band = ACTIVE_BAND.with(|active| active.borrow_mut().pop().expect("active segment"));
+        band.finish();
+        band.index += 1;
+        if band.index >= band.total {
             break;
         }
     }
@@ -324,7 +333,7 @@ struct ComposeParams {
     tiles_at: u32,
     entries_at: u32,
     lines_at: u32,
-    matrix_at: u32,
+    orders_at: u32,
     records_at: u32,
     regions_at: u32,
     members_at: u32,
@@ -1309,7 +1318,6 @@ impl ContextPrimitive {
 }
 
 /// One band of rows of a context: its own atlas layout.
-#[derive(Clone)]
 struct Band {
     /// Rows of the plan, `[first, end)`.
     rows: (u32, u32),
@@ -1321,10 +1329,10 @@ struct Band {
 }
 
 /// What one context drew this frame.
-#[derive(Clone)]
 struct Drawn {
     host: bool,
     sample_features: usize,
+    compose_features: usize,
     atlas: wgpu::TextureView,
     mask: wgpu::TextureView,
     mask_texture: wgpu::Texture,
@@ -1370,7 +1378,7 @@ pub(crate) struct ContextPipeline {
     format: wgpu::TextureFormat,
     stride: u64,
     compose_stride: u64,
-    drawn: HashMap<u64, Drawn>,
+    drawn: HashMap<u64, Arc<Drawn>>,
     identity: Option<identity::Pipeline>,
     single_levels: Option<wgpu::TextureView>,
     identity_draws: HashMap<u64, identity::Draw>,
@@ -1564,10 +1572,18 @@ impl Pipeline for ContextPipeline {
 
     fn trim(&mut self) {
         self.identity_draws.clear();
-        for (_, drawn) in self.drawn.drain() {
-            self.atlas_pool.push(drawn.atlas_texture);
-            self.mask_pool.push(drawn.mask_texture);
-            self.data_pool.extend(drawn.data);
+        let retained = ACTIVE_BAND.with(|active| {
+            active
+                .borrow()
+                .last()
+                .and_then(|band| band.prepared.as_ref().map(|(id, _)| *id))
+        });
+        for (id, drawn) in self.drawn.drain() {
+            if Some(id) != retained {
+                self.atlas_pool.push(drawn.atlas_texture.clone());
+                self.mask_pool.push(drawn.mask_texture.clone());
+                self.data_pool.extend(drawn.data.clone());
+            }
         }
         // Keep a few of each: as many as a frame's contexts used.
         let keep = |pool: &mut Vec<wgpu::Texture>| {
@@ -1857,6 +1873,16 @@ impl Primitive for ContextPrimitive {
 
         let _span = crate::timing::cpu_span("context prepare resources upload");
         pipeline.identity_draws.remove(&self.id);
+        if let Some((_, drawn)) = ACTIVE_BAND.with(|active| {
+            active
+                .borrow_mut()
+                .last_mut()?
+                .prepared
+                .take_if(|(id, _)| *id == self.id)
+        }) {
+            pipeline.drawn.insert(self.id, drawn);
+            return;
+        }
         if crate::timing::cpu_enabled() && std::env::var_os("LUMINATE_BENCH_DETAIL").is_some() {
             eprintln!(
                 "overview captured context: format={:?} features={:?} elements={} planes={} replace={} backdrops={} groups={} identity_samples={} marker={:?} plan={}x{}",
@@ -2086,7 +2112,7 @@ impl Primitive for ContextPrimitive {
             tiles_at,
             entries_at,
             lines_at,
-            matrix_at,
+            orders_at,
             records_at,
             regions_at,
             members_at,
@@ -2325,6 +2351,10 @@ impl Primitive for ContextPrimitive {
         if vertices.is_empty() {
             return;
         }
+        segment_stats(|s| {
+            s.sample_preparations += 1;
+            s.sample_vertices += vertices.len() as u64;
+        });
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iced_texture_cache context sample quads"),
             contents: bytemuck::cast_slice(&vertices),
@@ -2398,7 +2428,7 @@ impl Primitive for ContextPrimitive {
                 tiles_at,
                 entries_at,
                 lines_at,
-                matrix_at,
+                orders_at,
                 records_at,
                 regions_at,
                 members_at,
@@ -2508,7 +2538,8 @@ impl Primitive for ContextPrimitive {
         }
         let _ = pipeline.drawn.insert(
             self.id,
-            Drawn {
+            Arc::new(Drawn {
+                compose_features: features,
                 host,
                 sample_features,
                 atlas,
@@ -2530,7 +2561,7 @@ impl Primitive for ContextPrimitive {
                 },
                 origin,
                 report,
-            },
+            }),
         );
     }
 
@@ -2578,10 +2609,10 @@ impl Primitive for ContextPrimitive {
             }
             return;
         }
-        let (_, features) = self.pipeline_features();
         let Some(drawn) = pipeline.drawn.get(&self.id) else {
             return;
         };
+        let features = drawn.compose_features;
         let shown = drawn.shown;
         let x0 = shown.x.max(clip_bounds.x);
         let y0 = shown.y.max(clip_bounds.y);
@@ -2594,20 +2625,7 @@ impl Primitive for ContextPrimitive {
             .destination
             .as_ref()
             .filter(|destination| !self.fixed && destination.takes(target.texture()));
-        if let Some(destination) = exact {
-            if !drawn.host {
-                destination.copy(
-                    encoder,
-                    target.texture(),
-                    &Rectangle {
-                        x: x0,
-                        y: y0,
-                        width: x1 - x0,
-                        height: y1 - y0,
-                    },
-                );
-            }
-        } else if !self.fixed && !drawn.host {
+        if exact.is_none() && !self.fixed && !drawn.host {
             // D70: never blended by fixed function in place of the exact
             // blend; unreachable by construction (`counts::refused`).
             counts::refused(target.texture().format());
@@ -2615,23 +2633,38 @@ impl Primitive for ContextPrimitive {
         }
         let offset =
             |plane: usize| u32::try_from(pipeline.stride * plane as u64).unwrap_or(u32::MAX);
-        let requested = ACTIVE_BAND.with(|active| active.borrow().last().map(|s| s.index));
-        ACTIVE_BAND.with(|active| {
-            if let Some(active) = active.borrow_mut().last_mut() {
+        let indices = ACTIVE_BAND.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(active) = active.last_mut() {
                 active.total = drawn.bands.len();
+                if active.index + 1 < active.total {
+                    active.prepared = Some((self.id, Arc::clone(drawn)));
+                }
+                active.index..active.index + 1
+            } else {
+                0..drawn.bands.len()
             }
         });
-        for (index, band) in drawn.bands.iter().enumerate() {
-            if requested.is_some_and(|requested| requested != index) {
-                continue;
-            }
+        for index in indices {
+            let band = &drawn.bands[index];
             // The band's rows in the target, within the scissor.
-            let top = (drawn.origin.1 + i64::from(band.rows.0)).max(i64::from(y0)) as u32;
-            let bottom = (drawn.origin.1 + i64::from(band.rows.1)).min(i64::from(y1)) as u32;
+            let top = (drawn.origin.1 + i64::from(band.rows.0)).clamp(i64::from(y0), i64::from(y1))
+                as u32;
+            let bottom = (drawn.origin.1 + i64::from(band.rows.1))
+                .clamp(i64::from(y0), i64::from(y1)) as u32;
             if bottom <= top {
                 continue;
             }
+            let clip = Rectangle {
+                x: x0,
+                y: top,
+                width: x1 - x0,
+                height: bottom - top,
+            };
             if !drawn.host {
+                if let Some(destination) = exact {
+                    destination.copy(encoder, target.texture(), &clip);
+                }
                 encoder.clear_buffer(&drawn.report, 0, Some(REPORT_SIZE));
             }
             // Stage S.
@@ -2736,19 +2769,13 @@ impl Primitive for ContextPrimitive {
                     let state = active
                         .last_mut()
                         .expect("context requires a semantic segment");
-                    state.total = drawn.bands.len();
                     state.pending.push(Pending {
                         corrector: pipeline.correction.clone(),
                         primitive: self.clone(),
-                        drawn: drawn.clone(),
+                        drawn: Arc::clone(drawn),
                         band: index,
                         target: target.clone(),
-                        clip: Rectangle {
-                            x: x0,
-                            y: top,
-                            width: x1 - x0,
-                            height: bottom - top,
-                        },
+                        clip,
                     });
                 });
             }

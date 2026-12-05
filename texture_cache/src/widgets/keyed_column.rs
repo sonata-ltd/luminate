@@ -7,6 +7,8 @@
 //! child, handed the viewport it was handed — it culls nothing, opens no
 //! layer and translates nothing. A stock keyed column in a layer's content
 //! works the same, but makes the layer draw all of its content.
+use std::collections::VecDeque;
+
 use iced_core::layout;
 use iced_core::mouse;
 use iced_core::overlay;
@@ -48,13 +50,17 @@ where
 
     /// Creates a [`Column`] from already allocated [`Vec`]s.
     ///
-    /// Keep in mind that the [`Column`] will not inspect the [`Vec`]s, which means
-    /// it won't automatically adapt to the sizing strategy of its contents.
+    /// The [`Column`] does not automatically adapt to the sizing strategy of its contents.
     ///
     /// If any of the children have a [`Length::Fill`] strategy, you will need to
     /// call [`Column::width`] or [`Column::height`] accordingly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of keys differs from the number of children.
     #[must_use]
     pub fn from_vecs(keys: Vec<Key>, children: Vec<Element<'a, Message, Theme, Renderer>>) -> Self {
+        assert_eq!(keys.len(), children.len(), "each child must have a key");
         Self {
             spacing: 0.0,
             padding: Padding::ZERO,
@@ -210,26 +216,26 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
-        let Tree {
-            state, children, ..
-        } = tree;
-
-        let state = state.downcast_mut::<State<Key>>();
-
-        tree::diff_children_custom_with_search(
-            children,
-            &self.children,
-            |tree, child| child.as_widget().diff(tree),
-            |index| {
-                self.keys.get(index).or_else(|| self.keys.last()).copied()
-                    != Some(state.keys[index])
-            },
-            |child| Tree::new(child.as_widget()),
-        );
-
-        if state.keys != self.keys {
-            state.keys.clone_from(&self.keys);
+        let state = tree.state.downcast_mut::<State<Key>>();
+        if state.keys == self.keys {
+            tree.diff_children(&self.children);
+            return;
         }
+
+        // Consume each old tree at most once. With repeated keys, the first
+        // remaining occurrence wins. Unchanged runs consume the queue's front.
+        let mut previous: VecDeque<_> = state.keys.drain(..).zip(tree.children.drain(..)).collect();
+        for (key, child) in self.keys.iter().zip(&self.children) {
+            let next = if let Some(index) = previous.iter().position(|(old, _)| old == key) {
+                let (_, mut matched) = previous.remove(index).unwrap();
+                matched.diff(child);
+                matched
+            } else {
+                Tree::new(child)
+            };
+            tree.children.push(next);
+        }
+        state.keys.extend_from_slice(&self.keys);
     }
 
     fn size(&self) -> Size<Length> {

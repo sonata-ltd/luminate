@@ -354,6 +354,52 @@ pub(crate) fn filter_region_at_mirror(
     Picture::new(output, rgba)
 }
 
+/// Evaluate disjoint input windows on their common absolute lattice.
+pub(crate) fn filter_inputs(
+    backdrops: &[Picture],
+    frost: &crate::Frost,
+    scale: f32,
+    pane: Tile,
+    mirror: bool,
+    shift: (i64, i64),
+) -> Result<Picture, Error> {
+    if let [picture] = backdrops {
+        let anchor = (
+            i64::from(picture.region.x0)
+                .checked_add(shift.0)
+                .ok_or(Error::InvalidFilter)?,
+            i64::from(picture.region.y0)
+                .checked_add(shift.1)
+                .ok_or(Error::InvalidFilter)?,
+        );
+        return filter_region_at_mirror(
+            picture,
+            frost,
+            scale,
+            anchor,
+            pane,
+            mirror.then_some(pane),
+        );
+    }
+    debug_assert!(!mirror);
+    let source = backdrops
+        .iter()
+        .map(|part| part.region)
+        .reduce(Tile::union)
+        .ok_or(Error::InvalidFilter)?;
+    let plan = crate::effect::FrostPlan::resolve(frost, scale).ok_or(Error::InvalidFilter)?;
+    let job = plan.job_over(pane.texels(), scale, shift);
+    BACKDROP_FILTER_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    let rgba = crate::effect::run_transfer_streamed(source.texels(), &job, |x, y| {
+        backdrops
+            .iter()
+            .find(|part| part.region.contains(x, y))
+            .and_then(|part| part.sample(x as i32, y as i32))
+            .unwrap_or([0; 4])
+    });
+    Picture::new(pane, rgba)
+}
+
 /// Runs an authored CSS filter over one intentionally stored C picture.
 /// `picture` is premultiplied RGBA; the shared software filter consumes and
 /// returns the backend's BGRA storage, converted exactly at this boundary.
@@ -527,6 +573,8 @@ mod tests {
         let region = Tile::new(0, 0, 1, 1);
         let scene = RunScene {
             glasses: vec![RunGlass {
+                inputs: Vec::new(),
+                output_extra_bytes: 0,
                 identity,
                 pieces: Vec::new(),
                 tiles: vec![RunTile {

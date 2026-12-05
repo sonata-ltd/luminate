@@ -1075,17 +1075,7 @@ fn render_scissored(
         },
         target.texture().size(),
     );
-    let mut index = 0;
-    loop {
-        ACTIVE_BAND.with(|active| {
-            active.borrow_mut().push(ActiveBand {
-                edges: None,
-                index,
-                transferable: identity::transferable(target.texture()),
-                total: 0,
-                pending: Vec::new(),
-            });
-        });
+    for_each_band(target, || {
         primitive.prepare(
             pipeline,
             &gpu.device,
@@ -1098,16 +1088,9 @@ fn render_scissored(
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         primitive.render(pipeline, &mut encoder, target, &scissor);
         gpu.queue.submit(Some(encoder.finish()));
-        let active = ACTIVE_BAND.with(|active| active.borrow_mut().pop().unwrap());
-        let total = active.finish();
-        index += 1;
-        if index >= total {
-            break;
-        }
-    }
-    let bytes = crate::renderer::read_back(gpu, target, size);
-    pipeline.trim();
-    bytes
+        pipeline.trim();
+    });
+    crate::renderer::read_back(gpu, target, size)
 }
 fn opaque_named_group_primitive(
     prefix: &crate::stored_view::StoredView,

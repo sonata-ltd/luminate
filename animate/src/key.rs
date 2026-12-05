@@ -48,6 +48,14 @@ pub const fn site_hash(module: &str, line: u32, column: u32) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MotionKey(u64);
 
+/// Engine track identity. Public declarations and private structured leaves share
+/// the same frame and collection lifecycle, with disjoint addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TrackKey {
+    Public(MotionKey),
+    Leaf { parent: MotionKey, ordinal: u64 },
+}
+
 impl MotionKey {
     /// Wraps a precomputed hash. Prefer the [`key!`] macro.
     ///

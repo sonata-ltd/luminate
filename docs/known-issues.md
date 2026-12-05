@@ -216,18 +216,25 @@ open:
     records; a bare `Shape` that is never drawn asks on every frame
     something else causes (one extra frame each, never a chain).
 
-## Open, in progress (D71): composition runs and exact coverage are built but not yet the default
+## D71 exact coverage and D93 composition runs
 
-- **What exists.** The exact coverage core (`texture_cache/src/coverage/`,
-  certified `f64` tier plus exact fallback), its independent reference
-  (`coverage_reference`), composition runs (D93, `runs.rs`) evaluated by
-  the 3D context evaluator on both backends, and the CPU certified context
-  tier. `testing::composition_runs(true)` turns runs on; the edge reference
-  tests that model the runs' contract switch it on themselves.
-- **Why runs are still OFF by default (finish pass RUNSON, 2026-12-02).**
-  The `wgpu` evaluator now meets the release target and keeps D72 (finish
-  pass GPUK). What still fails only with runs on (software backend unless
-  noted; each green with runs off):
+Composition runs are enabled by default on both backends. Consecutive
+eligible flat composites share the 3D context evaluator. For a test of
+the legacy per-composite path, call `testing::composition_runs(false)` and
+restore the previous setting afterward. The switch is thread-local
+(`texture_cache/src/runs.rs`). The `flat_runs` suite exercises both settings
+at the shared edge of two opaque siblings.
+
+### Historical RUNSON checkpoint (2026-12-02)
+
+At this checkpoint runs were opt-in. The implementation included the
+exact coverage core (`texture_cache/src/coverage/`, certified `f64` tier
+plus exact fallback), its independent reference (`coverage_reference`)
+and the CPU certified context tier.
+
+- **Run-specific failures.** The `wgpu` evaluator met the release target
+  and kept D72 (finish pass GPUK). The following cases passed with runs
+  disabled and failed with runs enabled, on software unless noted.
   - Glass is not an element of runs (phase 4, D108): a pane drawn by
     `frosted` and the same pane drawn as a layer's backdrop differ by one
     step on translucent and rounded panes: `glass_reach` (5 tests),
@@ -1042,21 +1049,18 @@ planes (exact stores), and `layers`' turned clip (now
 `the_clip_covers_as_its_rule_says`, every pixel against the product rule),
 `backdrop_3d`'s per-backend half (exact). `backdrop_3d`'s cross-backend
 outline bound is printed only (D106: until D71's exact coverage gives
-outlines a reference). Still comparing the backends and RED:
-`overflow_cut`'s old `gpu::backends_clamp_catmull_rom_alike` (D107) is
-replaced (review round, GATE) by the per-backend check D107 chose:
-`known_issue_d107::composites_match_the_model_over_their_texels` (and
-`…_on_a_gpu`) log every composite drawn onto the frame
-(`testing::log_composites`), read back the texels each one read
-(`testing::texture_bytes`: a layer's tiles and levels) and hold every
-pixel to an independent model over them. With D93's composition runs off
-every case matches on tiny-skia and Intel (the composite contract holds
-stage by stage). RED (not ignored) with runs on, the default since the
-finish pass: 19–67 pixels per case, all on a layer's or group's outer
-last row or column, a few levels apart — a run values an edge by its
-area, the model by the composite's one-pixel centre ramp; the model is to
-follow the runs' contract (owner of runs). Owned by
-others: `raster_bounds` `gpu::begun_rasters_draw_as_on_the_gpu` (its
+outlines a reference).
+
+The D107 review replaced `overflow_cut`'s cross-backend comparison with
+a per-backend model over each composite's recorded texels. The original
+centre-ramp model matched tiny-skia and Intel with composition runs
+disabled. With runs enabled, 19–67 pixels per case differed along the
+last row or column of a layer or group. The current
+`known_issue_d107::composites_match_the_model_over_their_texels` test
+and its GPU counterpart enable runs explicitly and compute coverage
+from the area of the plane footprint inside each pixel.
+
+Owned by others: `raster_bounds` `gpu::begun_rasters_draw_as_on_the_gpu` (its
 gradient case CPU 128 vs GPU 188; gradient tests). And one of D70's: `sharpness_ab` (iced's text drawn in place vs the
 same text cached then composited exactly: 131 pixels 1 level apart, 0 with
 composites forced to fixed function; question D90, re-specified in
@@ -1331,11 +1335,10 @@ and limits (`Gutter::Auto`: no gutter if the content fits without it,
 else the gutter), and `Gutter::Always` reserves it unconditionally. Tests:
 `texture_cache/src/widgets/scrollable/gutter_tests.rs`.
 
-## Deferred: review work not done before the round-8 commit
+## Round-8 review history
 
-**Status:** open. Each item below was decided or raised in review and has
-not been done. The work was committed with them outstanding to keep a
-development check under an hour. Nothing here is verified as harmless.
+The following items were outstanding when round 8 was committed to keep
+the development check under an hour. Later resolutions are marked below.
 
 - **`opaque()` guards in `gradient.wgsl`, targeted tests.** Decided (option
   (a)), not done. Write tests aimed at the decisions that depend on
@@ -1355,12 +1358,13 @@ development check under an hour. Nothing here is verified as harmless.
   level-8 footprint, under a stated tolerance. Show that the comparison
   fails for a wrong prefilter, such as averaging in sRGB or stopping at
   level 5.
-- **`visible_tiles` and corners at or behind the eye's plane.** Raised
-  in review, not yet shown by a test. A visible corner with no finite
-  stretch is reported dropped, where `mip` treats it as needing full
-  resolution. To do: make it take the finest level, as `mip` does; explain
-  each tile count this changes; add a fail-first perspective test whose
-  corner crosses the eye's plane.
+- **Resolved since round 8.** `visible_tiles` now requests level 0
+  (full resolution) when a corner or the centre of the visible part of a
+  tile has no measurable stretch, including a corner at or behind the
+  eye plane. The quadtree still refines within its tile budget
+  (`texture_cache/src/node.rs`). The `transform3d` regression
+  `the_reviewed_diagonal_cut_is_drawn_as_hit` checks the rendered
+  near-eye cut against hit testing away from its edges.
 - **`shader/context.wgsl` (and the CPU `context.rs`), the premultiplied
   clamp.** Not checked. Round 8 added a premultiplied clamp to the
   Catmull-Rom sample in `composite.wgsl` and `resample.rs`. Whether the 3D

@@ -33,6 +33,29 @@ fn invalid_and_empty_paint_is_not_drawable() {
 }
 
 #[test]
+fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
+    let mix = GradientMix::frozen([(1.0, solid(Color::BLACK))]);
+    let layer = |size| gradient(mix.clone()).gradient_box(Rectangle::with_size(size));
+    let state = State::default();
+    let bounds = Rectangle::with_size(Size::new(4.0, 4.0));
+    let paint = |size, bounds| layer(size).paint(&state, bounds, Encoding::Srgb);
+    assert!(paint(Size::new(0.0, 4.0), bounds).is_none());
+    assert!(paint(Size::new(2.0, 2.0), Rectangle::with_size(Size::ZERO)).is_none());
+    let first = paint(bounds.size(), bounds).unwrap();
+    let PaintTerm::Snapshot(raster) = &first.terms()[0].1 else {
+        panic!("expected a snapshot");
+    };
+    let grid = raster.grid(1.0);
+    assert_eq!((grid.width, grid.height), (4, 4));
+    assert!(paint(Size::ZERO, bounds).is_none());
+    let resized = paint(Size::new(3.0, 2.0), bounds).unwrap();
+    let PaintTerm::Snapshot(reused) = &resized.terms()[0].1 else {
+        panic!("expected a snapshot");
+    };
+    assert!(Arc::ptr_eq(raster, reused));
+}
+
+#[test]
 fn parallel_raster_matches_each_pixels_local_square() {
     let size = Size::new(270.0, 270.0);
     for (side, dither, storage) in [
@@ -251,6 +274,27 @@ mod software_tests {
             inner.is_invalidated() && covers(damage.clone()),
             "removed: {damage:?}"
         );
+    }
+
+    #[test]
+    fn a_frozen_gradient_draws_after_an_empty_first_layout() {
+        let mix = GradientMix::frozen([(1.0, solid(Color::from_rgb(1.0, 0.0, 0.0)))]);
+        let size = Size::new(4.0, 4.0);
+        let layer = |width, height| gradient(mix.clone()).width(width).height(height);
+        let mut fresh: Harness<'_, ()> = Harness::new(size, layer(4.0, 4.0));
+        fresh.frame(Instant::now());
+        let red = fresh.screenshot(1.0).pixel(2, 2);
+        assert!(matches!(red, [254..=255, 0, 0, 255]));
+        for (width, height) in [(0.0, 4.0), (4.0, 0.0)] {
+            let mut harness: Harness<'_, ()> = Harness::new(size, layer(width, height));
+            harness.frame(Instant::now());
+            assert_eq!(harness.screenshot(1.0).pixel(2, 2), [255; 4]);
+            harness = harness.rebuild(layer(4.0, 4.0));
+            for _ in 0..3 {
+                harness.frame(Instant::now());
+                assert_eq!(harness.screenshot(1.0).pixel(2, 2), red);
+            }
+        }
     }
 
     #[test]

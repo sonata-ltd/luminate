@@ -261,3 +261,42 @@ fn a_spring_across_most_of_f32_reads_finite_and_settles() {
         assert_eq!(value.get(), to);
     }
 }
+
+#[test]
+fn structured_leaf_preserves_an_existing_public_track() {
+    use iced_animate::values::LengthPercentage;
+
+    let motion = Motion::new();
+    let parent = key!();
+    let public = parent.with(&("leaf", 1_u64));
+    let scalar = motion.to(public, FAST, 0.0_f32);
+    let _ = motion.to(public, FAST, 150.0_f32);
+    let length = motion.to(parent, FAST, LengthPercentage::px(40.0));
+
+    let _ = FrameClock::new(&motion).run(120);
+    assert_eq!(scalar.get(), 150.0);
+    assert!(!scalar.is_animating());
+    assert_eq!(motion.get::<f32>(public).unwrap().get(), 150.0);
+    assert_eq!(length.get().resolve(1.0), 40.0);
+}
+
+#[test]
+fn structured_leaf_is_private_before_and_after_a_public_declaration() {
+    use iced_animate::values::LengthPercentage;
+
+    let motion = Motion::new();
+    let parent = key!();
+    let public = parent.with(&("leaf", 1_u64));
+    let length = motion.to(parent, FAST, LengthPercentage::px(0.0));
+    assert!(motion.get::<f32>(public).is_none());
+    assert_eq!(motion.presence(public), Presence::Gone);
+
+    let scalar = motion.to(public, FAST, 150.0_f32);
+    let _ = motion.to(parent, FAST, LengthPercentage::px(40.0));
+    assert_eq!(length.target().resolve(1.0), 40.0);
+    assert_eq!(scalar.target(), 150.0);
+
+    let _ = FrameClock::new(&motion).run(120);
+    assert_eq!(length.get().resolve(1.0), 40.0);
+    assert_eq!(scalar.get(), 150.0);
+}

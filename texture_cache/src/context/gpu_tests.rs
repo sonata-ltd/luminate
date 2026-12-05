@@ -148,16 +148,12 @@ impl Replica<'_> {
         (0..e[2]).all(|i| self.line_holds(e[1] + i, d))
     }
 
-    fn in_front(&self, l: u32, m: u32, matrix: u32, n: u32, d: (i32, i32)) -> bool {
-        let (a, b) = (l.min(m), l.max(m));
-        let at = matrix + a * n + b;
-        let code = self.datum(self.plan.sections[3] + at / 4)[(at % 4) as usize];
-        let first = match code {
-            2 => false,
-            c if c >= 3 => self.line_holds(c - 3, d),
-            _ => true,
-        };
-        first == (l == a)
+    fn in_front(&self, l: u32, m: u32, orders: u32, n: u32, d: (i32, i32)) -> bool {
+        let word = |at: u32| self.datum(self.plan.sections[3] + at / 4)[(at % 4) as usize];
+        let pixel = (d.1 * 16 + d.0) as u32;
+        let order = (word(orders + pixel / 4) >> (8 * (pixel % 4))) & 255;
+        let base = orders + 64 + order * n;
+        word(base + l) < word(base + m)
     }
 
     fn whole(
@@ -435,6 +431,92 @@ pub(super) fn scenes() -> Vec<Scene> {
     ]
 }
 
+fn overlapping_planes(width: u32, height: u32) -> Scene {
+    let clip = Rectangle::with_size(Size::new(width as f32, height as f32));
+    let mut planes = vec![plane(clip, Matrix3d::IDENTITY, 0., 0.5); 100];
+    planes[0].transform = Matrix3d::with_translation(0., 0., 3.);
+    let mut colours = vec![[0, 0, 255]; planes.len()];
+    colours[0] = [255, 0, 0];
+    Scene {
+        name: "overlapping translucent planes",
+        clip,
+        planes,
+        colours,
+    }
+}
+
+#[test]
+fn constant_depth_uses_only_tile_entries_at_full_hd() {
+    for (width, height) in [(64, 48), (1920, 1080)] {
+        let scene = overlapping_planes(width, height);
+        let (plan, _) = plan_of(&scene);
+        let tiles = width.div_ceil(16) * height.div_ceil(16);
+        assert_eq!(plan.cut, 0);
+        assert_eq!(plan.sections[3], plan.sections[4], "constant-order payload");
+        assert!(plan.texels.len() <= tiles as usize * (4 + 100));
+        eprintln!(
+            "{width}×{height} total plan {} bytes",
+            plan.texels.len() * 16
+        );
+        let front: Vec<u32> = std::iter::once(0).chain((1..100).rev()).collect();
+        for (x, y) in [(0, 0), (width as i32 - 1, height as i32 - 1)] {
+            assert!(
+                matches!(plan.at(x, y), super::gpu_plan::PlanPixel::Whole(order) if order == front)
+            );
+        }
+    }
+}
+
+fn crossing_planes() -> Scene {
+    let mut scene = overlapping_planes(16, 4);
+    // Plane zero crosses plane one at x = 8; both are above the other 98.
+    let mut matrix = Matrix3d::with_translation(0., 0., 8.).to_array();
+    matrix[2] = 0.25;
+    scene.planes[0].transform = Matrix3d::new(matrix);
+    scene.planes[1].transform = Matrix3d::with_translation(0., 0., 10.);
+    scene
+}
+
+#[test]
+fn mixed_depth_shares_orders_across_whole_pixels() {
+    let scene = crossing_planes();
+    let (plan, _) = plan_of(&scene);
+    assert_eq!(
+        (plan.sections[4] - plan.sections[3]) * 16,
+        256 + 2 * 100 * 4
+    );
+    for (x, first) in [(1, [1, 0]), (14, [0, 1])] {
+        let expected: Vec<_> = first.into_iter().chain((2..100).rev()).collect();
+        assert!(
+            matches!(plan.at(x, 1), super::gpu_plan::PlanPixel::Whole(order) if order == expected)
+        );
+    }
+}
+
+#[test]
+fn constant_comparisons_can_require_different_orders_in_disjoint_footprints() {
+    let r = |x, w| Rectangle::new(iced_core::Point::new(x, 0.), Size::new(w, 4.));
+    let clip = r(0., 16.);
+    // The omitted pair between 0 and 2 defaults to painting order.
+    // Combined with the other two depth pairs that forms a cycle across
+    // the tile; only the elements covering a pixel may be ranked there.
+    let planes = [(r(0., 4.), 3.), (clip, 2.), (r(12., 4.), 1.)]
+        .map(|(rect, z)| plane(rect, Matrix3d::with_translation(0., 0., z), 0., 0.5))
+        .to_vec();
+    let scene = Scene {
+        name: "disjoint footprints",
+        planes,
+        colours: vec![],
+        clip,
+    };
+    let (plan, _) = plan_of(&scene);
+    for (x, expected) in [(1, vec![0, 1]), (8, vec![1]), (14, vec![1, 2])] {
+        assert!(
+            matches!(plan.at(x, 1), super::gpu_plan::PlanPixel::Whole(order) if order == expected)
+        );
+    }
+}
+
 /// Plans `scene` at scale 1, with every plane textured.
 fn plan_of(scene: &Scene) -> (std::sync::Arc<GpuPlan>, certified::Context) {
     let textured = vec![true; scene.planes.len()];
@@ -647,6 +729,45 @@ mod gpu {
             over,
             planes,
             colours,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn moved_translucent_plane_matches_painting_it_last() {
+        let mut renderer = headless();
+        let mut scene = overlapping_planes(64, 48);
+        let moved = draw(&mut renderer, &scene);
+        scene.planes[0].transform = Matrix3d::IDENTITY;
+        let under = draw(&mut renderer, &scene);
+        scene.colours.rotate_left(1);
+        let last = draw(&mut renderer, &scene);
+        assert_ne!(moved.over, under.over);
+        assert_eq!(moved.over, last.over);
+        assert!(
+            moved
+                .over
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] > 160 && p[2] > 160 && p[3] == 255)
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn crossing_translucent_planes_match_both_constant_orders() {
+        let mut renderer = headless();
+        let mut scene = crossing_planes();
+        let mixed = draw(&mut renderer, &scene);
+        scene.planes[0].transform = Matrix3d::with_translation(0., 0., 8.);
+        let left = draw(&mut renderer, &scene);
+        scene.planes[0].transform = Matrix3d::with_translation(0., 0., 12.);
+        let right = draw(&mut renderer, &scene);
+        assert_ne!(left.over, right.over);
+        for (i, pixel) in mixed.over.as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { &left.over } else { &right.over };
+            assert_eq!(pixel, &expected[4 * i..4 * i + 4], "pixel {i}");
         }
     }
 

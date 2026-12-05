@@ -844,27 +844,7 @@ fn device_cover(
 }
 
 fn prefix_region(prefix: &RootPrefix) -> Result<Tile, ResolveError> {
-    let (Ok(width), Ok(height)) = (
-        i32::try_from(prefix.size.width),
-        i32::try_from(prefix.size.height),
-    ) else {
-        return Err(invalid_picture(Tile::new(0, 0, 0, 0), 0));
-    };
-    let (Some(x1), Some(y1)) = (
-        prefix.grid[0].checked_add(width),
-        prefix.grid[1].checked_add(height),
-    ) else {
-        return Err(invalid_picture(
-            Tile::new(
-                prefix.grid[0],
-                prefix.grid[1],
-                prefix.grid[0],
-                prefix.grid[1],
-            ),
-            0,
-        ));
-    };
-    Ok(Tile::new(prefix.grid[0], prefix.grid[1], x1, y1))
+    Tile::from_grid(prefix.grid, prefix.size)
 }
 
 fn initialise_from_prefix(
@@ -914,7 +894,7 @@ fn named_backdrop(
     run: &Run,
     scene: &RunScene,
     dense: usize,
-    node: &super::PlanNode,
+    region: Tile,
     to_device: Affine,
     frozen: &FrozenSources,
 ) -> Result<Picture, ResolveError> {
@@ -928,11 +908,9 @@ fn named_backdrop(
         return Err(ResolveError::unsupported(crate::Backend::Wgpu));
     };
     crate::diagnostics::add(|local| &local.named_gpu_backdrop_builds, 1);
-    let region = region(node)?;
     let resolved = crate::effect::FrostPlan::resolve(&payload.frost, filter_source.filter_scale)
         .ok_or(ResolveError::InvalidFilter)?;
-    let reach = i32::try_from(resolved.reach()).map_err(|_| invalid_picture(region, 0))?;
-    let regions = reader_piece_regions(run, &glass.pieces, to_device, reach)?;
+    let regions = reader_piece_regions(run, &glass.pieces, to_device, Some(&resolved))?;
     // A picture-only placeholder can have a different representation from
     // a promoted reader and contributes no source samples.
     let reference = regions[0].0;
@@ -956,6 +934,11 @@ fn named_backdrop(
     let mut views = Vec::with_capacity(regions.len());
     let mut snapshot_areas = Vec::with_capacity(regions.len());
     for (piece, grown) in regions {
+        let grown = if glass.inputs.len() > 1 {
+            region
+        } else {
+            grown
+        };
         let payload = run.elements[piece]
             .plane
             .glass
@@ -1018,9 +1001,15 @@ fn named_backdrop(
         geometry.push(cover);
         sources.push(source);
         views.push(Some((view.read(), source_size)));
-        let area = part
-            .snapshot_area
-            .as_ref()
+        let area = part.snapshot_areas.iter().find(|area| {
+            area.origin == (grown.x0, grown.y0)
+                && area.size.width == grown.x1.abs_diff(grown.x0)
+                && area.size.height == grown.y1.abs_diff(grown.y0)
+        });
+        if !part.snapshot_areas.is_empty() && area.is_none() {
+            return Err(invalid_picture(grown, 0));
+        }
+        let area = area
             .map(|area| {
                 let (view, size) = frozen
                     .views
@@ -1194,8 +1183,8 @@ fn root_backdrop(
     to_device: Affine,
     prefix: &RootPrefix,
     frozen: &FrozenSources,
+    region: Tile,
 ) -> Result<Picture, ResolveError> {
-    let region = region(node)?;
     let prepared = super::prepare_group_planes(run)?;
     let views = prepared
         .planes
@@ -1426,6 +1415,46 @@ fn root_backdrop(
     })
 }
 
+/// Filter distant B windows without assembling the intervening transparent pixels.
+fn filter_input_windows(
+    store: &WgpuCacheStore,
+    backdrops: &[Picture],
+    pane: Tile,
+    plan: &crate::effect::FrostPlan,
+    scale: f32,
+    shift: (i64, i64),
+) -> Result<Picture, ResolveError> {
+    let input = backdrops
+        .iter()
+        .map(|picture| picture.stored.region)
+        .reduce(Tile::union)
+        .ok_or_else(|| invalid_picture(pane, 0))?;
+    let windows: Vec<_> = backdrops
+        .iter()
+        .map(|picture| {
+            (
+                &picture.stored,
+                std::cell::RefCell::new(ReadbackCache::default()),
+            )
+        })
+        .collect();
+    let mut parts = Vec::new();
+    for (storage, owned) in bounded_windows(store, pane)? {
+        let job = plan.job_over(storage.texels(), scale, shift);
+        let view = store.filter_streamed_glass_picture(input.texels(), &job, |x, y| {
+            windows
+                .iter()
+                .find(|(part, _)| part.region.contains(x, y))
+                .map_or([0; 4], |(part, cache)| part.sample(store, cache, x, y))
+        });
+        parts.push(stored_part(store, view, storage, owned)?);
+    }
+    Ok(Picture {
+        stored: StoredPicture::new(parts, pane)?,
+        post: Vec::new(),
+    })
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the whole and multipart paths share one filter job"
@@ -1435,7 +1464,7 @@ fn filter(
     run: &Run,
     scene: &RunScene,
     dense: usize,
-    backdrop: &Picture,
+    backdrops: &[Picture],
     frozen: &FrozenSources,
     to_device: Affine,
 ) -> Result<Picture, ResolveError> {
@@ -1444,6 +1473,7 @@ fn filter(
         .glass
         .as_ref()
         .expect("validated glass payload");
+    let backdrop = backdrops.first().ok_or(ResolveError::InvalidFilter)?;
     let (scale, shift) = match &payload.backdrop {
         GlassBackdrop::Named(named) => {
             crate::diagnostics::add(|local| &local.named_gpu_filter_runs, 1);
@@ -1464,8 +1494,18 @@ fn filter(
     };
     let resolved = crate::effect::FrostPlan::resolve(&payload.frost, scale)
         .ok_or(ResolveError::InvalidFilter)?;
-    let source_size = size(backdrop.stored.region)?;
     let pane = reader_region(run, &scene.glasses[dense].pieces, to_device)?;
+    if backdrops.len() > 1 {
+        let filtered = filter_input_windows(store, backdrops, pane, &resolved, scale, shift)?;
+        if matches!(payload.backdrop, GlassBackdrop::Named(_)) {
+            crate::diagnostics::add(
+                |local| &local.named_gpu_filter_stores,
+                filtered.stored.parts.len() as u64,
+            );
+        }
+        return Ok(filtered);
+    }
+    let source_size = size(backdrop.stored.region)?;
     let rect = TexelRect::new(
         i64::from(pane.x0) - i64::from(backdrop.stored.region.x0),
         i64::from(pane.y0) - i64::from(backdrop.stored.region.y0),
@@ -2129,7 +2169,7 @@ pub(crate) fn evaluate_run_with_named_keys(
     let scene = {
         let _span = crate::timing::cpu_span("GPU glass evaluate prepare scene");
         let version = prefix.exact_version();
-        prepare_run_scene(run, to_device, version, |id| {
+        prepare_run_scene(run, to_device, prefix_region(prefix)?, version, |id| {
             frozen.scales.get(&id).copied()
         })
     }
@@ -2186,9 +2226,13 @@ pub(crate) fn evaluate_run_with_named_keys(
                 GlassBackdrop::Root => "Root",
             };
             let requested = region(node).map_err(|error| error.for_reader(payload.identity))?;
-            let windows = bounded_windows(store, requested)
-                .map_err(|error| error.for_reader(payload.identity))?
-                .len();
+            let windows = scene.glasses[node.glass]
+                .inputs
+                .iter()
+                .try_fold(0, |count, &input| {
+                    bounded_windows(store, input).map(|windows| count + windows.len())
+                })
+                .map_err(|error| error.for_reader(payload.identity))?;
             eprintln!(
                 "GPU glass backdrop work: frame={frame} root={root:?} identity={:?} source={:?} kind={kind} region={requested:?} windows={windows} pieces={} prefix_grid={:?} prefix_size={:?} prefix_version={} reader={:?}",
                 payload.identity,
@@ -2219,35 +2263,51 @@ pub(crate) fn evaluate_run_with_named_keys(
                 post: Vec::new(),
             }
         } else {
-            let backdrop = {
+            let backdrops = {
                 let _span = crate::timing::cpu_span("GPU glass evaluate backdrop");
                 match &payload.backdrop {
-                    GlassBackdrop::Named(_) => {
-                        named_backdrop(store, run, &scene, node.glass, node, to_device, frozen)
-                            .map_err(|error| traced("named_backdrop", error))?
-                    }
+                    GlassBackdrop::Named(_) => scene.glasses[node.glass]
+                        .inputs
+                        .iter()
+                        .map(|&input| {
+                            named_backdrop(store, run, &scene, node.glass, input, to_device, frozen)
+                        })
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| traced("named_backdrop", error))?,
                     GlassBackdrop::NamedPrepared(published)
-                    | GlassBackdrop::Prepared(published) => prepared_backdrop(
-                        store,
-                        published,
-                        &payload.reader,
-                        node,
-                        to_device,
-                        frozen,
-                    )
-                    .map_err(|error| traced("prepared_backdrop", error))?,
-                    GlassBackdrop::NamedTransparent => transparent_backdrop(store, node)
-                        .map_err(|error| traced("transparent_backdrop", error))?,
-                    GlassBackdrop::Root => root_backdrop(
-                        store, cache, run, &scene, &plan, node.glass, node, to_device, prefix,
-                        frozen,
-                    )
-                    .map_err(|error| traced("root_backdrop", error))?,
+                    | GlassBackdrop::Prepared(published) => vec![
+                        prepared_backdrop(
+                            store,
+                            published,
+                            &payload.reader,
+                            node,
+                            to_device,
+                            frozen,
+                        )
+                        .map_err(|error| traced("prepared_backdrop", error))?,
+                    ],
+                    GlassBackdrop::NamedTransparent => vec![
+                        transparent_backdrop(store, node)
+                            .map_err(|error| traced("transparent_backdrop", error))?,
+                    ],
+                    GlassBackdrop::Root => scene.glasses[node.glass]
+                        .inputs
+                        .iter()
+                        .map(|&input| {
+                            root_backdrop(
+                                store, cache, run, &scene, &plan, node.glass, node, to_device,
+                                prefix, frozen, input,
+                            )
+                        })
+                        .collect::<Result<_, _>>()
+                        .map_err(|error| traced("root_backdrop", error))?,
                 }
             };
             let filtered = {
                 let _span = crate::timing::cpu_span("GPU glass evaluate filter");
-                filter(store, run, &scene, node.glass, &backdrop, frozen, to_device)
+                filter(
+                    store, run, &scene, node.glass, &backdrops, frozen, to_device,
+                )
             }
             .map_err(|error| traced("filter", error))?;
             if !matches!(

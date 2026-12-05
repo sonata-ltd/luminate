@@ -676,7 +676,13 @@ impl Track {
 
     /// Starts a cycle from `origin` to `declared` and publishes where it
     /// will rest, for `Anim::target`.
-    fn begin_cycle(&self, state: &mut State, requested: Repeat, origin: Slots, declared: Slots) {
+    fn begin_cycle(
+        &self,
+        state: &mut State,
+        requested: Repeat,
+        origin: Slots,
+        declared: Slots,
+    ) -> Slots {
         let (repeat, rest) = cycle(requested, &origin, &declared);
 
         state.requested = requested;
@@ -691,6 +697,7 @@ impl Track {
         self.ends_at_declaration
             .store(!repeat.rests_at_start(), Ordering::Relaxed);
         self.forever.store(repeat.is_forever(), Ordering::Relaxed);
+        rest
     }
 
     /// Whether the track cycles for ever; such a track is never settled, and
@@ -740,6 +747,16 @@ impl Track {
     /// the springs in place; only a change of *family* (spring ↔ ease)
     /// rebuilds the solver from the current value.
     pub(crate) fn retarget(&self, curve: Curve, target: &[f32]) {
+        self.retarget_with(curve, target, |_| {});
+    }
+
+    /// As `retarget`, publishing a changed cycle's rest under the solver lock.
+    pub(crate) fn retarget_with(
+        &self,
+        curve: Curve,
+        target: &[f32],
+        publish_rest: impl FnOnce(&[f32]),
+    ) {
         let components = self.components;
 
         debug_assert!(
@@ -747,13 +764,12 @@ impl Track {
             "animation target must be finite, one per component"
         );
 
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let current = self.value();
         let mut target = Slots::from_slice(target);
         if sanitise(&mut target, &current) {
             self.report_non_finite();
         }
-
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
         let unchanged = state.solver.kind() == curve.kind
             && state.delay == curve.delay
@@ -772,7 +788,7 @@ impl Track {
         state.target = target.clone();
         state.delay_left = curve.delay.as_secs_f32();
 
-        self.begin_cycle(&mut state, curve.repeat, current.clone(), target);
+        let rest = self.begin_cycle(&mut state, curve.repeat, current.clone(), target);
 
         // Taken out of `state` first, which keeps the solver borrow below
         // exclusive.
@@ -822,6 +838,7 @@ impl Track {
             }
         }
 
+        publish_rest(&rest);
         // `Release` pairs with the `Acquire` fast path in `tick`, so a tick
         // that sees "moving" also sees the solver state written above.
         self.settled.store(already_there, Ordering::Release);

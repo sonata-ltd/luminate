@@ -258,6 +258,14 @@ pub mod testing {
         )
     }
 
+    /// Sample vertex buffer uploads and vertices prepared on this thread.
+    #[cfg(feature = "wgpu")]
+    #[must_use]
+    pub fn context_sample_preparation_metrics() -> (u64, u64) {
+        let stats = crate::context_gpu::segment_metrics();
+        (stats.sample_preparations, stats.sample_vertices)
+    }
+
     /// Cumulative semantic segments, public presents, queue submissions,
     /// blocking readbacks and readback elapsed nanoseconds on this thread.
     /// Includes synchronization performed for exact CPU pixel decisions.

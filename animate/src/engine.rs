@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 use iced_core::Size;
 use iced_core::time::Instant;
 
-use crate::key::MotionKey;
+use crate::key::{MotionKey, TrackKey};
 use crate::set::MotionSet;
 use crate::slots::Slots;
 use crate::structured::{Leaves, Published, Shared, Source, Structure, Working};
@@ -114,8 +114,8 @@ struct Segment<T> {
     /// [`Track::restart_with`].
     run: u64,
     /// The value where that run comes to rest: the blend at the progress
-    /// track's own final value, which is `to`, or `from` again after an even
-    /// number of alternating runs. What [`Anim::target`] reads.
+    /// track's own final value. An even alternating cycle returns to the
+    /// progress at which it began. What [`Anim::target`] reads.
     rest: T,
 }
 
@@ -184,7 +184,7 @@ impl SegmentState {
 }
 
 struct Engine {
-    tracks: Mutex<HashMap<MotionKey, Arc<Track>>>,
+    tracks: Mutex<HashMap<TrackKey, Arc<Track>>>,
     segments: Mutex<HashMap<MotionKey, SegmentState>>,
     /// Counts `view()` builds. This is the garbage collector's clock. See
     /// [`GC_IDLE_BUILDS`].
@@ -358,13 +358,13 @@ impl Motion {
     /// value it had, in its own meaning.
     fn track_in(
         &self,
-        tracks: &mut HashMap<MotionKey, Arc<Track>>,
+        tracks: &mut HashMap<TrackKey, Arc<Track>>,
         key: MotionKey,
         curve: Curve,
         initial: &[f32],
         ends: Option<std::any::TypeId>,
     ) -> (Arc<Track>, bool) {
-        if let Some(track) = tracks.get(&key) {
+        if let Some(track) = tracks.get(&TrackKey::Public(key)) {
             match reuse_mismatch(track, initial.len(), ends) {
                 None => return (Arc::clone(track), false),
                 // Never handed a track of another shape: its state is sized
@@ -382,7 +382,7 @@ impl Motion {
             self.0.build.load(Ordering::Relaxed),
         ));
 
-        let _ = tracks.insert(key, Arc::clone(&track));
+        let _ = tracks.insert(TrackKey::Public(key), Arc::clone(&track));
 
         (track, true)
     }
@@ -599,8 +599,9 @@ impl Motion {
     /// value is now, so an interrupted transition carries on from its
     /// current pose rather than jumping; the progress restarts at 0 under
     /// `curve`, without the velocity of the previous run (two blends have
-    /// no common velocity to keep). The same `target` again changes
-    /// nothing.
+    /// no common velocity to keep). The same `target` and `curve` again
+    /// change nothing. Changing only the curve keeps the blend's two ends
+    /// and retargets its progress from the current position.
     ///
     /// Every handle on the key reads the same two ends, held behind a
     /// lock-free [`ArcSwap`]: a handle obtained before a retarget — kept in
@@ -643,6 +644,12 @@ impl Motion {
                 run,
             },
             move |ends: &Segment<T>| ends.to != compare,
+            |ends, rest| Segment {
+                from: ends.from.clone(),
+                to: ends.to.clone(),
+                run: ends.run,
+                rest: ends.from.interpolate(&ends.to, rest),
+            },
             |ends, progress, run, end| {
                 let from = ends.from.interpolate(&ends.to, progress);
                 let rest = from.interpolate(&target, end);
@@ -743,6 +750,10 @@ impl Motion {
                 rest: 1.0,
             },
             move |ends: &TransformEnds| ends.to != compare,
+            |ends, rest| TransformEnds {
+                rest,
+                ..ends.clone()
+            },
             |ends, progress, run, rest| ends.interrupted(progress, target, run, rest, reference),
         );
 
@@ -775,16 +786,18 @@ impl Motion {
     /// `restart(old, progress, run, rest)` makes go out under the progress
     /// track's lock, tagged with the run that starts from them, so a reader
     /// never pairs them with the old run's progress; `rest` is the progress
-    /// that run comes to rest at.
+    /// that run comes to rest at. A curve-only change keeps the blend and
+    /// run tag, publishing its new resting progress through `with_rest`.
     fn ended_track<S: Send + Sync + 'static>(
         &self,
         key: MotionKey,
         curve: Curve,
         fresh: impl FnOnce(u64) -> S,
         changed: impl FnOnce(&S) -> bool,
+        with_rest: impl FnOnce(&S, f32) -> S,
         restart: impl FnOnce(&S, f32, u64, f32) -> S,
     ) -> (Arc<Track>, Arc<ArcSwap<S>>) {
-        let rest = [1.0];
+        let declared = [1.0];
 
         // The track and its ends are found, or made, under both locks at
         // once (in `collect`'s order), so two first declarations of a key
@@ -805,7 +818,7 @@ impl Motion {
             &mut tracks,
             key,
             curve,
-            &rest,
+            &declared,
             Some(std::any::TypeId::of::<S>()),
         );
         drop(tracks);
@@ -825,15 +838,15 @@ impl Motion {
             Some(Ok(segment)) => {
                 let ends = segment.load_full();
                 if changed(&ends) {
-                    track.restart_with(curve, &[0.0], &rest, |progress, run, end| {
+                    track.restart_with(curve, &[0.0], &declared, |progress, run, end| {
                         segment.store(Arc::new(restart(&ends, progress[0], run, end[0])));
                     });
                 } else {
-                    // The same ends under another curve: the progress takes
-                    // it, as a scalar track does (a no-op for the same one).
-                    let mut target = [0.0];
-                    track.target_into(&mut target);
-                    track.retarget(curve, &target);
+                    // A changed curve keeps the blend and starts its cycle
+                    // at the current progress. Only its resting pose changes.
+                    track.retarget_with(curve, &declared, |rest| {
+                        segment.store(Arc::new(with_rest(&ends, rest[0])));
+                    });
                 }
                 segment
             }
@@ -955,7 +968,7 @@ impl Motion {
             .tracks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let track = tracks.get(&key)?;
+        let track = tracks.get(&TrackKey::Public(key))?;
 
         // A value of another shape or kind is not this one.
         if let Some(mismatch) = reuse_mismatch(track, T::COMPONENTS, None) {
@@ -977,7 +990,7 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let Some(track) = tracks.get(&key) else {
+        let Some(track) = tracks.get(&TrackKey::Public(key)) else {
             return Presence::Gone;
         };
 
@@ -1183,7 +1196,7 @@ impl Motion {
         // A group owns its anchor and leaves. Release it before counting
         // track references, once no handle owns it and all its tracks can go.
         segments.retain(|key, state| match state {
-            SegmentState::Ends(_) => tracks.get(key).is_some_and(keep_track),
+            SegmentState::Ends(_) => tracks.get(&TrackKey::Public(*key)).is_some_and(keep_track),
             SegmentState::Structured(group) => {
                 if Arc::strong_count(group) > 1 {
                     return true;
@@ -2683,6 +2696,75 @@ mod tests {
             assert_eq!(value.target(), Scalar(20.0));
             let _ = clock.run_until_settled();
             assert_eq!(value.get(), Scalar(20.0));
+        }
+
+        #[test]
+        fn alternating_progress_survives_identical_rebuilds() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let (scalar, transform, control) = (key!(), key!(), key!());
+            let twice = LINEAR.repeat(crate::Repeat::times(2).alternate());
+            let _ = m.transition(scalar, twice, Scalar(0.0));
+            let _ = m.transform(transform, twice, rotate(0.0));
+            let _ = m.transition(control, twice, Scalar(0.0));
+            let value = m.transition(scalar, twice, Scalar(90.0));
+            let pose = m.transform(transform, twice, rotate(90.0));
+            let expected = m.transition(control, twice, Scalar(90.0));
+
+            let _ = clock.run(3);
+            assert!(expected.get().0 > 0.0);
+            while expected.is_animating() {
+                let _ = m.transition(scalar, twice, Scalar(90.0));
+                let _ = m.transform(transform, twice, rotate(90.0));
+                let _ = clock.run(1);
+                assert_eq!(value.get(), expected.get());
+                assert!((angle(&pose.get().resolve(BOX)) - expected.get().0).abs() < 1e-4);
+            }
+            assert!(!value.is_animating() && !pose.is_animating());
+            assert_eq!(value.get(), value.target());
+            assert_eq!(pose.get().resolve(BOX), pose.target().resolve(BOX));
+        }
+
+        #[test]
+        fn changing_only_the_curve_updates_the_rest_of_both_transitions() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let (scalar, transform) = (key!(), key!());
+            let _ = m.transition(scalar, LINEAR, Scalar(0.0));
+            let _ = m.transform(transform, LINEAR, rotate(0.0));
+            let value = m.transition(scalar, LINEAR, Scalar(90.0));
+            let pose = m.transform(transform, LINEAR, rotate(90.0));
+            let _ = clock.run(3);
+            let start = value.get();
+            let start_pose = pose.get().resolve(BOX);
+            assert!(start.0 > 0.0 && start.0 < 90.0);
+
+            // The new cycle returns to the progress where the curve changed.
+            let twice = LINEAR.repeat(crate::Repeat::times(2).alternate());
+            let _ = m.transition(scalar, twice, Scalar(90.0));
+            let _ = m.transform(transform, twice, rotate(90.0));
+            assert_eq!(value.target(), start);
+            assert_eq!(pose.target().resolve(BOX), start_pose);
+            let _ = clock.run(2);
+            let start = value.get();
+            let start_pose = pose.get().resolve(BOX);
+            let slower = Curve::ease(Easing::Linear, Duration::from_millis(200))
+                .repeat(crate::Repeat::times(2).alternate());
+            let _ = m.transition(scalar, slower, Scalar(90.0));
+            let _ = m.transform(transform, slower, rotate(90.0));
+            assert_eq!(value.target(), start);
+            assert_eq!(pose.target().resolve(BOX), start_pose);
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), start);
+            assert_eq!(pose.get().resolve(BOX), start_pose);
+
+            let _ = m.transition(scalar, LINEAR, Scalar(90.0));
+            let _ = m.transform(transform, LINEAR, rotate(90.0));
+            assert_eq!(value.target(), Scalar(90.0));
+            assert_eq!(pose.target().resolve(BOX), rotate(90.0));
+            let _ = clock.run_until_settled();
+            assert_eq!(value.get(), value.target());
+            assert_eq!(pose.get().resolve(BOX), pose.target().resolve(BOX));
         }
 
         /// A one-number `Interpolate` for the stress tests: cheap to blend

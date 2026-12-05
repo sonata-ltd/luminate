@@ -134,8 +134,6 @@ impl Harness {
 /// as can happen during a captured drag or an event batch.
 #[test]
 fn dragging_a_transformed_text_selection_uses_each_event_position() {
-    use iced::keyboard::{self, Key, key};
-    use iced::touch;
     use iced_texture_cache::transform::scene::TransformStyle;
 
     let mut upright = None;
@@ -171,55 +169,125 @@ fn dragging_a_transformed_text_selection_uses_each_event_position() {
                 .flatten();
             let point =
                 |x| map.map_point(Point::new(x, 12.0)).unwrap() + iced::Vector::new(5.0, 0.0);
-            let start = point(8.0);
-            let end = point(30.0);
-            let id = touch::Finger(9);
-            let (press, movement, release) = if touch {
-                (
-                    Event::Touch(touch::Event::FingerPressed {
-                        id,
-                        position: start,
-                    }),
-                    Event::Touch(touch::Event::FingerMoved { id, position: end }),
-                    Event::Touch(touch::Event::FingerLifted { id, position: end }),
-                )
-            } else {
-                (
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Event::Mouse(mouse::Event::CursorMoved { position: end }),
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                )
-            };
-            let backspace = Key::Named(key::Named::Backspace);
-            let delete = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: backspace.clone(),
-                modified_key: backspace,
-                physical_key: key::Physical::Code(key::Code::Backspace),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            harness.frame(view());
-            harness.run(view(), mouse::Cursor::Available(start), &[press]);
-            let (_, messages) = harness.run(
-                view(),
-                mouse::Cursor::Unavailable,
-                &[movement, release, delete],
-            );
-            let [Message::Edited(value)] = messages.as_slice() else {
-                panic!("drag and Backspace should publish one edit: {messages:?}");
-            };
+            let value = drag_selection(&mut harness, view, point(8.0), point(30.0), touch);
             // Font metrics vary. The upright selection removes a proper
             // prefix, and every transformed drag must select that prefix.
             assert!(!value.is_empty() && value.len() < "abcdefghijk".len());
             assert_eq!(
-                value,
+                &value,
                 upright.get_or_insert_with(|| value.clone()),
                 "{transform:?}, {style:?}, touch={touch}"
             );
         }
     }
+}
+
+#[test]
+fn dragging_a_reported_text_selection_uses_each_event_position() {
+    use iced_texture_cache::report::reported;
+
+    let mut upright = None;
+    for shift in [0.0, 40.0] {
+        for touch in [false, true] {
+            let mut harness = Harness::new(headless_tiny_skia());
+            let view = || {
+                let input = iced::widget::text_input("", "abcdefghijk")
+                    .on_input(Message::Edited)
+                    .size(14)
+                    .width(80);
+                reported(reported(input).translate(iced::Vector::new(shift / 2.0, 0.0)))
+                    .clip(true)
+                    .translate(iced::Vector::new(shift / 2.0, 0.0))
+            };
+            let value = drag_selection(
+                &mut harness,
+                view,
+                Point::new(8.0 + shift, 12.0),
+                Point::new(30.0 + shift, 12.0),
+                touch,
+            );
+            assert!(!value.is_empty() && value.len() < "abcdefghijk".len());
+            assert_eq!(
+                &value,
+                upright.get_or_insert_with(|| value.clone()),
+                "shift={shift}, touch={touch}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reported_clips_the_viewport_before_translating_it_to_the_child() {
+    use iced_texture_cache::report::reported;
+
+    for (clip, shift, visible) in [
+        (false, 40.0, true),
+        (true, 40.0, false),
+        (true, 5.0, true),
+        (false, 120.0, false),
+    ] {
+        let sensor = iced::widget::sensor(iced::widget::Space::new().width(20).height(20))
+            .on_show(|_| Message::Pressed);
+        let view = reported(reported(sensor).translate(iced::Vector::new(shift / 2.0, 0.0)))
+            .clip(clip)
+            .translate(iced::Vector::new(shift / 2.0, 0.0));
+        let mut harness = Harness::new(headless_tiny_skia());
+        let (_, messages) = harness.run(view, mouse::Cursor::Unavailable, &[]);
+        assert_eq!(
+            messages.contains(&Message::Pressed),
+            visible,
+            "clip={clip}, shift={shift}"
+        );
+    }
+}
+
+fn drag_selection<'a, W: Into<El<'a>>>(
+    harness: &mut Harness,
+    view: impl Fn() -> W,
+    start: Point,
+    end: Point,
+    touch: bool,
+) -> String {
+    use iced::keyboard::{self, Key, key};
+    use iced::touch;
+    let id = touch::Finger(9);
+    let (press, movement, release) = if touch {
+        (
+            Event::Touch(touch::Event::FingerPressed {
+                id,
+                position: start,
+            }),
+            Event::Touch(touch::Event::FingerMoved { id, position: end }),
+            Event::Touch(touch::Event::FingerLifted { id, position: end }),
+        )
+    } else {
+        (
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::CursorMoved { position: end }),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        )
+    };
+    let backspace = Key::Named(key::Named::Backspace);
+    let delete = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: backspace.clone(),
+        modified_key: backspace,
+        physical_key: key::Physical::Code(key::Code::Backspace),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    harness.frame(view());
+    harness.run(view(), mouse::Cursor::Available(start), &[press]);
+    let (_, messages) = harness.run(
+        view(),
+        mouse::Cursor::Unavailable,
+        &[movement, release, delete],
+    );
+    let [Message::Edited(value)] = messages.as_slice() else {
+        panic!("drag and Backspace should publish one edit: {messages:?}");
+    };
+    value.clone()
 }
 
 fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
@@ -664,4 +732,140 @@ mod gpu {
     fn sub_pixel_composites_match_the_reference() {
         assert_sub_pixel_composites_match_the_reference(headless_wgpu);
     }
+}
+
+/// Keep the same focused input while replacing the transforms around it.
+fn focused_ime(
+    outer: TransformList,
+    inner: TransformList,
+    configure: impl Fn(
+        iced_texture_cache::Layer<'static, Message>,
+    ) -> iced_texture_cache::Layer<'static, Message>,
+) -> Option<Rectangle> {
+    use iced_core::input_method::{InputMethod, Purpose};
+
+    let mut harness = Harness::new(headless_tiny_skia());
+    let outer_cache = TextureCache::new();
+    let inner_cache = TextureCache::new();
+    let view = |outer, inner| {
+        let input = iced::widget::text_input("", "abc")
+            .secure(true)
+            .on_input(Message::Edited)
+            .width(50);
+        let inside = cached(inner_cache.clone(), input)
+            .transform(inner)
+            .backface_visibility(iced_texture_cache::transform::scene::BackfaceVisibility::Hidden);
+        cached(outer_cache.clone(), inside).transform(outer)
+    };
+    harness.frame(view(TransformList::new(), TransformList::new()));
+    let mouse = mouse::Cursor::Available(Point::new(5.0, 10.0));
+    harness.run(
+        view(TransformList::new(), TransformList::new()),
+        mouse,
+        &[Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))],
+    );
+    harness.frame(configure(view(outer.clone(), inner.clone())));
+    let mut ui = UserInterface::build(
+        configure(view(outer, inner)),
+        WINDOW,
+        harness.cache.take().unwrap(),
+        &mut harness.renderer,
+    );
+    let (state, _) = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(
+            harness.now + FRAME,
+        ))],
+        mouse,
+        &mut harness.renderer,
+        &mut clipboard::Null,
+        &mut Vec::new(),
+    );
+    match state {
+        user_interface::State::Updated {
+            input_method: InputMethod::Enabled {
+                cursor, purpose, ..
+            },
+            ..
+        } => {
+            assert_eq!(purpose, Purpose::Secure);
+            Some(cursor)
+        }
+        user_interface::State::Updated {
+            input_method: InputMethod::Disabled,
+            ..
+        } => None,
+        other => panic!("unexpected update {other:?}"),
+    }
+}
+
+#[test]
+fn ime_caret_follows_the_drawn_plane() {
+    use iced_texture_cache::transform::scene::TransformStyle::Preserve3d;
+
+    let identity = TransformList::new;
+    let upright = focused_ime(identity(), identity(), |layer| layer).unwrap();
+    let shift = TransformList::new().translate_x(40.0);
+    assert_eq!(
+        focused_ime(shift, identity(), |layer| layer),
+        Some(upright + iced::Vector::new(40.0, 0.0))
+    );
+    for (live, offset) in [(false, 40.0), (true, 40.25)] {
+        let fractional = TransformList::new().translate_x(40.25);
+        assert_eq!(
+            focused_ime(fractional, identity(), |layer| layer
+                .pixel_snap(iced_texture_cache::PixelSnap::Always)
+                .live_at_rest(live)),
+            Some(upright + iced::Vector::new(offset, 0.0)),
+        );
+    }
+    let parent = TransformList::new()
+        .translate(15.0, 20.0)
+        .perspective(180.0)
+        .rotate_y(Degrees(25.0));
+    let child = TransformList::new().translate_z(30.0).rotate(Degrees(35.0));
+    // Both layers enclose the same input with the default five-pixel padding.
+    let size = Size::new(50.0, upright.height + 10.0);
+    let matrix = |list: &TransformList| {
+        list.to_matrix(size)
+            .around([size.width / 2.0, size.height / 2.0, 0.0])
+    };
+    let expected = (matrix(&parent) * matrix(&child))
+        .flatten()
+        .bounds_of(upright);
+    let actual = focused_ime(parent, child, |layer| layer.transform_style(Preserve3d)).unwrap();
+    for (got, want) in [
+        (actual.x, expected.x),
+        (actual.y, expected.y),
+        (actual.width, expected.width),
+        (actual.height, expected.height),
+    ] {
+        assert!(
+            (got - want).abs() < 0.001,
+            "{actual:?} expected {expected:?}"
+        );
+    }
+    assert_eq!(
+        focused_ime(identity(), identity(), |layer| layer.opacity(0.0)),
+        None
+    );
+    assert_eq!(
+        focused_ime(identity(), identity().rotate_y(Degrees(180.0)), |layer| {
+            layer.transform_style(Preserve3d)
+        }),
+        None
+    );
+    assert_eq!(
+        focused_ime(identity().translate_x(120.0), identity(), |layer| layer),
+        None
+    );
+    assert_eq!(
+        focused_ime(
+            TransformList::new().perspective(100.0),
+            TransformList::new().translate_z(200.0),
+            |layer| layer.transform_style(Preserve3d)
+        ),
+        None
+    );
 }

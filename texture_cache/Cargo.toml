@@ -63,6 +63,9 @@ num-traits = "0.2"
 num-integer = "0.1"
 
 [dev-dependencies]
+# The redraw tests locate iced_winit's source in Cargo metadata for the test target.
+serde_json = "1"
+target-triple = "1"
 # Tests and examples use the facade; the library never does. `x11`/`wayland`
 # are needed because winit refuses to build on Linux without a platform.
 iced = { workspace = true, features = [

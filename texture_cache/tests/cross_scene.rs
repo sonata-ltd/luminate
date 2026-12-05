@@ -741,6 +741,46 @@ fn foreign_widgets_freeze_each_windows_own_boundary_in_reverse_order() {
     );
 }
 
+#[test]
+fn unqualified_reader_selects_remaining_source_while_both_windows_stay_open() {
+    let scope = PublicationScope::new();
+    let red = scope.publisher(window::Id::unique());
+    let blue = scope.publisher(window::Id::unique());
+    let reader = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let mut red_window = Window::new(headless_tiny_skia());
+    let mut blue_window = Window::new(headless_tiny_skia());
+    let mut reader_window = Window::new(headless_tiny_skia());
+    let published = |id, rgb| publishing(id, cached(source.clone(), block(rgb))).into();
+    let mut read = || {
+        let pane = frosted(source.clone())
+            .with_mapping(Mapping::at_origin())
+            .filter(FilterList::new([Filter::Brightness(1.0)]))
+            .width(SIDE)
+            .height(SIDE);
+        pixel(
+            &reader_window.frame(publishing(reader, pane).into()),
+            10.0,
+            10.0,
+        )
+    };
+
+    red_window.frame(published(red, RED));
+    blue_window.frame(published(blue, BLUE));
+    read();
+    red_window.frame(published(red, RED));
+    blue_window.frame(published(blue, BLUE));
+    assert_eq!(read(), PAGE, "two completed sources are ambiguous");
+
+    blue_window.frame(publishing(blue, layer(block(GREEN))).into());
+    blue_window.frame(publishing(blue, layer(block(GREEN))).into());
+    assert_eq!(
+        read(),
+        RED,
+        "only the red window still publishes this source"
+    );
+}
+
 /// D15: two live stores claiming one explicit publisher are ambiguous in
 /// either draw order. Closing one store makes the sole survivor eligible;
 /// recreating another store makes the source ambiguous again, and closing
@@ -1047,6 +1087,229 @@ fn assert_mixed_foreign_mapping_readers(reverse: bool) {
         1,
         "a Vp-only change reuses the previously transported immutable pixels"
     );
+}
+
+fn assert_desktop_window_scale(make_renderer: impl Fn() -> Renderer) {
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let reader = TextureCache::new();
+    let mut producer = Window::new(make_renderer());
+    let mut consumer = Window::new(make_renderer());
+    let publish = |factor| {
+        publishing(
+            publisher,
+            at(
+                30.0,
+                10.0,
+                cached(source.clone(), block(RED)).supersample(factor),
+            ),
+        )
+        .into()
+    };
+    let read = |nested| {
+        let mapping = SourceMapping::Desktop(DesktopOrigins {
+            source: Point::ORIGIN,
+            reader: Point::ORIGIN,
+        });
+        if nested {
+            let member = layer(space().width(SIZE.0).height(SIZE.1))
+                .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+                .backdrop(
+                    Backdrop::of(source.clone())
+                        .with_publisher(publisher)
+                        .with_mapping(mapping),
+                );
+            cached(reader.clone(), member)
+                // Place the member in a group surface while preserving opaque red bytes.
+                .opacity(1.0 - FAINT)
+                .supersample(2.0)
+                .into()
+        } else {
+            frosted(source.clone())
+                .with_publisher(publisher)
+                .with_mapping(mapping)
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(SIZE.0)
+                .height(SIZE.1)
+                .into()
+        }
+    };
+    for (factor, nested, source_dpi, reader_dpi) in [
+        (1.0, false, 1.0, 1.0),
+        (2.0, false, 1.0, 1.0),
+        (1.0, true, 1.0, 1.0),
+        (1.0, true, 2.0, 1.5),
+    ] {
+        for _ in 0..4 {
+            producer.frame_at_scale(publish(factor), source_dpi);
+            consumer.frame_at_scale(read(nested), reader_dpi);
+        }
+        let shot = consumer.frame_at_scale(read(nested), reader_dpi);
+        let ratio = source_dpi / reader_dpi;
+        for (x, expected) in [(25.0, PAGE), (35.0, RED), (65.0, RED), (75.0, PAGE)] {
+            assert_eq!(
+                pixel_at_scale(&shot, reader_dpi, x * ratio, 15.0 * ratio),
+                expected,
+                "x={x}, supersample={factor}, nested={nested}, DPI={source_dpi}/{reader_dpi}"
+            );
+        }
+    }
+    // The first boundary after a monitor change still publishes the frame
+    // completed on the old monitor. Keep the source's texel density at 2.
+    producer.frame_at_scale(publish(2.0), 1.0);
+    let previous = consumer.frame_at_scale(read(true), 1.5);
+    assert_eq!(pixel_at_scale(&previous, 1.5, 35.0, 15.0), PAGE);
+    producer.frame_at_scale(publish(2.0), 1.0);
+    iced_test::futures::futures::executor::block_on(
+        iced_texture_cache::testing::wait_for_publication(&scope, publisher, source.id()),
+    );
+    let current = consumer.frame_at_scale(read(true), 1.5);
+    assert_eq!(pixel_at_scale(&current, 1.5, 35.0, 15.0), RED);
+}
+
+#[test]
+fn desktop_placement_uses_window_dpi_through_supersampled_recordings() {
+    assert_desktop_window_scale(headless_tiny_skia);
+}
+
+/// A cached Frosted records in its owner's padded texture. When the owner
+/// or an ancestor moves, only the plane that baked the window read is stale.
+fn assert_cached_desktop_reader(make_renderer: impl Fn() -> Renderer) {
+    use iced_animate::transform::scene::TransformStyle;
+
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let reader = TextureCache::new();
+    let outer = TextureCache::new();
+    let mut producer = Window::new(make_renderer());
+    let mut consumer = Window::new(make_renderer());
+    let publish = || {
+        publishing(
+            publisher,
+            at(30.0, 10.0, cached(source.clone(), block(RED))),
+        )
+        .into()
+    };
+    let read = |style, shift, inner_shift| {
+        let pane = frosted(source.clone())
+            .with_publisher(publisher)
+            .with_mapping(SourceMapping::Desktop(DesktopOrigins {
+                source: Point::ORIGIN,
+                reader: Point::ORIGIN,
+            }))
+            .filter(FilterList::new([Filter::Brightness(1.0)]))
+            .width(90.0)
+            .height(45.0);
+        let inner = cached(reader.clone(), pane)
+            .translate(Vector::new(inner_shift, 0.0))
+            .supersample(2.0);
+        if let Some(style) = style {
+            cached(outer.clone(), at(4.0, 3.0, inner))
+                .transform_style(style)
+                .scale(1.25)
+                .translate(Vector::new(shift, 0.0))
+                .into()
+        } else {
+            inner.into()
+        }
+    };
+    for style in [
+        None,
+        Some(TransformStyle::Flat),
+        Some(TransformStyle::Preserve3d),
+    ] {
+        for _ in 0..5 {
+            producer.frame(publish());
+            consumer.frame(read(style, 0.0, 0.0));
+        }
+        let outer_records = outer.record_count();
+        for (shift, inner_shift) in [(0.0, 0.0), (0.0, 12.0), (10.0, 12.0), (10.0, 2.0)] {
+            let frame = || read(style, shift, inner_shift);
+            let shot = consumer.frame(frame());
+            for (x, expected) in [(26.0, PAGE), (35.0, RED), (65.0, RED), (75.0, PAGE)] {
+                assert_eq!(
+                    pixel(&shot, x, 15.0),
+                    expected,
+                    "x={x}, style={style:?}, offsets={shift}/{inner_shift}"
+                );
+            }
+            let records = reader.record_count();
+            let _ = consumer.frame(frame());
+            assert_eq!(reader.record_count(), records, "unchanged placement");
+            assert_eq!(
+                outer.record_count(),
+                outer_records,
+                "the outer own plane is reusable"
+            );
+            assert!(!consumer.asked, "settled reader");
+        }
+    }
+    for _ in 0..5 {
+        producer.frame_at_scale(publish(), 2.0);
+        consumer.frame_at_scale(read(Some(TransformStyle::Flat), 10.0, 2.0), 1.5);
+    }
+    let shot = consumer.frame_at_scale(read(Some(TransformStyle::Flat), 10.0, 2.0), 1.5);
+    for (x, expected) in [(35.0, PAGE), (45.0, RED), (85.0, RED), (98.0, PAGE)] {
+        assert_eq!(
+            pixel_at_scale(&shot, 1.5, x, 20.0),
+            expected,
+            "mixed DPI at x={x}"
+        );
+    }
+}
+
+#[test]
+fn cached_desktop_reader_tracks_its_window_placement() {
+    assert_cached_desktop_reader(headless_tiny_skia);
+}
+
+#[test]
+fn cached_desktop_reader_places_each_tile_in_the_window() {
+    use iced_texture_cache::testing::tile_work;
+
+    let _tiles = ForcedTiles::enabled();
+    let scope = PublicationScope::new();
+    let publisher = scope.publisher(window::Id::unique());
+    let source = TextureCache::new();
+    let reader = TextureCache::new();
+    let mut producer = Window::new(headless_tiny_skia());
+    let mut consumer = Window::new(headless_tiny_skia());
+    let size = Size::new(600.0, 55.0);
+    let read = |shift| {
+        let pane = frosted(source.clone())
+            .with_publisher(publisher)
+            .with_mapping(SourceMapping::Desktop(DesktopOrigins {
+                source: Point::ORIGIN,
+                reader: Point::ORIGIN,
+            }))
+            .filter(FilterList::new([Filter::Brightness(1.0)]))
+            .width(580.0)
+            .height(45.0);
+        cached(reader.clone(), pane)
+            .supersample(2.0)
+            .translate(Vector::new(shift, 0.0))
+            .into()
+    };
+    for _ in 0..5 {
+        let published = publishing(
+            publisher,
+            at(505.0, 5.0, cached(source.clone(), block(RED))),
+        );
+        producer.frame_sized(published.into(), size, 1.0);
+        consumer.frame_sized(read(0.0), size, 1.0);
+    }
+    let before = tile_work().1;
+    let shot = consumer.frame_sized(read(12.0), size, 1.0);
+    assert!(tile_work().1 >= before + 2);
+    for (x, expected) in [(499, PAGE), (510, RED), (530, RED), (550, PAGE)] {
+        let first = (600 * 15 + x) * 4;
+        assert_eq!(shot[first..first + 3], expected, "x={x}");
+    }
+    let recorded = tile_work().1;
+    consumer.frame_sized(read(12.0), size, 1.0);
+    assert_eq!(tile_work().1, recorded);
 }
 
 #[test]
@@ -3376,16 +3639,25 @@ fn faint_paint_is_invisible() {
     assert_faint_paint_is_invisible(headless_tiny_skia);
 }
 
+struct ForcedTiles(bool);
+
+impl ForcedTiles {
+    fn enabled() -> Self {
+        let previous = iced_texture_cache::testing::force_tiles_setting();
+        iced_texture_cache::testing::force_tiles(true);
+        Self(previous)
+    }
+}
+
+impl Drop for ForcedTiles {
+    fn drop(&mut self) {
+        iced_texture_cache::testing::force_tiles(self.0);
+    }
+}
+
 fn assert_two_publishers_observe_damage(renderer: fn() -> Renderer) {
     use iced_texture_cache::Record;
-    use iced_texture_cache::testing::{force_tiles, force_tiles_setting, tile_work};
-
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            force_tiles(self.0);
-        }
-    }
+    use iced_texture_cache::testing::tile_work;
 
     let mut first = Window::new(renderer());
     let mut second = Window::new(renderer());
@@ -3420,8 +3692,7 @@ fn assert_two_publishers_observe_damage(renderer: fn() -> Renderer) {
         assert_eq!(pixel(&window.frame(make(GREEN)), 8., 8.), GREEN);
     }
 
-    let _restore = Restore(force_tiles_setting());
-    force_tiles(true);
+    let _tiles = ForcedTiles::enabled();
     let size = Size::new(2200., 40.);
     let make = |rgb| -> El<'static> {
         cached(
@@ -3498,6 +3769,18 @@ mod gpu {
     fn frosted_and_backdrop_share_partitioned_boundary_versions() {
         let _parts = PartitionedSnapshots::enabled();
         assert_frosted_and_backdrop_share_boundary(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn desktop_placement_uses_window_dpi_through_supersampled_recordings() {
+        assert_desktop_window_scale(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn cached_desktop_reader_tracks_its_window_placement() {
+        assert_cached_desktop_reader(headless_wgpu);
     }
 
     #[test]

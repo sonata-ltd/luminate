@@ -23,7 +23,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use iced_animate::transform::Matrix3d;
-use iced_core::{Point, Transformation};
+use iced_core::{Point, Shell, Transformation};
+
+use crate::cached::ime::Caret;
 
 use crate::node::{Attachment, Node};
 use crate::record::TextureRenderer;
@@ -95,6 +97,8 @@ pub(crate) enum Frame {
     Updating {
         perspective: Option<Matrix3d>,
         hit: Option<PointerHits>,
+        ime_shell: Option<usize>,
+        caret: Option<Box<Caret>>,
     },
 }
 
@@ -167,6 +171,42 @@ pub(crate) fn with_frame<R>(frame: Frame, f: impl FnOnce() -> R) -> R {
     FRAMES.with(|frames| frames.borrow_mut().push(frame));
     let _guard = Pop;
     f()
+}
+
+/// Keep full caret geometry only along the same shell's update traversal.
+pub(crate) fn with_update_shell<Message>(
+    mut frame: Frame,
+    shell: &mut Shell<'_, Message>,
+    update: impl FnOnce(&mut Shell<'_, Message>),
+) -> Option<Caret> {
+    if let Frame::Updating { ime_shell, .. } = &mut frame {
+        *ime_shell = Some(std::ptr::from_ref(shell).addr());
+    }
+    with_frame(frame, || {
+        update(shell);
+        FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
+            Some(Frame::Updating { caret, .. }) => caret.take().map(|caret| *caret),
+            _ => None,
+        })
+    })
+}
+
+/// Hand off the winning request to its enclosing layer. An intermediate
+/// widget collecting requests in a private shell receives ordinary 2D bounds.
+pub(crate) fn forward_caret<Message>(target: &Shell<'_, Message>, area: Caret) -> bool {
+    FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
+        Some(Frame::Updating {
+            ime_shell: Some(shell),
+            caret,
+            ..
+        }) if *shell == std::ptr::from_ref(target).addr()
+            && !target.input_method().is_enabled() =>
+        {
+            *caret = Some(Box::new(area));
+            true
+        }
+        _ => false,
+    })
 }
 
 /// The role of a layer drawn now.

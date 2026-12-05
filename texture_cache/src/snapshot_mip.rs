@@ -1854,6 +1854,7 @@ mod tests {
             extent,
             layout_origin,
             scale,
+            window_scale: 1.0,
             parts: vec![crate::node::Part {
                 rect: extent,
                 size: Size::new(

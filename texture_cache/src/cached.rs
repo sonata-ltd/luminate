@@ -2,6 +2,8 @@
 //! composite it every frame, with the layers inside it composited
 //! separately.
 
+pub(crate) mod ime;
+
 use std::rc::Rc;
 
 use std::cell::Cell;
@@ -1301,6 +1303,7 @@ where
         let Some(picture) = node.picture.get() else {
             return Record::Reused;
         };
+        node.refresh_reader_selections(renderer);
         let geometry = picture.geometry;
         let bounds = layout.bounds();
         let cursor = self.content_cursor(
@@ -1426,6 +1429,7 @@ where
         // the layer's around what is in view (`node::addressed`). A new
         // window starts over (`tiles_released`), as a new size or scale
         // does.
+        let plane_origin = picture.geometry.cache_bounds.position();
         let picture = scene_node::addressed(node, &picture);
         let key = (picture.geometry.physical, picture.geometry.texture_scale);
         let content = picture.geometry.cache_bounds;
@@ -1589,9 +1593,10 @@ where
             // holds it.
             let corner = (f64::from(area.x) + laid.0, f64::from(area.y) + laid.1);
             let origin = Vector::new(-(corner.0 as f32), -(corner.1 as f32));
+            let offset = area.position() - plane_origin;
             let area = Rectangle::new(Point::new(corner.0 as f32, corner.1 as f32), area.size());
             cache.invalidate();
-            let _ = renderer.record(cache, physical, scale, |r| {
+            let _ = node.record_own(renderer, cache, physical, scale, offset, |r| {
                 r.with_translation(origin, |r| {
                     #[cfg(test)]
                     TRAVERSALS.with(|count| count.set(count.get() + 1));
@@ -2257,6 +2262,8 @@ where
         let frame = Frame::Updating {
             perspective: self.perspective_matrix(bounds),
             hit: hits.filter(|_| preserves),
+            ime_shell: None,
+            caret: None,
         };
         if let Some(hits) = hits {
             let event = hits.event.map(|(pointer, hit)| match hit {
@@ -2317,8 +2324,9 @@ where
             (composite.cache_bounds.height * composite.texture_scale * (1_u32 << halvings) as f32)
                 .round() as u32,
         );
+        let state = tree.state.downcast_ref::<State>();
         if halvings > 0 && renderer.fits(full_physical) {
-            let full = &tree.state.downcast_ref::<State>().test_full;
+            let full = &state.test_full;
             if self.cache.take_invalidated() {
                 full.invalidate();
             }
@@ -2327,13 +2335,16 @@ where
                 (composite.cache_bounds.width * scale).round() as u32,
                 (composite.cache_bounds.height * scale).round() as u32,
             );
-            let record = renderer.record(full, physical, scale, |r| {
-                r.with_translation(origin, |r| {
-                    let _ = discovery::recording(|| {
-                        self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+            let record =
+                state
+                    .node
+                    .record_own(renderer, full, physical, scale, Vector::ZERO, |r| {
+                        r.with_translation(origin, |r| {
+                            let _ = discovery::recording(|| {
+                                self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+                            });
+                        });
                     });
-                });
-            });
             if matches!(record, Record::Fresh) || self.cache.record_count() == 0 {
                 let _ = renderer.reduce(
                     full,
@@ -2349,10 +2360,12 @@ where
             return record;
         }
 
-        renderer.record(
+        state.node.record_own(
+            renderer,
             &self.cache,
             composite.physical,
             composite.texture_scale,
+            Vector::ZERO,
             |r| {
                 // Texture space: `(0, 0)` is the (padded, possibly snapped) origin.
                 r.with_translation(origin, |r| {
@@ -3085,9 +3098,9 @@ where
         // How a region of a member reaches the layers further out: this
         // layer's node as last drawn (see `ancestors::with_layer`). Its
         // content's settling asks are this layer's to pass on (D32).
-        let ((), asks) = settle::capture(|| {
+        let (child_caret, asks) = settle::capture(|| {
             ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
-                layer_context::with_frame(frame.clone(), || {
+                layer_context::with_update_shell(frame.clone(), &mut local, |local| {
                     self.content.as_widget_mut().update(
                         content_tree,
                         local_event.as_ref().unwrap_or(event),
@@ -3095,11 +3108,11 @@ where
                         cursor,
                         renderer,
                         clipboard,
-                        &mut local,
+                        local,
                         viewport,
                     );
-                });
-            });
+                })
+            })
         });
 
         // What its content reports of how it draws (a walk, nothing drawn),
@@ -3246,6 +3259,30 @@ where
         if ancestors::enclosing_layer().is_none() && FEEDBACK_ASK.with(|ask| ask.replace(false)) {
             shell.request_redraw();
         }
+        if local.input_method().is_enabled()
+            && let Some(mut picture) = state.node.picture.get()
+        {
+            // A standalone live draw uses iced's unsnapped transform. Members
+            // are still placed by their retained pictures.
+            if state.live
+                && !picture.preserves
+                && ancestors::enclosing_layer().is_none()
+                && let Some(affine) = user_transform.to_affine()
+                && let Some(live) = geometry::expressible(affine, bounds, renderer.scale_factor())
+            {
+                let carried = Affine::with_translation(state.node.carried.get());
+                picture.composite.transform = (carried * Affine::from(live)).into();
+                picture.geometry.content_bounds = bounds;
+            }
+            ime::forward(
+                &mut local,
+                shell,
+                child_caret,
+                &picture,
+                renderer.backend(),
+                *viewport,
+            );
+        }
         shell.merge(local, |m| m);
     }
 
@@ -3369,6 +3406,8 @@ where
                 }
             }
             Role::Own => {
+                node.root_to_window
+                    .set(scene_node::to_window(renderer, Homography::IDENTITY));
                 // Before anything of the frame is drawn, feedback reads
                 // publish the frame before (D8).
                 scene_node::publish_feedback(renderer);

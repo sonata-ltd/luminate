@@ -160,14 +160,13 @@ impl FrostPlan {
         };
         // How far an output texel reads, and the coarsest reduction block.
         let input = plan.input_for(&[TexelRect::new(0, 0, 1, 1)]);
-        let mut reach = 0_i64;
-        for rect in &input {
-            reach = reach
-                .max(-rect.x0)
+        let reach = input.iter().fold(0, |reach, rect| {
+            reach
+                .max(rect.x0.saturating_neg())
                 .max(rect.x1 - 1)
-                .max(-rect.y0)
-                .max(rect.y1 - 1);
-        }
+                .max(rect.y0.saturating_neg())
+                .max(rect.y1 - 1)
+        });
         let mut block = 1_u64;
         for pass in plan.passes() {
             let axes = match pass {
@@ -263,6 +262,11 @@ impl FrostPlan {
     /// Texels an output texel reads past itself, along either axis.
     pub(crate) fn reach(&self) -> i64 {
         self.reach
+    }
+
+    /// Source regions read by this output, including distant shadow branches.
+    pub(crate) fn inputs(&self, output: TexelRect) -> Vec<TexelRect> {
+        self.plan.input_for(&[output])
     }
 
     /// The coarsest reduction block of the chain, in texels: a part of a

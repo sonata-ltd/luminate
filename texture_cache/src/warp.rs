@@ -322,14 +322,12 @@ impl Genie {
     }
 
     /// Where a source point lands, or `None` once it has been drawn through
-    /// the anchor. The shader never needs this — it runs
-    /// [`source`](Self::source) — but the forward direction is what makes
-    /// the inverse testable.
+    /// the anchor. The shader runs [`source`](Self::source) in the other
+    /// direction. A layer uses this forward map to place its IME caret.
     ///
     /// Solved by bisection. Lagging each row by its *destination* position
     /// is what keeps the inverse closed-form, and it is the inverse the
-    /// shader runs every frame; this direction is implicit as a result, and
-    /// nothing but a test ever calls it.
+    /// shader runs every frame; this direction is implicit as a result.
     #[must_use]
     #[allow(clippy::many_single_char_names)]
     pub fn destination(self, u: f32, v: f32) -> Option<(f32, f32)> {

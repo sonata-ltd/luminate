@@ -4240,6 +4240,7 @@ mod gpu {
                         extent: Rectangle::new(Point::ORIGIN, Size::new(2.0, 1.0)),
                         layout_origin: Point::ORIGIN,
                         scale: 1.0,
+                        window_scale: 1.0,
                         parts: parts.clone(),
                         to_root: Homography::IDENTITY,
                         placed: true,

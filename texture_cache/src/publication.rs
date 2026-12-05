@@ -634,35 +634,6 @@ impl Domain {
             .collect()
     }
 
-    /// Notes one complete local publication. Late completion of an older
-    /// pair cannot replace a newer pair from the same registration.
-    #[cfg(test)]
-    pub(crate) fn note_complete(
-        &self,
-        store: usize,
-        source: crate::TextureCacheId,
-        version: crate::node::SnapshotVersion,
-    ) -> bool {
-        let mut state = lock(&self.state);
-        if !state.stores.contains_key(&store) {
-            return false;
-        }
-        match Arc::make_mut(&mut state.complete).entry((store, source)) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let _ = slot.insert(version);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                if *slot.get() > version {
-                    return false;
-                }
-                let changed = *slot.get() != version;
-                let _ = slot.insert(version);
-                changed
-            }
-        }
-    }
-
     pub(crate) fn publish_transfer(&self, store: usize, transfer: TransferSnapshot) -> bool {
         self.adopt_transfer(store, transfer, false)
     }
@@ -1131,11 +1102,14 @@ fn late_local_version_in(
         return None;
     }
     match resolve_frozen(frozen, reader_store, source, None) {
-        Resolution::Missing => Some(crate::node::SnapshotVersion {
-            generation: 0,
-            content: 0,
-            placement: 0,
-        }),
+        Resolution::Missing => Some(frozen.local(reader_store, source).map_or(
+            crate::node::SnapshotVersion {
+                generation: 0,
+                content: 0,
+                placement: 0,
+            },
+            |payload| payload.version,
+        )),
         Resolution::Selected { store, version, .. } if store == reader_store => Some(version),
         Resolution::Selected { .. } | Resolution::Ambiguous { .. } => None,
     }
@@ -1174,16 +1148,22 @@ fn resolve_frozen(
         }
         matching
     } else {
-        let mut completed: std::collections::HashSet<_> = frozen
-            .complete
-            .keys()
-            .filter_map(|&(store, candidate)| (candidate == source).then_some(store))
-            .collect();
-        if frozen.local(reader_store, source).is_some() {
-            let _ = completed.insert(reader_store);
-        }
+        // Native readers can use local metadata before pixels are exported.
+        // Foreign readers see only completed transfers. In both views a closed
+        // snapshot records a version but contributes no source to select.
+        let local = frozen
+            .local(reader_store, source)
+            .filter(|payload| payload.held.is_some())
+            .map(|_| reader_store);
+        let foreign = frozen
+            .payloads
+            .iter()
+            .filter_map(|(&(store, candidate), payload)| {
+                (store != reader_store && candidate == source && payload.held.is_some())
+                    .then_some(store)
+            });
         let mut selected = Vec::new();
-        for store in completed {
+        for store in foreign.chain(local) {
             if !frozen.stores.contains_key(&store) {
                 continue;
             }
@@ -2153,6 +2133,7 @@ mod tests {
                 ),
                 layout_origin: iced_core::Point::ORIGIN,
                 scale: 1.0,
+                window_scale: 1.0,
                 parts: vec![crate::node::Part {
                     rect: iced_core::Rectangle::new(
                         iced_core::Point::ORIGIN,
@@ -2357,6 +2338,18 @@ mod tests {
         out
     }
 
+    impl Domain {
+        fn publish_complete(
+            &self,
+            store: usize,
+            source: &crate::TextureCache,
+            version: crate::node::SnapshotVersion,
+        ) -> bool {
+            self.demand(store, source, None);
+            self.publish_transfer(store, one_part_transfer(source.id(), version, true))
+        }
+    }
+
     #[test]
     fn resolution_is_ambiguous_by_membership_not_registration_or_draw_order() {
         fn run(reverse: bool) -> (Resolution, Resolution) {
@@ -2381,11 +2374,11 @@ mod tests {
             };
             let source = crate::TextureCache::new();
             if reverse {
-                assert!(domain.note_complete(source_b, source.id(), version(1, 1)));
-                assert!(domain.note_complete(source_a, source.id(), version(1, 1)));
+                assert!(domain.publish_complete(source_b, &source, version(1, 1)));
+                assert!(domain.publish_complete(source_a, &source, version(1, 1)));
             } else {
-                assert!(domain.note_complete(source_a, source.id(), version(1, 1)));
-                assert!(domain.note_complete(source_b, source.id(), version(1, 1)));
+                assert!(domain.publish_complete(source_a, &source, version(1, 1)));
+                assert!(domain.publish_complete(source_b, &source, version(1, 1)));
             }
             domain.start_boundary(reader_id);
             (
@@ -2412,7 +2405,7 @@ mod tests {
         let _first = domain.claim(source_store, first);
         let _second = domain.claim(source_store, second);
         let source = crate::TextureCache::new();
-        assert!(domain.note_complete(source_store, source.id(), version(1, 1)));
+        assert!(domain.publish_complete(source_store, &source, version(1, 1)));
         domain.start_boundary(reader_store);
         for publisher in [first, second] {
             assert_eq!(
@@ -2436,8 +2429,8 @@ mod tests {
         let source = crate::TextureCache::new();
 
         domain.start_boundary(reader_store);
-        assert!(domain.note_complete(source_store, source.id(), version(2, 2)));
-        assert!(!domain.note_complete(source_store, source.id(), version(1, 1)));
+        assert!(domain.publish_complete(source_store, &source, version(2, 2)));
+        assert!(!domain.publish_complete(source_store, &source, version(1, 1)));
         assert_eq!(
             domain.resolve_at_boundary(reader_store, source.id(), None),
             Resolution::Missing,
@@ -2467,7 +2460,7 @@ mod tests {
         let _source = domain.register_store(source_store);
         let _reader = domain.register_store(foreign_reader);
         let source = crate::TextureCache::new();
-        assert!(domain.note_complete(source_store, source.id(), version(1, 1)));
+        assert!(domain.publish_complete(source_store, &source, version(1, 1)));
 
         domain.start_boundary(source_store);
         assert!(matches!(
@@ -2495,11 +2488,11 @@ mod tests {
             let publisher = Publisher::window(iced_core::window::Id::unique());
             let _claim = domain.claim(foreign_store, publisher);
             if reverse {
-                assert!(domain.note_complete(foreign_store, source.id(), version(1, 1)));
-                assert!(domain.note_complete(reader_store, source.id(), version(1, 1)));
+                assert!(domain.publish_complete(foreign_store, &source, version(1, 1)));
+                assert!(domain.publish_complete(reader_store, &source, version(1, 1)));
             } else {
-                assert!(domain.note_complete(reader_store, source.id(), version(1, 1)));
-                assert!(domain.note_complete(foreign_store, source.id(), version(1, 1)));
+                assert!(domain.publish_complete(reader_store, &source, version(1, 1)));
+                assert!(domain.publish_complete(foreign_store, &source, version(1, 1)));
             }
             domain.start_boundary(reader_store);
             domain.resolve_at_boundary(reader_store, source.id(), None)
@@ -2847,10 +2840,8 @@ mod tests {
         let reader_store = 72;
         let _source = domain.register_store(source_store);
         let _reader = domain.register_store(reader_store);
-        let _claim = domain.claim(
-            source_store,
-            Publisher::window(iced_core::window::Id::unique()),
-        );
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(source_store, publisher);
         let source = crate::TextureCache::new();
         assert!(domain.demand(reader_store, &source, None));
 
@@ -2861,14 +2852,68 @@ mod tests {
             !domain.publish_transfer(source_store, closed_transfer(source.id(), version(1, 9)),)
         );
         domain.start_boundary(reader_store);
+        assert_eq!(
+            domain.resolve_at_boundary(reader_store, source.id(), None),
+            Resolution::Missing
+        );
         let selected = domain
-            .resolved_transfer_at_boundary(reader_store, source.id(), None)
+            .resolved_transfer_at_boundary(reader_store, source.id(), Some(publisher))
             .unwrap()
             .unwrap();
         assert_eq!(selected.store, source_store);
         assert_eq!(selected.snapshot.version, version(2, 2));
         assert!(selected.snapshot.held.is_none());
         assert!(selected.snapshot.images.is_empty());
+    }
+
+    #[test]
+    fn closed_sources_reopen_locally_before_the_foreign_transfer_completes() {
+        let domain = Domain::new();
+        let local = 75;
+        let foreign = 76;
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _local = domain.register_store(local);
+        let _claim = domain.claim(foreign, publisher);
+        let source = crate::TextureCache::new();
+        assert!(domain.demand(local, &source, None));
+        for store in [local, foreign] {
+            assert!(domain.publish_transfer(store, closed_transfer(source.id(), version(1, 1))));
+        }
+        domain.start_boundary(local);
+        assert_eq!(
+            domain.late_local_version(local, source.id()),
+            Some(version(1, 1))
+        );
+        assert!(
+            domain.publish_late_local(local, one_part_transfer(source.id(), version(2, 1), false))
+        );
+
+        assert!(domain.publish_transfer(
+            foreign,
+            one_part_transfer(source.id(), version(2, 1), false)
+        ));
+        domain.start_boundary(local);
+        assert!(
+            matches!(domain.resolve_at_boundary(local, source.id(), None), Resolution::Selected { store, .. } if store == local)
+        );
+        assert!(
+            domain.publish_transfer(foreign, one_part_transfer(source.id(), version(2, 1), true))
+        );
+        assert!(
+            matches!(domain.resolve_at_boundary(local, source.id(), None), Resolution::Selected { store, .. } if store == local)
+        );
+        domain.start_boundary(local);
+        assert_eq!(
+            domain.resolve_at_boundary(local, source.id(), None),
+            Resolution::Ambiguous { candidates: 2 }
+        );
+
+        assert!(domain.publish_transfer(local, closed_transfer(source.id(), version(3, 1))));
+        domain.start_boundary(local);
+        assert!(
+            matches!(domain.resolve_at_boundary(local, source.id(), None), Resolution::Selected { store, .. } if store == foreign)
+        );
+        assert_eq!(domain.late_local_version(local, source.id()), None);
     }
 
     #[test]
@@ -3121,7 +3166,7 @@ mod tests {
         assert!(Arc::ptr_eq(&manual_domain, &automatic.domain));
         let _manual = manual_domain.claim(store, manual_publisher);
         let source = crate::TextureCache::new();
-        let transfer = closed_transfer(source.id(), version(13, 21));
+        let transfer = one_part_transfer(source.id(), version(13, 21), true);
 
         assert!(automatic.domain.demand(store, &source, None));
         assert!(publish(&default, store, transfer));

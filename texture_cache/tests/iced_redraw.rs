@@ -11,7 +11,7 @@
 //! changes any of it fails here, before an application shows a stale frame
 //! for good.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
 /// The `iced_winit` the workspace resolved: its version and `src/lib.rs`.
@@ -19,6 +19,7 @@ fn iced_winit() -> (String, String) {
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let output = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--offline"])
+        .args(["--filter-platform", target_triple::TARGET])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("cargo metadata runs");
@@ -27,24 +28,23 @@ fn iced_winit() -> (String, String) {
         "cargo metadata: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let metadata = String::from_utf8(output.stdout).expect("UTF-8 metadata");
-    // Every package is an object with `"name":"…","version":"…"` first and
-    // a `"manifest_path":"…"` later; this reads the one of `iced_winit`.
-    let start = metadata
-        .find("\"name\":\"iced_winit\",\"version\":\"")
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid cargo metadata");
+    let package = metadata["packages"]
+        .as_array()
+        .expect("metadata packages")
+        .iter()
+        .find(|package| package["name"] == "iced_winit")
         .expect("the workspace resolves iced_winit");
-    let package = &metadata[start..];
-    let field = |name: &str| {
-        let key = format!("\"{name}\":\"");
-        let from = package.find(&key).expect("the field") + key.len();
-        let to = from + package[from..].find('"').expect("its end");
-        package[from..to].to_owned()
-    };
-    let version = field("version");
-    let manifest = PathBuf::from(field("manifest_path"));
+    let version = package["version"].as_str().expect("iced_winit version");
+    let manifest = Path::new(
+        package["manifest_path"]
+            .as_str()
+            .expect("iced_winit manifest"),
+    );
     let source = std::fs::read_to_string(manifest.with_file_name("src").join("lib.rs"))
         .expect("the iced_winit source");
-    (version, source)
+    (version.to_owned(), source)
 }
 
 /// The text of `source` from `start` to the first `end` after it.
