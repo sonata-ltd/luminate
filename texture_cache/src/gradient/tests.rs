@@ -63,10 +63,10 @@ fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
 fn parallel_raster_matches_each_pixels_local_square() {
     let size = Size::new(270.0, 270.0);
     for (side, dither, storage) in [
-        (Side::Right, true, paint::Storage::AsComputed),
-        (Side::Left, false, paint::Storage::Srgb),
-        (Side::Bottom, true, paint::Storage::Srgb),
-        (Side::Top, false, paint::Storage::AsComputed),
+        (Side::Right, true, dither::Storage::AsComputed),
+        (Side::Left, false, dither::Storage::Srgb),
+        (Side::Bottom, true, dither::Storage::Srgb),
+        (Side::Top, false, dither::Storage::AsComputed),
     ] {
         let resolved = Gradient::linear(side)
             .stop(Color::WHITE)
@@ -134,22 +134,47 @@ fn fractional_edges_are_covered_exactly() {
     assert_eq!(device.shade(paint.terms(), 10, 5), [0, 0, 0, 64]);
 }
 
+#[test]
+fn verify_encoding_accepts_matching_encoding() {
+    let size = Size::new(10.0, 10.0);
+    let bounds = Rectangle::with_size(size);
+    let linear = Arc::new(solid(Color::BLACK).resolve(size).unwrap());
+    assert_eq!(linear.encoding(), Encoding::Linear);
+    GradientPaint::new(linear, bounds).verify_encoding(Encoding::Linear);
+
+    let srgb = Arc::new(
+        solid(Color::BLACK)
+            .resolve_for(size, Encoding::Srgb)
+            .unwrap(),
+    );
+    assert_eq!(srgb.encoding(), Encoding::Srgb);
+    GradientPaint::new(srgb, bounds).verify_encoding(Encoding::Srgb);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "GradientPaint was resolved for Srgb, but this renderer expects Linear")]
+fn verify_encoding_catches_srgb_passed_to_linear_renderer() {
+    let size = Size::new(10.0, 10.0);
+    let srgb = Arc::new(
+        solid(Color::BLACK)
+            .resolve_for(size, Encoding::Srgb)
+            .unwrap(),
+    );
+    GradientPaint::new(srgb, Rectangle::with_size(size)).verify_encoding(Encoding::Linear);
+}
+
 #[cfg(feature = "tiny-skia")]
 mod software_tests {
     use super::*;
-    use crate::{TextureCache, cached, stack, test_support::Harness};
-    use crate::{button, container};
+    use crate::{Layer, TextureCache, stack, test_support::Harness};
     use iced::widget::text;
+    use iced::widget::{button, container};
     use iced_core::time::Instant;
 
     /// A fill at the bottom of a bottom-anchored scrollable, 1 400 px down
     /// its content, in a layer: `state` 0 black, 1 red, 2 removed.
-    fn scrolled(
-        cache: &TextureCache,
-        state: u8,
-        own: bool,
-        auto: bool,
-    ) -> crate::Element<'static, ()> {
+    fn scrolled(cache: &TextureCache, state: u8, auto: bool) -> crate::Element<'static, ()> {
         let fill: crate::Element<'static, ()> = match state {
             0 | 1 => gradient(solid(if state == 0 {
                 Color::BLACK
@@ -162,20 +187,12 @@ mod software_tests {
             _ => iced::widget::space().width(20).height(20).into(),
         };
         let column = iced::widget::column![iced::widget::space().width(20).height(1400), fill];
-        let content: crate::Element<'static, ()> = if own {
-            crate::scrollable(column)
-                .anchor_bottom()
-                .width(50)
-                .height(40)
-                .into()
-        } else {
-            iced::widget::scrollable(column)
-                .anchor_bottom()
-                .width(50)
-                .height(40)
-                .into()
-        };
-        cached(cache.clone(), container(content).padding(10))
+        let content: crate::Element<'static, ()> = iced::widget::scrollable(column)
+            .anchor_bottom()
+            .width(50)
+            .height(40)
+            .into();
+        Layer::with_cache(cache.clone(), container(content).padding(10))
             .auto_invalidate(auto)
             .into()
     }
@@ -194,31 +211,25 @@ mod software_tests {
                     .any(|r| r.intersection(&painted) == Some(painted))
             })
         };
-        for (own, auto) in [(false, false), (true, false), (false, true), (true, true)] {
+        for auto in [false, true] {
             let cache = TextureCache::new();
-            let mut harness = Harness::new(Size::new(60.0, 60.0), scrolled(&cache, 0, own, auto));
+            let mut harness = Harness::new(Size::new(60.0, 60.0), scrolled(&cache, 0, auto));
             harness.frame(Instant::now());
             harness.frame(Instant::now());
             // Changed.
-            let mut harness = harness.rebuild(scrolled(&cache, 1, own, auto));
+            let mut harness = harness.rebuild(scrolled(&cache, 1, auto));
             harness.redraw(Instant::now());
             assert!(cache.is_invalidated(), "the change is told");
             let damage = cache.damage_regions();
-            assert!(
-                covers(damage.clone()),
-                "own {own}, auto {auto}: changed: {damage:?}"
-            );
+            assert!(covers(damage.clone()), "auto {auto}: changed: {damage:?}");
             harness.draw();
             harness.frame(Instant::now());
             // Removed.
-            let mut harness = harness.rebuild(scrolled(&cache, 2, own, auto));
+            let mut harness = harness.rebuild(scrolled(&cache, 2, auto));
             harness.redraw(Instant::now());
             assert!(cache.is_invalidated(), "the removal is told");
             let damage = cache.damage_regions();
-            assert!(
-                covers(damage.clone()),
-                "own {own}, auto {auto}: removed: {damage:?}"
-            );
+            assert!(covers(damage.clone()), "auto {auto}: removed: {damage:?}");
         }
     }
 
@@ -242,11 +253,11 @@ mod software_tests {
             } else {
                 iced::widget::space().width(20).height(20).into()
             };
-            let member = cached(inner.clone(), container(fill).padding(3))
+            let member = Layer::with_cache(inner.clone(), container(fill).padding(3))
                 .auto_invalidate(false)
                 .transform(TransformList::new().rotate(iced_core::Degrees(15.0)))
                 .translate(iced_core::Vector::new(30.0, 5.0));
-            cached(outer.clone(), container(member).padding(10))
+            Layer::with_cache(outer.clone(), container(member).padding(10))
                 .auto_invalidate(false)
                 .into()
         };
@@ -322,7 +333,7 @@ mod software_tests {
     fn a_gradient_inside_a_cache_updates_after_view_rebuild() {
         let cache = TextureCache::new();
         let element = |color| -> crate::Element<'_, ()> {
-            cached(cache.clone(), gradient(solid(color)).width(40).height(40)).into()
+            Layer::with_cache(cache.clone(), gradient(solid(color)).width(40).height(40)).into()
         };
         let mut harness = Harness::new(Size::new(40.0, 40.0), element(Color::BLACK));
         harness.frame(Instant::now());
@@ -353,9 +364,9 @@ mod software_tests {
         let cache = TextureCache::new();
         let curve = Curve::spring(SpringParams::new(0.0, Duration::from_millis(200)));
         let build = |target| -> crate::Element<'_, ()> {
-            let opacity = motion.to(key, curve, target);
+            let opacity = motion.to(key, &curve, target);
             motion
-                .host(cached(
+                .host(Layer::with_cache(
                     cache.clone(),
                     gradient(solid(Color::BLACK))
                         .opacity(opacity)
@@ -402,7 +413,7 @@ mod software_tests {
     fn a_change_damages_only_the_fills_region() {
         let cache = TextureCache::new();
         let element = |color| -> crate::Element<'_, ()> {
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 container(gradient(solid(color)).width(20).height(20)).padding(30),
             )
@@ -619,7 +630,7 @@ mod software_tests {
         a.frame(Instant::now());
         let cache = TextureCache::new();
         let recorded: crate::Element<'_, ()> =
-            cached(cache.clone(), gradient(ramp()).width(60).height(20)).into();
+            Layer::with_cache(cache.clone(), gradient(ramp()).width(60).height(20)).into();
         let mut b = Harness::new(Size::new(60.0, 20.0), recorded);
         b.frame(Instant::now());
         let (sa, sb) = (a.screenshot(1.0), b.screenshot(1.0));
@@ -642,7 +653,7 @@ mod software_tests {
             } else {
                 iced::widget::space().width(20).height(20).into()
             };
-            cached(cache.clone(), container(inner).padding(10)).into()
+            Layer::with_cache(cache.clone(), container(inner).padding(10)).into()
         };
         let mut harness = Harness::new(Size::new(40.0, 40.0), element(true));
         harness.frame(Instant::now());
@@ -782,4 +793,63 @@ fn moving_the_point_a_paint_is_measured_from_keeps_its_pixels() {
         }
     }
     eprintln!("moved origins: worst {worst} level, {differing} of {total} pixels differ");
+}
+
+#[test]
+fn gradient_layer_marks_gradient_anim_as_paint_tier() {
+    let motion = iced_animate::Motion::new();
+    let g = Gradient::linear(Side::Right)
+        .stop(Color::BLACK)
+        .stop(Color::WHITE);
+    let anim = motion.to(
+        iced_animate::MotionKey::unique(),
+        iced_animate::Curve::default(),
+        g,
+    );
+    let _layer = gradient(anim.clone());
+    assert_eq!(anim.tier(), Some(iced_animate::Tier::Paint));
+}
+
+#[test]
+fn far_translated_rects_keep_pixel_accuracy_in_device_and_device_rect() {
+    let g = Gradient::linear(Side::Right)
+        .stop(Color::BLACK)
+        .stop(Color::WHITE);
+    let resolved = Arc::new(g.resolve(Size::new(10.0, 10.0)).unwrap());
+    // At x = 16_777_220.0 (exact in f32) with scale 1.5 and exact offset
+    // -25_165_830.0, f32 rounds `(x + 10.0) * 1.5 = 25_165_845` down to
+    // 25_165_844 (losing a pixel), and `x + 1.0` collapses to `x` entirely;
+    // computing in f64 preserves exact [0, 15] and [0, 2] device bounds.
+    let shape = Rectangle::new(
+        iced_core::Point::new(16_777_220.0, 0.0),
+        Size::new(10.0, 10.0),
+    );
+    let offset = [-25_165_830.0_f32, 0.0];
+    let device = GradientPaint::new(Arc::clone(&resolved), shape)
+        .device(1.5, offset)
+        .expect("drawable");
+    assert_eq!(device.pixels, [0, 0, 15, 15]);
+    assert_eq!(device_rect(shape, 1.5, offset), [0, 0, 15, 15]);
+
+    let thin = Rectangle::new(
+        iced_core::Point::new(16_777_220.0, 0.0),
+        Size::new(1.0, 10.0),
+    );
+    let device_thin = GradientPaint::new(resolved, thin)
+        .device(1.5, offset)
+        .expect("1px rect at 2^24 must not collapse in f64");
+    assert_eq!(device_thin.pixels, [0, 0, 2, 15]);
+    assert_eq!(device_rect(thin, 1.5, offset), [0, 0, 2, 15]);
+}
+
+#[test]
+fn state_resolve_handles_invalid_gradient_without_panicking() {
+    let state = State::default();
+    let invalid = Gradient::linear(Side::Right); // no stops -> Err(Invalid::NoStops)
+    let mix = GradientMix::single(invalid);
+    assert!(
+        state
+            .resolve(&mix, Size::new(100.0, 50.0), Encoding::Linear)
+            .is_none()
+    );
 }

@@ -20,8 +20,7 @@ fn picture(bounds: Rectangle, scale: f32) -> Picture {
         backface: BackfaceVisibility::Visible,
         hidden: false,
         grown_from: None,
-        filter: iced_animate::filter::FilterList::none(),
-        backdrop: None,
+        effects: VisualEffects::default(),
     }
 }
 
@@ -245,43 +244,6 @@ fn a_grid_past_i32_cells_does_not_overflow() {
     );
 }
 
-/// F6: the glass cells a pane's preimage meets are only those of where the
-/// chain draws (the layer's extent grown by its reach, D13), however far or
-/// large the preimage; cells are anchored at the extent's corner, so the
-/// spill's cells before it have negative indices.
-#[test]
-fn glass_cells_are_bounded_by_the_extent() {
-    let extent = rect(0.0, 0.0, 4096.0, 4096.0);
-    let limit = rect(-40.0, -40.0, 4176.0, 4176.0);
-    // Far: no overflow, nothing to read.
-    assert_eq!(
-        cells_over(rect(1e30, 0.0, 10.0, 10.0), extent, limit, 64.0).count(),
-        0
-    );
-    assert_eq!(
-        cells_over(rect(-1e30, -1e30, 10.0, 10.0), extent, limit, 64.0).count(),
-        0
-    );
-    // Huge: at most the limit's cells, 66 a side (-1 to 64).
-    let huge = rect(-1e9, -1e9, 2e9, 2e9);
-    assert_eq!(cells_over(huge, extent, limit, 64.0).count(), 66 * 66);
-    // In the spill before the corner: the cell before it.
-    assert_eq!(
-        cells_over(rect(-30.0, -30.0, 10.0, 10.0), extent, limit, 64.0).collect::<Vec<_>>(),
-        vec![(-1, -1)]
-    );
-    // Past the spill: nothing.
-    assert_eq!(
-        cells_over(rect(-60.0, -60.0, 10.0, 10.0), extent, limit, 64.0).count(),
-        0
-    );
-    // Not finite: nothing.
-    assert_eq!(
-        cells_over(rect(f32::NAN, 0.0, 10.0, 10.0), extent, limit, 64.0).count(),
-        0
-    );
-}
-
 /// F7: a tile's edges are the layer's grid lines, rounded once: computed
 /// exactly from the cell's index, not accumulated in `f32`.
 #[test]
@@ -318,7 +280,7 @@ fn the_coarsest_tile_covers_any_addressed_grid() {
             Some(extent),
         ] {
             let node = Node::new(TextureCache::new());
-            node.grid_aim.set(aim);
+            node.tile_state.grid_aim.set(aim);
             let picture = addressed(&node, &layer);
             let content = picture.geometry.cache_bounds;
             let (columns, rows) = grid(&picture);

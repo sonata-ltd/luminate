@@ -52,7 +52,33 @@ pub struct Mapping {
     destination_clip: Option<Rectangle>,
 }
 
+impl SourceMapping {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match self {
+            Self::AsDrawn => 0_u8.hash(hasher),
+            Self::Explicit(mapping) => {
+                1_u8.hash(hasher);
+                mapping.hash_canonical(hasher);
+            }
+            Self::Desktop(origins) => {
+                2_u8.hash(hasher);
+                crate::node::hash_point(origins.source, hasher);
+                crate::node::hash_point(origins.reader, hasher);
+            }
+        }
+    }
+}
+
 impl Mapping {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (self.anchor as u8).hash(hasher);
+        crate::node::hash_homography(self.reader_to_source, hasher);
+        crate::node::hash_opt_rect(self.source_clip, hasher);
+        crate::node::hash_opt_rect(self.destination_clip, hasher);
+    }
+
     /// The source and reader origins coincide.
     #[must_use]
     pub const fn at_origin() -> Self {

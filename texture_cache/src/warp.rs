@@ -163,6 +163,16 @@ pub struct Genie {
 }
 
 impl Genie {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        crate::node::hash_f32(self.progress, hasher);
+        (self.shape.anchor as u8).hash(hasher);
+        crate::node::hash_f32(self.shape.target_width, hasher);
+        crate::node::hash_f32(self.shape.stretch_power, hasher);
+        crate::node::hash_f32(self.shape.curve_in, hasher);
+        crate::node::hash_f32(self.shape.curve_out, hasher);
+    }
+
     /// `progress` is `1.0` fully open and `0.0` fully collapsed, clamped to
     /// that range: the map only stays inside the content's own rectangle
     /// while it is, and a curve that overshoots would otherwise tear the
@@ -411,6 +421,38 @@ impl Genie {
 
         Some((flip(u, flip_x), flip(v, flip_y)))
     }
+
+    /// Continuous unconstrained inverse mapping for an active drag capture
+    /// that started inside the genie shape and crossed outside its boundary.
+    #[must_use]
+    #[allow(clippy::many_single_char_names)]
+    pub(crate) fn source_clamped(self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (flip_x, flip_y) = self.flips();
+        let (x, y) = (flip(x, flip_x), flip(y, flip_y));
+        let (k, s) = self.phases();
+
+        if s >= 1.0 {
+            return None;
+        }
+
+        let far = self.far_edge();
+        let y_clamped = y.clamp(0.0, far);
+        let w = width(y_clamped, k, self.shape);
+        if w <= CLOSED {
+            return None;
+        }
+
+        let u = x / w;
+        let v = if y < 0.0 {
+            self.row(0.0) + y
+        } else if y > far {
+            1.0 + (y - far)
+        } else {
+            self.row(y)
+        };
+        let (u, v) = (flip(u, flip_x), flip(v, flip_y));
+        (u.is_finite() && v.is_finite()).then_some((u, v))
+    }
 }
 
 /// What a warp is, if it is anything.
@@ -423,6 +465,19 @@ pub enum Warp {
     Genie(Genie),
 }
 
+impl Warp {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match self {
+            Self::None => 0_u8.hash(hasher),
+            Self::Genie(genie) => {
+                1_u8.hash(hasher);
+                genie.hash_canonical(hasher);
+            }
+        }
+    }
+}
+
 /// A composite-tier warp of an already recorded picture. Its content frame
 /// is the authored border box, independently of overflow/filter storage
 /// and texture windows. It changes sampling, never creates a colour store.
@@ -432,6 +487,23 @@ pub(crate) struct SampleWarp {
     pub(crate) content: Rectangle,
     pub(crate) corners: iced_core::border::Radius,
     pub(crate) reader: Option<SampleReader>,
+}
+
+impl SampleWarp {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.warp.hash_canonical(hasher);
+        crate::node::hash_rect(self.content, hasher);
+        crate::node::hash_radius(self.corners, hasher);
+        match self.reader {
+            Some(reader) => {
+                1_u8.hash(hasher);
+                crate::node::hash_rect(reader.bounds, hasher);
+                crate::node::hash_radius(reader.corners, hasher);
+            }
+            None => 0_u8.hash(hasher),
+        }
+    }
 }
 
 /// The authored Reader domain before the same outer warp. It is never a
@@ -558,6 +630,41 @@ impl Warp {
                 fixed_y + (point.y - fixed_y) / progress,
             );
             bounds.contains(source).then_some(source)
+        }
+    }
+
+    /// Unconstrained / clamped inverse warp mapping for an active drag capture
+    /// that started inside the warped shape and moved past its boundary.
+    pub(crate) fn source_point_unconstrained(
+        self,
+        exact: bool,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<Point> {
+        let Self::Genie(genie) = self else {
+            return Some(point);
+        };
+        if !genie.is_live() {
+            return Some(point);
+        }
+        if genie.progress() <= CLOSED || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return None;
+        }
+
+        if exact {
+            let x = (point.x - bounds.x) / bounds.width;
+            let y = (point.y - bounds.y) / bounds.height;
+            let (u, v) = genie.source_clamped(x, y)?;
+            let mapped = Point::new(bounds.x + u * bounds.width, bounds.y + v * bounds.height);
+            (mapped.x.is_finite() && mapped.y.is_finite()).then_some(mapped)
+        } else {
+            let (progress, anchor) = self.affine_fallback()?;
+            let (fixed_x, fixed_y) = anchor.fixed_point(bounds);
+            let source = Point::new(
+                fixed_x + (point.x - fixed_x) / progress,
+                fixed_y + (point.y - fixed_y) / progress,
+            );
+            (source.x.is_finite() && source.y.is_finite()).then_some(source)
         }
     }
 

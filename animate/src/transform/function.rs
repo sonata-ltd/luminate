@@ -13,7 +13,7 @@ use crate::values::{Length, LengthPercentage};
 /// transforms: CSS `transform-origin`.
 ///
 /// `x` and `y` are [`LengthPercentage`]s from the box's top-left corner, so
-/// `50% 50%` — [`CENTRE`](Self::CENTRE), the default as in CSS — stays at
+/// `50% 50%` — [`CENTER`](Self::CENTER), the default as in CSS — stays at
 /// the centre as the box changes size, and `min()`, `max()` and `clamp()`
 /// are kept as expressions, resolved against the current box. `z` is a
 /// [`Length`] towards the viewer: CSS takes no percentage there, and the
@@ -35,7 +35,7 @@ pub struct TransformOrigin {
 
 impl TransformOrigin {
     /// The centre of the box: `50% 50%`.
-    pub const CENTRE: Self = Self {
+    pub const CENTER: Self = Self {
         x: LengthPercentage::fraction(0.5),
         y: LengthPercentage::fraction(0.5),
         z: Length::ZERO,
@@ -78,7 +78,7 @@ impl TransformOrigin {
 
 impl Default for TransformOrigin {
     fn default() -> Self {
-        Self::CENTRE
+        Self::CENTER
     }
 }
 
@@ -134,12 +134,14 @@ impl Structure for TransformOrigin {
 
 impl crate::Target for TransformOrigin {
     type Output = Self;
+    type Options = ();
 
     fn animate(
         self,
         motion: &crate::Motion,
         key: crate::MotionKey,
-        curve: crate::Curve,
+        curve: &crate::Curve,
+        (): (),
     ) -> crate::Anim<Self> {
         motion.structured(key, curve, self).0
     }
@@ -549,9 +551,9 @@ mod tests {
         let mut clock = FrameClock::new(&m);
         let k = key!();
         let curve = Curve::ease(Easing::Linear, std::time::Duration::from_millis(100));
-        let _ = m.to(k, curve, TransformOrigin::TOP_LEFT);
+        let _ = m.to(k, &curve, TransformOrigin::TOP_LEFT);
         let end = TransformOrigin::new(Offset::with_px(10.0), Offset::with_fraction(1.0)).z(40.0);
-        let origin = m.to(k, curve, end.clone());
+        let origin = m.to(k, &curve, end.clone());
         let _ = clock.run_until_settled();
         assert_eq!(origin.get(), end);
         assert_eq!(
@@ -575,13 +577,13 @@ mod tests {
             0.2,
             std::time::Duration::from_millis(300),
         ));
-        let _ = m.to(k, curve, TransformOrigin::TOP_LEFT);
+        let _ = m.to(k, &curve, TransformOrigin::TOP_LEFT);
         let end = TransformOrigin::new(
             LengthPercentage::min([LengthPercentage::px(20.0), LengthPercentage::fraction(0.5)]),
             LengthPercentage::fraction(1.0),
         )
         .z(Length::px(10.0));
-        let origin = m.to(k, curve, end.clone());
+        let origin = m.to(k, &curve, end.clone());
         let _ = clock.run(6);
         let mid = origin.get();
         assert!(mid != end && mid != TransformOrigin::TOP_LEFT, "{mid:?}");
@@ -606,7 +608,7 @@ mod tests {
             0.2,
             std::time::Duration::from_millis(150),
         ));
-        let (_, fresh) = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        let (_, fresh) = m.structured(k, &curve, TransformOrigin::TOP_LEFT);
         let fresh = fresh.leaf_count();
         for arity in 1..12_usize {
             let x =
@@ -618,15 +620,15 @@ mod tests {
                 LengthPercentage::fraction(0.5),
                 LengthPercentage::max([LengthPercentage::px(40.0), x.clone()]),
             );
-            let _ = m.structured(k, curve, TransformOrigin::new(x, y));
+            let _ = m.structured(k, &curve, TransformOrigin::new(x, y));
             let _ = clock.run(arity % 5);
             if arity % 3 == 0 {
                 let _ = clock.run_until_settled();
             }
         }
-        let _ = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        let _ = m.structured(k, &curve, TransformOrigin::TOP_LEFT);
         let _ = clock.run_until_settled();
-        let (_, shared) = m.structured(k, curve, TransformOrigin::TOP_LEFT);
+        let (_, shared) = m.structured(k, &curve, TransformOrigin::TOP_LEFT);
         assert_eq!(shared.leaf_count(), fresh);
     }
 

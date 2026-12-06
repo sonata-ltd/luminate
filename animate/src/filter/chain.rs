@@ -22,7 +22,7 @@ use super::{Filter, FilterList};
 
 /// The most rectangles a region keeps apart before it is replaced by
 /// their bounding box (conservatively larger).
-pub const MAX_REGION_RECTS: usize = 64;
+pub(crate) const MAX_REGION_RECTS: usize = 64;
 
 /// A half-open rectangle of texels: columns `x0..x1`, rows `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,9 +138,15 @@ pub struct Plan {
 /// rounding: half an 8-bit step, leaving the other half for that rounding.
 pub const ERROR_BUDGET: f64 = 0.5 / 255.0;
 
+/// The default real-time cap on multiplications per output texel and axis
+/// used by [`FilterList::plan`]: prevents ordinary UI vibrancy chains
+/// (such as `blur(20px) contrast(3) saturate(2)`) from escalating into
+/// multi-hundred or multi-thousand full-resolution tap kernels.
+pub const DEFAULT_MAX_WORK: usize = 129;
+
 /// The most multiplications per output texel and axis the exact level may
-/// take before the plan prefers a reduced one.
-pub const MAX_EXACT_WORK: usize = 2049;
+/// take when explicitly opted into via [`FilterList::plan_exact`].
+pub(crate) const MAX_EXACT_WORK: usize = 2049;
 
 /// A pass before its blurs are planned.
 enum Spec {
@@ -156,14 +162,27 @@ enum Spec {
     },
 }
 
+/// How much a premultiplied colour-matrix pass of stage gain product `g`
+/// can magnify an input error (C5): unpremultiplying introduces at most
+/// `2e/a'`, the RGB matrix stages magnify that by `g`, premultiplying
+/// scales back by `a'`, and alpha's own error contributes at most `e`
+/// (`(2g + 1)·e`, and at most `3g·e` when `g < 1` because alpha scales by
+/// at most `g`).
+fn premul_matrix_gain(stage_gain_product: f64) -> f64 {
+    (2.0 * stage_gain_product + 1.0).min(3.0 * stage_gain_product)
+}
+
 impl Spec {
     /// How much the pass can magnify an error in its input (C5): a matrix
-    /// pass `3·Π gains` (unpremultiply, the stages, premultiply), a blur 1,
-    /// a shadow [`SHADOW_GAIN`]. For choosing the blurs' levels; the bound
-    /// itself is propagated pass by pass ([`Plan::error_bound`]).
+    /// pass `min(2·Π + 1, 3·Π)` of its stages' gains (unpremultiply, the
+    /// stages, premultiply), a blur 1, a shadow [`SHADOW_GAIN`]. For
+    /// choosing the blurs' levels; the bound itself is propagated pass by
+    /// pass ([`Plan::error_bound`]).
     fn gain(&self) -> f64 {
         match self {
-            Self::Matrix(stages, _) => 3.0 * stages.iter().map(ColorMatrix::gain).product::<f64>(),
+            Self::Matrix(stages, _) => {
+                premul_matrix_gain(stages.iter().map(ColorMatrix::gain).product::<f64>())
+            }
             Self::Blur(_) => 1.0,
             Self::Shadow { .. } => SHADOW_GAIN,
         }
@@ -187,13 +206,13 @@ const DECODE: f64 = 6.0 * UNIT;
 
 /// The most four cubic B-spline weights rounded to `f32` sum to (D1;
 /// `reconstruction_weights_sum_within_their_mass` measures it).
-pub const RECONSTRUCTION_MASS: f64 = 1.0 + 2.0 * UNIT;
+pub(crate) const RECONSTRUCTION_MASS: f64 = 1.0 + 2.0 * UNIT;
 
 /// How much a drop shadow can magnify an error in its input (D1, the class
 /// audit of C5): `out = in + c·s·(1 − a)` moves by `|Δin|·(1 + c·s) +
 /// c·(1 − a)·|Δs|`, up to 3 errors' worth with `c, s ≤ 1`, `a ≥ 0` (C5 said 2;
 /// `a_shadow_magnifies_its_input_error_three_times` measures 2.97).
-pub const SHADOW_GAIN: f64 = 3.0;
+pub(crate) const SHADOW_GAIN: f64 = 3.0;
 
 /// `γ_k = k·u/(1 − k·u)`: the relative error bound of `k` roundings.
 fn gamma(unit: f64, k: u32) -> f64 {
@@ -271,25 +290,33 @@ pub(crate) fn matrix_error(stages: &[[f32; 20]], fused_rounding: f64, e: f64) ->
     }
     // `after` is now every stage's gain: the division's error goes through all.
     arithmetic += UNIT * after + super::matrix::FUSION_SLACK + fused_rounding;
-    3.0 * after * e + 2.0 * arithmetic + UNIT
+    premul_matrix_gain(after) * e + 2.0 * arithmetic + UNIT
 }
 
 /// Both axes of a blur at the cheapest level whose bound, with its own
-/// `f32` arithmetic, meets `allowance`; failing that the most exact one
-/// within the work bound, and whether it met it. The exact level's work is
-/// known from σ before any of its taps are made ([`Axis::exact_work`]): a
-/// huge σ would ask for more taps than memory holds, only to be refused.
-fn plan_axes(sigma: f64, dx: f64, dy: f64, allowance: f64) -> (Axis, Axis, Accuracy, bool) {
+/// `f32` arithmetic, meets `allowance` within `max_work` multiplications per
+/// output texel per axis; failing that the most exact one within `max_work`
+/// (always at least [`Accuracy::Standard`]), and whether it met `allowance`.
+/// The exact level's work is known from σ before any of its taps are made
+/// ([`Axis::exact_work`]): a huge σ would ask for more taps than memory
+/// holds, only to be refused.
+fn plan_axes(
+    sigma: f64,
+    dx: f64,
+    dy: f64,
+    allowance: f64,
+    max_work: usize,
+) -> (Axis, Axis, Accuracy, bool) {
     let mut best = None;
     for level in Accuracy::ALL {
         if level == Accuracy::Exact
-            && Axis::exact_work(sigma, dx).max(Axis::exact_work(sigma, dy)) > MAX_EXACT_WORK as u128
+            && Axis::exact_work(sigma, dx).max(Axis::exact_work(sigma, dy)) > max_work as u128
         {
             continue;
         }
         let x = Axis::new(sigma, dx, level);
         let y = Axis::new(sigma, dy, level);
-        if level == Accuracy::Exact && x.work().max(y.work()) > MAX_EXACT_WORK {
+        if level != Accuracy::Standard && x.work().max(y.work()) > max_work {
             continue;
         }
         let arithmetic = axis_error(&y, axis_error(&x, (0.0, 1.0))).0;
@@ -299,11 +326,133 @@ fn plan_axes(sigma: f64, dx: f64, dy: f64, allowance: f64) -> (Axis, Axis, Accur
             break;
         }
     }
-    best.expect("the reduced levels are always within the work bound")
+    best.expect("Accuracy::Standard is always available")
+}
+
+/// A pass's inclusive horizontal and vertical read window relative to an
+/// output texel.
+pub(crate) type AxisWindow = ((i64, i64), (i64, i64));
+
+/// Stack-allocated per-pass read windows (one for a matrix or blur, two for
+/// a drop shadow).
+pub(crate) struct PassWindows {
+    items: [AxisWindow; 2],
+    len: usize,
+}
+
+impl PassWindows {
+    pub(crate) fn as_slice(&self) -> &[AxisWindow] {
+        &self.items[..self.len]
+    }
+}
+
+/// Propagates `region` forward through one `pass`.
+fn step_extent(region: &[TexelRect], pass: &Pass) -> Vec<TexelRect> {
+    let windows = Plan::windows(pass);
+    simplify(
+        region
+            .iter()
+            .flat_map(|r| {
+                windows.as_slice().iter().map(move |&((x0, x1), (y0, y1))| {
+                    TexelRect::new(
+                        r.x0.saturating_sub(x1),
+                        r.y0.saturating_sub(y1),
+                        r.x1.saturating_sub(x0),
+                        r.y1.saturating_sub(y0),
+                    )
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Computes the output support of `passes` for `input` without cloning any
+/// [`Pass`].
+pub(crate) fn extent_of_passes(passes: &[Pass], input: &[TexelRect]) -> Vec<TexelRect> {
+    let mut region = simplify(input.to_vec());
+    for pass in passes {
+        region = step_extent(&region, pass);
+    }
+    region
+}
+
+/// Computes the input read by `passes` to draw `output` without cloning any
+/// [`Pass`].
+pub(crate) fn input_for_passes(passes: &[Pass], output: &[TexelRect]) -> Vec<TexelRect> {
+    let mut region = simplify(output.to_vec());
+    for pass in passes.iter().rev() {
+        let windows = Plan::windows(pass);
+        region = simplify(
+            region
+                .iter()
+                .flat_map(|r| {
+                    windows.as_slice().iter().map(move |&((x0, x1), (y0, y1))| {
+                        TexelRect::new(
+                            r.x0.saturating_add(x0),
+                            r.y0.saturating_add(y0),
+                            r.x1.saturating_add(x1),
+                            r.y1.saturating_add(y1),
+                        )
+                    })
+                })
+                .collect(),
+        );
+    }
+    region
+}
+
+/// Collects `list` into fused matrix runs, blur specs and shadow specs at
+/// `scale`.
+fn collect_specs(list: &FilterList, scale: f64) -> Vec<Spec> {
+    let mut specs = Vec::new();
+    let mut run: Vec<ColorMatrix> = Vec::new();
+    let flush = |run: &mut Vec<ColorMatrix>, specs: &mut Vec<Spec>| {
+        let stages = super::matrix::fuse(run);
+        // Each fused stage is a product of the run's matrices in `f64`:
+        // within `γ₅·k` (k factors, f64) of the exact product's norm,
+        // which the factors' norms bound.
+        let norms: f64 = run.iter().map(ColorMatrix::affine_norm).product();
+        let factors = u32::try_from(run.len()).unwrap_or(u32::MAX);
+        let fused_rounding = gamma(UNIT64, 5_u32.saturating_mul(factors)) * norms;
+        run.clear();
+        if !stages.is_empty() {
+            specs.push(Spec::Matrix(stages, fused_rounding));
+        }
+    };
+    for filter in list.filters() {
+        // An identity's clamp is an identity on in-range input: exact.
+        if filter.is_identity() {
+            continue;
+        }
+        match filter {
+            Filter::Blur(length) => {
+                flush(&mut run, &mut specs);
+                specs.push(Spec::Blur(f64::from(length.to_px()) * scale));
+            }
+            Filter::DropShadow(shadow) => {
+                flush(&mut run, &mut specs);
+                let offset = shadow.offset();
+                let c = shadow.color();
+                specs.push(Spec::Shadow {
+                    sigma: f64::from(shadow.blur().to_px()) * scale,
+                    dx: f64::from(offset.x) * scale,
+                    dy: f64::from(offset.y) * scale,
+                    color: [c.r * c.a, c.g * c.a, c.b * c.a, c.a],
+                });
+            }
+            pointwise => run.push(ColorMatrix::of(pointwise).expect("a pointwise function")),
+        }
+    }
+    flush(&mut run, &mut specs);
+    specs
 }
 
 impl Plan {
     pub(crate) fn new(list: &FilterList, scale: f32) -> Self {
+        Self::with_max_work(list, scale, DEFAULT_MAX_WORK)
+    }
+
+    pub(crate) fn with_max_work(list: &FilterList, scale: f32, max_work: usize) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 {
             f64::from(scale)
         } else {
@@ -311,46 +460,7 @@ impl Plan {
             log::error!("a filter plan for a non-positive scale ({scale}) runs at scale 1");
             1.0
         };
-        let mut specs = Vec::new();
-        let mut run: Vec<ColorMatrix> = Vec::new();
-        let flush = |run: &mut Vec<ColorMatrix>, specs: &mut Vec<Spec>| {
-            let stages = super::matrix::fuse(run);
-            // Each fused stage is a product of the run's matrices in `f64`:
-            // within `γ₅·k` (k factors, f64) of the exact product's norm,
-            // which the factors' norms bound.
-            let norms: f64 = run.iter().map(ColorMatrix::affine_norm).product();
-            let factors = u32::try_from(run.len()).unwrap_or(u32::MAX);
-            let fused_rounding = gamma(UNIT64, 5_u32.saturating_mul(factors)) * norms;
-            run.clear();
-            if !stages.is_empty() {
-                specs.push(Spec::Matrix(stages, fused_rounding));
-            }
-        };
-        for filter in list.filters() {
-            // An identity's clamp is an identity on in-range input: exact.
-            if filter.is_identity() {
-                continue;
-            }
-            match filter {
-                Filter::Blur(length) => {
-                    flush(&mut run, &mut specs);
-                    specs.push(Spec::Blur(f64::from(length.to_px()) * scale));
-                }
-                Filter::DropShadow(shadow) => {
-                    flush(&mut run, &mut specs);
-                    let offset = shadow.offset();
-                    let c = shadow.color();
-                    specs.push(Spec::Shadow {
-                        sigma: f64::from(shadow.blur().to_px()) * scale,
-                        dx: f64::from(offset.x) * scale,
-                        dy: f64::from(offset.y) * scale,
-                        color: [c.r * c.a, c.g * c.a, c.b * c.a, c.a],
-                    });
-                }
-                pointwise => run.push(ColorMatrix::of(pointwise).expect("a pointwise function")),
-            }
-        }
-        flush(&mut run, &mut specs);
+        let specs = collect_specs(list, scale);
 
         // The gain of everything after each pass, and the blurs' shares of
         // the budget (C5).
@@ -375,7 +485,7 @@ impl Plan {
                     )));
                 }
                 Spec::Blur(sigma) => {
-                    let (x, y, accuracy, _) = plan_axes(sigma, 0.0, 0.0, allowance);
+                    let (x, y, accuracy, _) = plan_axes(sigma, 0.0, 0.0, allowance, max_work);
                     if x.is_identity() && y.is_identity() {
                         continue;
                     }
@@ -387,7 +497,7 @@ impl Plan {
                     dy,
                     color,
                 } => {
-                    let (x, y, accuracy, _) = plan_axes(sigma, dx, dy, allowance);
+                    let (x, y, accuracy, _) = plan_axes(sigma, dx, dy, allowance, max_work);
                     passes.push(Pass::Shadow(ShadowPass {
                         x,
                         y,
@@ -398,11 +508,16 @@ impl Plan {
             }
         }
         let bound = forward_bound(&passes, &fused_rounding);
-        if bound > ERROR_BUDGET {
+        let has_blur = passes.iter().any(|pass| match pass {
+            Pass::Blur(_) => true,
+            Pass::Shadow(shadow) => shadow.x().sigma() > 0.0 || shadow.y().sigma() > 0.0,
+            Pass::Matrix(_) => false,
+        });
+        if bound > ERROR_BUDGET && has_blur {
             log::warn!(
-                "a filter chain's blur is followed by gains no bounded blur can meet: \
-                 its error may reach {:.3} of an 8-bit step, past the budget's 0.5 \
-                 (`Plan::meets_budget` is false)",
+                "a filter chain's blur is followed by gains no bounded blur within the \
+                 work limit ({max_work}) can meet: its error may reach {:.3} of an 8-bit \
+                 step, past the budget's 0.5 (`Plan::meets_budget` is false)",
                 bound * 255.0
             );
         }
@@ -419,17 +534,33 @@ impl Plan {
     /// If `index` is not a pass of the plan.
     #[must_use]
     pub fn pass_input_for(&self, index: usize, output: &[TexelRect]) -> Vec<TexelRect> {
-        Self::from_passes(vec![self.passes[index].clone()]).input_for(output)
+        input_for_passes(std::slice::from_ref(&self.passes[index]), output)
     }
 
     /// Where the output of the first `count` passes can be non-zero for
     /// input within `input`.
     #[must_use]
     pub fn extent_after(&self, count: usize, input: &[TexelRect]) -> Vec<TexelRect> {
-        Self::from_passes(self.passes[..count.min(self.passes.len())].to_vec()).extent(input)
+        extent_of_passes(&self.passes[..count.min(self.passes.len())], input)
+    }
+
+    /// Where each stage of the plan (from stage `0`, the input, through
+    /// stage `self.passes().len()`, the final output) can be non-zero for
+    /// input within `input`, computed incrementally in a single pass.
+    #[must_use]
+    pub fn stage_extents(&self, input: &[TexelRect]) -> Vec<Vec<TexelRect>> {
+        let mut stages = Vec::with_capacity(self.passes.len() + 1);
+        let mut region = simplify(input.to_vec());
+        stages.push(region.clone());
+        for pass in &self.passes {
+            region = step_extent(&region, pass);
+            stages.push(region.clone());
+        }
+        stages
     }
 
     /// A plan of these passes (for regions of part of a chain).
+    #[cfg(test)]
     pub(crate) fn from_passes(passes: Vec<Pass>) -> Self {
         Self {
             passes,
@@ -445,10 +576,10 @@ impl Plan {
     /// passes (D1) — the decode, every pass's `f32` arithmetic (pairwise
     /// sums, products, the weights' rounding, the division and
     /// premultiply), each blur's level bound, the fusion's slack, and what
-    /// later passes magnify of all of it (a matrix pass `3·Π` of its stages'
-    /// gains, each the largest absolute row sum of the linear part; a blur
-    /// its weights' mass; a shadow up to [`SHADOW_GAIN`]). The same on both
-    /// backends, which compute the same `f32` values. Within
+    /// later passes magnify of all of it (a matrix pass `min(2·Π + 1, 3·Π)`
+    /// of its stages' gains, each the largest absolute row sum of the
+    /// linear part; a blur its weights' mass; a shadow up to 3×). The same
+    /// on both backends, which compute the same `f32` values. Within
     /// [`ERROR_BUDGET`] exactly when [`meets_budget`](Self::meets_budget).
     #[must_use]
     pub fn error_bound(&self) -> f64 {
@@ -459,9 +590,9 @@ impl Plan {
     /// [`error_bound`](Self::error_bound) within [`ERROR_BUDGET`], so the
     /// stored result is within one 8-bit step of the exact chain (half a
     /// step of error, half of the final rounding). `false` for a chain
-    /// whose gains after a blur no bounded blur can meet: the plan still
-    /// runs (its most exact bounded levels), but promises only its
-    /// `error_bound`, not the budget.
+    /// whose gains after a blur no bounded blur within the work limit can
+    /// meet: the plan still runs (its most exact bounded levels), but
+    /// promises only its `error_bound`, not the budget.
     #[must_use]
     pub fn meets_budget(&self) -> bool {
         self.error_bound <= ERROR_BUDGET
@@ -469,11 +600,20 @@ impl Plan {
 
     /// Each pass's windows: for every part it draws, the input texels an
     /// output texel reads, relative to it, per axis (inclusive).
-    pub(crate) fn windows(pass: &Pass) -> Vec<((i64, i64), (i64, i64))> {
+    pub(crate) fn windows(pass: &Pass) -> PassWindows {
         match pass {
-            Pass::Matrix(_) => vec![((0, 0), (0, 0))],
-            Pass::Blur(blur) => vec![(blur.x.window(), blur.y.window())],
-            Pass::Shadow(shadow) => vec![((0, 0), (0, 0)), (shadow.x.window(), shadow.y.window())],
+            Pass::Matrix(_) => PassWindows {
+                items: [((0, 0), (0, 0)), ((0, 0), (0, 0))],
+                len: 1,
+            },
+            Pass::Blur(blur) => PassWindows {
+                items: [(blur.x.window(), blur.y.window()), ((0, 0), (0, 0))],
+                len: 1,
+            },
+            Pass::Shadow(shadow) => PassWindows {
+                items: [((0, 0), (0, 0)), (shadow.x.window(), shadow.y.window())],
+                len: 2,
+            },
         }
     }
 
@@ -493,51 +633,13 @@ impl Plan {
     /// support.
     #[must_use]
     pub fn extent(&self, input: &[TexelRect]) -> Vec<TexelRect> {
-        let mut region = simplify(input.to_vec());
-        for pass in &self.passes {
-            let windows = Self::windows(pass);
-            region = simplify(
-                region
-                    .iter()
-                    .flat_map(|r| {
-                        windows.iter().map(move |&((x0, x1), (y0, y1))| {
-                            TexelRect::new(
-                                r.x0.saturating_sub(x1),
-                                r.y0.saturating_sub(y1),
-                                r.x1.saturating_sub(x0),
-                                r.y1.saturating_sub(y0),
-                            )
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        region
+        extent_of_passes(&self.passes, input)
     }
 
     /// The input the plan reads to draw `output`.
     #[must_use]
     pub fn input_for(&self, output: &[TexelRect]) -> Vec<TexelRect> {
-        let mut region = simplify(output.to_vec());
-        for pass in self.passes.iter().rev() {
-            let windows = Self::windows(pass);
-            region = simplify(
-                region
-                    .iter()
-                    .flat_map(|r| {
-                        windows.iter().map(move |&((x0, x1), (y0, y1))| {
-                            TexelRect::new(
-                                r.x0.saturating_add(x0),
-                                r.y0.saturating_add(y0),
-                                r.x1.saturating_add(x1),
-                                r.y1.saturating_add(y1),
-                            )
-                        })
-                    })
-                    .collect(),
-            );
-        }
-        region
+        input_for_passes(&self.passes, output)
     }
 
     /// What a change of the input within `changed` can change in the

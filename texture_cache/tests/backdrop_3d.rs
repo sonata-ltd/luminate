@@ -22,6 +22,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{container, row};
 use iced::{Color, Degrees, Event, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
 use iced_animate::transform::scene::TransformStyle;
@@ -29,7 +30,7 @@ use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::transform::TransformList;
-use iced_texture_cache::{FilterQuality, Renderer, container, layer, row, stack};
+use iced_texture_cache::{FilterQuality, Renderer, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 

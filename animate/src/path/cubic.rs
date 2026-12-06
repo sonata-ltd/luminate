@@ -222,23 +222,39 @@ impl Cubic {
 
     /// The parameter at which half the length has been covered: where a
     /// morph splits a segment so the new nodes fall evenly.
+    #[cfg(test)]
     pub(crate) fn half_length_t(&self) -> f32 {
-        let n = self.steps().max(8);
-        let points: Vec<Point> = (0..=n)
-            .map(|step| self.eval(step as f32 / n as f32))
-            .collect();
-        let pieces: Vec<f32> = points.windows(2).map(|w| w[0].distance(w[1])).collect();
-        let half = pieces.iter().sum::<f32>() / 2.0;
+        self.fraction_length_t(0.5)
+    }
 
-        if half <= 0.0 {
-            return 0.5;
+    /// The parameter at which `fraction` (`0..=1`) of the flattened length
+    /// has been covered, computed without heap allocation.
+    pub(crate) fn fraction_length_t(&self, fraction: f32) -> f32 {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let n = self.steps().max(8);
+        let count = n as usize;
+        let mut pieces = [0.0_f32; MAX_STEPS as usize];
+        let mut prev = self.p0;
+        let mut total = 0.0_f32;
+
+        for (step, slot) in pieces[..count].iter_mut().enumerate() {
+            let point = self.eval((step + 1) as f32 / n as f32);
+            let d = prev.distance(point);
+            *slot = d;
+            total += d;
+            prev = point;
+        }
+
+        let target = total * fraction;
+        if target <= 0.0 {
+            return fraction;
         }
 
         let mut covered = 0.0;
-        for (index, piece) in pieces.iter().enumerate() {
-            if covered + piece >= half {
-                let within = if *piece > 0.0 {
-                    (half - covered) / piece
+        for (index, &piece) in pieces[..count].iter().enumerate() {
+            if covered + piece >= target {
+                let within = if piece > 0.0 {
+                    (target - covered) / piece
                 } else {
                     0.0
                 };

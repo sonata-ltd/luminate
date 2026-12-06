@@ -17,21 +17,24 @@
 //! `docs/design/gradient.md`, with every extension and departure listed
 //! there.
 
-pub mod color;
+mod bake;
 mod field;
 mod filter;
 mod jump;
 pub mod motion;
-pub mod paint;
+pub(crate) mod prefix;
 mod resolve;
 
-pub use color::{
+pub use crate::color::{
     ColorSpace, Component, HueMethod, Interpolation, Invalid, PolarSpace, RectangularSpace,
     StopColor,
 };
+pub use crate::structured::{ColorAnimation, Discrete};
+#[doc(hidden)]
+pub use bake::{BakedGeometry, BakedRamp, BakedSegment};
 pub use field::Field;
-pub use motion::{Discrete, GradientAnimation, GradientMix, MixTerm, Snapshot, StopAnimation};
-pub use resolve::{Encoding, HEADER_LEN, Packed, Resolved, SEGMENT_LEN, Segment};
+pub use motion::{GradientAnimation, GradientMix, MixTerm, Snapshot};
+pub use resolve::{Encoding, Resolved};
 
 use std::sync::Arc;
 
@@ -260,14 +263,32 @@ pub struct LineOffset(pub LengthPercentage);
 impl LineOffset {
     /// A percentage of the line: `0.5` is `50%`.
     #[must_use]
-    pub fn fraction(fraction: f32) -> Self {
+    pub const fn fraction(fraction: f32) -> Self {
         Self(LengthPercentage::fraction(fraction))
     }
 
     /// Pixels along a linear or radial line; degrees along a conic one.
     #[must_use]
-    pub fn amount(amount: f32) -> Self {
+    pub const fn amount(amount: f32) -> Self {
         Self(LengthPercentage::px(amount))
+    }
+
+    /// Pixels along a linear or radial gradient line.
+    #[must_use]
+    pub const fn px(px: f32) -> Self {
+        Self(LengthPercentage::px(px))
+    }
+
+    /// A percentage of the gradient line: `50.0` is `50%`.
+    #[must_use]
+    pub const fn percent(percent: f32) -> Self {
+        Self(LengthPercentage::fraction(percent / 100.0))
+    }
+
+    /// Degrees along a conic gradient line.
+    #[must_use]
+    pub const fn deg(degrees: f32) -> Self {
+        Self(LengthPercentage::px(degrees))
     }
 }
 
@@ -473,13 +494,16 @@ impl Gradient {
     }
 
     /// Resolves the gradient for a gradient box of `size`, stored in the
-    /// default encoding ([`Encoding::Srgb`], iced's `web-colors`).
+    /// default encoding ([`Encoding::Linear`], matching `wgpu`).
+    ///
+    /// For backend-independent drawing, pass the renderer's expected encoding
+    /// to [`resolve_for`](Self::resolve_for).
     ///
     /// # Errors
     /// [`Invalid`] for a non-finite or negative length, no stops, or more
     /// than [`MAX_ITEMS`] items.
     pub fn resolve(&self, size: iced_core::Size) -> Result<Resolved, Invalid> {
-        self.resolve_for(size, Encoding::Srgb)
+        self.resolve_for(size, Encoding::Linear)
     }
 
     /// [`resolve`](Self::resolve) for a target storing `encoding`.

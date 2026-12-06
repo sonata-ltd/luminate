@@ -5,7 +5,7 @@
 //! draw's (placement and anti-aliasing, independently of the cache), and to
 //! equality with the in-place draw where both do the same operation (empty
 //! and opaque pixels). Pixel identity everywhere is not asserted: in place,
-//! iced blends anti-aliased text by its hardware blend; cached, luminate's
+//! iced blends anti-aliased text by its hardware blend; Layer, luminate's
 //! exact blend composites it (D70); the difference is printed.
 #![cfg(feature = "wgpu")]
 
@@ -143,8 +143,9 @@ fn a_frame_drawn_at_another_scale_is_not_captured() {
 #[allow(clippy::too_many_lines)] // two frames of the real widget, then every pixel
 fn a_resting_cached_widget_is_a_whole_texel_copy_at_every_scale() {
     use iced::advanced::renderer as iced_renderer;
+    use iced::widget::container;
     use iced_test::runtime::user_interface::{self, UserInterface};
-    use iced_texture_cache::{cached, container};
+    use iced_texture_cache::Layer;
     let canonical = Canonical::new();
     let logical = Size::new(CANVAS.width as f32, CANVAS.height as f32);
     let mut failures = Vec::new();
@@ -160,7 +161,7 @@ fn a_resting_cached_widget_is_a_whole_texel_copy_at_every_scale() {
         let mut shot = Vec::new();
         // Two frames: the second at rest.
         for _ in 0..2 {
-            let root: iced_texture_cache::Element<'_, ()> = container(cached(
+            let root: iced_texture_cache::Element<'_, ()> = container(Layer::with_cache(
                 cache.clone(),
                 iced::widget::text("Add External Runtime")
                     .size(16.0)

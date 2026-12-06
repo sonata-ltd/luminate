@@ -34,60 +34,50 @@
 use iced_core::{Color, Vector};
 
 use super::{DropShadow, Filter, FilterKind, FilterList, number, used, with_number};
+use crate::color::{self, ColorSpace, StopColor};
 use crate::engine::Target;
-use crate::gradient::color::{self, ColorSpace, StopColor};
-use crate::gradient::motion::{
-    LeafSpace, apply_color, components, instant, leaf_space, plan_color, premultiply, timeline,
-    unpremultiply,
-};
-use crate::gradient::{Discrete, StopAnimation};
 use crate::key::MotionKey;
-use crate::structured::{Leaf, Leaves, Reader, Structure};
+use crate::structured::{
+    ColorAnimation, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, components,
+    instant, leaf_space, plan_color, premultiply, timeline, unpremultiply,
+};
 use crate::track::Curve;
 use crate::values::Length;
 use crate::{Anim, Motion};
 
-/// How [`Motion::filter`] animates.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// How [`Motion::to_with`] animates a [`FilterList`].
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FilterAnimation {
     /// The space drop-shadow colours move through: by default CSS
     /// `<color>` interpolation's (gamma-encoded sRGB, premultiplied, for
     /// the legacy colours `iced::Color` holds).
-    pub shadow_colors: StopAnimation,
+    pub shadow_colors: ColorAnimation,
     /// How a change between lists that do not correspond — §14.1's
     /// discrete case — is timed.
     pub discrete: Discrete,
 }
 
-impl Motion {
-    /// Animates a filter list toward `target` under `curve`, function by
-    /// function; see the [module](super::motion). [`to`](Self::to) is this
-    /// with [`FilterAnimation::default`].
-    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn filter(
-        &self,
-        key: MotionKey,
-        curve: Curve,
-        target: FilterList,
-        options: FilterAnimation,
-    ) -> Anim<FilterList> {
-        self.structured(
-            key,
-            curve,
-            Animated {
-                list: target,
-                options,
-            },
-        )
-        .0
-    }
-}
-
 impl Target for FilterList {
     type Output = FilterList;
+    type Options = FilterAnimation;
 
-    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<FilterList> {
-        motion.filter(key, curve, self, FilterAnimation::default())
+    fn animate(
+        self,
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        options: FilterAnimation,
+    ) -> Anim<FilterList> {
+        motion
+            .structured(
+                key,
+                curve,
+                Animated {
+                    list: self,
+                    options,
+                },
+            )
+            .0
     }
 }
 
@@ -190,7 +180,7 @@ impl Reader for Now<'_, '_> {
 }
 
 impl Function {
-    fn rest(filter: Filter, options: FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
+    fn rest(filter: Filter, options: &FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
         let leaves_of = match filter {
             Filter::DropShadow(shadow) => {
                 let x = leaves.rest(shadow.offset().x);
@@ -215,7 +205,7 @@ impl Function {
     }
 
     /// Points the function at `filter` (of its kind), keeping its motion.
-    fn retarget(&mut self, filter: Filter, options: FilterAnimation, leaves: &mut Leaves<'_>) {
+    fn retarget(&mut self, filter: Filter, options: &FilterAnimation, leaves: &mut Leaves<'_>) {
         self.target = filter;
         match (&mut self.leaves, filter) {
             (Numbers::One(leaf), other) => leaves.retarget(*leaf, number(&other)),
@@ -302,7 +292,7 @@ impl Function {
 /// options give a legacy colour.
 fn rest_color(
     color: Color,
-    options: FilterAnimation,
+    options: &FilterAnimation,
     leaves: &mut Leaves<'_>,
 ) -> ([Leaf; 4], LeafSpace) {
     let space = leaf_space(options.shadow_colors, true, true);
@@ -338,7 +328,7 @@ fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
 }
 
 impl Live {
-    fn rest(list: &FilterList, options: FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
+    fn rest(list: &FilterList, options: &FilterAnimation, leaves: &mut Leaves<'_>) -> Self {
         Self {
             functions: list
                 .filters()
@@ -347,7 +337,7 @@ impl Live {
                 .collect(),
             target_len: list.filters().len(),
             length_change: None,
-            options,
+            options: options.clone(),
         }
     }
 
@@ -356,7 +346,7 @@ impl Live {
     fn retarget(
         &mut self,
         list: &FilterList,
-        options: FilterAnimation,
+        options: &FilterAnimation,
         leaves: &mut Leaves<'_>,
     ) -> bool {
         let target = list.filters();
@@ -375,7 +365,7 @@ impl Live {
         if let Some(change) = self.length_change.take() {
             leaves.release(change.progress);
         }
-        self.options = options;
+        self.options = options.clone();
         for (i, function) in self.functions.iter_mut().enumerate() {
             let to = target
                 .get(i)
@@ -489,14 +479,14 @@ impl Live {
 fn switch(
     live: &Live,
     list: &FilterList,
-    options: FilterAnimation,
+    options: &FilterAnimation,
     leaves: &mut Leaves<'_>,
 ) -> Switch {
     let shown = live.read(&Now(leaves));
     let next = Live::rest(list, options, leaves);
-    let (curve, threshold, after) = timeline(leaves.curve(), options.discrete);
+    let (curve, threshold, after) = timeline(leaves.curve(), &options.discrete);
     let at = instant(leaves.clock, after);
-    let timeline = leaves.enter_with(curve, 0.0, 1.0);
+    let timeline = leaves.enter_with(&curve, 0.0, 1.0);
     Switch {
         shown,
         timeline,
@@ -512,17 +502,17 @@ impl Structure for Animated {
 
     fn rest(&self, leaves: &mut Leaves<'_>) -> ListState {
         ListState {
-            body: Body::Live(Live::rest(&self.list, self.options, leaves)),
+            body: Body::Live(Live::rest(&self.list, &self.options, leaves)),
         }
     }
 
     fn retarget(&self, state: &mut ListState, leaves: &mut Leaves<'_>) {
         match &mut state.body {
             Body::Live(live) => {
-                if live.retarget(&self.list, self.options, leaves) {
+                if live.retarget(&self.list, &self.options, leaves) {
                     return;
                 }
-                let pending = switch(live, &self.list, self.options, leaves);
+                let pending = switch(live, &self.list, &self.options, leaves);
                 live.release(leaves);
                 state.body = Body::Switch(Box::new(pending));
             }
@@ -539,11 +529,11 @@ impl Structure for Animated {
                 pending.next.release(leaves);
                 // From what is shown: back to it, or on to a list that
                 // corresponds to it, animates; anything else switches anew.
-                let mut from = Live::rest(&pending.shown, self.options, leaves);
-                if from.retarget(&self.list, self.options, leaves) {
+                let mut from = Live::rest(&pending.shown, &self.options, leaves);
+                if from.retarget(&self.list, &self.options, leaves) {
                     state.body = Body::Live(from);
                 } else {
-                    let fresh = switch(&from, &self.list, self.options, leaves);
+                    let fresh = switch(&from, &self.list, &self.options, leaves);
                     from.release(leaves);
                     state.body = Body::Switch(Box::new(fresh));
                 }
@@ -571,8 +561,8 @@ impl Structure for Animated {
             state.body = Body::Live(pending.next.clone());
             return;
         }
-        let (curve, threshold, after) = timeline(leaves.curve(), pending.next.options.discrete);
-        pending.timeline = leaves.enter_with(curve, 0.0, 1.0);
+        let (curve, threshold, after) = timeline(leaves.curve(), &pending.next.options.discrete);
+        pending.timeline = leaves.enter_with(&curve, 0.0, 1.0);
         pending.threshold = threshold;
         pending.at = instant(leaves.clock, after);
     }

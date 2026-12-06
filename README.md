@@ -10,7 +10,7 @@ require an iced fork.
 | Crate | | | Purpose |
 |---|---|---|---|
 | `iced_animate` | [![crates.io](https://img.shields.io/crates/v/iced_animate.svg)](https://crates.io/crates/iced_animate) | [![docs.rs](https://docs.rs/iced_animate/badge.svg)](https://docs.rs/iced_animate) | Tree-external animation engine: keyed springs and eases, resolved inside widgets. |
-| `iced_texture_cache` | [![crates.io](https://img.shields.io/crates/v/iced_texture_cache.svg)](https://crates.io/crates/iced_texture_cache) | [![docs.rs](https://docs.rs/iced_texture_cache/badge.svg)](https://docs.rs/iced_texture_cache) | Render-to-texture caching (`Cached`, `Pager`) and the renderer/compositor that make it possible. |
+| `iced_texture_cache` | [![crates.io](https://img.shields.io/crates/v/iced_texture_cache.svg)](https://crates.io/crates/iced_texture_cache) | [![docs.rs](https://docs.rs/iced_texture_cache/badge.svg)](https://docs.rs/iced_texture_cache) | Render-to-texture caching (`Layer`, `Pager`) and the renderer/compositor that make it possible. |
 | `iced_page_router` | [![crates.io](https://img.shields.io/crates/v/iced_page_router.svg)](https://crates.io/crates/iced_page_router) | [![docs.rs](https://docs.rs/iced_page_router/badge.svg)](https://docs.rs/iced_page_router) | Type-erased page router with history, lifecycle, snapshots and a shared-state registry. |
 | `iced_luminate` | [![crates.io](https://img.shields.io/crates/v/iced_luminate.svg)](https://crates.io/crates/iced_luminate) | [![docs.rs](https://docs.rs/iced_luminate/badge.svg)](https://docs.rs/iced_luminate) | The Luminate design kit: theme, descriptors and widgets built on the three crates above. |
 
@@ -30,14 +30,16 @@ iced_animate = "0.1"
 
 ### Cache and animate widget subtrees
 
-The cache requires gamma-correct colour, so disable iced defaults to keep
-`web-colors` off. This crate provides the iced renderer, so views return
+This crate provides the iced renderer, so views return
 `iced_texture_cache::Element`. It re-exports `iced_animate` as
-`iced_texture_cache::iced_animate`:
+`iced_texture_cache::iced_animate` and automatically adapts to `iced`'s
+`web-colors` feature via Cargo feature unification (disable `iced`'s default
+features and omit `web-colors` if you want gamma-correct linear blending on
+wgpu):
 
 ```toml
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
+iced = "0.14"
 iced_texture_cache = "0.1"
 ```
 
@@ -64,7 +66,8 @@ All four crates are released together with the same version.
 
 ## Examples
 
-Run with `cargo run -p <crate> --example <name>`.
+Run with `cargo run -p <crate> --example <name>` (add `--features tokio` for
+`iced_luminate`'s `overview`).
 
 | Crate | Example | Shows | Environment |
 |---|---|---|---|
@@ -72,7 +75,10 @@ Run with `cargo run -p <crate> --example <name>`.
 | `iced_texture_cache` | `compositor` | translate/scale/opacity of cached textures, auto-invalidate, nesting | `ANIM_AUTOPLAY=1` |
 | `iced_texture_cache` | `pager` | `Pager` sliding between pages of different heights | `ANIM_AUTOPLAY=1` |
 | `iced_texture_cache` | `cache_benchmark` | a heavy scene cached vs direct, `PixelSnap`, `FilterQuality`, supersampling, the z-order rule (all knobs in-UI) | `BENCH_LOG=1` prints statistics to stderr |
-| `iced_luminate` | `overview` | all five descriptors (button hierarchies, an input with its error bubble, a collapsible sidebar, a card, a standalone pager), the theme, the motion tiers, a router with `Suspend` and `Drop` pages, a nested router | none |
+| `iced_texture_cache` | `genie` | twelve panels comparing `Layer::genie` across `target_width` values and screen-space corner rounding | none |
+| `iced_texture_cache` | `transform` | `Layer::transform` driven by `Motion::to`: rotation, skew, mirror, mismatched list, and a turned button | `ANIM_AUTOPLAY=1` |
+| `iced_texture_cache` | `transform3d` | `Layer::transform_style(TransformStyle::Preserve3d)`: crossing 3D cards, depth-ordered hit-testing, hidden backface | none |
+| `iced_luminate` | `overview` | the kit's descriptors (buttons, input with error bubble, collapsible sidebar, header, card, pager, progress bar, tabs), gradients, theme, motion tiers, and routers (`--features tokio`) | none |
 
 `ICED_BACKEND=wgpu|tiny-skia` forces a backend for any of them;
 `RUST_LOG=info` logs the adapter and surface format (the examples install
@@ -102,5 +108,4 @@ changes in [CHANGELOG.md](https://github.com/sonata-ltd/luminate/blob/master/CHA
 
 ## License
 
-LGPL 2.1 or later. See [LICENSE](https://github.com/sonata-ltd/luminate/blob/master/LICENSE). `iced_luminate` bundles the Inter font under the
-SIL Open Font License 1.1 (`OFL.txt` next to the font files).
+LGPL 2.1 or later. See [LICENSE](https://github.com/sonata-ltd/luminate/blob/master/LICENSE). `iced_texture_cache` adapts `iced_widget::Stack` under the MIT licence (see [texture_cache/LICENSE-iced](https://github.com/sonata-ltd/luminate/blob/master/texture_cache/LICENSE-iced)). `iced_luminate` bundles the Inter font under the SIL Open Font License 1.1 (`OFL.txt` next to the font files).

@@ -16,13 +16,13 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
-use iced::widget::text;
+use iced::widget::{column, text};
 use iced::{Color, Degrees, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::iced_animate::DeviceGrid;
 use iced_texture_cache::iced_animate::gradient::Gradient;
 use iced_texture_cache::{
-    FrameTarget, Renderer, TextureCache, TextureRenderer, cached, column, gradient, testing,
+    FrameTarget, Layer, Renderer, TextureCache, TextureRenderer, gradient, testing,
 };
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -34,11 +34,11 @@ fn scene(outer: &TextureCache, inner: &TextureCache) -> El<'static> {
     let red = Color::from_rgb(1.0, 0.0, 0.0);
     let blue = Color::from_rgb(0.0, 0.0, 1.0);
     column![
-        cached(
+        Layer::with_cache(
             outer.clone(),
             column![
                 text("Ag 1.5").size(13.3),
-                cached(
+                Layer::with_cache(
                     inner.clone(),
                     gradient(Gradient::linear(Degrees(30.0)).stop(red).stop(blue))
                         .border_radius(3.5)

@@ -127,15 +127,7 @@ impl WindowRead {
         );
         let (transform, near_domain) = sampling_frame(plane);
         let map = Map64::from_affine(to_device).then_after(Map64::from_plane(transform));
-        let near = crate::coverage::geometry::near_w(
-            &transform.to_array(),
-            [
-                near_domain.x,
-                near_domain.y,
-                near_domain.width,
-                near_domain.height,
-            ],
-        )?;
+        let near = near_w(&transform.to_array(), near_domain)?;
         let (read, offset, domain) = match plane.sample_grid {
             Some(source) => {
                 let read = ReadMap::with_near_plane(
@@ -211,6 +203,7 @@ impl WindowRead {
         })
     }
 
+    #[cfg(any(feature = "tiny-skia", test))]
     pub(crate) fn point(&self, pixel: (i64, i64), snap: bool) -> Option<(f32, f32)> {
         let (x, y) = self.read.eval(pixel)?;
         let clamp = |value: f32, origin: i64, extent: f32| {
@@ -229,6 +222,7 @@ impl WindowRead {
         ))
     }
 
+    #[cfg(any(feature = "tiny-skia", test))]
     pub(crate) fn owns(&self, pixel: (i64, i64)) -> bool {
         let Some((x, y)) = self.point(pixel, false) else {
             return false;
@@ -246,6 +240,7 @@ impl WindowRead {
 
 /// The unique owning storage window, independent of clipping/paint order.
 /// Repeated geometric pieces of that same window are interchangeable.
+#[cfg(any(feature = "tiny-skia", test))]
 pub(crate) fn owner(
     index: usize,
     pixel: (i64, i64),
@@ -265,6 +260,31 @@ pub(crate) fn owner(
         "sample family {id} has no retained centre owner at {pixel:?}"
     );
     found
+}
+
+/// Near-plane `w` threshold for a plane transform over `domain`, matching
+/// `ReadMap::with_near_domain`: `1e-6 * max_corner_w`.
+pub(crate) fn near_w(m: &[f32; 16], domain: Rectangle) -> Option<f64> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x1 = domain.x + domain.width;
+    let y1 = domain.y + domain.height;
+    let corners = [
+        (domain.x, domain.y),
+        (x1, domain.y),
+        (x1, y1),
+        (domain.x, y1),
+    ];
+    let mut largest = 0.0_f64;
+    for (x, y) in corners {
+        let w = f64::from(m[3]) * f64::from(x) + f64::from(m[7]) * f64::from(y) + f64::from(m[15]);
+        if !w.is_finite() {
+            return None;
+        }
+        largest = largest.max(w);
+    }
+    (largest > 0.0).then_some(1.0e-6 * largest)
 }
 
 #[cfg(test)]
@@ -296,14 +316,6 @@ mod tests {
         let whole = Rectangle::with_size(Size::new(262., 260.));
         let mut plane = crate::ContextPlane::new(crate::TextureCache::new(), whole, whole, matrix);
         let ordinary = WindowRead::new(&plane, Affine::IDENTITY, Size::new(262, 260)).unwrap();
-        assert_eq!(
-            ordinary
-                .read
-                .area_footprint((80, 10))
-                .unwrap()
-                .visible_fraction,
-            0.125
-        );
         plane.sample_grid = Some(SourceGrid {
             origin: Point::ORIGIN,
             scale: 1.,
@@ -311,14 +323,7 @@ mod tests {
             frame: None,
         });
         let canonical = WindowRead::new(&plane, Affine::IDENTITY, Size::new(262, 260)).unwrap();
-        assert_eq!(
-            canonical
-                .read
-                .area_footprint((80, 10))
-                .unwrap()
-                .visible_fraction,
-            0.125
-        );
+        assert_eq!(ordinary.read.eval((80, 10)), canonical.read.eval((80, 10)));
         let mut piece = plane.clone();
         piece.bounds = Rectangle::new(Point::new(4., 4.), Size::new(8., 8.));
         piece.content = piece.bounds;
@@ -601,10 +606,6 @@ mod tests {
         assert_ne!(expected.domain, actual.domain);
         for pixel in [(13, 10), (43, 10), (14, 13)] {
             assert_eq!(expected.read.eval(pixel), actual.read.eval(pixel));
-            assert_eq!(
-                expected.read.area_footprint(pixel),
-                actual.read.area_footprint(pixel)
-            );
         }
         let mut old = far;
         old.sample_grid = None;
@@ -623,10 +624,10 @@ mod tests {
         let expected = WindowRead::new(&direct_near, Affine::IDENTITY, Size::new(94, 50)).unwrap();
         let actual = WindowRead::new(&direct_far, Affine::IDENTITY, Size::new(70, 50)).unwrap();
         assert_eq!(expected.read, actual.read);
-        let mut pending = crate::runs::PendingRun::default();
+        let mut pending = crate::glass_graph::PendingRun::default();
         for plane in [near, far] {
             pending.push(
-                crate::runs::RunElement { plane, block: 0 },
+                crate::glass_graph::RunElement { plane, block: 0 },
                 Rectangle::new(Point::new(-100., -100.), Size::new(300., 300.)),
                 map,
             );

@@ -29,7 +29,7 @@
 //! sum to the constant plus the positive ones' — exact, no sampling.
 //! [`fuse`] keeps a running bound on how far the fused product can stray
 //! from the clamped sequence and starts a new stage (with its clamp) before
-//! that bound passes [`FUSION_SLACK`].
+//! that bound passes the internal fusion slack (`1e-9`).
 
 use super::Filter;
 
@@ -37,7 +37,7 @@ use super::Filter;
 /// replaces, in colour units (`1e-9`, a quarter of a millionth of an 8-bit
 /// step): what dropping a clamp that `f64` cannot prove to be exact (a row
 /// summing to `1 + 2⁻⁵²`, say) is allowed to cost.
-pub const FUSION_SLACK: f64 = 1e-9;
+pub(crate) const FUSION_SLACK: f64 = 1e-9;
 
 /// A 4×5 colour matrix on unpremultiplied `(R, G, B, A, 1)`, row by row:
 /// output component `i` is `Σⱼ m[i][j]·in[j] + m[i][4]`.
@@ -234,7 +234,7 @@ impl ColorMatrix {
 /// A run of pointwise functions' matrices as stages, each applied and then
 /// clamped: neighbours fused wherever the clamp between them is provably
 /// an identity, and stages next to the identity dropped, while the result
-/// stays within [`FUSION_SLACK`] of the clamped sequence.
+/// stays within the internal fusion slack (`1e-9`) of the clamped sequence.
 ///
 /// The accounting is rigorous (in exact arithmetic on these `f64`
 /// matrices): dropping the clamp after matrix `k` moves the value by at

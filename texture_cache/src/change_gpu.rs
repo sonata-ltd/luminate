@@ -11,10 +11,12 @@ use iced_core::Size;
 
 const SHADER: &str = include_str!("shader/change.wgsl");
 
-/// The pipeline, built once per store.
+/// The pipeline and pooled flag/readback buffers, built once per store.
 pub(crate) struct ChangePipeline {
     compare: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    flag: wgpu::Buffer,
+    staging_pool: Arc<Mutex<Vec<Arc<wgpu::Buffer>>>>,
 }
 
 impl std::fmt::Debug for ChangePipeline {
@@ -69,7 +71,20 @@ impl ChangePipeline {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        Self { compare, layout }
+        let flag = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_texture_cache change flag"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            compare,
+            layout,
+            flag,
+            staging_pool: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// Compares `a` and `b` (both `size` texels, one format) on the GPU; the
@@ -86,12 +101,6 @@ impl ChangePipeline {
         tag: u64,
         changes: Arc<Mutex<Vec<(u64, bool)>>>,
     ) {
-        let flag = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache change flag"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_texture_cache change bind group"),
             layout: &self.layout,
@@ -106,20 +115,27 @@ impl ChangePipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: flag.as_entire_binding(),
+                    resource: self.flag.as_entire_binding(),
                 },
             ],
         });
-        let staging = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache change read-back"),
-            size: 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }));
+        let staging = self
+            .staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| {
+                Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iced_texture_cache change read-back"),
+                    size: 4,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }))
+            });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iced_texture_cache change"),
         });
-        // A new buffer is zeroed: nothing changed until a texel says so.
+        encoder.clear_buffer(&self.flag, 0, Some(4));
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iced_texture_cache change pass"),
@@ -129,9 +145,10 @@ impl ChangePipeline {
             pass.set_pipeline(&self.compare);
             pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
         }
-        encoder.copy_buffer_to_buffer(&flag, 0, &staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&self.flag, 0, &staging, 0, 4);
         let _ = queue.submit(Some(encoder.finish()));
         let mapped = Arc::clone(&staging);
+        let pool = Arc::clone(&self.staging_pool);
         staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
@@ -144,6 +161,12 @@ impl ChangePipeline {
                     words[0] != 0
                 };
                 mapped.unmap();
+                {
+                    let mut pooled = pool.lock().unwrap_or_else(PoisonError::into_inner);
+                    if pooled.len() < 32 {
+                        pooled.push(mapped);
+                    }
+                }
                 changes
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

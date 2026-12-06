@@ -31,6 +31,9 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo build --workspace --examples --all-features
+      - run: cargo check --workspace --all-features
+        env:
+          RUSTFLAGS: -C panic=abort
 
   per-crate:
     # Each crate alone, so feature unification cannot hide a missing feature.
@@ -85,6 +88,11 @@ jobs:
         run: cargo doc -p iced_luminate --no-deps --no-default-features --features thread-pool,tiny-skia
         env:
           RUSTDOCFLAGS: -D warnings
+      - if: runner.os == 'Linux'
+        run: |
+          cargo test -p luminate_consumer_check
+          cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
+          cargo build -p luminate_consumer_check --no-default-features --features wgpu
 
   check:
     runs-on: ubuntu-latest
@@ -151,5 +159,5 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 $LINUX_DEPS
       - name: Run GPU settling tests through the application entry points
         run: |
-          cargo test -p iced_luminate --all-features --test settling_entry -- gpu:: --ignored
-      - run: cargo test -p iced_texture_cache --all-features -- --include-ignored
+          cargo test -p iced_luminate --all-features --test settling_entry -- gpu:: --ignored --test-threads=1
+      - run: cargo test -p iced_texture_cache -p workspace_tests --all-features -- --include-ignored --test-threads=1

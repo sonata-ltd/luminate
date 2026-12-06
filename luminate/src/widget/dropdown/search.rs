@@ -2,17 +2,19 @@
 /// this keeps any alphanumeric character, so non-Latin text is searchable.
 /// Case is optionally folded; every non-alphanumeric character becomes a space.
 pub(super) fn normalize(text: &str, case_sensitive: bool) -> String {
-    let text = if case_sensitive {
-        text.to_owned()
+    let mut out = String::with_capacity(text.len());
+    if case_sensitive {
+        for c in text.chars() {
+            out.push(if c.is_alphanumeric() { c } else { ' ' });
+        }
     } else {
-        text.to_lowercase()
-    };
-    text.chars()
-        .map(|c| match c {
-            c if c.is_alphanumeric() => c,
-            _ => ' ',
-        })
-        .collect()
+        for c in text.chars() {
+            for lower in c.to_lowercase() {
+                out.push(if lower.is_alphanumeric() { lower } else { ' ' });
+            }
+        }
+    }
+    out
 }
 
 /// The words of a query, normalized.

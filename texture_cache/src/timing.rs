@@ -18,12 +18,12 @@
 //! What a timestamp pair measures: the GPU time between the start and the
 //! end of ONE pass, as the adapter's timestamps report it (Vulkan: the
 //! pipeline's top and bottom; a tiler or a software rasteriser may report
-//! the whole pass's work at its end). It cannot separate what one shader
-//! does inside the pass (reading, decoding, blending): that is the
-//! microbenchmarks' job (`perf_tests.rs`, test code only).
+//! the whole pass's work at its end). It measures full pass timings rather
+//! than individual sub-operations inside a shader.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use iced_wgpu::wgpu;
 
@@ -36,6 +36,14 @@ const MAPPED: u8 = 2;
 /// The mapping failed (a device lost, say): the pair is dropped, counted.
 const FAILED: u8 = 3;
 
+/// Maximum uncollected timing pairs kept in [`PENDING`] before oldest entries
+/// are evicted so callers that never call [`take`] cannot leak GPU handles.
+const MAX_PENDING: usize = 2048;
+
+/// Uncollected timing pairs older than this are dropped so dead devices and
+/// readback buffers are never pinned indefinitely in the process-global list.
+const STALE_PENDING_AGE: Duration = Duration::from_secs(30);
+
 /// One pass's pair, on its way back.
 struct Pending {
     label: &'static str,
@@ -44,10 +52,14 @@ struct Pending {
     /// Nanoseconds per timestamp tick (`Queue::get_timestamp_period`).
     period: f32,
     state: Arc<AtomicU8>,
+    recorded_at: Instant,
 }
 
 /// Every pair recorded and not yet collected, in recording order.
 static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// Fast-path count mirroring [`PENDING`] so [`prune_stale`] avoids locking
+/// when no timing queries are pending.
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Diagnostics may stop issuing pairs while draining those already submitted.
 /// Rendering is unaffected; normal operation always leaves this enabled.
@@ -170,6 +182,7 @@ pub(crate) struct PassTimer {
 }
 
 impl PassTimer {
+    #[allow(dead_code)]
     pub(crate) fn compute_writes(&self) -> wgpu::ComputePassTimestampWrites<'_> {
         wgpu::ComputePassTimestampWrites {
             query_set: &self.set,
@@ -189,6 +202,7 @@ impl PassTimer {
 }
 
 /// `timer`'s pass timestamps for a pass named `label`, if there is a timer.
+#[allow(dead_code)]
 pub(crate) fn begin(timer: Option<&Timer>, label: &'static str) -> Option<PassTimer> {
     CAPTURE
         .load(Ordering::Relaxed)
@@ -235,16 +249,38 @@ pub(crate) fn finish(timer: Option<PassTimer>, encoder: &mut wgpu::CommandEncode
     });
     encoder.resolve_query_set(&timer.set, 0..2, &resolve, 0);
     encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, 16);
-    PENDING
+    let now = Instant::now();
+    let mut pending = PENDING
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Pending {
-            label: timer.label,
-            readback,
-            device: timer.device,
-            period: timer.period,
-            state: Arc::new(AtomicU8::new(UNASKED)),
-        });
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|entry| now.saturating_duration_since(entry.recorded_at) <= STALE_PENDING_AGE);
+    if pending.len() >= MAX_PENDING {
+        let drop_count = pending.len() + 1 - MAX_PENDING;
+        let _ = pending.drain(..drop_count);
+    }
+    pending.push(Pending {
+        label: timer.label,
+        readback,
+        device: timer.device,
+        period: timer.period,
+        state: Arc::new(AtomicU8::new(UNASKED)),
+        recorded_at: now,
+    });
+    PENDING_COUNT.store(pending.len(), Ordering::Relaxed);
+}
+
+/// Drops stale uncollected timing queries so GPU devices and readback buffers
+/// are never retained indefinitely when [`take`] is not called.
+pub(crate) fn prune_stale() {
+    if PENDING_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let mut pending = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.retain(|entry| now.saturating_duration_since(entry.recorded_at) <= STALE_PENDING_AGE);
+    PENDING_COUNT.store(pending.len(), Ordering::Relaxed);
 }
 
 /// `testing::take_gpu_timings`: asks for every pending pair's mapping (the
@@ -307,5 +343,6 @@ pub(crate) fn take() -> (Vec<GpuTiming>, usize, usize) {
         }
         _ => true,
     });
+    PENDING_COUNT.store(pending.len(), Ordering::Relaxed);
     (taken, pending.len(), failed)
 }

@@ -53,7 +53,13 @@ pub struct MotionKey(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TrackKey {
     Public(MotionKey),
-    Leaf { parent: MotionKey, ordinal: u64 },
+    Leaf {
+        parent: MotionKey,
+        /// Monotonic per-group generation so replacing one structured group
+        /// with another on the same key can never collide on leaf ordinals.
+        group: u64,
+        ordinal: u64,
+    },
 }
 
 impl MotionKey {

@@ -11,14 +11,14 @@ use std::time::Duration;
 use iced::advanced::Renderer as _;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{column, container};
 use iced::widget::{pick_list, text};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, mouse, window};
 use iced_animate::Motion;
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
-use iced_texture_cache::{Renderer, TextureCache, cached, pager};
-use iced_texture_cache::{column, container};
+use iced_texture_cache::{Layer, Renderer, TextureCache, pager};
 
 // Tall enough for a pick list menu to open below its list (see the last test).
 const SIZE: Size = Size::new(300.0, 300.0);
@@ -90,8 +90,8 @@ impl Harness {
     }
 }
 
-fn square<'a>(cache: &TextureCache, colour: Color) -> iced_texture_cache::Cached<'a, Message> {
-    cached(cache.clone(), shape().width(50.0).height(50.0).fill(colour))
+fn square<'a>(cache: &TextureCache, colour: Color) -> iced_texture_cache::Layer<'a, Message> {
+    Layer::with_cache(cache.clone(), shape().width(50.0).height(50.0).fill(colour))
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn a_hidden_inner_cache_does_not_keep_its_parent_re_recording() {
     let outer = TextureCache::new();
     let inner = TextureCache::new();
     let view = || -> El<'_> {
-        cached(
+        Layer::with_cache(
             outer.clone(),
             column![square(&inner, Color::BLACK).opacity(0.0), text("visible")],
         )
@@ -124,7 +124,9 @@ fn an_inner_invalidation_re_records_the_inner_alone() {
     let mut h = Harness::new();
     let outer = TextureCache::new();
     let inner = TextureCache::new();
-    let view = || -> El<'_> { cached(outer.clone(), column![square(&inner, Color::BLACK)]).into() };
+    let view = || -> El<'_> {
+        Layer::with_cache(outer.clone(), column![square(&inner, Color::BLACK)]).into()
+    };
     h.frames(view, 2);
     assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
     inner.invalidate();

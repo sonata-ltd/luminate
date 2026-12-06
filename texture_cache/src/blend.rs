@@ -60,37 +60,6 @@ impl Tables {
         data
     }
 
-    /// Rows 0..3 carry the byte tables; rows 3..19 carry the
-    /// 12-bit prefixes. Each entry has a scalar integer texture load.
-    pub(crate) fn single_levels(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> wgpu::TextureView {
-        use wgpu::util::DeviceExt as _;
-        device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("single context colour levels"),
-                    size: wgpu::Extent3d {
-                        width: 256,
-                        height: 19,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Uint,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                bytemuck::cast_slice(&self.identity_levels()),
-            )
-            .create_view(&wgpu::TextureViewDescriptor::default())
-    }
-
     fn encode_buckets(&self) -> impl Iterator<Item = u32> + '_ {
         (0..4096).map(|bucket| self.midpoint.partition_point(|t| *t <= bucket << 12) as u32)
     }
@@ -100,10 +69,11 @@ impl Tables {
     /// at most one encode threshold. The dispatch checks that threshold once.
     /// For each source alpha, tabulate the kept destination contribution and
     /// the output alpha at each possible destination byte.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn raster_levels(&self) -> Vec<u32> {
         let fixed = |x: f32| (x * ONE as f32 + 0.5).floor() as u32;
         let mut data = Vec::with_capacity(3 * 256 + 4096 + 65_536 * 2);
-        data.extend(iced_animate::gradient::paint::srgb_decoded().map(fixed));
+        data.extend(iced_animate::dither::srgb_decoded().map(fixed));
         data.extend(self.cap);
         data.extend(self.midpoint);
         data.extend(self.encode_buckets());
@@ -199,19 +169,6 @@ pub(crate) fn exact_format(format: wgpu::TextureFormat) -> Option<wgpu::TextureF
             Some(format.remove_srgb_suffix())
         }
         _ => None,
-    }
-}
-
-/// D70: the format a window's (or a headless renderer's) frame is drawn in
-/// when it presents to `present`: the presentation format itself when the
-/// exact blend can take it, else [`CACHE_FORMAT`](crate::CACHE_FORMAT), the
-/// frame then converted to `present` at presentation (`Presenter`). So
-/// every target a luminate primitive draws into is 8-bit sRGB storage.
-pub(crate) fn frame_format(present: wgpu::TextureFormat) -> wgpu::TextureFormat {
-    if exact_format(present).is_some() {
-        present
-    } else {
-        crate::CACHE_FORMAT
     }
 }
 
@@ -313,13 +270,10 @@ impl Presenter {
         }
     }
 
-    /// Whether `target` takes the frame straight: drawn in `frame_format`
-    /// and copyable (`COPY_SRC`), unless a test forces the offscreen path
-    /// (`testing::force_uncopyable_surface`).
+    /// Whether `target` takes the frame straight: drawn in `frame_format`,
+    /// unless a test forces the offscreen path (`testing::force_uncopyable_surface`).
     pub(crate) fn direct(target: &wgpu::Texture, frame_format: wgpu::TextureFormat) -> bool {
-        target.format() == frame_format
-            && target.usage().contains(wgpu::TextureUsages::COPY_SRC)
-            && !crate::diagnostics::settings().gpu.uncopyable_surface
+        target.format() == frame_format && !crate::diagnostics::settings().gpu.uncopyable_surface
     }
 
     /// The offscreen frame for a target of `size`, drawn in `format`.
@@ -441,6 +395,7 @@ impl Presenter {
 /// The layout of the bind group an exact pass reads its destination and
 /// the tables through: `blend_tables` at binding 1, the destination's copy
 /// (its stored bytes, `texture_2d<f32>`) at binding 2.
+#[allow(dead_code)]
 pub(crate) fn destination_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("iced_texture_cache blend destination layout"),
@@ -474,138 +429,12 @@ pub(crate) fn tables_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// Where an exact pass reads its destination from: a copy of the target's
-/// stored bytes (GPU-local, `copy_texture_to_texture`), made just before
-/// the pass, in the target's format without its sRGB transfer, as large as
-/// the targets it serves. One per pipeline, reused by every composite in
-/// encoder order.
-pub(crate) struct Destination {
-    texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
-}
-
-impl Destination {
-    /// `slot` holding a copy target for targets of `format` up to `size`,
-    /// grown (never shrunk) as needed; `None` for a format the exact blend
-    /// does not take (see [`exact_format`]).
-    pub(crate) fn ensure<'a>(
-        slot: &'a mut Option<Self>,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        tables: &wgpu::Buffer,
-        format: wgpu::TextureFormat,
-        size: iced_core::Size<u32>,
-    ) -> Option<&'a Self> {
-        let copy = exact_format(format)?;
-        if size.width == 0 || size.height == 0 {
-            return None;
-        }
-        let fits = slot.as_ref().is_some_and(|held| {
-            held.texture.format() == copy
-                && held.texture.width() >= size.width
-                && held.texture.height() >= size.height
-        });
-        if !fits {
-            let (width, height) = slot
-                .as_ref()
-                .map_or((0, 0), |held| (held.texture.width(), held.texture.height()));
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("iced_texture_cache blend destination"),
-                size: wgpu::Extent3d {
-                    width: width.max(size.width),
-                    height: height.max(size.height),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: copy,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iced_texture_cache blend destination"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: tables.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                ],
-            });
-            *slot = Some(Self {
-                texture,
-                bind_group,
-            });
-        }
-        slot.as_ref()
-    }
-
-    /// Whether `target` can be drawn into exactly through this copy: its
-    /// format's stored bytes are this copy's, it can be copied from, and it
-    /// fits.
-    pub(crate) fn takes(&self, target: &wgpu::Texture) -> bool {
-        exact_format(target.format()) == Some(self.texture.format())
-            && target.usage().contains(wgpu::TextureUsages::COPY_SRC)
-            && target.width() <= self.texture.width()
-            && target.height() <= self.texture.height()
-            && target.sample_count() == 1
-    }
-
-    /// Copies `rect` of `target` (the pixels the coming pass may write)
-    /// into place, at the same coordinates; counted (`counts`).
-    pub(crate) fn copy(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-        rect: &iced_core::Rectangle<u32>,
-    ) {
-        counts::add(&counts::COPIES, 1);
-        counts::add(
-            &counts::COPIED_BYTES,
-            u64::from(rect.width) * u64::from(rect.height) * 4,
-        );
-        let origin = wgpu::Origin3d {
-            x: rect.x,
-            y: rect.y,
-            z: 0,
-        };
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: target,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: rect.width,
-                height: rect.height,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
-    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.bind_group
-    }
-}
-
 /// Counts of the exact blend's work, for the measurements (D67, D70):
 /// passes and copies issued, bytes copied, draws refused (a target the
 /// exact blend cannot take: unreachable by construction, see `refused`),
 /// identity-capable passes, presentation conversions and offscreen frame
 /// bytes allocated.
+#[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
 pub(crate) mod counts {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -638,6 +467,7 @@ pub(crate) mod counts {
     /// the draw is NOT blended by fixed function: it is not drawn, and the
     /// error is logged (once per process) and counted
     /// (`testing::blend_counts`).
+    #[allow(dead_code)]
     pub(crate) fn refused(format: iced_wgpu::wgpu::TextureFormat) {
         if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
             log::error!(
@@ -763,68 +593,25 @@ mod tests {
         assert!(checked > 5000, "{checked}");
     }
 
-    /// D70: every presentation format draws its frame in 8-bit sRGB
-    /// storage, the exact blend's: the format itself when it is one, else
-    /// the cache format (converted at presentation).
+    /// Composites draw directly inside iced's active render pass via
+    /// `Primitive::draw` using hardware `PREMULTIPLIED_ALPHA_BLENDING`,
+    /// supporting any target format without copying the render target.
     #[test]
-    fn every_frame_is_drawn_in_a_format_the_exact_blend_takes() {
-        use wgpu::TextureFormat as F;
-        for (present, frame) in [
-            (F::Bgra8UnormSrgb, F::Bgra8UnormSrgb),
-            (F::Rgba8UnormSrgb, F::Rgba8UnormSrgb),
-            (F::Bgra8Unorm, crate::CACHE_FORMAT),
-            (F::Rgba8Unorm, crate::CACHE_FORMAT),
-            (F::Rgb10a2Unorm, crate::CACHE_FORMAT),
-            (F::Rgba16Float, crate::CACHE_FORMAT),
-            (F::Rgba16Unorm, crate::CACHE_FORMAT),
-        ] {
-            assert_eq!(frame_format(present), frame, "{present:?}");
-            assert!(exact_format(frame_format(present)).is_some(), "{present:?}");
-        }
-    }
-
-    /// D69/D70: no luminate primitive draws in iced's own pass (`draw`,
-    /// under iced's viewport and its fixed-function blending): every one
-    /// keeps iced's default `draw` (`false`) and draws in `render`, by the
-    /// exact blend. Fails if a `Primitive` impl anywhere in the crate defines
-    /// `draw` again.
-    #[test]
-    fn no_primitive_draws_in_iceds_pass() {
-        fn walk(dir: &std::path::Path, found: &mut Vec<(String, String)>) {
-            for entry in std::fs::read_dir(dir).expect("the source directory") {
-                let path = entry.expect("an entry").path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = std::fs::read_to_string(&path).expect("a source file");
-                    found.push((path.display().to_string(), text));
-                }
-            }
-        }
-        let mut files = Vec::new();
-        walk(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let mut primitives = 0;
-        for (path, text) in &files {
-            // A primitive impl in this file (not this test's own text).
-            let impls = text.matches(concat!("impl Primitive", " for")).count();
-            primitives += impls;
-            if impls == 0 {
-                continue;
-            }
-            for (number, line) in text.lines().enumerate() {
-                assert!(
-                    !line.trim_start().starts_with("fn draw("),
-                    "{path}:{}: a primitive defines `draw`",
-                    number + 1
-                );
-            }
-        }
+    fn composite_primitive_draws_in_iceds_pass() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/composite.rs"),
+        )
+        .expect("composite.rs");
+        let (_, impl_block) = source
+            .split_once("impl Primitive for CompositePrimitive")
+            .expect("CompositePrimitive implements Primitive");
         assert!(
-            primitives >= 3,
-            "composite, context and gradient: {primitives}"
+            impl_block.contains("fn draw("),
+            "CompositePrimitive must implement `Primitive::draw` for hardware blending"
+        );
+        assert!(
+            !impl_block.contains("fn render("),
+            "CompositePrimitive must not fall back to `Primitive::render`"
         );
     }
 
@@ -840,17 +627,19 @@ mod tests {
         let _ = validator.validate(&module).expect("WGSL validates");
     }
 
-    /// The context's shader as built, with this blend, parses and
-    /// validates (the composite's is checked in `composite.rs`).
+    /// The static 3D context shader parses and validates under empty
+    /// capabilities (no fragment storage writes or multisampled shading).
     #[test]
     fn the_context_shader_validates() {
-        use crate::context_gpu::shader_source::{SAMPLE_GENERAL, source};
-
-        let source = source(SAMPLE_GENERAL, 15);
+        let source = format!(
+            "{}\n{}",
+            include_str!("shader/warp.wgsl"),
+            include_str!("shader/context.wgsl"),
+        );
         let module = naga::front::wgsl::parse_str(&source).expect("WGSL parses");
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::MULTISAMPLED_SHADING,
+            naga::valid::Capabilities::empty(),
         );
         let _ = validator.validate(&module).expect("WGSL validates");
     }
@@ -975,7 +764,7 @@ mod tests {
     #[test]
     fn d85_the_blend_limit_is_the_gradient_cap() {
         let t = Tables::new();
-        let cap = iced_animate::gradient::paint::srgb_cap();
+        let cap = iced_animate::dither::srgb_cap();
         let mut was_past = 0;
         for a in 0..=255_u8 {
             let c = cap[usize::from(a)];

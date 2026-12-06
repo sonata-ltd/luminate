@@ -3,10 +3,9 @@
 use iced::advanced::layout::{Layout, Limits, Node};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
-use iced::widget::Space;
+use iced::widget::{Space, container};
 use iced::{Event, Length, Point, Rectangle, Size, Vector, border};
-use iced_texture_cache::container;
-use iced_texture_cache::{Cached, TextureCache};
+use iced_texture_cache::{Layer, TextureCache};
 
 use crate::descriptor::Card;
 use crate::luminate::Luminate;
@@ -99,7 +98,7 @@ impl Luminate {
             // header animates nothing itself, but the card's height does, and
             // a card centred in its parent travels as that height
             // interpolates.
-            Some(cache) => Cached::new(cache, header).into(),
+            Some(cache) => Layer::with_cache(cache, header).into(),
             None => header.into(),
         }
     }

@@ -94,7 +94,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowWidget<'_, Message>
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let size = limits.max();
+        let raw = limits.max();
+        let size = Size::new(
+            if raw.width.is_finite() {
+                raw.width.max(0.0)
+            } else {
+                0.0
+            },
+            if raw.height.is_finite() {
+                raw.height.max(0.0)
+            } else {
+                0.0
+            },
+        );
         let spans = self.shared.spans.borrow();
         let first = self.first_cell();
 
@@ -106,7 +118,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowWidget<'_, Message>
             .enumerate()
             .map(|(column, ((cell, child), (align_x, align_y)))| {
                 let span = spans.get(first + column).copied().unwrap_or_default();
-                let space = Size::new(span.width, size.height);
+                let space = Size::new(
+                    if span.width.is_finite() {
+                        span.width.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    size.height,
+                );
 
                 let limits = layout::Limits::new(Size::ZERO, space);
                 let mut node = cell.as_widget_mut().layout(child, renderer, &limits);

@@ -19,13 +19,13 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer, text};
 use iced::border::Radius;
 use iced::time::{Duration, Instant};
+use iced::widget::container;
+use iced::widget::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
 use iced::{
     Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, border,
     window,
 };
 use iced_animate::{Anim, Curve, CurveKind, Motion, MotionKey, Spring, SpringParams, curves};
-use iced_texture_cache::container;
-use iced_texture_cache::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
 
 use crate::theme::palette::mix;
 
@@ -846,13 +846,11 @@ mod tests {
 
     /// A page taller than the frame, so a vertical bar exists at all.
     fn page(motion: &Motion) -> Page<'static> {
-        fading_scrollable(
-            iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
-        )
-        .motion(motion.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(|_| Scrolled)
+        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
+            .motion(motion.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_scroll(|_| Scrolled)
     }
 
     /// What one delivered event produced.
@@ -1170,7 +1168,7 @@ mod tests {
     /// A page that overflows both ways, with both bars turned on.
     fn wide_page(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced_texture_cache::container(iced::widget::text("a long wide page"))
+            iced::widget::container(iced::widget::text("a long wide page"))
                 .width(900.0)
                 .height(900.0),
         )
@@ -1625,12 +1623,10 @@ mod tests {
     /// A page with no engine behind it. Every track is a constant, so
     /// nothing may animate — including the scroll.
     fn plain(_: &Motion) -> Page<'static> {
-        fading_scrollable(
-            iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(|_| Scrolled)
+        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_scroll(|_| Scrolled)
     }
 
     /// A turn of the wheel is somewhere to go, not somewhere to be: the
@@ -1763,7 +1759,7 @@ mod tests {
     /// measured rather than clamped.
     fn tall(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced_texture_cache::container(iced::widget::text("a long page")).height(20_000.0),
+            iced::widget::container(iced::widget::text("a long page")).height(20_000.0),
         )
         .motion(motion.clone())
         .width(Length::Fill)
@@ -1911,9 +1907,9 @@ mod tests {
     /// cursor every test below puts there.
     fn nested(motion: &Motion) -> Page<'static> {
         fading_scrollable(
-            iced_texture_cache::container(
-                iced_texture_cache::scrollable(
-                    iced_texture_cache::container(iced::widget::text("a long page")).height(900.0),
+            iced::widget::container(
+                iced::widget::scrollable(
+                    iced::widget::container(iced::widget::text("a long page")).height(900.0),
                 )
                 .height(300.0),
             )
@@ -2997,7 +2993,7 @@ const GLIDE_TOLERANCE: f32 = 0.5;
 
 /// The curve each of a bar's three tracks moves on, and the one the content
 /// travels on under them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Curves {
     /// The bar arriving and leaving.
     fade: Curve,
@@ -3569,7 +3565,7 @@ impl State {
             horizontal: MotionKey::unique(),
         };
 
-        let seed = |name: &str, curve| {
+        let seed = |name: &str, curve: &Curve| {
             let at_rest = |axis: Axis| {
                 let mut slot = Anim::constant(0.0);
                 drive(motion, keys.of(axis).with(name), curve, 0.0, &mut slot);
@@ -3583,10 +3579,10 @@ impl State {
         };
 
         Self {
-            reveal: seed("reveal", curves.fade),
-            expand: seed("expand", curves.expand),
-            press: seed("press", curves.press),
-            scroll: seed("scroll", curves.scroll),
+            reveal: seed("reveal", &curves.fade),
+            expand: seed("expand", &curves.expand),
+            press: seed("press", &curves.press),
+            scroll: seed("scroll", &curves.scroll),
             keys,
             phase: Axes::default(),
             dragging: None,
@@ -3655,7 +3651,7 @@ impl State {
 fn drive(
     motion: Option<&Motion>,
     key: MotionKey,
-    curve: iced_animate::Curve,
+    curve: &iced_animate::Curve,
     target: f32,
     slot: &mut Anim<f32>,
 ) {
@@ -3673,7 +3669,7 @@ fn drive(
 fn jump(
     motion: Option<&Motion>,
     key: MotionKey,
-    curve: iced_animate::Curve,
+    curve: &iced_animate::Curve,
     at: f32,
     slot: &mut Anim<f32>,
 ) {
@@ -3777,11 +3773,14 @@ where
         // way in, so a pass that writes reports the offset from before its
         // own write. A drag needs the truth this frame, not last frame's,
         // and the read costs nothing: `Scroll` never traverses.
+        let Some(child) = tree.children.first_mut() else {
+            return Axes::default();
+        };
         if to.is_some() {
             let mut write = Scroll { reach: None, to };
 
             self.inner_mut()
-                .operate(&mut tree.children[0], layout, renderer, &mut write);
+                .operate(child, layout, renderer, &mut write);
         }
 
         let mut read = Scroll {
@@ -3789,8 +3788,7 @@ where
             to: None,
         };
 
-        self.inner_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut read);
+        self.inner_mut().operate(child, layout, renderer, &mut read);
 
         read.reaches()
     }
@@ -3888,7 +3886,7 @@ where
     /// engine, which knows how to run it.
     fn glide_spring(&self) -> Option<SpringParams> {
         match self.curves.scroll.kind() {
-            CurveKind::Spring(params) if self.curves.scroll.delay().is_zero() => Some(params),
+            CurveKind::Spring(params) if self.curves.scroll.delay().is_zero() => Some(*params),
             _ => None,
         }
     }
@@ -3912,7 +3910,7 @@ where
                 jump(
                     self.motion.as_ref(),
                     state.keys.of(axis).with("scroll"),
-                    self.curves.scroll,
+                    &self.curves.scroll,
                     glide.target(),
                     state.scroll.of_mut(axis),
                 );
@@ -3934,11 +3932,12 @@ where
             && tree.state.downcast_ref::<State>().following
             && self.axes.vertical
             && self.follow.is_some()
+            && let Some(child) = tree.children.first_mut()
         {
             let target_id = self.follow.clone();
             let mut target = follow::Target::new(target_id.as_ref());
             self.inner_mut()
-                .operate(&mut tree.children[0], layout, renderer, &mut target);
+                .operate(child, layout, renderer, &mut target);
             let state = tree.state.downcast_mut::<State>();
             if let Some(y) = target.offset(state.heading(Axis::Vertical), self.follow_margin) {
                 state.requested.to = Some(AbsoluteOffset {
@@ -3967,8 +3966,9 @@ where
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 state.dragging = grabbed(zones, state.revealed(), cursor);
 
-                if let Some(axis) = state.dragging {
-                    let gutter = lanes.of(axis).expect("grabbed means a lane");
+                if let Some(axis) = state.dragging
+                    && let Some(gutter) = *lanes.of(axis)
+                {
                     let reach = *state.reach.of(axis);
                     state.grabbed_at = grip(self.bar, axis, &gutter, reach, cursor);
 
@@ -4051,7 +4051,7 @@ where
                     drive(
                         motion.as_ref(),
                         state.keys.of(axis).with("reveal"),
-                        self.curves.fade,
+                        &self.curves.fade,
                         target,
                         state.reveal.of_mut(axis),
                     );
@@ -4072,7 +4072,7 @@ where
                 drive(
                     motion.as_ref(),
                     state.keys.of(axis).with("expand"),
-                    self.curves.expand,
+                    &self.curves.expand,
                     engaged,
                     state.expand.of_mut(axis),
                 );
@@ -4083,7 +4083,7 @@ where
                 drive(
                     motion.as_ref(),
                     state.keys.of(axis).with("press"),
-                    self.curves.press,
+                    &self.curves.press,
                     held,
                     state.press.of_mut(axis),
                 );
@@ -4121,9 +4121,10 @@ where
             inner_shell.capture_event();
         }
 
+        let child = tree.children.first_mut()?;
         self.heard.set(None);
         self.inner_mut().update(
-            &mut tree.children[0],
+            child,
             event,
             layout,
             cursor,
@@ -4282,7 +4283,7 @@ where
                             None => drive(
                                 self.motion.as_ref(),
                                 key,
-                                self.curves.scroll,
+                                &self.curves.scroll,
                                 target,
                                 state.scroll.of_mut(axis),
                             ),
@@ -4299,7 +4300,7 @@ where
                     jump(
                         self.motion.as_ref(),
                         key,
-                        self.curves.scroll,
+                        &self.curves.scroll,
                         target,
                         state.scroll.of_mut(axis),
                     );
@@ -4342,7 +4343,11 @@ where
 
     fn diff(&self, tree: &mut Tree) {
         tree.state.downcast_ref::<State>().invalidate_fade();
-        tree.children[0].diff(self.as_widget());
+        if let Some(child) = tree.children.first_mut() {
+            child.diff(self.as_widget());
+        } else {
+            tree.children = vec![Tree::new(self.as_widget())];
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -4360,8 +4365,10 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         tree.state.downcast_ref::<State>().invalidate_fade();
-        self.inner_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let Some(child) = tree.children.first_mut() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        self.inner_mut().layout(child, renderer, limits)
     }
 
     fn draw(
@@ -4374,17 +4381,13 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let Some(child) = tree.children.first() else {
+            return;
+        };
         let state = tree.state.downcast_ref::<State>();
         let mut paint = |renderer: &mut Renderer| {
-            self.inner().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor,
-                viewport,
-            );
+            self.inner()
+                .draw(child, renderer, theme, style, layout, cursor, viewport);
         };
         if let Some(fade) = &self.edge_fade {
             let bounds = layout.bounds();
@@ -4612,8 +4615,9 @@ where
 
         operation.custom(None, layout.bounds(), &mut state.requested);
 
-        self.inner_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        if let Some(child) = tree.children.first_mut() {
+            self.inner_mut().operate(child, layout, renderer, operation);
+        }
     }
 
     fn mouse_interaction(
@@ -4633,8 +4637,11 @@ where
             return mouse::Interaction::default();
         }
 
+        let Some(child) = tree.children.first() else {
+            return mouse::Interaction::default();
+        };
         self.inner()
-            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+            .mouse_interaction(child, layout, cursor, viewport, renderer)
     }
 
     fn overlay<'b>(
@@ -4645,13 +4652,9 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.inner_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let child = tree.children.first_mut()?;
+        self.inner_mut()
+            .overlay(child, layout, renderer, viewport, translation)
     }
 }
 

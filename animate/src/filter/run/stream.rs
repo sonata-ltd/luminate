@@ -1,60 +1,127 @@
 //! A demand-driven pipeline for sources which exceed a storage window.
 //! Each axis, including its intermediate reduction levels, has its own
-//! bounded working set. Only requested coordinates are populated, so the
-//! two arms of a shadow can be arbitrarily far apart.
+//! bounded working set sized to cover its consumer's tap window. Only
+//! requested coordinates are populated, so the two arms of a shadow can be
+//! arbitrarily far apart.
 
 use super::{
     Axis, HALVING, Image, MIRROR_SHADOWS, Pairwise, Pass, TexelRect, intersect, product, reflect,
     signed,
 };
 use crate::filter::matrix::MatrixPass;
-use std::collections::VecDeque;
+use std::collections::HashMap;
 
 type Texel = [f32; 4];
 
-// 64 tiles of 16 × 16 texels retain 256 KiB of pixel data per active
-// stage. Smaller jobs allocate only the tiles they touch. The validity
-// mask keeps a miss from fetching unrelated renderer windows.
+// Tiles are 16 × 16 texels (4 KiB of pixel data each). Each stage sizes its
+// LRU cache dynamically to hold at least its consumer's tap window plus
+// slack, bounded between MIN_TILES (256 KiB) and MAX_TILES (4 MiB). Smaller
+// jobs allocate only the tiles they actually touch.
 const SIDE: usize = 16;
-const TILES: usize = 64;
+const MIN_TILES: usize = 64;
+const MAX_TILES: usize = 1024;
 
-struct Tile {
+struct Entry {
     key: (i64, i64),
     valid: [u16; SIDE],
     values: Box<[[Texel; SIDE]; SIDE]>,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-#[derive(Default)]
-struct Cache(VecDeque<Tile>);
+/// An `O(1)` tile LRU cache backed by a fixed-capacity arena and hash map.
+struct Cache {
+    capacity: usize,
+    entries: Vec<Entry>,
+    index: HashMap<(i64, i64), usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
 
 impl Cache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let prev = self.entries[slot].prev.take();
+        let next = self.entries[slot].next.take();
+        match prev {
+            Some(p) => self.entries[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.entries[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        self.entries[slot].prev = None;
+        self.entries[slot].next = self.head;
+        match self.head {
+            Some(h) => self.entries[h].prev = Some(slot),
+            None => self.tail = Some(slot),
+        }
+        self.head = Some(slot);
+    }
+
+    fn move_to_front(&mut self, slot: usize) {
+        if self.head == Some(slot) {
+            return;
+        }
+        self.unlink(slot);
+        self.push_front(slot);
+    }
+
     fn get_or_compute(&mut self, x: i64, y: i64, compute: impl FnOnce() -> Texel) -> Texel {
         let key = (x.div_euclid(signed(SIDE)), y.div_euclid(signed(SIDE)));
-        if self.0.front().is_none_or(|t| t.key != key) {
-            let tile = if let Some(i) = self.0.iter().position(|t| t.key == key) {
-                self.0.remove(i).expect("resident tile")
-            } else if self.0.len() == TILES {
-                let mut tile = self.0.pop_back().expect("full cache");
-                tile.key = key;
-                tile.valid.fill(0);
-                tile
-            } else {
-                Tile {
-                    key,
-                    valid: [0; SIDE],
-                    values: Box::new([[[0.0; 4]; SIDE]; SIDE]),
-                }
-            };
-            self.0.push_front(tile);
+        let slot = if let Some(h) = self.head
+            && self.entries[h].key == key
+        {
+            h
+        } else if let Some(&slot) = self.index.get(&key) {
+            self.move_to_front(slot);
+            slot
+        } else if self.entries.len() < self.capacity {
+            let slot = self.entries.len();
+            self.entries.push(Entry {
+                key,
+                valid: [0; SIDE],
+                values: Box::new([[[0.0; 4]; SIDE]; SIDE]),
+                prev: None,
+                next: None,
+            });
+            self.index.insert(key, slot);
+            self.push_front(slot);
+            slot
+        } else {
+            let slot = self
+                .tail
+                .expect("full cache has a least-recently-used tile");
+            let evicted = self.entries[slot].key;
+            self.index.remove(&evicted);
+            self.entries[slot].key = key;
+            self.entries[slot].valid.fill(0);
+            self.index.insert(key, slot);
+            self.move_to_front(slot);
+            slot
+        };
+
+        let tile = &mut self.entries[slot];
+        let lx = x.rem_euclid(signed(SIDE)) as usize;
+        let ly = y.rem_euclid(signed(SIDE)) as usize;
+        if tile.valid[ly] & (1 << lx) == 0 {
+            tile.values[ly][lx] = compute();
+            tile.valid[ly] |= 1 << lx;
         }
-        let tile = self.0.front_mut().expect("selected tile");
-        let x = x.rem_euclid(signed(SIDE)) as usize;
-        let y = y.rem_euclid(signed(SIDE)) as usize;
-        if tile.valid[y] & (1 << x) == 0 {
-            tile.values[y][x] = compute();
-            tile.valid[y] |= 1 << x;
-        }
-        tile.values[y][x]
+        tile.values[ly][lx]
     }
 }
 
@@ -109,6 +176,16 @@ impl Edge {
             _ => Self::Unbounded,
         }
     }
+
+    fn max_span(self) -> Option<usize> {
+        match self {
+            Self::Transparent(lo, hi) => usize::try_from(hi.abs_diff(lo))
+                .ok()
+                .map(|d| d.saturating_add(1)),
+            Self::Mirror(lo, hi) => usize::try_from(hi.abs_diff(lo)).ok(),
+            Self::Unbounded => None,
+        }
+    }
 }
 
 enum Kernel<'a> {
@@ -136,10 +213,48 @@ impl<'a> Stage<'a> {
     fn new(op: Op<'a>) -> Self {
         Self {
             op,
-            cache: Cache::default(),
+            cache: Cache::new(MIN_TILES),
             support: None,
             clamp: false,
         }
+    }
+}
+
+/// Sizes each stage's tile cache to hold at least the union of its
+/// downstream consumers' active tap windows (plus slack), preventing LRU
+/// thrashing on wide unreduced blurs and wide mirrored means.
+fn size_stage_caches(stages: &mut [Stage<'_>]) {
+    let mut needed = vec![0_usize; stages.len()];
+    for (idx, stage) in stages.iter().enumerate().skip(1) {
+        match &stage.op {
+            Op::Source(_) => {}
+            Op::Matrix(_) => {
+                needed[idx - 1] = needed[idx - 1].saturating_add(4);
+            }
+            Op::Shadow { content, .. } => {
+                needed[idx - 1] = needed[idx - 1].saturating_add(4);
+                needed[*content] = needed[*content].saturating_add(4);
+            }
+            Op::Axis(_, edge, kernel) => {
+                let raw_span = match kernel {
+                    Kernel::Mean(lo, hi) => usize::try_from(hi.abs_diff(*lo)).unwrap_or(usize::MAX),
+                    Kernel::Halve => 2 * SIDE + 3,
+                    Kernel::Reconstruct(_) => SIDE + 4,
+                    Kernel::Taps(axis) => axis.taps().weights().len().saturating_add(SIDE - 1),
+                };
+                let span = edge
+                    .max_span()
+                    .map_or(raw_span, |limit| raw_span.min(limit));
+                // Cover the tap span along the axis, doubled for a
+                // misaligned perpendicular tile boundary.
+                let window_tiles = span.div_ceil(SIDE).saturating_add(1).saturating_mul(2);
+                needed[idx - 1] = needed[idx - 1].saturating_add(window_tiles);
+            }
+        }
+    }
+    for (stage, req) in stages.iter_mut().zip(needed) {
+        let capacity = req.saturating_add(4).clamp(MIN_TILES, MAX_TILES);
+        stage.cache = Cache::new(capacity);
     }
 }
 
@@ -179,9 +294,12 @@ fn sample(stages: &mut [Stage<'_>], x: i64, y: i64) -> Texel {
                 };
                 match kernel {
                     Kernel::Mean(lo, hi) => {
-                        let weight = (1.0 / (*hi - *lo) as f64) as f32;
-                        for j in *lo..*hi {
-                            add(j, weight);
+                        let count = hi.abs_diff(*lo);
+                        if count > 0 {
+                            let weight = (1.0 / count as f64) as f32;
+                            for j in *lo..*hi {
+                                add(j, weight);
+                            }
                         }
                     }
                     Kernel::Halve => {
@@ -288,8 +406,9 @@ pub(super) fn run(
         }
         stages.last_mut().expect("pass output").support = Some(supports[k + 1]);
     }
+    size_stage_caches(&mut stages);
 
-    // Keep neighboring readers close even on output rows wider than a cache.
+    // Keep neighbouring readers close even on output rows wider than a cache.
     for top in (drawn.y0..drawn.y1).step_by(SIDE) {
         for left in (drawn.x0..drawn.x1).step_by(SIDE) {
             for y in top..drawn.y1.min(top.saturating_add(signed(SIDE))) {

@@ -308,8 +308,8 @@ impl Matrix3d {
         if det == 0.0 || !det.is_finite() {
             return self.m[10] >= 0.0;
         }
-        let cofactor = self.flatten().wide_determinant();
-        cofactor * det > 0.0
+        let cofactor = minor(&wide, 2, 2);
+        cofactor.is_finite() && ((cofactor > 0.0 && det > 0.0) || (cofactor < 0.0 && det < 0.0))
     }
 
     /// The decomposition CSS interpolates a 3D matrix through (CSS
@@ -573,5 +573,39 @@ mod tests {
         assert!(centred.is_backface_visible());
         let right = perspective * Matrix3d::with_translation(1000.0, 0.0, 0.0) * turned;
         assert!(!right.is_backface_visible());
+    }
+
+    /// Computing `cof₃₃(M)` directly in `f64` avoids overflowing `f32` when
+    /// `m[0..13] / w_max > f32::MAX` (where `flatten().normalised()` overflows
+    /// to infinity) and avoids underflowing `cofactor * det` for tiny scales.
+    #[test]
+    fn is_backface_visible_handles_extreme_scales_without_f32_overflow() {
+        let mut front = Matrix3d::IDENTITY.m;
+        front[0] = 10.0;
+        front[5] = 10.0;
+        front[15] = 1e-38;
+        let front = Matrix3d::new(front);
+        assert!(
+            !front.flatten().is_finite(),
+            "test setup: flatten().normalised() overflows f32"
+        );
+        assert!(front.is_backface_visible());
+
+        let mut back = front.m;
+        back[10] = -1.0;
+        assert!(!Matrix3d::new(back).is_backface_visible());
+
+        // Very small entries whose `cofactor * det` product would underflow
+        // `f64` to zero, even though both signs are well-defined.
+        let tiny_front = Matrix3d::new([
+            1e-45, 0.0, 0.0, 0.0, //
+            0.0, 1e-45, 0.0, 0.0, //
+            0.0, 0.0, 1e-45, 0.0, //
+            0.0, 0.0, 0.0, 1e-45,
+        ]);
+        assert!(tiny_front.is_backface_visible());
+        let mut tiny_back = tiny_front.m;
+        tiny_back[10] = -1e-45;
+        assert!(!Matrix3d::new(tiny_back).is_backface_visible());
     }
 }

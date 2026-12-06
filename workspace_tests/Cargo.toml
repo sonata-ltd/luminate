@@ -1,0 +1,36 @@
+[package]
+name = "workspace_tests"
+description = "Workspace-only reference integration tests against gradient_reference and filter_reference"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["wgpu", "tiny-skia"]
+wgpu = []
+tiny-skia = []
+
+[dev-dependencies]
+iced = { workspace = true, features = [
+    "wgpu",
+    "tiny-skia",
+    "canvas",
+    "image",
+    "crisp",
+    "thread-pool",
+    "x11",
+    "wayland",
+] }
+iced_core.workspace = true
+iced_test.workspace = true
+iced_runtime.workspace = true
+iced_animate = { workspace = true, features = ["geometry", "wgpu", "tiny-skia", "x11", "wayland"] }
+iced_texture_cache = { workspace = true, features = ["default", "canvas", "image", "svg", "internal-testing"] }
+filter_reference.workspace = true
+gradient_reference.workspace = true

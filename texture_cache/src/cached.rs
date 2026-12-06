@@ -1,13 +1,14 @@
-//! [`Layer`] (also [`Cached`]): rasterize a subtree's own plane once,
-//! composite it every frame, with the layers inside it composited
-//! separately.
+//! [`Layer`]: rasterise a subtree's own plane once, composite it every
+//! frame, with the layers inside it composited separately.
 
+mod geometry;
 pub(crate) mod ime;
+mod input;
 mod native_overlay;
+mod tiles;
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-use std::cell::Cell;
 
 use iced_animate::filter::FilterList;
 
@@ -27,54 +28,21 @@ use iced_core::{
 use crate::ancestors;
 use crate::discovery;
 use crate::filter::FilterQuality;
-use crate::geometry;
-use crate::layer_context::{self, CaptureRequest, Frame, Hit, PointerHits, Role};
+use crate::geometry as geom;
+use crate::layer_context::{self, Frame, Role};
 #[cfg(doc)]
 use crate::morph::Morph;
-use crate::morph::{MorphFrame, MorphPath};
+use crate::morph::MorphPath;
 use crate::node::{self as scene_node, Node, Picture};
-use crate::pointer::Pointer;
 use crate::reaction::{Activity, observe};
-use crate::record::{Composite, Record, SnapshotRenderer};
+use crate::record::{Record, SnapshotRenderer};
 use crate::renderer::Backend;
-use crate::report;
 use crate::texture_cache::{TextureCache, TextureCacheId};
-use crate::warp::{Genie, GenieShape, Warp};
+use crate::warp::GenieShape;
 
-struct UpdateFrame {
-    cursor: mouse::Cursor,
-    event: Option<Event>,
-    frame: Frame,
-    claim: Option<CaptureRequest>,
-}
-
-/// Logical pixels of content padding recorded around the layout bounds, so
-/// bilinear filtering at the texture's edge does not clip anti-aliasing.
-const BLEED: u32 = 2;
-
-/// The corners a morph composites with under `transform`, on a renderer at
-/// `scale`.
-///
-/// The frame crops the content, and an axis-aligned crop is the clip
-/// rectangle. Under a rotation or a skew the clip can only be the frame's
-/// bounding rectangle, so the crop is left to the mask, which cuts the
-/// shape — straight edges included — whenever any corner is round: a radius
-/// far below a device pixel makes it cut a square frame exactly. A skew too
-/// slight to show across the frame leaves the clip exact enough.
-fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Radius {
-    const SQUARE: f32 = 1e-3;
-    let corners = morph.corners();
-    if geometry::nearly_axis_aligned(transform, morph.frame, scale) || has_corners(corners) {
-        corners
-    } else {
-        border::Radius::from(SQUARE)
-    }
-}
-
-/// Whether `corners` round anything at all.
-pub(crate) fn has_corners(corners: border::Radius) -> bool {
-    <[f32; 4]>::from(corners).iter().any(|radius| *radius > 0.0)
-}
+use self::geometry::BLEED;
+pub(crate) use self::geometry::has_corners;
+use self::input::UpdateFrame;
 
 /// Whether the composited texture is snapped to the device-pixel grid.
 ///
@@ -86,11 +54,10 @@ pub(crate) fn has_corners(corners: border::Radius) -> bool {
 ///
 /// ```no_run
 /// use iced::widget::text;
-/// use iced_texture_cache::{PixelSnap, TextureCache, cached};
+/// use iced_texture_cache::{PixelSnap, layer};
 ///
-/// let cache = TextureCache::new();
 /// let _: iced_texture_cache::Element<'_, ()> =
-///     cached(cache, text("crisp when still")).pixel_snap(PixelSnap::Auto).into();
+///     layer(text("crisp when still")).pixel_snap(PixelSnap::Auto).into();
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -108,7 +75,7 @@ pub enum PixelSnap {
     Auto,
     /// Always snap the composited origin to the device grid.
     Always,
-    /// Never snap; rely on [`Cached::supersample`] or accept the softness of
+    /// Never snap; rely on [`Layer::supersample`] or accept the softness of
     /// a fractional position.
     Never,
     /// Snap the *discrete* part of the origin and carry the smooth part on
@@ -120,8 +87,8 @@ pub enum PixelSnap {
     /// Which part is discrete depends on where the motion comes from, and
     /// this tier covers both:
     ///
-    /// * With a running [`translate`](Cached::translate) or
-    ///   [`scale`](Cached::scale), the layout box is the discrete part: it is
+    /// * With a running [`translate`](Layer::translate) or
+    ///   [`scale`](Layer::scale), the layout box is the discrete part: it is
     ///   snapped every frame, so the resampling phase varies only with the
     ///   animation and the blur level cannot "breathe" when the surrounding
     ///   layout reshuffles mid-animation.
@@ -145,10 +112,10 @@ pub enum PixelSnap {
 /// every frame.
 ///
 /// A layer has no size of its own: it reports and lays out exactly as its
-/// content does. Build one with [`layer`], which keeps its texture in the
-/// widget tree, or [`cached`], which records under a [`TextureCache`] you
-/// hold (to invalidate it, or read it through [`Frosted`](crate::Frosted)).
-/// `Cached` is the same type under its older name.
+/// content does. Build one with [`layer`] or [`Layer::new`], which keeps its
+/// texture in the widget tree, or [`Layer::with_cache`] / [`.cache(handle)`](Self::cache),
+/// which records under a [`TextureCache`] you hold (to invalidate it, or read
+/// it through [`Frosted`](crate::Frosted)).
 ///
 /// # Members
 ///
@@ -255,10 +222,10 @@ pub enum PixelSnap {
 ///
 /// ```no_run
 /// use iced::widget::text;
-/// use iced_texture_cache::{TextureCache, cached};
+/// use iced_texture_cache::{TextureCache, layer};
 ///
 /// let cache = TextureCache::new();
-/// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("expensive")).into();
+/// let _: iced_texture_cache::Element<'_, ()> = layer(text("expensive")).cache(cache).into();
 /// ```
 pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
@@ -266,58 +233,153 @@ pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Render
     /// [`cache`](Self::cache), or until layout adopts it, a placeholder for
     /// the one the layer keeps in its tree state.
     cache: TextureCache,
-    /// Whether `cache` was given; see [`Layer::cache`].
-    explicit: bool,
-    /// Refresh a private page texture when its view rebuilds during a slide.
-    refresh_on_diff: bool,
-    supersample: f32,
-    /// A factor on the recording resolution, below one too: tests only, see
-    /// [`Layer::test_resolution`].
-    test_resolution: f32,
+    /// Cache, snapping, supersampling, and discovery policy.
+    policy: LayerPolicy,
     translate: Anim<Vector>,
     scale: Anim<f32>,
-    /// See [`Cached::transform`].
-    transform: Anim<TransformPose>,
-    /// See [`Cached::transform_origin`].
-    origin: Anim<TransformOrigin>,
     opacity: Anim<f32>,
-    auto_invalidate: bool,
-    /// See [`Cached::live_at_rest`].
-    live_at_rest: bool,
-    /// Whether its content may be drawn culled: see [`Layer::culled_discovery`].
-    culled_discovery: bool,
-    pixel_snap: PixelSnap,
-    supersample_in_motion: bool,
-    /// `None` inherits the renderer's tier; see [`Cached::filter_quality`].
-    quality: Option<FilterQuality>,
-    /// See [`Layer::filter`].
-    filter: Anim<FilterList>,
-    /// See [`Layer::backdrop_filter`].
-    backdrop_filter: Anim<FilterList>,
-    /// See [`Layer::backdrop`].
-    backdrop: Backdrop,
-    /// The shape a genie collapses with, or `None` for no warp at all.
-    warp_shape: Option<GenieShape>,
-    /// Genie progress. Meaningless without an anchor.
-    warp_progress: Anim<f32>,
-    /// Where a morph takes the content, or `None` for no morph at all.
-    morph: Option<Rc<dyn MorphPath>>,
-    /// Morph progress. Meaningless without a target.
-    morph_progress: Anim<f32>,
-    /// See [`Cached::border_radius`].
-    corners: border::Radius,
-    /// See [`Layer::perspective`]: the distance, `∞` for none.
-    perspective: Anim<f32>,
-    /// See [`Layer::perspective_origin`].
-    perspective_origin: Anim<TransformOrigin>,
-    /// See [`Layer::transform_style`].
-    transform_style: TransformStyle,
-    /// See [`Layer::backface_visibility`].
-    backface: BackfaceVisibility,
+    /// Boxed transform list & origin (allocated only when configured).
+    transform: Option<Box<LayerTransform>>,
+    /// Boxed visual effects (allocated only when configured).
+    effects: Option<Box<LayerEffects>>,
+    /// Boxed 3D perspective & transform-style (allocated only when configured).
+    space_3d: Option<Box<Layer3d>>,
     /// The perspective of the layer this one is a flat member of, which its
     /// placement is seen through: set at each traversal from the frame it
     /// is reached in.
-    inherited: Cell<Option<Matrix3d>>,
+    inherited: RefCell<Option<Box<Matrix3d>>>,
+}
+
+/// Cache, snapping, supersampling, and discovery policy knobs for a [`Layer`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LayerPolicy {
+    /// Whether `cache` was given; see [`Layer::cache`].
+    pub(super) explicit: bool,
+    /// Refresh a private page texture when its view rebuilds during a slide.
+    pub(super) refresh_on_diff: bool,
+    pub(super) auto_invalidate: bool,
+    /// See [`Layer::live_at_rest`].
+    pub(super) live_at_rest: bool,
+    /// Whether its content may be drawn culled: see [`Layer::culled_discovery`].
+    pub(super) culled_discovery: bool,
+    pub(super) supersample_in_motion: bool,
+    pub(super) supersample: f32,
+    /// A factor on the recording resolution, below one too: tests only, see
+    /// [`Layer::test_resolution`].
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(super) test_resolution: f32,
+    pub(super) pixel_snap: PixelSnap,
+    /// `None` inherits the renderer's tier; see [`Layer::filter_quality`].
+    pub(super) quality: Option<FilterQuality>,
+}
+
+impl LayerPolicy {
+    pub(super) fn effective_supersample(&self) -> f32 {
+        #[cfg(any(test, feature = "internal-testing"))]
+        {
+            self.supersample * self.test_resolution
+        }
+        #[cfg(not(any(test, feature = "internal-testing")))]
+        {
+            self.supersample
+        }
+    }
+}
+
+impl Default for LayerPolicy {
+    fn default() -> Self {
+        Self {
+            explicit: false,
+            refresh_on_diff: false,
+            auto_invalidate: true,
+            live_at_rest: false,
+            culled_discovery: false,
+            supersample_in_motion: false,
+            supersample: 1.0,
+            #[cfg(any(test, feature = "internal-testing"))]
+            test_resolution: 1.0,
+            pixel_snap: PixelSnap::LayoutOnly,
+            quality: None,
+        }
+    }
+}
+
+/// Boxed CSS transform list and transform-origin configuration for a [`Layer`].
+#[derive(Debug)]
+pub(super) struct LayerTransform {
+    /// See [`Layer::transform`].
+    pub(super) transform: Anim<TransformPose>,
+    /// See [`Layer::transform_origin`].
+    pub(super) origin: Anim<TransformOrigin>,
+}
+
+impl Default for LayerTransform {
+    fn default() -> Self {
+        Self {
+            transform: Anim::constant(TransformList::new().into()),
+            origin: Anim::constant(TransformOrigin::CENTER),
+        }
+    }
+}
+
+/// Boxed visual-effect configuration (filters, backdrop, warp, morph, corners)
+/// allocated on demand so plain layers stay compact on the stack.
+pub(super) struct LayerEffects {
+    /// See [`Layer::filter`].
+    pub(super) filter: Anim<FilterList>,
+    /// See [`Layer::backdrop_filter`].
+    pub(super) backdrop_filter: Anim<FilterList>,
+    /// See [`Layer::backdrop`].
+    pub(super) backdrop: Backdrop,
+    /// The shape a genie collapses with, or `None` for no warp at all.
+    pub(super) warp_shape: Option<GenieShape>,
+    /// Genie progress. Meaningless without an anchor.
+    pub(super) warp_progress: Anim<f32>,
+    /// Where a morph takes the content, or `None` for no morph at all.
+    pub(super) morph: Option<Rc<dyn MorphPath>>,
+    /// Morph progress. Meaningless without a target.
+    pub(super) morph_progress: Anim<f32>,
+    /// See [`Layer::border_radius`].
+    pub(super) corners: border::Radius,
+}
+
+impl Default for LayerEffects {
+    fn default() -> Self {
+        Self {
+            filter: Anim::constant(FilterList::none()),
+            backdrop_filter: Anim::constant(FilterList::none()),
+            backdrop: Backdrop::default(),
+            warp_shape: None,
+            warp_progress: Anim::constant(1.0),
+            morph: None,
+            morph_progress: Anim::constant(1.0),
+            corners: border::Radius::default(),
+        }
+    }
+}
+
+/// Boxed 3D perspective & transform-style configuration allocated on demand.
+#[derive(Debug)]
+pub(super) struct Layer3d {
+    /// See [`Layer::perspective`]: the distance, `∞` for none.
+    pub(super) perspective: Anim<f32>,
+    /// See [`Layer::perspective_origin`].
+    pub(super) perspective_origin: Anim<TransformOrigin>,
+    /// See [`Layer::transform_style`].
+    pub(super) transform_style: TransformStyle,
+    /// See [`Layer::backface_visibility`].
+    pub(super) backface: BackfaceVisibility,
+}
+
+impl Default for Layer3d {
+    fn default() -> Self {
+        Self {
+            perspective: Anim::constant(f32::INFINITY),
+            perspective_origin: Anim::constant(TransformOrigin::CENTER),
+            transform_style: TransformStyle::Flat,
+            backface: BackfaceVisibility::Visible,
+        }
+    }
 }
 
 impl<Message, Theme, Renderer> std::fmt::Debug for Layer<'_, Message, Theme, Renderer>
@@ -325,35 +387,27 @@ where
     Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Layer")
-            .field("cache", &self.cache)
-            .field("supersample", &self.supersample)
+        let mut s = f.debug_struct("Layer");
+        s.field("cache", &self.cache)
+            .field("policy", &self.policy)
             .field("translate", &self.translate)
             .field("scale", &self.scale)
-            .field("transform", &self.transform)
-            .field("origin", &self.origin)
             .field("opacity", &self.opacity)
-            .field("auto_invalidate", &self.auto_invalidate)
-            .field("live_at_rest", &self.live_at_rest)
-            .field("pixel_snap", &self.pixel_snap)
-            .field("supersample_in_motion", &self.supersample_in_motion)
-            .field("quality", &self.quality)
-            .field("filter", &self.filter)
-            .field("backdrop_filter", &self.backdrop_filter)
-            .field("backdrop", &self.backdrop)
-            .field("warp_shape", &self.warp_shape)
-            .field("warp_progress", &self.warp_progress)
-            .field("morph", &self.morph.is_some())
-            .field("morph_progress", &self.morph_progress)
-            .field("corners", &self.corners)
-            .finish_non_exhaustive()
+            .field("transform", &self.transform)
+            .field("space_3d", &self.space_3d);
+        if let Some(effects) = self.effects.as_deref() {
+            s.field("filter", &effects.filter)
+                .field("backdrop_filter", &effects.backdrop_filter)
+                .field("backdrop", &effects.backdrop)
+                .field("warp_shape", &effects.warp_shape)
+                .field("warp_progress", &effects.warp_progress)
+                .field("morph", &effects.morph.is_some())
+                .field("morph_progress", &effects.morph_progress)
+                .field("corners", &effects.corners);
+        }
+        s.finish_non_exhaustive()
     }
 }
-
-/// The name [`Layer`] had before it composited the layers inside it
-/// separately; every `Cached` is a `Layer`.
-pub type Cached<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> =
-    Layer<'a, Message, Theme, Renderer>;
 
 /// A [`Layer`] of `content`, which keeps its texture in its own tree state.
 /// See [`Layer`].
@@ -361,9 +415,7 @@ pub type Cached<'a, Message, Theme = iced_core::Theme, Renderer = crate::Rendere
 pub fn layer<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
 ) -> Layer<'a, Message, Theme, Renderer> {
-    let mut layer = Layer::new(TextureCache::new(), content);
-    layer.explicit = false;
-    layer
+    Layer::new(content)
 }
 
 /// A page drawn live at rest and recorded for a slide. Its caller has no
@@ -373,72 +425,126 @@ pub(crate) fn page_layer<Message, Theme, Renderer>(
     quality: Option<FilterQuality>,
     pixel_snap: PixelSnap,
 ) -> Layer<'_, Message, Theme, Renderer> {
-    Layer {
-        refresh_on_diff: true,
-        live_at_rest: true,
-        quality,
-        pixel_snap,
-        ..layer(content)
-    }
-}
-
-/// A [`Layer`] of `content` recorded under `cache`: `layer(content)
-/// .cache(cache)`. See [`Layer`].
-#[must_use]
-pub fn cached<'a, Message, Theme, Renderer>(
-    cache: TextureCache,
-    content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Layer<'a, Message, Theme, Renderer>
-where
-    Renderer: renderer::Renderer + SnapshotRenderer,
-{
-    Layer::new(cache, content)
+    let mut page = layer(content);
+    page.policy.refresh_on_diff = true;
+    page.policy.live_at_rest = true;
+    page.policy.quality = quality;
+    page.policy.pixel_snap = pixel_snap;
+    page
 }
 
 impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
-    /// Caches the rasterization of `content` under `cache`.
+    /// Creates a [`Layer`] of `content` that keeps its texture in its own
+    /// widget-tree state (matching [`layer`]).
     #[must_use]
-    pub fn new(
-        cache: TextureCache,
-        content: impl Into<Element<'a, Message, Theme, Renderer>>,
-    ) -> Self {
+    pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
-            cache,
-            explicit: true,
-            refresh_on_diff: false,
-            supersample: 1.0,
-            test_resolution: 1.0,
+            cache: TextureCache::new(),
+            policy: LayerPolicy::default(),
             translate: Anim::constant(Vector::ZERO),
             scale: Anim::constant(1.0),
-            transform: Anim::constant(TransformList::new().into()),
-            origin: Anim::constant(TransformOrigin::CENTRE),
             opacity: Anim::constant(1.0),
-            auto_invalidate: true,
-            live_at_rest: false,
-            culled_discovery: false,
-            pixel_snap: PixelSnap::LayoutOnly,
-            supersample_in_motion: false,
-            quality: None,
-            filter: Anim::constant(FilterList::none()),
-            backdrop_filter: Anim::constant(FilterList::none()),
-            backdrop: Backdrop::root(),
-            warp_shape: None,
-            warp_progress: Anim::constant(1.0),
-            morph: None,
-            morph_progress: Anim::constant(1.0),
-            corners: border::Radius::default(),
-            perspective: Anim::constant(f32::INFINITY),
-            perspective_origin: Anim::constant(TransformOrigin::CENTRE),
-            transform_style: TransformStyle::Flat,
-            backface: BackfaceVisibility::Visible,
-            inherited: Cell::new(None),
+            transform: None,
+            effects: None,
+            space_3d: None,
+            inherited: RefCell::new(None),
         }
     }
 
+    /// Creates a [`Layer`] of `content` recorded under the explicit `cache`
+    /// handle (equivalent to `Layer::new(content).cache(cache)`).
+    #[must_use]
+    pub fn with_cache(
+        cache: TextureCache,
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    ) -> Self {
+        Self::new(content).cache(cache)
+    }
+
+    /// Records the layer's own plane under `cache`: to invalidate it from
+    /// outside, or to read it as a [`Frosted`](crate::Frosted) or
+    /// [`Backdrop::of`](crate::effect::Backdrop::of) source. Without one the
+    /// layer keeps a texture in its tree state.
+    #[must_use]
+    pub fn cache(mut self, cache: TextureCache) -> Self {
+        self.cache = cache;
+        self.policy.explicit = true;
+        self
+    }
+
     pub(crate) fn configure_page(&mut self, quality: Option<FilterQuality>, snap: PixelSnap) {
-        self.quality = quality;
-        self.pixel_snap = snap;
+        self.policy.quality = quality;
+        self.policy.pixel_snap = snap;
+    }
+
+    fn effects_mut(&mut self) -> &mut LayerEffects {
+        self.effects
+            .get_or_insert_with(|| Box::new(LayerEffects::default()))
+    }
+
+    fn transform_mut(&mut self) -> &mut LayerTransform {
+        self.transform
+            .get_or_insert_with(|| Box::new(LayerTransform::default()))
+    }
+
+    fn space_3d_mut(&mut self) -> &mut Layer3d {
+        self.space_3d
+            .get_or_insert_with(|| Box::new(Layer3d::default()))
+    }
+
+    pub(super) fn backdrop_filter_list(&self) -> FilterList {
+        self.effects
+            .as_deref()
+            .map_or_else(FilterList::none, |e| e.backdrop_filter.get())
+    }
+
+    pub(super) fn backdrop_config(&self) -> Backdrop {
+        self.effects
+            .as_deref()
+            .map_or_else(Backdrop::default, |e| e.backdrop.clone())
+    }
+
+    pub(super) fn backdrop_source(&self) -> Option<&TextureCache> {
+        self.effects.as_deref().and_then(|e| e.backdrop.source())
+    }
+
+    pub(super) fn corners_radius(&self) -> border::Radius {
+        self.effects
+            .as_deref()
+            .map_or_else(border::Radius::default, |e| e.corners)
+    }
+
+    pub(super) fn warp_progress_value(&self) -> f32 {
+        self.effects
+            .as_deref()
+            .map_or(1.0, |e| e.warp_progress.get())
+    }
+
+    pub(super) fn morph_progress_value(&self) -> f32 {
+        self.effects
+            .as_deref()
+            .map_or(1.0, |e| e.morph_progress.get())
+    }
+
+    pub(super) fn transform_style_value(&self) -> TransformStyle {
+        self.space_3d
+            .as_deref()
+            .map_or(TransformStyle::Flat, |s| s.transform_style)
+    }
+
+    pub(super) fn backface_value(&self) -> BackfaceVisibility {
+        self.space_3d
+            .as_deref()
+            .map_or(BackfaceVisibility::Visible, |s| s.backface)
+    }
+
+    pub(super) fn inherited_perspective(&self) -> Option<Matrix3d> {
+        self.inherited.borrow().as_deref().copied()
+    }
+
+    pub(super) fn set_inherited_perspective(&self, perspective: Option<Matrix3d>) {
+        *self.inherited.borrow_mut() = perspective.map(Box::new);
     }
 }
 
@@ -456,7 +562,7 @@ where
     /// layer's own plane: give the layer around it a perspective for that.
     #[must_use]
     pub fn perspective(mut self, distance: impl Into<Anim<f32>>) -> Self {
-        self.perspective = distance.into();
+        self.space_3d_mut().perspective = distance.into();
         self
     }
 
@@ -465,7 +571,7 @@ where
     /// the origin's depth is ignored.
     #[must_use]
     pub fn perspective_origin(mut self, origin: impl Into<Anim<TransformOrigin>>) -> Self {
-        self.perspective_origin = origin.into();
+        self.space_3d_mut().perspective_origin = origin.into();
         self
     }
 
@@ -499,7 +605,7 @@ where
     /// still filters nothing, and back at `none` the layer is 3D again.
     #[must_use]
     pub fn transform_style(mut self, style: TransformStyle) -> Self {
-        self.transform_style = style;
+        self.space_3d_mut().transform_style = style;
         self
     }
 
@@ -507,17 +613,7 @@ where
     /// hit, while its back faces the viewer inside a 3D rendering context.
     #[must_use]
     pub fn backface_visibility(mut self, visibility: BackfaceVisibility) -> Self {
-        self.backface = visibility;
-        self
-    }
-
-    /// Records the layer's own plane under `cache`: to invalidate it from
-    /// outside, or to read it as a [`Frosted`](crate::Frosted) source.
-    /// Without one the layer keeps a texture in its tree state.
-    #[must_use]
-    pub fn cache(mut self, cache: TextureCache) -> Self {
-        self.cache = cache;
-        self.explicit = true;
+        self.space_3d_mut().backface = visibility;
         self
     }
 
@@ -548,15 +644,14 @@ where
     ///
     /// ```no_run
     /// use iced::widget::text;
-    /// use iced_texture_cache::{TextureCache, cached};
+    /// use iced_texture_cache::layer;
     ///
-    /// let cache = TextureCache::new();
     /// let _: iced_texture_cache::Element<'_, ()> =
-    ///     cached(cache, text("rounded")).border_radius(12.0).into();
+    ///     layer(text("rounded")).border_radius(12.0).into();
     /// ```
     #[must_use]
     pub fn border_radius(mut self, radius: impl Into<border::Radius>) -> Self {
-        self.corners = radius.into();
+        self.effects_mut().corners = radius.into();
         self
     }
 
@@ -574,16 +669,15 @@ where
     ///
     /// ```no_run
     /// use iced::widget::text;
-    /// use iced_texture_cache::{FilterQuality, TextureCache, cached};
+    /// use iced_texture_cache::{FilterQuality, layer};
     ///
-    /// let cache = TextureCache::new();
-    /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("sharp"))
+    /// let _: iced_texture_cache::Element<'_, ()> = layer(text("sharp"))
     ///     .filter_quality(FilterQuality::CatmullRom)
     ///     .into();
     /// ```
     #[must_use]
     pub fn filter_quality(mut self, quality: FilterQuality) -> Self {
-        self.quality = Some(quality);
+        self.policy.quality = Some(quality);
         self
     }
 
@@ -602,8 +696,9 @@ where
     /// the recorded picture each frame; it never re-records the content.
     #[must_use]
     pub fn filter(mut self, filter: impl Into<Anim<FilterList>>) -> Self {
-        self.filter = filter.into();
-        self.filter.mark_tier(Tier::Composite);
+        let filter = filter.into();
+        filter.mark_tier(Tier::Composite);
+        self.effects_mut().filter = filter;
         self
     }
 
@@ -625,16 +720,17 @@ where
     /// its members are drawn into its plane, as Chromium draws them.
     #[must_use]
     pub fn backdrop_filter(mut self, filter: impl Into<Anim<FilterList>>) -> Self {
-        self.backdrop_filter = filter.into();
-        self.backdrop_filter.mark_tier(Tier::Composite);
+        let filter = filter.into();
+        filter.mark_tier(Tier::Composite);
+        self.effects_mut().backdrop_filter = filter;
         self
     }
 
     /// Where a [`backdrop_filter`](Self::backdrop_filter) reads its
     /// backdrop and how it treats its edges (default [`Backdrop::root`]).
     #[must_use]
-    pub fn backdrop(mut self, backdrop: Backdrop) -> Self {
-        self.backdrop = backdrop;
+    pub fn backdrop(mut self, backdrop: impl Into<Backdrop>) -> Self {
+        self.effects_mut().backdrop = backdrop.into();
         self
     }
 
@@ -644,7 +740,7 @@ where
     /// [`filter_quality`](Self::filter_quality).
     #[must_use]
     pub fn pixel_snap(mut self, mode: PixelSnap) -> Self {
-        self.pixel_snap = mode;
+        self.policy.pixel_snap = mode;
         self
     }
 
@@ -653,7 +749,7 @@ where
     /// re-records.
     #[must_use]
     pub fn supersample(mut self, factor: f32) -> Self {
-        self.supersample = factor.max(1.0);
+        self.policy.supersample = factor.max(1.0);
         self
     }
 
@@ -664,9 +760,10 @@ where
     /// that resolution directly): a reference for what a tiled layer shows at
     /// a coarser level of detail. For tests; not part of the API.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub fn test_resolution(mut self, factor: f32) -> Self {
-        self.test_resolution = factor;
+        self.policy.test_resolution = factor;
         self
     }
 
@@ -681,7 +778,7 @@ where
     /// fade is not motion.
     #[must_use]
     pub fn supersample_in_motion(mut self, on: bool) -> Self {
-        self.supersample_in_motion = on;
+        self.policy.supersample_in_motion = on;
         self
     }
 
@@ -698,7 +795,7 @@ where
     /// are, because the renderer compares the recorded size.
     #[must_use]
     pub fn auto_invalidate(mut self, enabled: bool) -> Self {
-        self.auto_invalidate = enabled;
+        self.policy.auto_invalidate = enabled;
         self
     }
 
@@ -727,43 +824,41 @@ where
     /// into the texture instead.
     #[must_use]
     pub fn live_at_rest(mut self, enabled: bool) -> Self {
-        self.live_at_rest = enabled;
+        self.policy.live_at_rest = enabled;
         self
     }
 
     /// Lets this layer find its members by drawing its content only for
     /// what is in view and the way to each member in view (a *culled*
-    /// pass), where its content reports how it draws; see
-    /// [`report`](crate::report). Off by default: the layer then draws all
-    /// of its content whenever it finds its members, which is always sound.
+    /// pass). Off by default: the layer then draws all of its content
+    /// whenever it finds its members, which is always sound.
+    ///
+    /// Works directly with stock `iced::widget::*` containers (`Column`,
+    /// `Row`, `Container`, `Scrollable`, `Button`, `Grid`, `KeyedColumn`,
+    /// `MouseArea`, `Themer`, `Stack`, …), luminate's [`Stack`](crate::Stack),
+    /// [`Pager`](crate::Pager) and [`ContentStack`](crate::ContentStack), and
+    /// third-party widgets.
     ///
     /// Turning it on is a promise about the content, which the layer cannot
-    /// check: a widget can hand its tree tag, state, children, layout,
-    /// `operate` and drawing to its content and stay invisible to every walk
-    /// and every observation, while drawing differently under the viewport
-    /// of a full traversal. With `true`, the application states that its
-    /// content
-    /// - holds no such hidden widget whose drawing depends on the viewport
-    ///   beyond skipping what lies outside it (clipping, translating,
-    ///   narrowing the viewport or drawing differently by it); widgets that
-    ///   report how they draw (luminate's containers, [`report::Reported`],
-    ///   any [`report::DrawReporting`] widget) and widgets that report
-    ///   themselves as unknown (every stock iced container: the layer then
-    ///   traverses in full) are fine;
-    /// - paints every widget within its layout box, so that a widget
-    ///   skipped because its box lies outside the culled viewport paints
-    ///   nothing in view (a drop shadow past the box breaks this).
+    /// fully check: a widget can hand its tree tag, state, children, layout,
+    /// `operate` and drawing to its content and stay invisible to every walk,
+    /// while drawing differently under the viewport of a full traversal. With
+    /// `true`, the application states that its content
+    /// - holds no hidden widget whose drawing depends on the viewport beyond
+    ///   skipping what lies outside it or clipping to its own bounds;
+    /// - translates children only through standard `Operation::scrollable`
+    ///   (such as `iced::widget::Scrollable`);
+    /// - paints every widget within its layout box, so that a widget skipped
+    ///   because its box lies outside the culled viewport paints nothing in
+    ///   view (a drop shadow past the box breaks this).
     ///
     /// Where the promise holds, the culled pass draws what a full traversal
-    /// draws in view; where it does not, it may not. What the layer can
-    /// check it still checks as it draws, and redraws in full when it finds
-    /// something unexpected (`report`'s safety net).
-    ///
-    /// [`report::Reported`]: crate::report::Reported
-    /// [`report::DrawReporting`]: crate::report::DrawReporting
+    /// draws in view; where it does not, the layer still validates joining
+    /// members' order and translations as it draws, and redraws in full when
+    /// it finds something unexpected.
     #[must_use]
     pub fn culled_discovery(mut self, trusted: bool) -> Self {
-        self.culled_discovery = trusted;
+        self.policy.culled_discovery = trusted;
         self
     }
 
@@ -771,7 +866,7 @@ where
     /// layout box. Resolved every frame inside the widget, so an animated
     /// value keeps moving between view rebuilds. Costs neither a relayout
     /// nor a re-record ([`Tier::Composite`]); pointer input follows the
-    /// moved image (see "Hit-testing and overlays" on [`Cached`]).
+    /// moved image (see "Hit-testing and overlays" on [`Layer`]).
     #[must_use]
     pub fn translate(mut self, offset: impl Into<Anim<Vector>>) -> Self {
         self.translate = offset.into();
@@ -812,7 +907,7 @@ where
     /// are accepted; the box's plane is drawn flattened into the space it
     /// is laid out in.
     ///
-    /// Animate it with [`Motion::transform`](iced_animate::Motion::transform),
+    /// Animate it with [`Motion::to`](iced_animate::Motion::to),
     /// which interpolates lists the CSS way (see [`TransformList`]) and is
     /// resolved here against the layout box. Both backends resample through the
     /// [`FilterQuality`] and anti-alias the rotated quad's edges; a map that
@@ -829,18 +924,18 @@ where
     /// ```no_run
     /// use iced::Degrees;
     /// use iced::widget::text;
+    /// use iced_texture_cache::layer;
     /// use iced_texture_cache::transform::TransformList;
-    /// use iced_texture_cache::{TextureCache, cached};
     ///
-    /// let cache = TextureCache::new();
-    /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("tilted"))
+    /// let _: iced_texture_cache::Element<'_, ()> = layer(text("tilted"))
     ///     .transform(TransformList::new().rotate(Degrees(-8.0)).skew_x(Degrees(4.0)))
     ///     .into();
     /// ```
     #[must_use]
     pub fn transform(mut self, transform: impl Into<Anim<TransformPose>>) -> Self {
-        self.transform = transform.into();
-        self.transform.mark_tier(Tier::Composite);
+        let transform = transform.into();
+        transform.mark_tier(Tier::Composite);
+        self.transform_mut().transform = transform;
         self
     }
 
@@ -849,8 +944,9 @@ where
     /// default. Composite-tier like the transform itself.
     #[must_use]
     pub fn transform_origin(mut self, origin: impl Into<Anim<TransformOrigin>>) -> Self {
-        self.origin = origin.into();
-        self.origin.mark_tier(Tier::Composite);
+        let origin = origin.into();
+        origin.mark_tier(Tier::Composite);
+        self.transform_mut().origin = origin;
         self
     }
 
@@ -883,18 +979,19 @@ where
     ///
     /// ```no_run
     /// use iced::widget::text;
-    /// use iced_texture_cache::{GenieShape, TextureCache, cached};
+    /// use iced_texture_cache::{GenieShape, layer};
     ///
-    /// let cache = TextureCache::new();
-    /// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("collapsing"))
+    /// let _: iced_texture_cache::Element<'_, ()> = layer(text("collapsing"))
     ///     .genie(0.5, GenieShape::default())
     ///     .into();
     /// ```
     #[must_use]
     pub fn genie(mut self, progress: impl Into<Anim<f32>>, shape: GenieShape) -> Self {
-        self.warp_shape = Some(shape);
-        self.warp_progress = progress.into();
-        self.warp_progress.mark_tier(Tier::Composite);
+        let progress = progress.into();
+        progress.mark_tier(Tier::Composite);
+        let effects = self.effects_mut();
+        effects.warp_shape = Some(shape);
+        effects.warp_progress = progress;
         self
     }
 
@@ -908,9 +1005,9 @@ where
     /// uniformly by whatever makes it cover the rectangle, centred on it,
     /// and the rectangle cuts away what overhangs, with a rounded mask on
     /// wgpu that keeps the corners at their radius in screen pixels
-    /// ([`MorphFrame::cover`]). Resolved every frame inside the widget, like
+    /// ([`crate::MorphFrame::cover`]). Resolved every frame inside the widget, like
     /// [`genie`](Self::genie): no relayout, no re-record
-    /// ([`Tier::Composite`]). The same path and [`MorphFrame::cover`] give
+    /// ([`Tier::Composite`]). The same path and [`crate::MorphFrame::cover`] give
     /// whatever has to follow the same rectangle — a shadow drawn outside
     /// the texture, say — the very same frame.
     ///
@@ -932,87 +1029,25 @@ where
     /// ```no_run
     /// use iced::Rectangle;
     /// use iced::widget::text;
-    /// use iced_texture_cache::{Morph, TextureCache, cached};
+    /// use iced_texture_cache::{Morph, layer};
     ///
     /// let icon = Morph {
     ///     target: Rectangle::new([900.0, 10.0].into(), [32.0, 32.0].into()),
     ///     radius: 16.0,
     ///     target_radius: 8.0,
     /// };
-    /// let _: iced_texture_cache::Element<'_, ()> = cached(TextureCache::new(), text("closing"))
+    /// let _: iced_texture_cache::Element<'_, ()> = layer(text("closing"))
     ///     .morph(0.5, icon)
     ///     .into();
     /// ```
     #[must_use]
     pub fn morph(mut self, progress: impl Into<Anim<f32>>, path: impl MorphPath) -> Self {
-        self.morph = Some(Rc::new(path));
-        self.morph_progress = progress.into();
-        self.morph_progress.mark_tier(Tier::Composite);
+        let progress = progress.into();
+        progress.mark_tier(Tier::Composite);
+        let effects = self.effects_mut();
+        effects.morph = Some(Rc::new(path));
+        effects.morph_progress = progress;
         self
-    }
-
-    /// The morph composited this frame for content at `bounds`, or `None`
-    /// at rest.
-    fn morph_frame(&self, bounds: Rectangle) -> Option<MorphFrame> {
-        let (frame, radius) = self
-            .morph
-            .as_ref()?
-            .shape(bounds, self.morph_progress.get())?;
-        MorphFrame::cover(bounds, frame, radius)
-    }
-
-    /// Whether a morph is anywhere but at rest. The same test as
-    /// [`Morph::at`]'s, without needing the bounds.
-    fn is_morphing(&self) -> bool {
-        self.morph
-            .as_ref()
-            .is_some_and(|path| !path.at_rest(self.morph_progress.get()))
-    }
-
-    /// The warp composited this frame, built from the anchor and whatever
-    /// progress has reached.
-    fn warp(&self) -> Warp {
-        match self.warp_shape {
-            None => Warp::None,
-            Some(shape) => Warp::Genie(Genie::new(self.warp_progress.get(), shape)),
-        }
-    }
-
-    /// Whether the transform is still moving. Opacity is deliberately not
-    /// part of it: a fade changes no texel phase.
-    fn is_moving(&self) -> bool {
-        self.translate.is_animating()
-            || self.scale.is_animating()
-            || self.transform.is_animating()
-            || self.origin.is_animating()
-            || self.warp_progress.is_animating()
-            || self.morph_progress.is_animating()
-    }
-
-    /// Whether this frame is drawn live rather than composited from a
-    /// texture; see [`Cached::live_at_rest`].
-    fn draws_live(&self, bounds: Rectangle, scale: f32) -> bool {
-        self.live_at_rest
-            && !self.is_moving()
-            && !self.opacity.is_animating()
-            && self.opacity.get() >= 1.0
-            // A filter needs the picture's pixels.
-            && !self.filter.is_animating()
-            && !self.is_filtered()
-            && self.backdrop_filter.get().is_none()
-            && !self.warp().is_live()
-            && !self.is_morphing()
-            // Drawn live there is no texture to cut, and a rounded layer
-            // would show square corners at rest and round ones in motion.
-            && !has_corners(self.corners)
-            // Live drawing goes through iced's own transformations, which
-            // only translate and scale uniformly: the map must be one of
-            // those to within a negligible fraction of a device pixel
-            // anywhere over the content, or live and composited frames
-            // would differ.
-            && self
-                .affine(bounds, scale)
-                .is_some_and(|affine| geometry::expressible(affine, bounds, scale).is_some())
     }
 
     /// Draws the content in place for [`Cached::live_at_rest`], in its own
@@ -1036,7 +1071,7 @@ where
         };
         // `draws_live` admits only maps iced can express to within a
         // negligible fraction of a pixel; the pointer follows what is drawn.
-        let Some(transform) = geometry::expressible(affine, bounds, renderer.scale_factor()) else {
+        let Some(transform) = geom::expressible(affine, bounds, renderer.scale_factor()) else {
             return;
         };
         let cursor = self.content_cursor(
@@ -1049,13 +1084,19 @@ where
         // Drawn where the holder carries it, which the clip and the culling
         // must see too (a page of a content stack is laid out beside the
         // viewport and carried into it); the pointer is the holder's to map.
-        let carried = tree.state.downcast_ref::<State>().node.carried.get();
+        let carried = tree
+            .state
+            .downcast_ref::<State>()
+            .node
+            .lifecycle_state
+            .carried
+            .get();
         let transform = iced_core::Transformation::translate(carried.x, carried.y) * transform;
         let placed = Affine::with_translation(carried) * affine;
         // Its own plane is cut to its box, as its texture would be; its
         // members are not (overflow is visible), only by the viewport.
-        let inset = geometry::bleed_inset(BLEED, renderer.scale_factor());
-        let own_clip = geometry::composite_clip(bounds.expand(inset), placed, viewport);
+        let inset = geom::bleed_inset(BLEED, renderer.scale_factor());
+        let own_clip = geom::composite_clip(bounds.expand(inset), placed, viewport);
         let members_viewport = *viewport * transform.inverse();
         if let Some(clip) = own_clip {
             renderer.with_layer(clip, |r| {
@@ -1082,240 +1123,6 @@ where
                 members_viewport,
             );
         });
-    }
-
-    /// The reconstruction kernel this frame composites through: the widget's
-    /// own, else the renderer's tier.
-    ///
-    /// The genie's neck minifies hard, and a cache texture has no mip chain
-    /// to minify through. `CatmullRom`'s high-frequency boost makes that
-    /// worse rather than better, so a live warp drops to a single bilinear
-    /// tap and the configured tier returns at rest.
-    ///
-    /// A rotated or skewed grid never lands on the device's, so `Snap` has
-    /// nothing to snap there — unless the turn or skew moves nothing
-    /// visibly across the content at `bounds`.
-    ///
-    /// Two answers: the tier the geometry is snapped by, and the quality
-    /// the composite reads with (D54, D55.1). An explicit `Snap` (the
-    /// widget's own, or `read` being `Snap`: the app-wide override) reads
-    /// the nearest texel wherever it lands; the automatic `Snap` (`tier`
-    /// `Snap` but `read` not) snaps the same geometry and reads bilinearly.
-    /// `tiers` is the renderer's `(filter_quality, read_quality)`.
-    fn composite_filter(
-        &self,
-        (tier, read): (FilterQuality, FilterQuality),
-        scale: f32,
-        warp: Warp,
-        transform: Affine,
-        bounds: Rectangle,
-    ) -> (FilterQuality, FilterQuality) {
-        let filter = self.quality.unwrap_or(tier);
-        let reads = self.quality.unwrap_or(read);
-
-        let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
-        let off_the_grid =
-            filter.snaps() && !geometry::nearly_axis_aligned(transform, bounds, scale);
-        let geometry = if minifies || off_the_grid {
-            FilterQuality::Bilinear
-        } else {
-            filter
-        };
-        let reads = if minifies {
-            FilterQuality::Bilinear
-        } else {
-            reads
-        };
-        (geometry, reads)
-    }
-
-    /// What this layer draws, in its parent's layout space: its texture's
-    /// geometry, the map and the rest of the composite it is drawn with,
-    /// the map its members are carried by. Computed from its own settings
-    /// alone — a parent's perspective is applied by the scene — so that the
-    /// scene can draw it without visiting the widget.
-    #[allow(clippy::too_many_lines)] // one composite decision, read top to bottom
-    fn picture(
-        &self,
-        state: &State,
-        bounds: Rectangle,
-        scale: f32,
-        tiers: (FilterQuality, FilterQuality),
-    ) -> Picture {
-        let raw = self.opacity.get();
-        let transparent = raw.is_nan() || raw <= 0.0;
-        let opacity = if transparent { 0.0 } else { raw.min(1.0) };
-        let warp = self.warp();
-        let flat = self.flat_map_of(self.own_placement(bounds), bounds, scale);
-        // A translation the holder carries the layer by (a content stack's
-        // slide) moves what is drawn, members included.
-        let carried = state.node.carried.get();
-        let carry = |matrix: Matrix3d| {
-            if carried == Vector::ZERO {
-                matrix
-            } else {
-                Matrix3d::with_translation(carried.x, carried.y, 0.0) * matrix
-            }
-        };
-        let picture = |geometry, content, mut composite: Composite, children, hidden, crop| {
-            // The authored frame precedes all later overflow/filter storage
-            // growth and is also the frame used by the pointer inverse.
-            composite.warp_frame = Some(content);
-            Picture {
-                layout_origin: bounds.position(),
-                geometry,
-                content,
-                crop,
-                composite: composite
-                    .clone()
-                    .transform(Transform::from(carry(composite.transform.to_matrix()))),
-                // A flat layer's members are flattened into its plane (D29); a
-                // 3D context keeps their depth.
-                children: carry(if self.preserves() {
-                    children
-                } else {
-                    scene_node::flattening(children)
-                }),
-                perspective: self.perspective_matrix(bounds),
-                preserves: self.preserves(),
-                grouped: self.grouped(),
-                backface: self.backface,
-                hidden,
-                grown_from: None,
-                filter: self.filter.get(),
-                backdrop: {
-                    let list = self.backdrop_filter.get();
-                    (!list.is_none()).then_some((list, self.backdrop.clone()))
-                },
-            }
-        };
-
-        let Some(user_transform) = flat.to_affine() else {
-            // Under perspective nothing snaps; an explicit `Snap` still
-            // reads the nearest texel (D45), the automatic one bilinearly.
-            let filter = {
-                let filter = self.quality.unwrap_or(tiers.0);
-                let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
-                if minifies {
-                    FilterQuality::Bilinear
-                } else {
-                    self.quality.unwrap_or(tiers.1)
-                }
-            };
-            let composite = self.projective_geometry(state, bounds, scale);
-            let morph = self.morph_frame(composite.content_bounds);
-            let placement = self.own_placement(bounds).to_matrix();
-            let (content, drawn) = match morph {
-                Some(morph) => {
-                    // Off the axes the crop is left to the mask, as under a
-                    // rotation: a square frame is cut by a hair of a radius.
-                    let corners = morph.corners();
-                    let corners = if has_corners(corners) {
-                        corners
-                    } else {
-                        border::Radius::from(1e-3)
-                    };
-                    (
-                        morph.crop,
-                        Composite::new(filter)
-                            .transform(placement * Matrix3d::from(Affine::from(morph.transform())))
-                            .opacity(opacity)
-                            .corners(corners),
-                    )
-                }
-                None => (
-                    composite.content_bounds,
-                    Composite::new(filter)
-                        .transform(placement)
-                        .opacity(opacity)
-                        .corners(self.corners)
-                        .warp(warp),
-                ),
-            };
-            let empty = morph.is_some_and(MorphFrame::is_empty);
-            return picture(
-                composite,
-                content,
-                drawn,
-                placement,
-                transparent || empty,
-                morph.map(|morph| morph.crop),
-            );
-        };
-
-        let (snaps_by, filter) = self.composite_filter(tiers, scale, warp, user_transform, bounds);
-        let supersample = geometry::record_supersample(
-            self.supersample * self.test_resolution,
-            self.supersample_in_motion,
-            state.at_rest,
-        );
-        // A widget that has never been through a redraw has no anchor yet;
-        // where it is now is the best available answer, and it is a resting
-        // position by definition.
-        let layout_anchor = (self.pixel_snap == PixelSnap::LayoutOnly)
-            .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
-        let composite =
-            geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor);
-        let snap = geometry::snap_decision(
-            snaps_by,
-            self.pixel_snap,
-            self.scale.is_live()
-                || self.transform.is_live()
-                || warp.is_live()
-                || self.is_morphing(),
-            geometry::nearly_translation(user_transform, bounds, scale),
-            state.at_rest,
-        );
-        // Snapping moves the texture origin onto the grid, which lands the
-        // whole texel grid there only when the map keeps it axis-aligned.
-        let transform = if snap && geometry::nearly_axis_aligned(user_transform, bounds, scale) {
-            geometry::snap_transform(user_transform, composite.cache_bounds.position(), scale)
-        } else {
-            user_transform
-        };
-        // A 3D placement that happens to draw flat (a turn about an axis in
-        // the screen, without perspective) keeps its depth: a perspective
-        // around it, or a 3D rendering context, sees it.
-        let depth = self.own_placement(bounds).to_affine().is_none();
-        let carried = if depth {
-            self.own_placement(bounds).to_matrix()
-        } else {
-            Matrix3d::from(transform)
-        };
-        // A morph is measured on the content as composited, so a snapped
-        // layout origin moves its frame with the picture.
-        let morph = self.morph_frame(composite.content_bounds);
-        let (content, drawn) = match morph {
-            Some(morph) => (
-                morph.crop,
-                Composite::new(filter)
-                    .transform(carried * Matrix3d::from(Affine::from(morph.transform())))
-                    .opacity(opacity)
-                    .corners(morph_corners(morph, transform, scale)),
-            ),
-            None => (
-                composite.content_bounds,
-                Composite::new(filter)
-                    .transform(Transform::from(carried))
-                    .opacity(opacity)
-                    .corners(self.corners)
-                    .warp(warp),
-            ),
-        };
-        // An invertible 3D turn can put this plane edge-on in its parent's
-        // space. Its descendants can still face the viewer, and an ancestor
-        // can turn this plane back into view. The scene culls each plane
-        // under its accumulated transform.
-        let collapsed = user_transform.is_singular() && (!depth || carried.is_singular());
-        let hidden = transparent || collapsed || morph.is_some_and(MorphFrame::is_empty);
-        picture(
-            composite,
-            content,
-            drawn,
-            carried,
-            hidden,
-            morph.map(|morph| morph.crop),
-        )
     }
 
     /// Records this layer's own plane if it is stale — its content drawn,
@@ -1355,23 +1162,42 @@ where
         // A layer moving from one strategy to another starts over in the
         // new one: what it kept there predates changes the old one took in
         // (an invalidation consumed by tiles, a list or a texture).
-        let previous = node.strategy.get();
+        let previous = node.lifecycle_state.strategy.get();
         let entering = |strategy: scene_node::Strategy| {
             if previous != strategy {
                 self.cache.invalidate();
             }
         };
+        let mut unreplayable = false;
         if state.member.get()
             && state.at_rest
             && renderer.fits(geometry.physical)
             && self.draws_live(bounds, renderer.scale_factor())
-            && {
-                entering(scene_node::Strategy::Live);
-                self.keep_content(tree, renderer, theme, style, layout, cursor, key)
-            }
         {
-            node.strategy.set(scene_node::Strategy::Live);
-            return Record::Reused;
+            let current_stamp = UnreplayableStamp {
+                generation: self.cache.generation(),
+                shape: state.shape,
+                key,
+            };
+            if state.unreplayable.get() != Some(current_stamp) {
+                if self.keep_content(
+                    tree,
+                    renderer,
+                    theme,
+                    style,
+                    layout,
+                    cursor,
+                    key,
+                    previous != scene_node::Strategy::Live,
+                ) {
+                    state.unreplayable.set(None);
+                    node.lifecycle_state
+                        .strategy
+                        .set(scene_node::Strategy::Live);
+                    return Record::Reused;
+                }
+                unreplayable = true;
+            }
         }
         // Too large for one texture: recorded in tiles of what is visible,
         // through the content's own drawing, one logical layer still. So is
@@ -1379,9 +1205,12 @@ where
         // tiles' coarse levels and one texture's would show it a few levels
         // apart (`node::minified_past_exact`).
         if !renderer.fits(geometry.physical) || scene_node::tiled_past_exact(node) {
-            node.covered.set(None);
-            let was_tiled =
-                node.strategy.replace(scene_node::Strategy::Tiled) == scene_node::Strategy::Tiled;
+            node.discovery_state.covered.set(None);
+            let was_tiled = node
+                .lifecycle_state
+                .strategy
+                .replace(scene_node::Strategy::Tiled)
+                == scene_node::Strategy::Tiled;
             self.record_tiles(tree, renderer, theme, style, layout, cursor, !was_tiled);
             state.recorded.set(Some(key));
             if node.pending.get() {
@@ -1391,17 +1220,28 @@ where
             return Record::Reused;
         }
         entering(scene_node::Strategy::Texture);
-        node.covered.set(None);
+        if unreplayable {
+            state.unreplayable.set(Some(UnreplayableStamp {
+                generation: self.cache.generation(),
+                shape: state.shape,
+                key,
+            }));
+        }
+        node.discovery_state.covered.set(None);
         let told = self.cache.generation() == state.propagated_generation;
         let record = self.record(tree, renderer, theme, style, layout, cursor, &geometry);
         state.recorded.set(Some(key));
-        node.strategy.set(scene_node::Strategy::Texture);
+        node.lifecycle_state
+            .strategy
+            .set(scene_node::Strategy::Texture);
         match record {
             Record::Fresh => {
                 // A record of a change no ancestor was told of yet: the group
                 // around accounts for this layer's whole footprint.
                 if !told {
-                    node.untold.set(node.untold.get().wrapping_add(1));
+                    node.damage_state
+                        .untold
+                        .set(node.damage_state.untold.get().wrapping_add(1));
                 }
                 node.changed();
                 node.pending.set(false);
@@ -1413,481 +1253,6 @@ where
             _ => {}
         }
         record
-    }
-
-    /// Records the tiles of this layer's content that the scene's plan
-    /// wants and that are missing or stale, through the content's own
-    /// drawing — each tile under its own translation and viewport — and
-    /// drops the tiles it no longer wants. When the content changed, every
-    /// tile goes stale, and the content is drawn once more, primitives
-    /// dropped, so that the layers inside join it as members.
-    #[allow(clippy::too_many_arguments)]
-    fn record_tiles(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        fresh: bool,
-    ) {
-        // Its tiles' content draws, made up for and settled as a pass's are
-        // (D30): the tiles draw alike.
-        self.first_draw(tree, renderer, theme, style, layout, cursor, None);
-        let counts = pass_counts();
-        self.record_tiles_counted(tree, renderer, theme, style, layout, cursor, fresh);
-        Self::settle(tree, renderer, layout, counts);
-    }
-
-    /// [`record_tiles`](Self::record_tiles), its content draws not yet
-    /// counted for [`settle`](Self::settle).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn record_tiles_counted(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        fresh: bool,
-    ) {
-        use scene_node::{Area, AreaKey, TILE_TEXELS, TileEntry};
-        let state = tree.state.downcast_ref::<State>();
-        let node = &state.node;
-        let Some(picture) = node.picture.get() else {
-            return;
-        };
-        // The grid its tiles are addressed on: past one grid, the window of
-        // the layer's around what is in view (`node::addressed`). A new
-        // window starts over (`tiles_released`), as a new size or scale
-        // does.
-        let plane_origin = picture.geometry.cache_bounds.position();
-        let picture = scene_node::addressed(node, &picture);
-        let key = (picture.geometry.physical, picture.geometry.texture_scale);
-        let content = picture.geometry.cache_bounds;
-        // Where the content's layout origin lies in the picture's frame: one
-        // texture records it `inset` (`BLEED` in whole texels) into the
-        // texture (`record`), at
-        // the composited origin, so a snapped origin (`PixelSnap::
-        // LayoutOnly`) displaces the image by the snap delta rather than
-        // resampling it. The tiles hold that same image (D87): the layout
-        // point `p` lands at `p - laid` in the picture's frame, `laid` the
-        // layout origin less the composited one (zero unsnapped). In `f64`:
-        // the two origins are close, their difference exact.
-        let bounds = layout.bounds();
-        let placed = picture.geometry.content_bounds;
-        let laid = (
-            f64::from(bounds.x) - f64::from(placed.x),
-            f64::from(bounds.y) - f64::from(placed.y),
-        );
-        let to_picture = |rect: Rectangle| {
-            Rectangle::new(
-                Point::new(
-                    (f64::from(rect.x) - laid.0) as f32,
-                    (f64::from(rect.y) - laid.1) as f32,
-                ),
-                rect.size(),
-            )
-        };
-        // Full resolution: the layer's own texels per unit; an area drawn
-        // at level `base` has `TILE_TEXELS` texels of `2^base` of those a
-        // side, on a grid from the window's corner. In `f64`: indices and
-        // texel offsets are exact whatever the layer's extent (the grid
-        // addressed is at most `MAX_GRID_TEXELS` a side).
-        let finest = key.1;
-        let side =
-            |base: u32| f64::from(TILE_TEXELS) * f64::from(1_u32 << base) / f64::from(finest);
-        // The cells, at level `base`, a rectangle (layout space) overlaps,
-        // as index ranges within the layer.
-        let cells_over = |rect: Rectangle, base: u32| {
-            let side = side(base);
-            let range = |start: f32, length: f32, origin: f32, size: f32| {
-                let index = |value: f64| (value - f64::from(origin)) / side;
-                let first = index(f64::from(start)).floor();
-                let last = index(f64::from(start) + f64::from(length)).ceil();
-                // A NaN is no cell (before `max` and `min`, which drop it).
-                if first.is_nan() || last.is_nan() {
-                    return 0..0;
-                }
-                let (first, last) = (first.max(0.0), last.min((f64::from(size) / side).ceil()));
-                if first >= last {
-                    return 0..0;
-                }
-                first as i32..last as i32
-            };
-            (
-                range(rect.x, rect.width, content.x, content.width),
-                range(rect.y, rect.height, content.y, content.height),
-            )
-        };
-        // The areas at level `base` a rectangle overlaps.
-        let areas_over = |rect: Rectangle, base: u32| -> Vec<AreaKey> {
-            let (columns, rows) = cells_over(rect, base);
-            rows.flat_map(|y| columns.clone().map(move |x| (base, x, y)))
-                .collect()
-        };
-
-        // What changed. A new size or scale starts over; `invalidate` makes
-        // every tile and area stale (areas are drawn again and their bytes
-        // compared before anything is reduced); `invalidate_region` only
-        // those it overlaps.
-        let damage = if fresh || state.tiled.get() != Some(key) || node.tiles_released.take() {
-            let _ = self.cache.take_damage();
-            // Starting over: no area and no tile of an earlier tiling may
-            // stand — a coarse tile remembers its areas by their content
-            // counts, which a new area restarts and could match.
-            node.areas.borrow_mut().clear();
-            node.tiles.borrow_mut().clear();
-            // And the surface tiles recorded from them: their stamps name the
-            // old tiles by key and generation, which the new ones restart.
-            node.surface_tiles.borrow_mut().clear();
-            Some(None)
-        } else {
-            self.cache.take_damage()
-        };
-        let changed = damage.is_some();
-        match &damage {
-            Some(None) => {
-                node.tile_version
-                    .set(node.tile_version.get().wrapping_add(1));
-                state.tiled.set(Some(key));
-            }
-            Some(Some(rects)) => {
-                // Damage is given in layout space; the cells and tiles lie in
-                // the picture's frame.
-                for rect in rects.iter().map(|rect| to_picture(*rect)) {
-                    let rect = &rect;
-                    // The areas kept that it overlaps, at whatever level they
-                    // are drawn: never every cell under a large region.
-                    for ((base, x, y), area) in node.areas.borrow_mut().iter_mut() {
-                        let (columns, rows) = cells_over(*rect, *base);
-                        if columns.contains(x) && rows.contains(y) {
-                            area.checked = u64::MAX;
-                        }
-                    }
-                    for (key, entry) in node.tiles.borrow_mut().iter_mut() {
-                        if scene_node::tile_of(&picture, *key)
-                            .is_some_and(|tile| tile.texture.intersection(rect).is_some())
-                        {
-                            entry.version = u64::MAX;
-                        }
-                    }
-                }
-            }
-            None => {}
-        }
-        let version = node.tile_version.get();
-        // The plan's tiles, as the picture recorded now lays them out: a
-        // plan made for an earlier picture (another size, or before the layer
-        // left tiles and came back) names keys, not their old rectangles.
-        let wanted: Vec<scene_node::Tile> = node
-            .wanted
-            .borrow()
-            .1
-            .iter()
-            .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
-            .collect();
-        if std::env::var_os("LUMINATE_TRACE_CULLING_TILES").is_some()
-            && picture.content.height >= 1000.0
-            && picture.content.width <= 64.0
-        {
-            eprintln!(
-                "culling tiles store={} frame={} source={:?} content={:?} fresh={fresh} changed={changed} version={version} wanted={:?} recorded_before={:?}",
-                renderer.frames_of(),
-                renderer.frame(),
-                self.cache.id(),
-                picture.content,
-                wanted.iter().map(|tile| tile.key).collect::<Vec<_>>(),
-                node.tiles
-                    .borrow()
-                    .iter()
-                    .map(|(key, entry)| (
-                        *key,
-                        entry.generation,
-                        entry.version,
-                        renderer.holds(&entry.cache)
-                    ))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        node.tiles
-            .borrow_mut()
-            .retain(|key, _| wanted.iter().any(|tile| tile.key == *key));
-        // Content drawn at full resolution into `cache`, `physical` texels
-        // over `area` (in the picture's frame), at `scale` texels per unit.
-        let draw = |renderer: &mut Renderer,
-                    cache: &TextureCache,
-                    area: Rectangle,
-                    physical: Size<u32>,
-                    scale: f32| {
-            // The layout point at the area's corner: `area` moved back by
-            // `laid` (see above), so the content lands where one texture
-            // holds it.
-            let corner = (f64::from(area.x) + laid.0, f64::from(area.y) + laid.1);
-            let origin = Vector::new(-(corner.0 as f32), -(corner.1 as f32));
-            let offset = area.position() - plane_origin;
-            let area = Rectangle::new(Point::new(corner.0 as f32, corner.1 as f32), area.size());
-            cache.invalidate();
-            let _ = node.record_own(renderer, cache, physical, scale, offset, |r| {
-                r.with_translation(origin, |r| {
-                    #[cfg(test)]
-                    TRAVERSALS.with(|count| count.set(count.get() + 1));
-                    crate::diagnostics::add(|local| &local.content_draws, 1);
-                    // The layers inside are drawn by the scene, not here;
-                    // they join this layer in the membership pass below.
-                    let origin = r.transformation();
-                    layer_context::with_frame(Frame::Skip(origin), || {
-                        self.content.as_widget().draw(
-                            &tree.children[0],
-                            r,
-                            theme,
-                            style,
-                            layout,
-                            cursor,
-                            &area,
-                        );
-                    });
-                });
-            });
-        };
-        let frame = scene_node::next_frame(node);
-        // A transient full-resolution texture an area is drawn into.
-        let chunk = TextureCache::new();
-        let full = Size::new(TILE_TEXELS as u32, TILE_TEXELS as u32);
-        // Area `at`'s reduction `level` levels below the one it is drawn at,
-        // drawn, verified and reduced as little as it needs: kept reductions
-        // are reused; an area not verified since the content changed is
-        // drawn again and, if its bytes are the same, keeps them; a level
-        // missing is reduced from the finest one kept, or from a new draw.
-        let reduction =
-            |renderer: &mut Renderer, at: AreaKey, level: u32| -> Option<TextureCache> {
-                let (base, x, y) = at;
-                let units = side(base);
-                let rect = Rectangle::new(
-                    Point::new(
-                        (f64::from(content.x) + f64::from(x) * units) as f32,
-                        (f64::from(content.y) + f64::from(y) * units) as f32,
-                    ),
-                    Size::new(units as f32, units as f32),
-                );
-                // Its texels per unit.
-                let finest = finest / (1_u32 << base) as f32;
-                let mut areas = node.areas.borrow_mut();
-                let area = areas.entry(at).or_insert_with(|| Area {
-                    checked: u64::MAX,
-                    ..Area::default()
-                });
-                area.used = frame;
-                // Drawn again (not yet verified since the content changed):
-                // its hash says whether its reductions change — known now on
-                // the CPU; on wgpu decided on the GPU, which gates the
-                // reductions below, so they are all passed again.
-                let mut gated = false;
-                let mut drawn = false;
-                if area.checked != version {
-                    draw(renderer, &chunk, rect, full, finest);
-                    crate::diagnostics::add(|local| &local.area_draws, 1);
-                    drawn = true;
-                    match renderer.hash_area(&chunk, &area.slot) {
-                        Some(false) if !area.levels.is_empty() => {}
-                        Some(_) => {
-                            area.levels.clear();
-                            area.content = area.content.wrapping_add(1);
-                        }
-                        None => {
-                            gated = true;
-                            area.content = area.content.wrapping_add(1);
-                        }
-                    }
-                    area.checked = version;
-                }
-                if gated {
-                    // Every level kept, again from the new draw, each written
-                    // only if the GPU found the area changed.
-                    let mut from = chunk.clone();
-                    let kept: Vec<(u32, TextureCache)> =
-                        area.levels.iter().map(|(l, t)| (*l, t.clone())).collect();
-                    let mut from_level = 0;
-                    for (kept_level, texture) in kept {
-                        if kept_level != from_level + 1 {
-                            break;
-                        }
-                        let size = (TILE_TEXELS as u32 >> kept_level).max(1);
-                        let _ = renderer.reduce(
-                            &from,
-                            &texture,
-                            1,
-                            (0, 0),
-                            Size::new(size, size),
-                            finest / (1_u32 << kept_level) as f32,
-                            Some(&area.slot),
-                        );
-                        crate::diagnostics::add(|local| &local.area_reductions, 1);
-                        from = texture;
-                        from_level = kept_level;
-                    }
-                    // A level past a gap is forgotten: it is made again
-                    // below when needed.
-                    area.levels.retain(|l, _| *l <= from_level);
-                }
-                if let Some(texture) = area.levels.get(&level) {
-                    return Some(texture.clone());
-                }
-                // From the finest kept level below, else from full resolution.
-                let below = area
-                    .levels
-                    .range(..level)
-                    .next_back()
-                    .map(|(l, t)| (*l, t.clone()));
-                let (mut from_level, mut from) = if let Some(found) = below {
-                    found
-                } else {
-                    if !drawn {
-                        draw(renderer, &chunk, rect, full, finest);
-                        crate::diagnostics::add(|local| &local.area_draws, 1);
-                    }
-                    (0, chunk.clone())
-                };
-                while from_level < level {
-                    let next = from_level + 1;
-                    let texture = TextureCache::new();
-                    let size = (TILE_TEXELS as u32 >> next).max(1);
-                    let _ = renderer.reduce(
-                        &from,
-                        &texture,
-                        1,
-                        (0, 0),
-                        Size::new(size, size),
-                        finest / (1_u32 << next) as f32,
-                        None,
-                    );
-                    crate::diagnostics::add(|local| &local.area_reductions, 1);
-                    let _ = area.levels.insert(next, texture.clone());
-                    from = texture;
-                    from_level = next;
-                }
-                Some(from)
-            };
-        for tile in &wanted {
-            let scale = tile.scale;
-            let level = tile.key.0;
-            let physical = Size::new(
-                (tile.texture.width * scale).round().max(1.0) as u32,
-                (tile.texture.height * scale).round().max(1.0) as u32,
-            );
-            let entry = {
-                let mut tiles = node.tiles.borrow_mut();
-                let entry = tiles.entry(tile.key).or_insert_with(TileEntry::new);
-                if entry.version == version {
-                    continue;
-                }
-                entry.clone()
-            };
-            crate::diagnostics::add(|local| &local.tile_records, 1);
-            let mut generation = entry.generation;
-            let mut assembled = entry.areas;
-            if level == 0 {
-                draw(renderer, &entry.cache, tile.texture, physical, scale);
-                generation = scene_node::fresh_generation();
-            } else {
-                // A coarser level is assembled from the reductions of the
-                // areas under it — its gutter included — each a whole
-                // area's, on the level's grid: every embedded image filtered
-                // over its whole footprint, whatever iced samples it with.
-                // The areas are drawn at full resolution, or for the
-                // coarsest levels a few levels finer than the tile
-                // (`area_level`), so a tile costs a bounded number of draws.
-                use std::hash::{Hash, Hasher};
-                let base = scene_node::area_level(level);
-                let below = level - base;
-                let areas = areas_over(tile.texture, base);
-                let textures: Vec<(AreaKey, Option<TextureCache>)> = areas
-                    .iter()
-                    .map(|at| (*at, reduction(renderer, *at, below)))
-                    .collect();
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                for (at, _) in &textures {
-                    at.hash(&mut hasher);
-                    node.areas
-                        .borrow()
-                        .get(at)
-                        .map(|area| area.content)
-                        .hash(&mut hasher);
-                }
-                let stamp = hasher.finish();
-                if stamp != entry.areas || entry.cache.record_count() == 0 {
-                    // Where the tile's texture starts, in texels of the
-                    // areas' level from the layer's corner: in `i64`, exact
-                    // (at most `MAX_GRID_TEXELS`), never overflowing.
-                    let per_unit = f64::from(finest) / f64::from(1_u32 << base);
-                    let origin = (
-                        ((f64::from(tile.texture.x) - f64::from(content.x)) * per_unit).round()
-                            as i64,
-                        ((f64::from(tile.texture.y) - f64::from(content.y)) * per_unit).round()
-                            as i64,
-                    );
-                    let per = i64::from(TILE_TEXELS as u32);
-                    // Within the tile (and its neighbour areas): far inside
-                    // `i32`.
-                    let narrow = |value: i64| {
-                        i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
-                    };
-                    let mut first = true;
-                    for ((_, x, y), texture) in &textures {
-                        let Some(texture) = texture else {
-                            continue;
-                        };
-                        let offset = (
-                            narrow((i64::from(*x) * per - origin.0) >> below),
-                            narrow((i64::from(*y) * per - origin.1) >> below),
-                        );
-                        if first {
-                            // A clean texture: what no area covers is clear.
-                            entry.cache.invalidate();
-                            let _ = renderer.record(&entry.cache, physical, scale, |_| {});
-                            first = false;
-                        }
-                        let _ = renderer.reduce(
-                            texture,
-                            &entry.cache,
-                            0,
-                            offset,
-                            physical,
-                            scale,
-                            None,
-                        );
-                    }
-                    if first {
-                        entry.cache.invalidate();
-                        let _ = renderer.record(&entry.cache, physical, scale, |_| {});
-                    }
-                    generation = scene_node::fresh_generation();
-                    assembled = stamp;
-                }
-            }
-            if let Some(stored) = node.tiles.borrow_mut().get_mut(&tile.key) {
-                stored.version = version;
-                stored.areas = assembled;
-                if stored.generation != generation {
-                    stored.generation = generation;
-                    crate::diagnostics::local(|local| {
-                        local
-                            .tile_levels
-                            .set(local.tile_levels.get() | 1 << level.min(31));
-                    });
-                    node.changed();
-                }
-            }
-        }
-        scene_node::evict_areas(node);
-        node.needs_tiles.set(false);
-        if changed {
-            renderer.with_primitives(false, |r| {
-                let _ = self.draw_own_plane_culled(tree, r, theme, style, layout, cursor);
-            });
-        }
     }
 
     /// Keeps the content as a display list, if it is stale: drawn with the
@@ -1905,19 +1270,18 @@ where
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         key: (Size<u32>, f32),
+        entering_live: bool,
     ) -> bool {
         let state = tree.state.downcast_ref::<State>();
         let node = &state.node;
         let told = self.cache.generation() == state.propagated_generation;
-        let invalidated = self.cache.take_invalidated();
+        let invalidated = self.cache.is_invalidated();
         let stale = invalidated
-            || node.list.borrow().is_none()
+            || entering_live
+            || node.lifecycle_state.list.borrow().is_none()
             || state.listed.get() != Some(key)
-            || node.uncovered.get();
+            || node.discovery_state.uncovered.get();
         if stale {
-            if !told {
-                node.untold.set(node.untold.get().wrapping_add(1));
-            }
             // The content for a culled viewport when its reports allow
             // (what is in view, and the way to every member that shows
             // there: `crate::discovery`), else all of it; captured again in
@@ -1934,35 +1298,51 @@ where
                 });
                 None
             };
-            node.covered.set(covered);
-            *node.list.borrow_mut() = Some(list);
-            node.list_version
-                .set(node.list_version.get().wrapping_add(1));
+            if !list.is_replayable() {
+                if !state.warned_unkept.replace(true) {
+                    log::warn!(
+                        "{} holds content that cannot be kept as a display list (a text editor or \
+                         a canvas): it is drawn from a texture rather than live",
+                        self.cache.id()
+                    );
+                }
+                return false;
+            }
+            let _ = self.cache.take_invalidated();
+            if !told {
+                node.damage_state
+                    .untold
+                    .set(node.damage_state.untold.get().wrapping_add(1));
+            }
+            node.discovery_state.covered.set(covered);
+            *node.lifecycle_state.list.borrow_mut() = Some(list);
+            node.lifecycle_state
+                .list_version
+                .set(node.lifecycle_state.list_version.get().wrapping_add(1));
             node.changed();
             node.pending.set(false);
             state.listed.set(Some(key));
-        } else if node.pending.get() {
-            node.pending.set(false);
-            self.reach(tree, renderer, theme, style, layout, cursor);
+            true
+        } else {
+            if node.pending.get() {
+                node.pending.set(false);
+                self.reach(tree, renderer, theme, style, layout, cursor);
+            }
+            let replayable = node
+                .lifecycle_state
+                .list
+                .borrow()
+                .as_ref()
+                .is_some_and(crate::DisplayList::is_replayable);
+            if !replayable && !state.warned_unkept.replace(true) {
+                log::warn!(
+                    "{} holds content that cannot be kept as a display list (a text editor or \
+                     a canvas): it is drawn from a texture rather than live",
+                    self.cache.id()
+                );
+            }
+            replayable
         }
-        let replayable = node
-            .list
-            .borrow()
-            .as_ref()
-            .is_some_and(crate::DisplayList::is_replayable);
-        if !replayable && !state.warned_unkept.replace(true) {
-            log::warn!(
-                "{} holds content that cannot be kept as a display list (a text editor or \
-                 a canvas): it is drawn from a texture rather than live",
-                self.cache.id()
-            );
-        }
-        // Not kept: the layer falls back to its texture, which must still
-        // see the invalidation this took.
-        if !replayable && invalidated {
-            self.cache.invalidate();
-        }
-        replayable
     }
 
     /// Reaches the members inside whose textures need recording: the
@@ -2000,7 +1380,7 @@ where
     ///
     /// A first draw is not one: [`first_draw`](Self::first_draw) makes it
     /// one drawn as at rest, as Shape draws content drawn there before.
-    fn settle(tree: &Tree, renderer: &Renderer, layout: Layout<'_>, counts: (u64, u64)) {
+    pub(super) fn settle(tree: &Tree, renderer: &Renderer, layout: Layout<'_>, counts: (u64, u64)) {
         let state = tree.state.downcast_ref::<State>();
         let (unsnapped, quads) = counts;
         let soft = crate::renderer::UNSNAPPED.with(Cell::get) != unsnapped;
@@ -2026,7 +1406,7 @@ where
     /// that drew the content before does. Only where the backend snaps
     /// (see [`settle`](Self::settle)).
     #[allow(clippy::too_many_arguments)]
-    fn first_draw(
+    pub(super) fn first_draw(
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
@@ -2042,12 +1422,11 @@ where
         {
             return;
         }
-        let node = Rc::as_ptr(&state.node) as usize;
-        let outer = WARMING.with(|warming| warming.replace(node));
-        renderer.with_primitives(false, |r| {
-            let _ = self.draw_own_plane(tree, r, theme, style, layout, cursor, culling);
+        with_warming(state.node.id, || {
+            renderer.with_primitives(false, |r| {
+                let _ = self.draw_own_plane(tree, r, theme, style, layout, cursor, culling);
+            });
         });
-        WARMING.with(|warming| warming.set(outer));
     }
 
     /// A pass over the layer's own plane (`pass`, which returns whether it
@@ -2150,12 +1529,13 @@ where
             }
         }
         if sound {
-            node.joined_under
+            node.discovery_state
+                .joined_under
                 .set(culling.map(|culling| culling.viewport));
-            node.joined.set(true);
-            node.uncovered.set(false);
+            node.discovery_state.joined.set(true);
+            node.discovery_state.uncovered.set(false);
         } else {
-            node.untrusted.set(true);
+            node.discovery_state.untrusted.set(true);
         }
         Self::settle(tree, renderer, layout, counts);
         sound
@@ -2168,7 +1548,7 @@ where
     /// view). Returns the viewport the members were found for, `None` for
     /// the box.
     #[allow(clippy::too_many_arguments)]
-    fn draw_own_plane_culled(
+    pub(super) fn draw_own_plane_culled(
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
@@ -2232,94 +1612,15 @@ where
     /// (a blur reads past what is in view), and its content reported how it
     /// draws.
     fn culling(&self, tree: &Tree, layout: Layout<'_>, frame: u64) -> Option<discovery::Culling> {
-        if !self.culled_discovery || !discovery::enabled() {
+        if !self.policy.culled_discovery || !discovery::enabled() {
             return None;
         }
         let node = &tree.state.downcast_ref::<State>().node;
-        let (at, visible) = node.visible.get()?;
+        let (at, visible) = node.discovery_state.visible.get()?;
         if at != frame || !discovery::may_cull(node) {
             return None;
         }
         discovery::Culling::new(node, layout.bounds(), visible)
-    }
-
-    /// The pointer as this layer's own content sees it inside a 3D
-    /// rendering context whose pointer is over `hit`: on its box where it is
-    /// over this layer's plane, nowhere otherwise.
-    fn hit_cursor(&self, cursor: mouse::Cursor, hit: Hit) -> mouse::Cursor {
-        match hit {
-            Some((id, local)) if id == self.cache.id() => match cursor {
-                mouse::Cursor::Levitating(_) => mouse::Cursor::Levitating(local),
-                _ => mouse::Cursor::Available(local),
-            },
-            _ => mouse::Cursor::Unavailable,
-        }
-    }
-
-    /// The cursor this layer's content sees, and the frame its content is
-    /// updated in, from the frame this layer is updated in.
-    fn update_frame(
-        &self,
-        state: &State,
-        cursor: mouse::Cursor,
-        event: Option<&Event>,
-        bounds: Rectangle,
-        renderer: &Renderer,
-    ) -> UpdateFrame {
-        let (perspective, inherited_hits) = layer_context::updating();
-        self.inherited.set(if inherited_hits.is_some() {
-            None
-        } else {
-            perspective
-        });
-        let preserves = self.preserves();
-        let hits = inherited_hits
-            .or_else(|| preserves.then(|| PointerHits::new(&state.node, cursor, event)));
-        // An ungrouped flat layer still paints its members as separate
-        // planes. A group or an isolated backdrop root is itself the hit
-        // plane, so its members receive the local cursor and event.
-        let frame = Frame::Updating {
-            perspective: self.perspective_matrix(bounds),
-            hit: hits
-                .as_ref()
-                .filter(|_| {
-                    !self.grouped()
-                        && !state.node.picture.get().is_some_and(|picture| {
-                            scene_node::isolates_backdrop_reads(&state.node, &picture)
-                        })
-                })
-                .cloned(),
-            ime_shell: None,
-            caret: None,
-        };
-        if let Some(hits) = hits {
-            let event = hits.event_for(self.cache.id(), bounds.position());
-            let claim = hits.press.filter(|press| press.target == self.cache.id());
-            UpdateFrame {
-                cursor: self.hit_cursor(cursor, hits.cursor),
-                event,
-                frame,
-                claim,
-            }
-        } else {
-            let transform = self.flat_map(bounds, renderer.scale_factor());
-            let map = |cursor| self.content_cursor(cursor, bounds, transform, state, renderer);
-            let local = map(cursor);
-            let event = event.and_then(Pointer::read).map(|(pointer, point)| {
-                let position = if cursor.land().position() == Some(point) {
-                    local.land().position()
-                } else {
-                    map(mouse::Cursor::Available(point)).position()
-                };
-                position.map_or_else(|| pointer.outside(bounds.position()), |p| pointer.at(p))
-            });
-            UpdateFrame {
-                cursor: local,
-                event,
-                frame,
-                claim: None,
-            }
-        }
     }
 
     /// Records the content into the texture if it is stale, at the place
@@ -2333,7 +1634,7 @@ where
         style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        composite: &geometry::CompositeGeometry,
+        composite: &geom::CompositeGeometry,
     ) -> Record {
         let bounds = layout.bounds();
         // The content's layout origin lands `BLEED` texels into the texture,
@@ -2345,54 +1646,61 @@ where
         // `inset` is `BLEED` made whole texels (D104).
         let origin = Vector::new(composite.inset - bounds.x, composite.inset - bounds.y);
 
-        // `test_resolution` of a power of two below one: the texture is the
-        // content at full resolution halved that many times, as a tiled
-        // layer's coarser levels are.
-        let halvings = if self.test_resolution < 1.0 {
-            (1.0 / self.test_resolution).log2().round().max(0.0) as u32
-        } else {
-            0
-        };
-        let full_physical = Size::new(
-            (composite.cache_bounds.width * composite.texture_scale * (1_u32 << halvings) as f32)
-                .round() as u32,
-            (composite.cache_bounds.height * composite.texture_scale * (1_u32 << halvings) as f32)
-                .round() as u32,
-        );
         let state = tree.state.downcast_ref::<State>();
-        if halvings > 0 && renderer.fits(full_physical) {
-            let full = &state.test_full;
-            if self.cache.take_invalidated() {
-                full.invalidate();
-            }
-            let scale = composite.texture_scale * (1_u32 << halvings) as f32;
-            let physical = Size::new(
-                (composite.cache_bounds.width * scale).round() as u32,
-                (composite.cache_bounds.height * scale).round() as u32,
+        #[cfg(any(test, feature = "internal-testing"))]
+        {
+            // `test_resolution` of a power of two below one: the texture is the
+            // content at full resolution halved that many times, as a tiled
+            // layer's coarser levels are.
+            let halvings = if self.policy.test_resolution < 1.0 {
+                (1.0 / self.policy.test_resolution).log2().round().max(0.0) as u32
+            } else {
+                0
+            };
+            let full_physical = Size::new(
+                (composite.cache_bounds.width
+                    * composite.texture_scale
+                    * (1_u32 << halvings) as f32)
+                    .round() as u32,
+                (composite.cache_bounds.height
+                    * composite.texture_scale
+                    * (1_u32 << halvings) as f32)
+                    .round() as u32,
             );
-            let record =
-                state
-                    .node
-                    .record_own(renderer, full, physical, scale, Vector::ZERO, |r| {
-                        r.with_translation(origin, |r| {
-                            let _ = discovery::recording(|| {
-                                self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+            if halvings > 0 && renderer.fits(full_physical) {
+                let full = &state.test_full;
+                if self.cache.take_invalidated() {
+                    full.invalidate();
+                }
+                let scale = composite.texture_scale * (1_u32 << halvings) as f32;
+                let physical = Size::new(
+                    (composite.cache_bounds.width * scale).round() as u32,
+                    (composite.cache_bounds.height * scale).round() as u32,
+                );
+                let record =
+                    state
+                        .node
+                        .record_own(renderer, full, physical, scale, Vector::ZERO, |r| {
+                            r.with_translation(origin, |r| {
+                                let _ = discovery::recording(|| {
+                                    self.draw_own_plane(tree, r, theme, style, layout, cursor, None)
+                                });
                             });
                         });
-                    });
-            if matches!(record, Record::Fresh) || self.cache.record_count() == 0 {
-                let _ = renderer.reduce(
-                    full,
-                    &self.cache,
-                    halvings,
-                    (0, 0),
-                    composite.physical,
-                    composite.texture_scale,
-                    None,
-                );
-                return Record::Fresh;
+                if matches!(record, Record::Fresh) || self.cache.record_count() == 0 {
+                    let _ = renderer.reduce(
+                        full,
+                        &self.cache,
+                        halvings,
+                        (0, 0),
+                        composite.physical,
+                        composite.texture_scale,
+                        None,
+                    );
+                    return Record::Fresh;
+                }
+                return record;
             }
-            return record;
         }
 
         state.node.record_own(
@@ -2421,195 +1729,6 @@ where
             self.cache.invalidate();
         }
     }
-
-    /// The placement composited this frame, before any snapping, for
-    /// content laid out at `bounds`, its transform resolved against that
-    /// box.
-    fn placement(&self, bounds: Rectangle) -> Transform {
-        let own = self.own_placement(bounds);
-        match self.inherited.get() {
-            None => own,
-            Some(perspective) => Transform::from(perspective * own.to_matrix()),
-        }
-    }
-
-    /// This layer's own placement, without the perspective of a layer
-    /// around it.
-    fn own_placement(&self, bounds: Rectangle) -> Transform {
-        geometry::effective_transform(
-            self.translate.get(),
-            self.scale.get(),
-            &self.transform.get().resolve(bounds.size()),
-            &self.origin.get(),
-            bounds,
-        )
-    }
-
-    /// The perspective this layer's members are seen through, in its layout
-    /// space; `None` for `perspective: none`.
-    fn perspective_matrix(&self, bounds: Rectangle) -> Option<Matrix3d> {
-        let distance = self.perspective.get();
-        if !(distance.is_finite() && distance >= 0.0) {
-            return None;
-        }
-        let origin = self.perspective_origin.get().resolve(bounds);
-        Some(Matrix3d::with_perspective(Some(distance)).around([origin.x, origin.y, 0.0]))
-    }
-
-    /// Whether a grouping property forces this layer flat.
-    fn grouped(&self) -> bool {
-        self.opacity.get() < 1.0
-            || has_corners(self.corners)
-            || self.warp().is_live()
-            || self.is_morphing()
-            || self.is_filtered()
-    }
-
-    /// Whether a filter changes what the layer draws: a list with anything
-    /// but identities.
-    fn is_filtered(&self) -> bool {
-        !self.filter.get().is_identity()
-    }
-
-    /// Whether this layer keeps its members in 3D: see
-    /// [`transform_style`](Self::transform_style). The used style, derived
-    /// each frame: the authored one is kept as it is. A backdrop filter
-    /// other than `none` — an identity such as `invert(0)` included —
-    /// makes it flat (D16), and so does a `filter` other than `none` (D18:
-    /// a list that changes nothing groups nothing, but flattens); neither
-    /// identity makes the layer a group.
-    fn preserves(&self) -> bool {
-        self.transform_style == TransformStyle::Preserve3d
-            && !self.grouped()
-            && self.backdrop_filter.get().is_none()
-            && self.filter.get().is_none()
-    }
-
-    /// The map the content is drawn under this frame, before any snapping:
-    /// the placement's plane drawn flat, taken as the affine map it is to
-    /// within a negligible fraction of a device pixel (see
-    /// [`geometry::nearly_affine`]) over everything it draws — so drawing,
-    /// the pointer, rest and overlays all see the same map.
-    /// The texture's geometry as [`draw_projective`](Self::draw_projective)
-    /// lays it out.
-    fn projective_geometry(
-        &self,
-        state: &State,
-        bounds: Rectangle,
-        scale: f32,
-    ) -> geometry::CompositeGeometry {
-        let supersample = geometry::record_supersample(
-            self.supersample * self.test_resolution,
-            self.supersample_in_motion,
-            state.at_rest,
-        );
-        let layout_anchor = (self.pixel_snap == PixelSnap::LayoutOnly)
-            .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
-        geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor)
-    }
-
-    /// The quad drawn under perspective, in the space `bounds` is laid out
-    /// in: the padded texture, carried by a morph's frame when there is
-    /// one. The cut at the eye's plane is made on it, by the renderer that
-    /// draws it and by the pointer alike.
-    fn drawn_quad(&self, state: &State, bounds: Rectangle, scale: f32) -> Rectangle {
-        let composite = self.projective_geometry(state, bounds, scale);
-        match self.morph_frame(composite.content_bounds) {
-            // A uniform scale and a translation: the image of a rectangle is
-            // the rectangle its corners span.
-            Some(morph) => Affine::from(morph.transform()).bounds_of(composite.cache_bounds),
-            None => composite.cache_bounds,
-        }
-    }
-
-    fn flat_map(&self, bounds: Rectangle, scale: f32) -> Homography {
-        self.flat_map_of(self.placement(bounds), bounds, scale)
-    }
-
-    /// [`flat_map`](Self::flat_map) of `placement`.
-    fn flat_map_of(&self, placement: Transform, bounds: Rectangle, scale: f32) -> Homography {
-        let flat = placement.flatten();
-        geometry::nearly_affine(flat, self.drawn_extent(bounds, scale), scale)
-            .map_or(flat, Homography::from)
-    }
-
-    /// Where, in the space `bounds` is laid out in, the placement is
-    /// applied to anything drawn: the padded texture, and a morph's frame,
-    /// which may reach far outside the layout box. A pixel more covers the
-    /// layout snap, which moves the texture by up to half of one. Whether
-    /// perspective may be drawn as an affine map is judged over all of it:
-    /// judged over the layout box alone, a morph that grows the picture
-    /// would be drawn unforeshortened where the box never reached. The
-    /// padding is `BLEED` made whole texels at rest (D104), with the snap's
-    /// half device pixel: within `BLEED + 1` but for scales below 1.
-    fn drawn_extent(&self, bounds: Rectangle, scale: f32) -> Rectangle {
-        let snap = if scale > 0.0 && scale.is_finite() {
-            0.5 / scale
-        } else {
-            0.5
-        };
-        let reach = geometry::bleed_inset(BLEED, scale) + snap;
-        let padded = bounds.expand((BLEED as f32 + 1.0).max(reach));
-        match self.morph_frame(bounds) {
-            Some(morph) if !morph.is_empty() => padded.union(&morph.frame.expand(1.0)),
-            _ => padded,
-        }
-    }
-
-    /// [`flat_map`](Self::flat_map) as a 2D affine map; `None` when the
-    /// content is drawn through perspective.
-    fn affine(&self, bounds: Rectangle, scale: f32) -> Option<Affine> {
-        self.flat_map(bounds, scale).to_affine()
-    }
-
-    /// The cursor as the content sees it: back through the affine
-    /// transform, then through the morph or whatever warp is actually being
-    /// drawn, so a press lands on the pixel it was aimed at and collapsed
-    /// content is not clickable where it used to be. The shader draws the genie
-    /// itself; the software backend, and content too large for a texture
-    /// on either, draw the affine approximation.
-    fn content_cursor(
-        &self,
-        cursor: mouse::Cursor,
-        bounds: Rectangle,
-        transform: Homography,
-        state: &State,
-        renderer: &Renderer,
-    ) -> mouse::Cursor {
-        // Under perspective the pointer finds only what is drawn: the part of
-        // the drawn quad in front of the cut at the eye's plane, the one
-        // condition both renderers draw by (see `Homography::is_in_front`).
-        let cursor = if transform.to_affine().is_some() {
-            cursor
-        } else {
-            let drawn = self.drawn_quad(state, bounds, renderer.scale_factor());
-            match cursor {
-                mouse::Cursor::Available(point) | mouse::Cursor::Levitating(point)
-                    if !transform.is_in_front(drawn, point) =>
-                {
-                    mouse::Cursor::Unavailable
-                }
-                cursor => cursor,
-            }
-        };
-        let cursor = geometry::map_cursor_through(cursor, transform);
-
-        if let Some(morph) = self.morph_frame(bounds) {
-            let map = |point| morph.source_point(point);
-            return match cursor {
-                mouse::Cursor::Available(point) => {
-                    map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
-                }
-                mouse::Cursor::Levitating(point) => {
-                    map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Levitating)
-                }
-                mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
-            };
-        }
-
-        let exact = renderer.backend() == Backend::Wgpu;
-        self.warp().map_cursor(exact, bounds, cursor)
-    }
 }
 
 #[cfg(test)]
@@ -2630,9 +1749,9 @@ pub(crate) fn carry(tree: &Tree, by: Vector, moving: bool) -> bool {
         return false;
     }
     let node = &tree.state.downcast_ref::<State>().node;
-    let changed = node.carried.get() != by;
-    node.carried.set(by);
-    node.carried_moving.set(moving);
+    let changed = node.lifecycle_state.carried.get() != by;
+    node.lifecycle_state.carried.set(by);
+    node.lifecycle_state.carried_moving.set(moving);
     changed
 }
 
@@ -2671,9 +1790,20 @@ impl Drop for State {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayCacheKey {
+    epoch: u64,
+    bounds: [u32; 4],
+    children: usize,
+    projection: native_overlay::ProjectionKey,
+}
+
 #[derive(Debug)]
-struct State {
+pub(super) struct State {
     overlay_layout: layout::Node,
+    overlay_epoch: u64,
+    overlay_cache: Option<OverlayCacheKey>,
+    pub(super) flat_captures: std::cell::RefCell<crate::pointer::Captures<Point>>,
     cache_id: TextureCacheId,
     /// Whether the layer was given its cache; see [`Layer::cache`].
     explicit: bool,
@@ -2681,7 +1811,7 @@ struct State {
     own: TextureCache,
     /// The layer in the retained scene: its picture, its members, its
     /// surface.
-    node: Rc<Node>,
+    pub(super) node: Rc<Node>,
     /// Whether the layer was a member of another when it was last drawn.
     member: Cell<bool>,
     /// The size and scale its texture was last recorded at.
@@ -2689,13 +1819,18 @@ struct State {
     /// The size and scale its content was last kept at, as a display list.
     listed: Cell<Option<(Size<u32>, f32)>>,
     /// The size and scale its tiles were last recorded at.
-    tiled: Cell<Option<(Size<u32>, f32)>>,
+    pub(super) tiled: Cell<Option<(Size<u32>, f32)>>,
     /// For [`Layer::test_resolution`]: the content at full resolution, which
     /// the layer's texture is reduced from.
+    #[cfg(any(test, feature = "internal-testing"))]
     test_full: TextureCache,
     /// Whether the warning that content which cannot be kept draws as a
     /// texture has been logged. Once per widget.
     warned_unkept: Cell<bool>,
+    /// When `keep_content` found unreplayable content (a canvas or text
+    /// editor): the stamp at which it was found unreplayable, so idle frames
+    /// stay on `Strategy::Texture` without re-capturing or invalidating.
+    unreplayable: Cell<Option<UnreplayableStamp>>,
     activity: Activity,
     /// The child's `mouse::Interaction` on the previous frame. A change means
     /// its cursor-dependent appearance changed, even when it was the layer
@@ -2728,10 +1863,10 @@ struct State {
     /// one when the motion arrives through layout — as it does for a card
     /// header re-centred by the page stack below it, which has no transform of
     /// its own to split the two.
-    snap_anchor: Option<Point>,
+    pub(super) snap_anchor: Option<Point>,
     /// The transform is not animating and did not change since the previous
     /// frame: the texture may snap to the device grid.
-    at_rest: bool,
+    pub(super) at_rest: bool,
     /// The cache generation last propagated to the ancestors.
     propagated_generation: u64,
     /// The composite (transform, opacity, genie and morph progress) seen on
@@ -2771,6 +1906,9 @@ impl State {
         };
         Self {
             overlay_layout: layout::Node::default(),
+            overlay_epoch: 0,
+            overlay_cache: None,
+            flat_captures: std::cell::RefCell::default(),
             cache_id: own.id(),
             explicit,
             node: Node::new(own.clone()),
@@ -2779,8 +1917,10 @@ impl State {
             recorded: Cell::new(None),
             listed: Cell::new(None),
             tiled: Cell::new(None),
+            #[cfg(any(test, feature = "internal-testing"))]
             test_full: TextureCache::new(),
             warned_unkept: Cell::new(false),
+            unreplayable: Cell::new(None),
             activity: Activity::default(),
             last_interaction: mouse::Interaction::None,
             last_transform: None,
@@ -2801,18 +1941,76 @@ impl State {
     }
 }
 
+/// Stamp recording the content state at which `keep_content` found an
+/// unreplayable draw call (a canvas or text editor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UnreplayableStamp {
+    generation: u64,
+    shape: Option<u64>,
+    key: (Size<u32>, f32),
+}
+
 thread_local! {
     /// A feedback read (D8) inside a layer asked for the next frame, for the
     /// outermost layer to ask of the window (see `Layer::update`).
     static FEEDBACK_ASK: Cell<bool> = const { Cell::new(false) };
     /// The node of the layer whose warm-up pass is drawing
-    /// ([`Layer::first_draw`]), `0` outside one.
-    static WARMING: Cell<usize> = const { Cell::new(0) };
+    /// ([`Layer::first_draw`]), `None` outside one.
+    static WARMING: Cell<Option<scene_node::NodeId>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `WARMING` set to `Some(node_id)`, restoring the previous
+/// value when `f` returns or unwinds.
+fn with_warming<R>(node_id: scene_node::NodeId, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<scene_node::NodeId>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = WARMING.try_with(|warming| warming.set(self.0));
+        }
+    }
+    let outer = WARMING.with(|warming| warming.replace(Some(node_id)));
+    let _restore = Restore(outer);
+    f()
+}
+
+/// Runs `f` with `UNSNAPPED` preserved across the call, restoring it even if
+/// `f` unwinds.
+fn with_preserved_unsnapped<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = crate::renderer::UNSNAPPED.try_with(|count| count.set(self.0));
+        }
+    }
+    let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
+    let _restore = Restore(unsnapped);
+    f()
+}
+
+/// Runs `f` inside an outermost-layer feedback-ask scope when `outermost` is
+/// `true`, returning `f`'s result and whether any layer inside asked for a
+/// feedback redraw. Restores the outer `FEEDBACK_ASK` state even on unwind so
+/// a flag never leaks across sibling trees.
+fn with_feedback_ask_scope<R>(outermost: bool, f: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = FEEDBACK_ASK.try_with(|ask| ask.set(self.0));
+        }
+    }
+    if !outermost {
+        return (f(), false);
+    }
+    let outer = FEEDBACK_ASK.with(|ask| ask.replace(false));
+    let _restore = Restore(outer);
+    let result = f();
+    let asked = FEEDBACK_ASK.with(|ask| ask.replace(false));
+    (result, asked)
 }
 
 /// The quads drawn or kept so far, soft-edged and all, for
 /// [`Layer::settle`] to judge a pass by.
-fn pass_counts() -> (u64, u64) {
+pub(super) fn pass_counts() -> (u64, u64) {
     (
         crate::renderer::UNSNAPPED.with(Cell::get),
         crate::renderer::QUADS.with(Cell::get),
@@ -2822,7 +2020,7 @@ fn pass_counts() -> (u64, u64) {
 /// Whether `node`'s warm-up pass ([`Layer::first_draw`]) is drawing: its
 /// members join it, and do no work of their own (D33).
 fn warming(node: &Rc<Node>) -> bool {
-    WARMING.with(Cell::get) == Rc::as_ptr(node) as usize
+    WARMING.with(Cell::get) == Some(node.id)
 }
 
 /// The shape of a layer's content tree: each widget's tag and its number of
@@ -2882,7 +2080,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::new(&self.cache, self.explicit))
+        tree::State::new(State::new(&self.cache, self.policy.explicit))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -2891,7 +2089,9 @@ where
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_ref::<State>();
-        if state.explicit != self.explicit || (self.explicit && state.cache_id != self.cache.id()) {
+        if state.explicit != self.policy.explicit
+            || (self.policy.explicit && state.cache_id != self.cache.id())
+        {
             tree.state = self.state();
         }
         tree.diff_children(std::slice::from_ref(&self.content));
@@ -2900,10 +2100,11 @@ where
         // content, which nothing else would re-record.
         let shape = content_shape(&tree.children[0]);
         let state = tree.state.downcast_mut::<State>();
+        state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
         let shape_changed = state.shape.replace(shape).is_some_and(|old| old != shape);
         // Leaving live drawing already invalidates the page. Invalidating it
         // on every live rebuild would also keep its enclosing scene busy at rest.
-        if (self.refresh_on_diff && !state.live) || shape_changed {
+        if (self.policy.refresh_on_diff && !state.live) || shape_changed {
             state.own.invalidate();
         }
     }
@@ -2923,7 +2124,11 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         // Every rebuild uses this tree's invalidation cursor for the cache.
-        self.cache = tree.state.downcast_ref::<State>().own.clone();
+        {
+            let state = tree.state.downcast_mut::<State>();
+            self.cache = state.own.clone();
+            state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
+        }
         // A new layer's shape, for the next diff to compare with.
         if tree.state.downcast_ref::<State>().shape.is_none() {
             let shape = content_shape(&tree.children[0]);
@@ -2931,8 +2136,8 @@ where
         }
         // A named backdrop is read as glass is: its source draws its content
         // in full from now on (see `Frosted`'s layout).
-        if let Some(source) = self.backdrop.source()
-            && !self.backdrop_filter.get().is_none()
+        if let Some(source) = self.backdrop_source()
+            && !self.backdrop_filter_list().is_none()
         {
             source.mark_glass_source();
         }
@@ -2957,13 +2162,18 @@ where
         let state = tree.state.downcast_ref::<State>();
         let node = Rc::clone(&state.node);
         if native_overlay::indexing() {
-            report::announce(
+            discovery::announce(
                 operation,
                 layout.bounds(),
-                report::Announcement::Layer(node),
+                discovery::Announcement::Layer(node),
             );
             return;
         }
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
+        }
+        let state = tree.state.downcast_ref::<State>();
         // Where it shows now, for the walk of the layer around to select it
         // by: its picture as drawn now, when its transform stands still (a
         // moving one is sampled when drawn, not here).
@@ -2975,10 +2185,10 @@ where
                 (renderer.filter_quality(), renderer.read_quality()),
             )
         }));
-        report::announce(
+        discovery::announce(
             operation,
             layout.bounds(),
-            report::Announcement::Layer(node),
+            discovery::Announcement::Layer(node),
         );
         operation.traverse(&mut |operation| {
             self.content.as_widget_mut().operate(
@@ -3006,13 +2216,16 @@ where
         let UpdateFrame {
             cursor,
             event: local_event,
+            viewport: local_viewport,
             frame,
             claim,
+            flat_claim,
         } = self.update_frame(
             tree.state.downcast_ref::<State>(),
             cursor,
             Some(event),
             bounds,
+            *viewport,
             renderer,
         );
         let user_transform = self.flat_map(bounds, renderer.scale_factor());
@@ -3031,21 +2244,21 @@ where
         let mut records = false;
 
         // Preserve first-draw detection before installing this frame's picture.
-        let undrawn = state.node.picture.get().is_none() && self.backdrop.source().is_some();
+        let undrawn = state.node.picture.get().is_none() && self.backdrop_source().is_some();
 
         if redraw_now.is_some() {
             // Rest is decided once per frame, here, so a second `draw` of the
             // same frame cannot flip the snap decision.
             // The first observed frame counts as rest: nothing has moved yet,
             // so it must not pay a supersample-in-motion record.
-            let carried = state.node.carried.get();
+            let carried = state.node.lifecycle_state.carried.get();
             state.at_rest = !self.is_moving()
                 && state
                     .last_transform
                     .is_none_or(|last| last == user_transform)
                 && state.last_bounds.is_none_or(|last| last == bounds)
                 && state.last_carried.is_none_or(|last| last == carried)
-                && !state.node.carried_moving.get();
+                && !state.node.lifecycle_state.carried_moving.get();
             state.last_carried = Some(carried);
             state.last_transform = Some(user_transform);
             state.last_bounds = Some(bounds);
@@ -3104,7 +2317,7 @@ where
             // Stale by what the layer's strategy keeps: its texture, or its
             // display list.
             // (Tiles record under `recorded` too: see `prepare`.)
-            let kept = match state.node.strategy.get() {
+            let kept = match state.node.lifecycle_state.strategy.get() {
                 scene_node::Strategy::Texture | scene_node::Strategy::Tiled => state.recorded.get(),
                 scene_node::Strategy::Live => state.listed.get(),
             };
@@ -3136,8 +2349,8 @@ where
         if state.node.parent.borrow().upgrade().is_none()
             && let Some(enclosing) = ancestors::enclosing_layer()
         {
-            let at = Rc::as_ptr(&enclosing) as usize;
-            if state.node.asked.replace(at) != at {
+            let at = Some(enclosing.id);
+            if state.node.discovery_state.asked.replace(at) != at {
                 enclosing.pending.set(true);
                 enclosing.mark_pending();
                 enclosing.changed();
@@ -3148,58 +2361,76 @@ where
         let mut local = Shell::new(&mut local_messages);
 
         let surface = state.node.surface_peek();
+        let outermost = ancestors::enclosing_layer().is_none();
         // How a region of a member reaches the layers further out: this
         // layer's node as last drawn (see `ancestors::with_layer`). Its
         // content's settling asks are this layer's to pass on (D32).
-        let (child_caret, asks) = settle::capture(|| {
-            ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
-                layer_context::with_update_shell(frame.clone(), &mut local, |local| {
-                    self.content.as_widget_mut().update(
-                        content_tree,
-                        local_event.as_ref().unwrap_or(event),
-                        layout,
-                        cursor,
-                        renderer,
-                        clipboard,
-                        local,
-                        viewport,
-                    );
+        let ((child_caret, asks), child_feedback_asked) =
+            with_feedback_ask_scope(outermost, || {
+                settle::with_quads_snap(renderer.backend() == Backend::Wgpu, || {
+                    settle::capture(|| {
+                        ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
+                            layer_context::with_update_shell(frame.clone(), &mut local, |local| {
+                                self.content.as_widget_mut().update(
+                                    content_tree,
+                                    local_event.as_ref().unwrap_or(event),
+                                    layout,
+                                    cursor,
+                                    renderer,
+                                    clipboard,
+                                    local,
+                                    &local_viewport,
+                                );
+                            })
+                        })
+                    })
                 })
-            })
-        });
+            });
 
+        if local.is_event_captured() {
+            if let Some(claim) = claim {
+                claim.accept();
+            }
+            if let Some(flat_claim) = flat_claim {
+                state
+                    .flat_captures
+                    .borrow_mut()
+                    .claim(flat_claim.contact, flat_claim.point);
+            }
+        }
         if local.is_event_captured()
-            && let Some(claim) = claim
+            || local.is_layout_invalid()
+            || !matches!(local.redraw_request(), window::RedrawRequest::Wait)
         {
-            claim.accept();
+            state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
         }
 
         // What its content reports of how it draws (a walk, nothing drawn),
         // once a frame, after the content took its events: when that
         // changes — layout, structure, a scroll offset, a report's
         // generation — the members a culled pass found are found again.
-        if redraw_now.is_some() && self.culled_discovery && discovery::enabled() {
+        if redraw_now.is_some() && self.policy.culled_discovery && discovery::enabled() {
             let found = discovery::discover(renderer, bounds, |operation| {
                 self.content
                     .as_widget_mut()
                     .operate(content_tree, layout, renderer, operation);
             });
             let node = &state.node;
-            if node.discovery.borrow().as_deref() != Some(&found) {
-                *node.discovery.borrow_mut() = Some(Rc::new(found));
-                node.untrusted.set(false);
+            if node.discovery_state.discovery.borrow().as_deref() != Some(&found) {
+                *node.discovery_state.discovery.borrow_mut() = Some(Rc::new(found));
+                node.discovery_state.untrusted.set(false);
                 // Found again whether the last pass was culled or full: a
                 // change no older invalidation covers (members reordered
                 // with nothing else changed) leaves a full one stale too.
-                if node.joined.get() {
-                    node.uncovered.set(true);
+                if node.discovery_state.joined.get() {
+                    node.discovery_state.uncovered.set(true);
                     node.pending.set(true);
                     node.mark_pending();
                 }
             }
         }
 
-        if self.auto_invalidate {
+        if self.policy.auto_invalidate {
             // A cursor-driven appearance change the child applies silently on
             // `RedrawRequested` (a moving layer crossing the cursor over/off
             // an interactive child): `mouse_interaction` flips at the boundary.
@@ -3213,7 +2444,7 @@ where
                         content_tree,
                         layout,
                         cursor,
-                        viewport,
+                        &local_viewport,
                         renderer,
                     )
                 });
@@ -3259,8 +2490,8 @@ where
             let composite = (
                 user_transform,
                 self.opacity.get(),
-                self.warp_progress.get(),
-                self.morph_progress.get(),
+                self.warp_progress_value(),
+                self.morph_progress_value(),
             );
             if state.last_composite.is_some_and(|last| last != composite) {
                 ancestors::invalidate_from_layer(Some(&state.node));
@@ -3315,23 +2546,32 @@ where
 
         // A feedback read inside asked for the next frame: the outermost
         // layer asks the window, past every layer's observation.
-        if ancestors::enclosing_layer().is_none() && FEEDBACK_ASK.with(|ask| ask.replace(false)) {
+        if outermost && child_feedback_asked {
             shell.request_redraw();
         }
         if local.input_method().is_enabled()
             && let Some(mut picture) = state.node.picture.get()
         {
             // A standalone live draw uses iced's unsnapped transform. Members
-            // are still placed by their retained pictures.
+            // are still placed by their retained pictures. The holder
+            // (`ContentStack`) already translates pointer events and IME output
+            // by its carried offset, so remove `carried` here so `ime::forward`
+            // runs in the same uncarried space as `*viewport`.
             if state.live
                 && !picture.preserves
                 && ancestors::enclosing_layer().is_none()
                 && let Some(affine) = user_transform.to_affine()
-                && let Some(live) = geometry::expressible(affine, bounds, renderer.scale_factor())
+                && let Some(live) = geom::expressible(affine, bounds, renderer.scale_factor())
             {
-                let carried = Affine::with_translation(state.node.carried.get());
-                picture.composite.transform = (carried * Affine::from(live)).into();
+                picture.composite.transform = Affine::from(live).into();
                 picture.geometry.content_bounds = bounds;
+            } else {
+                let carried = state.node.lifecycle_state.carried.get();
+                if carried != Vector::ZERO {
+                    let uncarry = Matrix3d::with_translation(-carried.x, -carried.y, 0.0);
+                    picture.composite.transform =
+                        Transform::from(uncarry * picture.composite.transform.to_matrix());
+                }
             }
             ime::forward(
                 &mut local,
@@ -3354,11 +2594,17 @@ where
         renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
-        let UpdateFrame { cursor, frame, .. } = self.update_frame(
+        let UpdateFrame {
+            cursor,
+            viewport: local_viewport,
+            frame,
+            ..
+        } = self.update_frame(
             tree.state.downcast_ref::<State>(),
             cursor,
             None,
             bounds,
+            *viewport,
             renderer,
         );
 
@@ -3367,7 +2613,7 @@ where
                 &tree.children[0],
                 layout,
                 cursor,
-                viewport,
+                &local_viewport,
                 renderer,
             )
         })
@@ -3398,9 +2644,10 @@ where
             && self.draws_live(bounds, scale)
             && let Some(live) = self
                 .affine(bounds, scale)
-                .and_then(|affine| geometry::expressible(affine, bounds, scale))
+                .and_then(|affine| geom::expressible(affine, bounds, scale))
         {
-            let live = Affine::with_translation(state.node.carried.get()) * Affine::from(live);
+            let live = Affine::with_translation(state.node.lifecycle_state.carried.get())
+                * Affine::from(live);
             picture.composite.transform = live.into();
             picture.children = live.into();
             picture.content = bounds;
@@ -3413,16 +2660,33 @@ where
             translation,
             scale,
             |projection, visible| {
-                let projected = projection.layout(layout, |indices, operation| {
-                    self.content.as_widget_mut().operate(
-                        &mut tree.children[0],
-                        indices,
-                        renderer,
-                        operation,
-                    );
-                });
-                let state = tree.state.downcast_mut::<State>();
-                state.overlay_layout = projected;
+                let key = OverlayCacheKey {
+                    epoch: tree.state.downcast_ref::<State>().overlay_epoch,
+                    bounds: [
+                        bounds.x.to_bits(),
+                        bounds.y.to_bits(),
+                        bounds.width.to_bits(),
+                        bounds.height.to_bits(),
+                    ],
+                    children: layout.children().len(),
+                    projection: projection.cache_key(),
+                };
+                let cached =
+                    tree.state.downcast_ref::<State>().overlay_cache.as_ref() == Some(&key);
+                if !cached {
+                    let projected = projection.layout(layout, |indices, operation| {
+                        self.content.as_widget_mut().operate(
+                            &mut tree.children[0],
+                            indices,
+                            renderer,
+                            operation,
+                        );
+                    });
+                    let state = tree.state.downcast_mut::<State>();
+                    state.overlay_layout = projected;
+                    state.overlay_cache = Some(key);
+                }
+                let state = tree.state.downcast_ref::<State>();
                 self.content.as_widget_mut().overlay(
                     &mut tree.children[0],
                     Layout::new(&state.overlay_layout),
@@ -3455,7 +2719,7 @@ where
         node.forget_evicted(renderer, true);
         *node.own.borrow_mut() = self.cache.clone();
         state.member.set(matches!(role, Role::Member(_)));
-        self.inherited.set(match &role {
+        self.set_inherited_perspective(match &role {
             Role::Member(parent) => parent.perspective,
             Role::Own | Role::Skip => None,
         });
@@ -3465,7 +2729,7 @@ where
         node.set_picture(Some(&picture), renderer.frame());
         node.walked.set(None);
 
-        match role {
+        settle::with_quads_snap(renderer.backend() == Backend::Wgpu, || match role {
             Role::Skip => {}
             // A member of the layer drawing its own content: it joins it,
             // and records its own texture if that is stale. The scene draws
@@ -3474,7 +2738,7 @@ where
                 parent.join(&node, renderer);
                 // What of it is in view, from what of the parent is.
                 let frame = renderer.frame();
-                if let Some((at, around)) = parent.node.visible.get()
+                if let Some((at, around)) = parent.node.discovery_state.visible.get()
                     && at == frame
                 {
                     let shown = discovery::member_visible(around, parent.perspective, &node)
@@ -3490,15 +2754,27 @@ where
                     // Its own drawing is no part of the parent's pass, nor
                     // are its soft-edged quads: they are in its own texture
                     // or list, which settles itself (`Layer::settle`, D33).
-                    let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
-                    let _ = discovery::outside(|| {
-                        self.prepare(tree, renderer, theme, style, layout, cursor)
+                    with_preserved_unsnapped(|| {
+                        let _ = discovery::outside(|| {
+                            self.prepare(tree, renderer, theme, style, layout, cursor)
+                        });
                     });
-                    crate::renderer::UNSNAPPED.with(|count| count.set(unsnapped));
                 }
             }
             Role::Own => {
-                node.root_to_window
+                struct AuthoredRootGuard<'a, R: SnapshotRenderer> {
+                    renderer: &'a mut R,
+                    scoped: bool,
+                }
+                impl<R: SnapshotRenderer> Drop for AuthoredRootGuard<'_, R> {
+                    fn drop(&mut self) {
+                        if self.scoped {
+                            self.renderer.end_authored_root();
+                        }
+                    }
+                }
+                node.glass_state
+                    .root_to_window
                     .set(scene_node::to_window(renderer, Homography::IDENTITY));
                 // Before anything of the frame is drawn, feedback reads
                 // publish the frame before (D8).
@@ -3508,10 +2784,8 @@ where
                 if state.at_rest && self.draws_live(bounds, scale) && !picture.preserves {
                     let scoped = scene_node::passive_outer_scope(&node, &picture)
                         .is_some_and(|scope| renderer.begin_authored_root(scope));
-                    self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
-                    if scoped {
-                        renderer.end_authored_root();
-                    }
+                    let guard = AuthoredRootGuard { renderer, scoped };
+                    self.draw_live(tree, guard.renderer, theme, style, layout, cursor, viewport);
                     return;
                 }
                 self.leave_live(state);
@@ -3525,22 +2799,20 @@ where
                 // Its records' soft-edged quads are in its own textures,
                 // which settle themselves, not in whatever this frame draws
                 // into (D33); what `render` draws of it is counted there.
-                let unsnapped = crate::renderer::UNSNAPPED.with(Cell::get);
-                scene_node::plan(&node, renderer, *viewport);
-                let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
-                scene_node::plan(&node, renderer, *viewport);
-                if node.pending.get() || node.needs_tiles.get() {
+                with_preserved_unsnapped(|| {
+                    scene_node::plan(&node, renderer, *viewport);
                     let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
-                }
-                crate::renderer::UNSNAPPED.with(|count| count.set(unsnapped));
+                    scene_node::plan(&node, renderer, *viewport);
+                    if node.pending.get() || node.tile_state.needs_tiles.get() {
+                        let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
+                    }
+                });
                 let scoped = scene_node::passive_outer_scope(&node, &picture)
                     .is_some_and(|scope| renderer.begin_authored_root(scope));
-                scene_node::render(&node, renderer, None, None, None, *viewport);
-                if scoped {
-                    renderer.end_authored_root();
-                }
+                let guard = AuthoredRootGuard { renderer, scoped };
+                scene_node::render(&node, guard.renderer, None, None, None, *viewport);
             }
-        }
+        });
     }
 }
 
@@ -3558,1133 +2830,4 @@ where
 
 // The harness is software-only (see `test_support`).
 #[cfg(all(test, feature = "tiny-skia"))]
-mod tests {
-    use super::*;
-    use crate::test_support::Harness;
-    use crate::{button, column, row, scrollable};
-    use iced::widget::space;
-    use iced_animate::widget::shape;
-    use iced_core::Color;
-    use iced_core::time::Instant;
-
-    #[derive(Debug, Clone, PartialEq)]
-    enum Message {
-        Go,
-    }
-
-    /// A composited texture is a rectangle unless it is told otherwise:
-    /// nothing in iced rounds a raster image on the software backend, and
-    /// the wgpu composite draws an unmasked quad. Without this a rounded
-    /// card shows square corners wherever a `Cached` sits on it.
-    #[test]
-    fn a_border_radius_cuts_the_corners_off_the_composite() {
-        let red = Color::from_rgb(1.0, 0.0, 0.0);
-        let element: crate::Element<'_, ()> = cached(
-            TextureCache::new(),
-            shape().width(40.0).height(40.0).fill(red),
-        )
-        .border_radius(12.0)
-        .into();
-
-        let mut harness = Harness::new(Size::new(60.0, 60.0), element);
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-
-        // The window is white; the square is red and starts at the origin.
-        assert_eq!(
-            shot.pixel(0, 0),
-            [255, 255, 255, 255],
-            "the corner should be cut away"
-        );
-        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 0, 0], "the centre stays");
-        assert_eq!(
-            &shot.pixel(20, 1)[..3],
-            &[255, 0, 0],
-            "an edge middle stays"
-        );
-    }
-
-    #[test]
-    fn without_a_radius_the_composite_keeps_its_corners() {
-        // The falsification of the test above: the same square, square.
-        let red = Color::from_rgb(1.0, 0.0, 0.0);
-        let element: crate::Element<'_, ()> = cached(
-            TextureCache::new(),
-            shape().width(40.0).height(40.0).fill(red),
-        )
-        .into();
-
-        let mut harness = Harness::new(Size::new(60.0, 60.0), element);
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-
-        assert_eq!(&shot.pixel(0, 0)[..3], &[255, 0, 0]);
-    }
-
-    fn square<'a, M: 'a>(color: Color) -> crate::Element<'a, M> {
-        shape().width(40.0).height(20.0).fill(color).into()
-    }
-
-    #[test]
-    fn a_translated_cache_reaches_the_compositor_tier_and_costs_no_relayout() {
-        use iced_animate::curves::SMOOTH;
-        use iced_animate::{Motion, key};
-        use std::time::Duration;
-
-        let motion = Motion::new();
-        let key = key!();
-        let _ = motion.to(key, SMOOTH, Vector::ZERO);
-        let offset = motion.to(key, SMOOTH, Vector::new(64.0, 0.0));
-
-        // The builder marks the tier: the value goes straight to the
-        // compositor, so nothing below has to be measured or drawn again.
-        let _: crate::Element<'_, ()> = cached(TextureCache::new(), square::<()>(Color::BLACK))
-            .translate(offset.clone())
-            .into();
-        assert_eq!(offset.tier(), Some(Tier::Composite));
-
-        let status = motion.tick(Instant::now() + Duration::from_millis(16));
-        assert!(status.animating, "the offset is still moving");
-        assert!(
-            !status.layout_invalid,
-            "a composited offset must not drag a relayout along"
-        );
-    }
-
-    #[test]
-    fn clicking_cached_content_invalidates_but_idle_redraws_do_not() {
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(300.0, 200.0),
-            column![cached(cache.clone(), button("go").on_press(Message::Go))].width(Length::Fill),
-        );
-        let now = Instant::now();
-
-        // A fresh cache starts invalidated; the first frame consumes it.
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 1);
-        harness.frame(now);
-        assert!(!cache.is_invalidated(), "an idle frame must not re-record");
-        assert_eq!(cache.record_count(), 1);
-
-        // A click is captured and publishes a message: re-record.
-        harness.click("go");
-        assert!(cache.is_invalidated(), "a captured click must re-record");
-
-        // Next redraw: the cursor now rests on the button, so its
-        // `mouse_interaction` flipped `None -> Pointer` (hover appearance
-        // changed): activity. Then one trailing re-record, then quiet.
-        let mut sequence = Vec::new();
-        for _ in 0..4 {
-            harness.frame(now);
-            sequence.push(cache.record_count());
-        }
-        assert_eq!(sequence, vec![2, 3, 3, 3]);
-        assert_eq!(harness.into_messages(), vec![Message::Go]);
-    }
-
-    /// Changed in M3: a member layer is not in its parent's texture, so its
-    /// invalidation re-records it alone.
-    #[test]
-    fn an_inner_cache_invalidation_re_records_only_the_inner() {
-        let outer = TextureCache::new();
-        let inner = TextureCache::new();
-        let inner_el: crate::Element<'_, Message> =
-            cached(inner.clone(), button("go").on_press(Message::Go)).into();
-        let mut harness = Harness::new(
-            Size::new(300.0, 200.0),
-            column![cached(outer.clone(), column![inner_el])].width(Length::Fill),
-        );
-        let now = Instant::now();
-
-        harness.frame(now);
-        harness.frame(now);
-        assert_eq!(
-            (outer.record_count(), inner.record_count()),
-            (1, 1),
-            "idle: nothing"
-        );
-
-        harness.click("go");
-        assert!(inner.is_invalidated(), "the click re-records the inner");
-        assert!(outer.is_invalidated(), "…and therefore the outer");
-
-        // Let the hover-change + trailing frames settle.
-        for _ in 0..5 {
-            harness.frame(now);
-        }
-        let settled = (outer.record_count(), inner.record_count());
-        harness.frame(now);
-        assert_eq!(
-            (outer.record_count(), inner.record_count()),
-            settled,
-            "settled"
-        );
-
-        // An explicit inner invalidation (as an app would do in `update`)
-        // re-records the inner, and leaves the outer's texture alone.
-        inner.invalidate();
-        harness.frame(now);
-        assert_eq!(
-            (outer.record_count(), inner.record_count()),
-            (settled.0, settled.1 + 1),
-            "explicit inner invalidate re-records the inner only"
-        );
-    }
-
-    #[test]
-    fn a_hidden_inner_cache_does_not_keep_its_ancestors_invalidated() {
-        let outer = TextureCache::new();
-        let inner = TextureCache::new();
-        let inner_el: crate::Element<'_, ()> = cached(inner.clone(), square(Color::BLACK))
-            .opacity(0.0)
-            .into();
-        let mut harness = Harness::new(
-            Size::new(100.0, 100.0),
-            cached(outer.clone(), column![inner_el]),
-        );
-        let now = Instant::now();
-
-        harness.frame(now);
-        assert!(
-            inner.is_invalidated(),
-            "never drawn: its flag stays pending"
-        );
-        assert_eq!(inner.record_count(), 0);
-        assert_eq!(outer.record_count(), 1);
-
-        harness.frame(now);
-        harness.frame(now);
-        assert!(
-            !outer.is_invalidated(),
-            "a hidden inner must not re-invalidate the outer every frame"
-        );
-        assert_eq!(outer.record_count(), 1);
-    }
-
-    #[test]
-    fn fully_transparent_content_is_neither_recorded_nor_drawn() {
-        let cache = TextureCache::new();
-        let red: crate::Element<'_, ()> = square(Color::from_rgb(1.0, 0.0, 0.0));
-        let mut harness = Harness::new(
-            Size::new(60.0, 40.0),
-            cached(cache.clone(), red).opacity(0.0),
-        );
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0);
-        assert_eq!(&shot.pixel(10, 10)[..3], &[255, 255, 255]);
-    }
-
-    #[test]
-    fn auto_invalidate_off_ignores_events_but_not_size_changes() {
-        let cache = TextureCache::new();
-        let build = |wide: bool| -> crate::Element<'_, Message> {
-            let content = row![
-                button("go").on_press(Message::Go),
-                space().width(if wide { 80.0 } else { 0.0 })
-            ];
-            column![cached(cache.clone(), content).auto_invalidate(false)]
-                .width(Length::Fill)
-                .into()
-        };
-        let mut harness = Harness::new(Size::new(300.0, 200.0), build(false));
-        let now = Instant::now();
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 1);
-
-        harness.click("go");
-        for _ in 0..3 {
-            harness.frame(now);
-        }
-        assert_eq!(cache.record_count(), 1, "events no longer re-record");
-
-        let mut harness = harness.rebuild(build(true));
-        harness.frame(now);
-        assert_eq!(
-            cache.record_count(),
-            2,
-            "a size change still does (renderer level)"
-        );
-        assert_eq!(harness.into_messages(), vec![Message::Go]);
-    }
-
-    #[test]
-    fn collapsed_content_is_not_clickable_where_it_used_to_be() {
-        use crate::container;
-
-        let cache = TextureCache::new();
-        let build = |progress: f32| -> crate::Element<'_, Message> {
-            container(
-                cached(cache.clone(), button("go").on_press(Message::Go))
-                    .genie(progress, GenieShape::default()),
-            )
-            .padding(20.0)
-            .into()
-        };
-
-        // Fully collapsed into its top-left corner: the button is gone,
-        // and so is its hit box.
-        let mut harness = Harness::new(Size::new(200.0, 100.0), build(0.0));
-        let now = Instant::now();
-        harness.frame(now);
-        harness.click("go");
-        assert_eq!(harness.into_messages(), vec![]);
-
-        // Half way, the software backend draws the button at half size
-        // about its top-left corner: its old centre is outside the picture,
-        // and the picture's centre is the button's.
-        let mut harness = Harness::new(Size::new(200.0, 100.0), build(0.5));
-        harness.frame(now);
-        let mut find = iced_test::selector::Selector::find("go");
-        harness.operate(&mut find);
-        let iced_core::widget::operation::Outcome::Some(Some(target)) = find.finish() else {
-            panic!("no button on screen")
-        };
-        let bounds = target.visible_bounds().expect("the text is visible");
-        harness.click_at(bounds.center());
-        harness.click_at(Point::new(
-            bounds.x + bounds.width * 0.25,
-            bounds.y + bounds.height * 0.25,
-        ));
-        assert_eq!(harness.into_messages(), vec![Message::Go]);
-
-        // Open, everything is where it was.
-        let mut harness = Harness::new(Size::new(200.0, 100.0), build(1.0));
-        harness.frame(now);
-        harness.click("go");
-        assert_eq!(harness.into_messages(), vec![Message::Go]);
-    }
-
-    /// Review 5, finding 2: under perspective the pointer reaches the
-    /// content only where it is drawn, in front of the cut at the eye's
-    /// plane — not wherever the inverse map lands inside it. The review's
-    /// map, whose cut runs diagonally across what the composite covers.
-    #[test]
-    fn content_past_the_cut_at_the_eyes_plane_is_not_clickable() {
-        use crate::transform::{Matrix3d, TransformList, TransformOrigin};
-        use iced::widget::mouse_area;
-
-        let h = Matrix3d::new([
-            1e-4, 1e-4, 0.0, -1.0, //
-            -1e-4, 1e-4, 0.0, 0.0, //
-            0.0, 0.0, 1.0, 0.0, //
-            0.0, 0.0, 0.0, 1.0,
-        ]);
-        let cache = TextureCache::new();
-        let build = || -> crate::Element<'_, Message> {
-            cached(
-                cache.clone(),
-                mouse_area(shape().width(2.0).height(2.0).fill(Color::BLACK)).on_press(Message::Go),
-            )
-            .transform(TransformList::new().matrix_3d(h))
-            .transform_origin(TransformOrigin::TOP_LEFT)
-            .into()
-        };
-        // The content at the origin, drawn as its texture with two pixels
-        // of padding.
-        let flat = Transform::from(h).flatten();
-        let content = Rectangle::new(Point::ORIGIN, Size::new(2.0, 2.0));
-        let texture = content.expand(BLEED as f32);
-        let inverse = flat.inverse().expect("invertible");
-        let on_content = |p: Point| {
-            inverse
-                .map_point(p)
-                .is_some_and(|local| content.shrink(0.25).contains(local))
-        };
-        let pixels =
-            (2..98).flat_map(|y| (2..98).map(move |x| Point::new(x as f32 + 0.5, y as f32 + 0.5)));
-        let shown = pixels
-            .clone()
-            .find(|p| on_content(*p) && flat.is_in_front(texture, *p))
-            .expect("a pixel showing the content");
-        let past = pixels
-            .filter(|p| on_content(*p) && !flat.is_in_front(texture, *p))
-            .find(|p| {
-                // Well past the cut, not on its edge.
-                [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
-                    .iter()
-                    .all(|(dx, dy)| !flat.is_in_front(texture, Point::new(p.x + dx, p.y + dy)))
-            })
-            .expect("a pixel past the cut over the content");
-
-        for (point, expected) in [(past, vec![]), (shown, vec![Message::Go])] {
-            let mut harness = Harness::new(Size::new(100.0, 100.0), build());
-            harness.frame(Instant::now());
-            harness.click_at(point);
-            assert_eq!(harness.into_messages(), expected, "{point:?}");
-        }
-    }
-
-    const RED_: Color = Color::from_rgb(1.0, 0.0, 0.0);
-    const BLUE_: Color = Color::from_rgb(0.0, 0.0, 1.0);
-
-    fn block<'a, M: 'a>(size: f32, color: Color) -> crate::Element<'a, M> {
-        shape().width(size).height(size).fill(color).into()
-    }
-
-    /// A parent layer: a blue 100×40 band, with a red 20×20 member layer
-    /// laid out over its left end, moved right by `dx`.
-    fn parent_and_member<'a>(
-        outer: &TextureCache,
-        inner: &TextureCache,
-        dx: f32,
-    ) -> crate::Element<'a, ()> {
-        cached(
-            outer.clone(),
-            crate::stack![
-                shape().width(100.0).height(40.0).fill(BLUE_),
-                cached(inner.clone(), block::<()>(20.0, RED_)).translate(Vector::new(dx, 0.0)),
-            ],
-        )
-        .into()
-    }
-
-    /// M3: a layer's texture holds its own plane only, so moving a member
-    /// re-records neither texture; the member is drawn where it went.
-    #[test]
-    fn a_member_layer_moves_without_re_recording_anything() {
-        let (outer, inner) = (TextureCache::new(), TextureCache::new());
-        let mut harness = Harness::new(
-            Size::new(120.0, 40.0),
-            parent_and_member(&outer, &inner, 0.0),
-        );
-        let now = Instant::now();
-        harness.frame(now);
-        harness.frame(now);
-        assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(10, 10)[..3], &[255, 0, 0]);
-
-        let mut harness = harness.rebuild(parent_and_member(&outer, &inner, 50.0));
-        for _ in 0..3 {
-            harness.frame(now);
-        }
-        assert_eq!(
-            (outer.record_count(), inner.record_count()),
-            (1, 1),
-            "a move re-records nothing"
-        );
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(60, 10)[..3], &[255, 0, 0], "the member moved");
-        assert_eq!(
-            &shot.pixel(10, 10)[..3],
-            &[0, 0, 255],
-            "the parent's plane shows"
-        );
-    }
-
-    /// M3: membership lives in the layer tree, not in a recording: frame
-    /// after frame with the parent's texture reused, the member is drawn.
-    #[test]
-    fn a_member_is_drawn_while_its_parents_texture_is_reused() {
-        let (outer, inner) = (TextureCache::new(), TextureCache::new());
-        let mut harness = Harness::new(
-            Size::new(120.0, 40.0),
-            parent_and_member(&outer, &inner, 30.0),
-        );
-        let now = Instant::now();
-        for _ in 0..4 {
-            harness.frame(now);
-            let shot = harness.screenshot(1.0);
-            assert_eq!(&shot.pixel(40, 10)[..3], &[255, 0, 0]);
-        }
-        assert_eq!(outer.record_count(), 1);
-    }
-
-    /// M3, a deliberate change of paint order: a member is composited after
-    /// its parent's whole plane — CSS's order for a transformed box — so the
-    /// parent's content drawn after it in the tree lies beneath it.
-    #[test]
-    fn a_member_is_drawn_over_its_parents_whole_plane() {
-        let (outer, inner) = (TextureCache::new(), TextureCache::new());
-        let view = cached(
-            outer.clone(),
-            crate::stack![
-                cached(inner.clone(), block::<()>(40.0, RED_)),
-                block::<()>(40.0, BLUE_),
-            ],
-        );
-        let mut harness = Harness::new(Size::new(60.0, 60.0), view);
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 0, 0]);
-    }
-
-    /// M3: a fading parent groups its members with its own plane in its
-    /// surface; moving a member re-composites the surface but re-records
-    /// neither texture, and the member shows faded with the parent.
-    #[test]
-    fn a_group_surface_is_re_composited_not_re_recorded() {
-        let (outer, inner) = (TextureCache::new(), TextureCache::new());
-        let view = |dx: f32| -> crate::Element<'_, ()> {
-            cached(
-                outer.clone(),
-                crate::stack![
-                    shape().width(100.0).height(40.0).fill(BLUE_),
-                    cached(inner.clone(), block::<()>(20.0, RED_)).translate(Vector::new(dx, 0.0)),
-                ],
-            )
-            .opacity(0.5)
-            .into()
-        };
-        let mut harness = Harness::new(Size::new(120.0, 40.0), view(0.0));
-        let now = Instant::now();
-        harness.frame(now);
-        let mut harness = harness.rebuild(view(50.0));
-        for _ in 0..3 {
-            harness.frame(now);
-        }
-        assert_eq!((outer.record_count(), inner.record_count()), (1, 1));
-        let shot = harness.screenshot(1.0);
-        let member = shot.pixel(60, 10);
-        // Red at half opacity over white: one blend of the group, not red
-        // over half-blue.
-        assert!(
-            member[0] > 250 && (120..136).contains(&member[1]),
-            "{member:?}"
-        );
-        let plane = shot.pixel(10, 10);
-        assert!(
-            plane[2] > 250 && (120..136).contains(&plane[0]),
-            "{plane:?}"
-        );
-    }
-
-    /// M3: under a map iced cannot draw (a rotation), members are composited
-    /// with the parent's plane through its surface: they turn with it.
-    #[test]
-    fn a_member_turns_with_its_parent() {
-        use crate::transform::TransformList;
-        let (outer, inner) = (TextureCache::new(), TextureCache::new());
-        let view = cached(
-            outer.clone(),
-            crate::stack![
-                shape().width(60.0).height(60.0).fill(BLUE_),
-                crate::container(cached(inner.clone(), block::<()>(20.0, RED_)))
-                    .padding(iced::Padding::default().left(40.0)),
-            ],
-        )
-        .transform(TransformList::new().rotate(iced_core::Degrees(90.0)));
-        let mut harness = Harness::new(Size::new(60.0, 60.0), view);
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-        // The member's top-right corner (40..60, 0..20) turns a quarter
-        // clockwise about the centre to the bottom-right (40..60, 40..60).
-        assert_eq!(&shot.pixel(50, 50)[..3], &[255, 0, 0]);
-        assert_eq!(&shot.pixel(50, 10)[..3], &[0, 0, 255]);
-    }
-
-    /// A content stack sliding inside a layer only re-composites: the slide
-    /// is a translation retained on each page's node, so no layer draws its
-    /// content again once the pages are recorded.
-    #[test]
-    fn a_content_stack_slides_inside_a_layer_without_traversing_anything() {
-        use iced::widget::text;
-        use iced_animate::Motion;
-        use std::time::Duration;
-
-        let motion = Motion::new();
-        let outer = TextureCache::new();
-        let build = |current: usize| -> crate::Element<'_, ()> {
-            let pages = crate::content_stack([text("first"), text("second")])
-                .current(current)
-                .motion(motion.clone())
-                .width(200.0);
-            motion.host(cached(outer.clone(), pages)).into()
-        };
-        let mut harness = Harness::new(Size::new(300.0, 100.0), build(0));
-        let start = Instant::now();
-        harness.frame(start);
-        harness.frame(start);
-        let mut harness = harness.rebuild(build(1));
-        // The first frames of the slide record the pages that leave live
-        // drawing; from then on nothing is drawn but composites.
-        let mut frame = 0;
-        for _ in 0..3 {
-            frame += 1;
-            harness.frame(start + Duration::from_millis(16 * frame));
-        }
-        let before = TRAVERSALS.with(Cell::get);
-        for _ in 0..6 {
-            frame += 1;
-            harness.frame(start + Duration::from_millis(16 * frame));
-        }
-        assert_eq!(
-            TRAVERSALS.with(Cell::get) - before,
-            0,
-            "content drawn during the slide"
-        );
-    }
-
-    /// Red on the left half, blue on the right: 100 by 50 at the origin.
-    fn halves<'a>() -> crate::Element<'a, Message> {
-        row![
-            shape()
-                .width(50.0)
-                .height(50.0)
-                .fill(Color::from_rgb(1.0, 0.0, 0.0)),
-            shape()
-                .width(50.0)
-                .height(50.0)
-                .fill(Color::from_rgb(0.0, 0.0, 1.0)),
-        ]
-        .into()
-    }
-
-    const SQUARE: crate::Morph = crate::Morph {
-        target: Rectangle {
-            x: 150.0,
-            y: 10.0,
-            width: 20.0,
-            height: 20.0,
-        },
-        radius: 0.0,
-        target_radius: 0.0,
-    };
-
-    #[test]
-    fn a_morph_at_rest_draws_the_content_where_it_is() {
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(200.0, 60.0),
-            cached(cache.clone(), halves()).morph(1.0, SQUARE),
-        );
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-
-        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 0, 0]);
-        assert_eq!(&shot.pixel(80, 20)[..3], &[0, 0, 255]);
-        assert_eq!(&shot.pixel(160, 20)[..3], &[255, 255, 255]);
-    }
-
-    #[test]
-    fn a_morphed_layer_covers_its_target_without_stretching() {
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(200.0, 60.0),
-            cached(cache.clone(), halves()).morph(0.0, SQUARE),
-        );
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-
-        // A square over 2:1 content: the height decides the scale, so the
-        // middle half of the content fills it — red on its left, blue on
-        // its right — and the outer quarters are cut away.
-        assert_eq!(&shot.pixel(153, 20)[..3], &[255, 0, 0], "left of centre");
-        assert_eq!(&shot.pixel(167, 20)[..3], &[0, 0, 255], "right of centre");
-        assert_eq!(&shot.pixel(145, 20)[..3], &[255, 255, 255], "cut left");
-        assert_eq!(&shot.pixel(175, 20)[..3], &[255, 255, 255], "cut right");
-        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 255, 255], "gone from home");
-        assert_eq!(cache.record_count(), 1, "composited, not re-recorded");
-    }
-
-    #[test]
-    fn a_morphed_layer_is_clicked_where_it_is_drawn() {
-        let build = |cache: &TextureCache| -> crate::Element<'_, Message> {
-            cached(
-                cache.clone(),
-                button("go").on_press(Message::Go).width(100.0).height(50.0),
-            )
-            .morph(0.0, SQUARE)
-            .into()
-        };
-
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(Size::new(200.0, 60.0), build(&cache));
-        harness.frame(Instant::now());
-        harness.click_at(Point::new(20.0, 20.0));
-        assert_eq!(harness.into_messages(), vec![], "not where it was laid out");
-
-        let mut harness = Harness::new(Size::new(200.0, 60.0), build(&cache));
-        harness.frame(Instant::now());
-        harness.click_at(SQUARE.target.center());
-        assert_eq!(
-            harness.into_messages(),
-            vec![Message::Go],
-            "where it is drawn"
-        );
-    }
-
-    #[test]
-    fn a_dpi_change_re_records_once() {
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(100.0, 50.0),
-            cached(cache.clone(), square::<()>(Color::BLACK)),
-        );
-        let now = Instant::now();
-        harness.frame(now);
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 1, "same scale: reused");
-
-        // Presenting at 2x moves the renderer's scale factor for the next frame.
-        let _ = harness.screenshot(2.0);
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 2, "the scale changed: one re-record");
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 2);
-    }
-
-    #[test]
-    fn layout_only_snap_records_once_and_draws() {
-        use crate::container;
-        let cache = TextureCache::new();
-        let red: crate::Element<'_, ()> = square(Color::from_rgb(1.0, 0.0, 0.0));
-        let mut harness = Harness::new(
-            Size::new(100.0, 60.0),
-            container(cached(cache.clone(), red).pixel_snap(PixelSnap::LayoutOnly)).padding(10.3),
-        );
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 1);
-        assert_eq!(&shot.pixel(30, 20)[..3], &[255, 0, 0]);
-        assert_eq!(&shot.pixel(5, 5)[..3], &[255, 255, 255]);
-        // The layout origin 10.3 is snapped to 10: the left edge column is
-        // fully covered (a fractional composite would blend it) and nothing
-        // spills onto column 9.
-        assert_eq!(&shot.pixel(10, 20)[..3], &[255, 0, 0], "snapped edge");
-        assert_eq!(&shot.pixel(9, 20)[..3], &[255, 255, 255]);
-    }
-
-    const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
-    const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
-
-    /// Runs `harness` for `frames` frames of 16 ms from `*clock`.
-    fn run<M>(harness: &mut Harness<'_, M>, clock: &mut Instant, frames: usize) {
-        for _ in 0..frames {
-            *clock += std::time::Duration::from_millis(16);
-            harness.frame(*clock);
-        }
-    }
-
-    #[test]
-    fn live_at_rest_draws_in_place_without_recording() {
-        let cache = TextureCache::new();
-        let content = row![
-            space().width(10.0),
-            cached(cache.clone(), square::<()>(RED)).live_at_rest(true)
-        ];
-        let mut harness = Harness::new(Size::new(100.0, 40.0), content);
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "nothing was recorded at rest");
-        assert_eq!(&shot.pixel(20, 10)[..3], &[255, 0, 0], "drawn in place");
-        assert_eq!(&shot.pixel(5, 10)[..3], &[255, 255, 255]);
-    }
-
-    /// Drawn live there is no texture to cut: a rounded layer would come
-    /// out square at rest and round again the moment it moved.
-    #[test]
-    fn live_at_rest_still_records_a_layer_with_corners() {
-        let cache = TextureCache::new();
-        let element: crate::Element<'_, ()> =
-            cached(cache.clone(), shape().width(40.0).height(40.0).fill(RED))
-                .border_radius(12.0)
-                .live_at_rest(true)
-                .into();
-        let mut harness = Harness::new(Size::new(60.0, 60.0), element);
-        harness.frame(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 1, "recorded to be cut");
-        assert_eq!(shot.pixel(0, 0), [255, 255, 255, 255], "the corner is cut");
-        assert_eq!(&shot.pixel(20, 20)[..3], &[255, 0, 0]);
-    }
-
-    #[test]
-    fn without_live_at_rest_a_resting_layer_still_records() {
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(100.0, 40.0),
-            cached(cache.clone(), square::<()>(RED)),
-        );
-        harness.frame(Instant::now());
-        assert_eq!(cache.record_count(), 1, "the default is unchanged");
-    }
-
-    /// Changed in M3: a genie is the member's own composite, so the layer
-    /// around it never re-records while it runs.
-    #[test]
-    fn a_genie_inside_another_layer_never_re_records_the_outer() {
-        use iced_animate::curves::SMOOTH;
-        use iced_animate::{Motion, MotionKey};
-
-        let motion = Motion::new();
-        let outer = TextureCache::new();
-        let inner = TextureCache::new();
-        let progress = motion.enter(MotionKey::unique(), SMOOTH, 1.0_f32, 0.0);
-        let root = motion.host(cached(
-            outer.clone(),
-            cached(inner.clone(), square::<()>(RED)).genie(progress.clone(), GenieShape::default()),
-        ));
-        let mut harness = Harness::new(Size::new(100.0, 40.0), root);
-        let mut clock = Instant::now();
-        run(&mut harness, &mut clock, 3);
-        let early = outer.record_count();
-        run(&mut harness, &mut clock, 300);
-        assert!(!progress.is_animating(), "the genie has collapsed");
-        assert_eq!(outer.record_count(), early, "the outer never re-records");
-        let shot = harness.screenshot(1.0);
-        assert_eq!(
-            &shot.pixel(10, 10)[..3],
-            &[255, 255, 255],
-            "the collapsed genie is gone"
-        );
-    }
-
-    #[test]
-    fn live_at_rest_records_only_while_moving() {
-        use iced_animate::curves::SMOOTH;
-        use iced_animate::{Motion, MotionKey};
-
-        let motion = Motion::new();
-        let cache = TextureCache::new();
-        let offset = motion.enter(
-            MotionKey::unique(),
-            SMOOTH,
-            Vector::ZERO,
-            Vector::new(30.0, 0.0),
-        );
-        let root = motion.host(
-            cached(cache.clone(), square::<()>(RED))
-                .translate(offset.clone())
-                .live_at_rest(true),
-        );
-        let mut harness = Harness::new(Size::new(100.0, 40.0), root);
-        let mut clock = Instant::now();
-        run(&mut harness, &mut clock, 3);
-        assert!(cache.record_count() > 0, "a moving layer is a texture");
-
-        run(&mut harness, &mut clock, 300);
-        assert!(!offset.is_animating(), "the slide has arrived");
-        let settled = cache.record_count();
-        run(&mut harness, &mut clock, 3);
-        assert_eq!(cache.record_count(), settled, "at rest it draws live");
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(35, 10)[..3], &[255, 0, 0], "at its rest offset");
-        assert_eq!(&shot.pixel(5, 10)[..3], &[255, 255, 255]);
-    }
-
-    #[test]
-    fn a_layer_that_starts_moving_records_what_it_shows_now() {
-        // One cache across two slides, the content changed in between while
-        // it drew live: the second slide must not bring back the first
-        // slide's picture.
-        use iced_animate::curves::SMOOTH;
-        use iced_animate::{Motion, MotionKey};
-
-        let motion = Motion::new();
-        let cache = TextureCache::new();
-        let first = motion.enter(
-            MotionKey::unique(),
-            SMOOTH,
-            Vector::new(30.0, 0.0),
-            Vector::ZERO,
-        );
-        let build = |color: Color, offset: Anim<Vector>| -> crate::Element<'_, ()> {
-            motion
-                .host(
-                    cached(cache.clone(), square::<()>(color))
-                        .translate(offset)
-                        .live_at_rest(true),
-                )
-                .into()
-        };
-        let mut harness = Harness::new(Size::new(100.0, 40.0), build(RED, first.clone()));
-        let mut clock = Instant::now();
-        run(&mut harness, &mut clock, 300);
-        assert!(!first.is_animating(), "the first slide has arrived");
-
-        // At rest the content changes, then a second slide starts.
-        let mut harness = harness.rebuild(build(BLUE, first));
-        run(&mut harness, &mut clock, 2);
-        let second = motion.enter(
-            MotionKey::unique(),
-            SMOOTH,
-            Vector::ZERO,
-            Vector::new(30.0, 0.0),
-        );
-        let mut harness = harness.rebuild(build(BLUE, second.clone()));
-        run(&mut harness, &mut clock, 2);
-        assert!(second.is_animating(), "the second slide is under way");
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(20, 10)[..3], &[0, 0, 255], "the new content");
-    }
-
-    #[test]
-    fn turning_live_at_rest_off_records_what_it_shows_now() {
-        // One retained tree: recorded red, then drawn live while the content
-        // turned blue, then live drawing switched off. Switching the option
-        // off leaves live drawing too, so the red texture must not return.
-        let cache = TextureCache::new();
-        let build = |color: Color, live: bool| -> crate::Element<'_, ()> {
-            cached(cache.clone(), square::<()>(color))
-                .live_at_rest(live)
-                .into()
-        };
-        let mut harness = Harness::new(Size::new(100.0, 40.0), build(RED, false));
-        let mut clock = Instant::now();
-        run(&mut harness, &mut clock, 2);
-        assert_eq!(cache.record_count(), 1, "the red content is recorded");
-
-        let mut harness = harness.rebuild(build(BLUE, true));
-        run(&mut harness, &mut clock, 2);
-        let mut harness = harness.rebuild(build(BLUE, false));
-        run(&mut harness, &mut clock, 2);
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(10, 10)[..3], &[0, 0, 255], "the new content");
-    }
-
-    #[test]
-    fn the_first_frame_is_at_rest_so_supersample_in_motion_records_once() {
-        use crate::container;
-        let cache = TextureCache::new();
-        let mut harness = Harness::new(
-            Size::new(100.0, 60.0),
-            container(
-                cached(cache.clone(), square::<()>(Color::BLACK)).supersample_in_motion(true),
-            )
-            .padding(10.3),
-        );
-        let now = Instant::now();
-        harness.frame(now);
-        harness.frame(now);
-        assert_eq!(
-            cache.record_count(),
-            1,
-            "no rest<->motion transition on the first frame"
-        );
-    }
-
-    #[test]
-    /// Changed with Pager on Layer: each page is a layer, a member of the
-    /// layer around the pager, so a slide moves the pages without the
-    /// enclosing texture being recorded again.
-    fn a_nested_pager_slides_without_re_recording_its_ancestor() {
-        use iced::widget::text;
-        use iced_animate::Motion;
-        use std::time::Duration;
-
-        let motion = Motion::new();
-        let outer = TextureCache::new();
-        let build = |current: usize| -> crate::Element<'_, ()> {
-            let pager = crate::pager([text("first"), text("second")])
-                .current(current)
-                .motion(motion.clone())
-                .width(200.0);
-            motion.host(cached(outer.clone(), pager)).into()
-        };
-        let mut harness = Harness::new(Size::new(300.0, 100.0), build(0));
-        let start = Instant::now();
-        harness.frame(start);
-        harness.frame(start);
-        assert_eq!(outer.record_count(), 1, "idle");
-
-        let mut harness = harness.rebuild(build(1));
-        let mut frame = 0;
-        frame += 1;
-        harness.frame(start + Duration::from_millis(16 * frame));
-        let sliding = outer.record_count();
-        for _ in 0..4 {
-            frame += 1;
-            harness.frame(start + Duration::from_millis(16 * frame));
-            assert_eq!(
-                outer.record_count(),
-                sliding,
-                "frame {frame}: the slide records nothing around it"
-            );
-        }
-        // Let the slide arrive and the trailing frames settle.
-        for _ in 0..300 {
-            frame += 1;
-            harness.frame(start + Duration::from_millis(16 * frame));
-        }
-        let settled = outer.record_count();
-        for _ in 0..3 {
-            frame += 1;
-            harness.frame(start + Duration::from_millis(16 * frame));
-        }
-        assert_eq!(
-            outer.record_count(),
-            settled,
-            "at rest the outer stops re-recording"
-        );
-    }
-
-    #[test]
-    fn oversized_content_is_drawn_under_its_translate() {
-        // 17 000 logical px tall: too large for one texture on the software
-        // backend, so it is recorded in tiles. The content is laid out at
-        // x = 100 and translated by -100, so it is drawn from x = 0 to 100
-        // and nothing to the right.
-        let cache = TextureCache::new();
-        let tall: crate::Element<'_, ()> = shape()
-            .width(100.0)
-            .height(17_000.0)
-            .fill(Color::from_rgb(1.0, 0.0, 0.0))
-            .into();
-        let content = row![
-            space().width(100.0),
-            cached(cache.clone(), tall).translate(Vector::new(-100.0, 0.0))
-        ];
-        let root = scrollable(content).width(300.0).height(60.0);
-        let mut harness = Harness::new(Size::new(300.0, 60.0), root);
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
-        assert_eq!(&shot.pixel(50, 20)[..3], &[255, 0, 0], "translated left");
-        assert_eq!(
-            &shot.pixel(150, 20)[..3],
-            &[255, 255, 255],
-            "nothing at the layout position"
-        );
-    }
-
-    #[test]
-    fn oversized_content_stays_inside_the_parent_clip() {
-        let cache = TextureCache::new();
-        let wide: crate::Element<'_, ()> = shape()
-            .width(17_000.0)
-            .height(40.0)
-            .fill(Color::from_rgb(1.0, 0.0, 0.0))
-            .into();
-        let content = row![space().width(100.0), cached(cache.clone(), wide)];
-        // A 150 px wide clipping parent (a horizontal scrollable lets the
-        // content overflow it): the tiles must not paint past it.
-        let root = scrollable(content)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::default(),
-            ))
-            .width(150.0)
-            .height(60.0);
-        let mut harness = Harness::new(Size::new(300.0, 60.0), root);
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
-        assert_eq!(
-            &shot.pixel(120, 20)[..3],
-            &[255, 0, 0],
-            "inside the parent clip"
-        );
-        assert_eq!(
-            &shot.pixel(200, 20)[..3],
-            &[255, 255, 255],
-            "outside the parent clip"
-        );
-    }
-
-    #[test]
-    fn oversized_content_is_drawn_at_its_layout_position() {
-        // 17 000 logical px exceeds the software backend's 16 384 px texture
-        // limit, so the content is recorded in tiles, drawn at its layout
-        // position.
-        let cache = TextureCache::new();
-        let wide: crate::Element<'_, ()> = shape()
-            .width(17_000.0)
-            .height(40.0)
-            .fill(Color::from_rgb(1.0, 0.0, 0.0))
-            .into();
-        let content = row![space().width(100.0), cached(cache.clone(), wide)];
-        let root = scrollable(content)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::default(),
-            ))
-            .width(300.0)
-            .height(60.0);
-        let mut harness = Harness::new(Size::new(300.0, 60.0), root);
-        harness.redraw(Instant::now());
-        let shot = harness.screenshot(1.0);
-        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
-        assert_eq!(
-            &shot.pixel(150, 20)[..3],
-            &[255, 0, 0],
-            "content starts at x = 100"
-        );
-        assert_eq!(
-            &shot.pixel(50, 20)[..3],
-            &[255, 255, 255],
-            "nothing left of the layout origin"
-        );
-    }
-
-    #[test]
-    fn oversized_content_collapses_and_takes_clicks_where_it_is_drawn() {
-        // Too large for a texture, the content is recorded in tiles and
-        // warped as one layer. The software backend draws a genie as its
-        // affine stand-in (it has no shader for the neck), and the pointer
-        // follows the picture.
-        let cache = TextureCache::new();
-        let build = |progress: f32| -> crate::Element<'_, Message> {
-            let wide = row![
-                button("go").on_press(Message::Go),
-                shape()
-                    .width(17_000.0)
-                    .height(40.0)
-                    .fill(Color::from_rgb(1.0, 0.0, 0.0))
-            ];
-            let content = row![
-                space().width(100.0),
-                cached(cache.clone(), wide).genie(progress, GenieShape::default())
-            ];
-            scrollable(content)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default(),
-                ))
-                .width(300.0)
-                .height(60.0)
-                .into()
-        };
-
-        let now = Instant::now();
-        // Fully collapsed: nothing is drawn, and nothing is clickable.
-        let mut harness = Harness::new(Size::new(300.0, 60.0), build(0.0));
-        harness.frame(now);
-        assert_eq!(cache.record_count(), 0, "no one texture was recorded");
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(250, 20)[..3], &[255, 255, 255], "gone");
-        harness.click("go");
-        assert_eq!(harness.into_messages(), vec![]);
-
-        // Half way, scaled about the content's top-left corner at x = 100:
-        // the red covers half the height it did, and the button is drawn
-        // at half size from that corner, so its old centre is past its
-        // picture while the picture's centre is the button's own.
-        let mut harness = Harness::new(Size::new(300.0, 60.0), build(0.5));
-        harness.frame(now);
-        let mut find = iced_test::selector::Selector::find("go");
-        harness.operate(&mut find);
-        let iced_core::widget::operation::Outcome::Some(Some(target)) = find.finish() else {
-            panic!("no button on screen")
-        };
-        let bounds = target.visible_bounds().expect("the text is visible");
-        let shot = harness.screenshot(1.0);
-        assert_eq!(&shot.pixel(250, 10)[..3], &[255, 0, 0], "half height");
-        assert_eq!(&shot.pixel(250, 45)[..3], &[255, 255, 255], "not full");
-        harness.click_at(Point::new(
-            bounds.x + bounds.width * 0.9,
-            bounds.y + bounds.height * 0.9,
-        ));
-        assert_eq!(harness.into_messages(), vec![]);
-
-        let mut harness = Harness::new(Size::new(300.0, 60.0), build(0.5));
-        harness.frame(now);
-        harness.click_at(Point::new(
-            100.0 + (bounds.center_x() - 100.0) * 0.5,
-            bounds.center_y() * 0.5,
-        ));
-        assert_eq!(harness.into_messages(), vec![Message::Go]);
-    }
-
-    #[test]
-    fn a_cached_inside_a_scrollable_renders_without_panicking() {
-        use iced::widget::text;
-        let cache = TextureCache::new();
-        let tall: crate::Element<'_, ()> =
-            column((0..40).map(|i| text(format!("row {i}")).into())).into();
-        let mut harness = Harness::new(
-            Size::new(200.0, 100.0),
-            column![scrollable(cached(cache, tall)).height(50.0), text("below")],
-        );
-        harness.frame(Instant::now());
-    }
-}
+mod tests;

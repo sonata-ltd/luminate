@@ -1,9 +1,11 @@
 //! The [`Motion`] handle and its engine.
 
 use std::any::Any;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
@@ -13,8 +15,8 @@ use iced_core::time::Instant;
 use crate::key::{MotionKey, TrackKey};
 use crate::set::MotionSet;
 use crate::slots::Slots;
-use crate::structured::{Leaves, Published, Shared, Source, Structure, Working};
-use crate::track::{Curve, Phase, Step, Tier, Track};
+use crate::structured::{Shared, Source, Structure};
+use crate::track::{Curve, Phase, Tier, Track};
 use crate::transform::pose::{Start, TransformEnds};
 use crate::transform::{Interpolate, TransformList, TransformPose};
 use crate::value::{Anim, Animatable, Reading};
@@ -155,6 +157,11 @@ fn reuse_mismatch(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ALLOW_REUSE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Reports a key reused with a value of another shape or kind: a
 /// programming error, so a debug assertion and an error in the log. In
 /// release the caller then degrades as documented on [`Motion`]: the key is
@@ -164,8 +171,24 @@ fn report_reuse(key: MotionKey, mismatch: Mismatch) {
         Mismatch::Shape => "was reused with a different `Animatable` type",
         Mismatch::Kind => "was reused with another meaning (a plain track, or another transition)",
     };
-    debug_assert!(false, "{key:?} {message}");
+    #[cfg(test)]
+    let allowed = ALLOW_REUSE_IN_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let allowed = false;
+    debug_assert!(allowed, "{key:?} {message}");
     log::error!("{key:?} {message}; it is given a fresh track");
+}
+
+/// Removes any per-key segment or structured group owned by `key`, along with
+/// any structured leaf tracks still registered in `tracks`.
+fn remove_segment(
+    tracks: &mut HashMap<TrackKey, Arc<Track>>,
+    segments: &mut HashMap<MotionKey, SegmentState>,
+    key: MotionKey,
+) {
+    if let Some(SegmentState::Structured(old)) = segments.remove(&key) {
+        old.remove_leaves(tracks);
+    }
 }
 
 /// Per-key state shared by all handles, so retargets reach earlier handles.
@@ -183,13 +206,24 @@ impl SegmentState {
     }
 }
 
+struct TickClock {
+    last: Option<Instant>,
+    /// Uncapped elapsed wall-clock time since the engine's first tick:
+    /// advances by the true `now.saturating_duration_since(previous)` on
+    /// every tick with `now > previous`, never clipped by [`MAX_FRAME`].
+    wall_clock: Duration,
+}
+
 struct Engine {
     tracks: Mutex<HashMap<TrackKey, Arc<Track>>>,
     segments: Mutex<HashMap<MotionKey, SegmentState>>,
+    /// Monotonic id for newly created structured groups so leaves from a
+    /// replaced group can never collide with its replacement's ordinals.
+    next_group: AtomicU64,
     /// Counts `view()` builds. This is the garbage collector's clock. See
     /// [`GC_IDLE_BUILDS`].
     build: AtomicU64,
-    last_tick: Mutex<Option<Instant>>,
+    tick_clock: Mutex<TickClock>,
     /// The engine's own time, in nanoseconds: the sum of the frame times it
     /// has advanced its tracks by (each capped as they are). What a
     /// discrete change's switch instant is compared with (R4.8).
@@ -210,6 +244,15 @@ struct Engine {
     warned_two_hosts: AtomicBool,
 }
 
+impl Engine {
+    fn wall_clock(&self) -> Duration {
+        self.tick_clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wall_clock
+    }
+}
+
 /// A handle onto the animation engine.
 ///
 /// Cheap to clone. Keep one in application state and clone it wherever the
@@ -221,14 +264,14 @@ struct Engine {
 /// of another type (another number of components), or with another meaning
 /// — across a plain track and a transition, or across transitions whose
 /// ends are of different types ([`transition`](Self::transition) of one
-/// `Interpolate` type and of another, or a transition and
-/// [`transform`](Self::transform)) — is a programming error: a debug
-/// assertion, and an error in the log. In release the declaration is
-/// checked before the key's track is touched, and every mismatch takes the
-/// one path: the key is given a fresh track, as if it had never been seen.
-/// A handle on the old track keeps reading it as it was, in its own
-/// meaning — that track is never ticked or retargeted again — and
-/// [`get`](Self::get) of the other type finds nothing.
+/// `Interpolate` type and of another, or a transition and a
+/// [`TransformList`](crate::transform::TransformList)) — is a programming
+/// error: a debug assertion, and an error in the log. In release the
+/// declaration is checked before the key's track is touched, and every
+/// mismatch takes the one path: the key is given a fresh track, as if it
+/// had never been seen. A handle on the old track keeps reading it as it
+/// was, in its own meaning — that track is never ticked or retargeted
+/// again — and [`get`](Self::get) of the other type finds nothing.
 #[derive(Clone)]
 pub struct Motion(Arc<Engine>);
 
@@ -257,8 +300,12 @@ impl Motion {
         Self(Arc::new(Engine {
             tracks: Mutex::new(HashMap::new()),
             segments: Mutex::new(HashMap::new()),
+            next_group: AtomicU64::new(1),
             build: AtomicU64::new(0),
-            last_tick: Mutex::new(None),
+            tick_clock: Mutex::new(TickClock {
+                last: None,
+                wall_clock: Duration::ZERO,
+            }),
             clock: Arc::new(AtomicU64::new(0)),
             ticked: AtomicBool::new(false),
             was_moving: AtomicBool::new(false),
@@ -337,14 +384,14 @@ impl Motion {
     /// absent.
     ///
     /// Returns the track and whether this call created it.
-    fn track_for(&self, key: MotionKey, curve: Curve, initial: &[f32]) -> (Arc<Track>, bool) {
+    fn track_for(&self, key: MotionKey, curve: &Curve, initial: &[f32]) -> (Arc<Track>, bool) {
         let mut tracks = self
             .0
             .tracks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        self.track_in(&mut tracks, key, curve, initial, None)
+        self.track_in(&mut tracks, None, key, curve, initial, None)
     }
 
     /// [`track_for`](Self::track_for) on a map the caller has locked, for
@@ -353,14 +400,16 @@ impl Motion {
     ///
     /// A key whose track has another shape or meaning is reported and given
     /// a fresh track, which the returned flag says was created: the one
-    /// path every mismatch takes. The old track leaves the engine, so it is
-    /// never ticked again, and a handle that holds it keeps reading the
-    /// value it had, in its own meaning.
+    /// path every mismatch takes. The old track — along with any segment
+    /// state or structured leaf tracks belonging to the key — leaves the
+    /// engine immediately, so it is never ticked again, and a handle that
+    /// holds it keeps reading the value it had, in its own meaning.
     fn track_in(
         &self,
         tracks: &mut HashMap<TrackKey, Arc<Track>>,
+        segments: Option<&mut HashMap<MotionKey, SegmentState>>,
         key: MotionKey,
-        curve: Curve,
+        curve: &Curve,
         initial: &[f32],
         ends: Option<std::any::TypeId>,
     ) -> (Arc<Track>, bool) {
@@ -371,7 +420,19 @@ impl Motion {
                 // by its components, and feeding it this declaration would
                 // index past them. The old track stays with any handle that
                 // holds it, consistent with itself.
-                Some(mismatch) => report_reuse(key, mismatch),
+                Some(mismatch) => {
+                    report_reuse(key, mismatch);
+                    if let Some(segments) = segments {
+                        remove_segment(tracks, segments, key);
+                    } else {
+                        let mut segments = self
+                            .0
+                            .segments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        remove_segment(tracks, &mut segments, key);
+                    }
+                }
             }
         }
 
@@ -387,7 +448,9 @@ impl Motion {
         (track, true)
     }
 
-    /// Animates one property toward `target`.
+    /// Animates one property toward `target` with default options.
+    ///
+    /// Equivalent to [`to_with`](Self::to_with) with `T::Options::default()`.
     ///
     /// Idempotent: safe to call from `view()` on every rebuild. A track seen
     /// for the first time starts *at* `target` rather than animating in from
@@ -407,19 +470,44 @@ impl Motion {
     /// A structured value — a
     /// [`LengthPercentage`](crate::values::LengthPercentage), a
     /// [`TransformOrigin`](crate::transform::TransformOrigin), a
-    /// [`Gradient`](crate::gradient::Gradient) — animates number by number
-    /// the same way, under any curve: see [`Target`] and the design note's
-    /// R4 ("structured springs").
+    /// [`TransformList`](crate::transform::TransformList), a
+    /// [`Gradient`](crate::gradient::Gradient), a
+    /// [`FilterList`](crate::filter::FilterList) — animates through the same
+    /// method under any curve: see [`Target`].
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn to<T: Target>(&self, key: MotionKey, curve: Curve, target: T) -> Anim<T::Output> {
-        target.animate(self, key, curve)
+    pub fn to<T: Target>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        target: T,
+    ) -> Anim<T::Output> {
+        self.to_with(key, curve, target, T::Options::default())
+    }
+
+    /// Animates one property toward `target` with explicit per-target
+    /// `options` (such as a reference [`Size`] for [`TransformList`],
+    /// [`GradientAnimation`](crate::gradient::GradientAnimation) for
+    /// [`Gradient`](crate::gradient::Gradient), or
+    /// [`FilterAnimation`](crate::filter::FilterAnimation) for
+    /// [`FilterList`](crate::filter::FilterList)).
+    ///
+    /// See [`to`](Self::to) for the idempotency and lifetime contracts.
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn to_with<T: Target>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        target: T,
+        options: T::Options,
+    ) -> Anim<T::Output> {
+        target.animate(self, key, curve.borrow(), options)
     }
 
     /// [`to`](Self::to) for a value whose components are plain numbers.
     pub(crate) fn to_slots<T: Animatable>(
         &self,
         key: MotionKey,
-        curve: Curve,
+        curve: &Curve,
         target: T,
     ) -> Anim<T> {
         let goal = slots_of(target);
@@ -441,7 +529,7 @@ impl Motion {
     pub(crate) fn structured<T: Structure>(
         &self,
         key: MotionKey,
-        curve: Curve,
+        curve: &Curve,
         target: T,
     ) -> (Anim<T::Output>, Arc<Shared<T>>) {
         let mut tracks = self
@@ -456,6 +544,7 @@ impl Motion {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (anchor, created) = self.track_in(
             &mut tracks,
+            Some(&mut segments),
             key,
             curve,
             &[0.0],
@@ -467,66 +556,20 @@ impl Motion {
             .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
         let build = self.0.build.load(Ordering::Relaxed);
         let shared = if let Some(shared) = existing {
-            let mut working = crate::structured::lock(&shared);
-            let working = &mut *working;
-            let mut leaves = Leaves {
-                key,
-                curve,
-                build,
-                tier: shared.anchor.tier(),
-                clock: self.0.clock.load(Ordering::Relaxed),
-                map: &mut tracks,
-                tracks: &mut working.tracks,
-                free: &mut working.free,
-                salt: &mut working.salt,
-            };
-            T::prune(&mut working.state, &mut leaves);
-            // A changed curve alone is a retarget, as for a scalar track.
-            if working.curve != curve {
-                let skip = T::timelines(&working.state);
-                leaves.recurve(&skip);
-                T::restart_timelines(&mut working.state, &mut leaves);
-                working.curve = curve;
-            }
-            if working.target != target {
-                target.retarget(&mut working.state, &mut leaves);
-                working.target = target;
-            }
-            shared.publish(working);
+            shared.update(curve, target, build, &mut tracks);
             Arc::clone(&shared)
         } else {
-            let mut list = Vec::new();
-            let mut free = Vec::new();
-            let mut salt = 0;
-            let mut leaves = Leaves {
+            let group = self.0.next_group.fetch_add(1, Ordering::Relaxed);
+            let shared = Shared::create(
                 key,
+                group,
                 curve,
-                build,
-                tier: None,
-                clock: self.0.clock.load(Ordering::Relaxed),
-                map: &mut tracks,
-                tracks: &mut list,
-                free: &mut free,
-                salt: &mut salt,
-            };
-            let state = target.rest(&mut leaves);
-            let working = Working {
-                state,
                 target,
-                curve,
-                tracks: list,
-                free,
-                salt,
-            };
-            let shared = Arc::new(Shared {
-                published: ArcSwap::from_pointee(Published {
-                    state: working.state.clone(),
-                    tracks: working.tracks.clone().into(),
-                }),
-                working: Mutex::new(working),
-                anchor: Arc::clone(&anchor),
-                clock: Arc::clone(&self.0.clock),
-            });
+                build,
+                Arc::clone(&anchor),
+                Arc::clone(&self.0.clock),
+                &mut tracks,
+            );
             let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
             shared
         };
@@ -553,8 +596,13 @@ impl Motion {
     ///
     /// [`to`]: Self::to
     #[must_use = "the animated twin is what widgets read; discarding it leaves tracks nothing binds"]
-    pub fn to_set<S: MotionSet>(&self, key: MotionKey, curve: Curve, target: S) -> S::Animated {
-        target.bind(self, key, curve)
+    pub fn to_set<S: MotionSet>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        target: S,
+    ) -> S::Animated {
+        target.bind(self, key, curve.borrow())
     }
 
     /// Restarts a property at `from` and animates it to `to`, discarding any
@@ -572,7 +620,14 @@ impl Motion {
     ///
     /// [`to`]: Self::to
     /// [`get`]: Self::get
-    pub fn play<T: Animatable>(&self, key: MotionKey, curve: Curve, from: T, to: T) -> Anim<T> {
+    pub fn play<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        from: T,
+        to: T,
+    ) -> Anim<T> {
+        let curve = curve.borrow();
         let (start, goal) = (slots_of(from), slots_of(to));
         let (track, _) = self.track_for(key, curve, &start);
 
@@ -589,9 +644,10 @@ impl Motion {
     /// blending its two ends itself ([`Interpolate`]).
     ///
     /// This is how a value whose blend is not per number is animated: one
-    /// whose interpolation follows rules of its own. A transform list has
-    /// its own form of this, [`transform`](Self::transform), since its blend
-    /// also needs the box it transforms.
+    /// whose interpolation follows rules of its own. A
+    /// [`TransformList`](crate::transform::TransformList) animates through
+    /// [`to`](Self::to) / [`to_with`](Self::to_with) (yielding a
+    /// [`TransformPose`]), since its blend also needs the box it transforms.
     ///
     /// Idempotent like [`to`]: safe to call from `view()` on every rebuild.
     /// A key seen for the first time rests at `target`. A `target` that
@@ -615,12 +671,12 @@ impl Motion {
     /// blended list; keep the list short.
     ///
     /// Reusing a key of another transition type (or of a
-    /// [`transform`](Self::transform)), or a key of a plain track ([`to`],
-    /// [`play`], [`enter`], [`retire`]) — or the other way round — is a
-    /// programming error: a debug assertion and an error in the log. In
-    /// release the transition takes the key over with a fresh progress
-    /// track and its ends reset to `target`; see [`Motion`]'s "Reusing a
-    /// key".
+    /// [`TransformList`](crate::transform::TransformList)), or a key of a
+    /// plain track ([`to`], [`play`], [`enter`], [`retire`]) — or the other
+    /// way round — is a programming error: a debug assertion and an error in
+    /// the log. In release the transition takes the key over with a fresh
+    /// progress track and its ends reset to `target`; see [`Motion`]'s
+    /// "Reusing a key".
     ///
     /// [`to`]: Self::to
     /// [`play`]: Self::play
@@ -630,9 +686,10 @@ impl Motion {
     pub fn transition<T: Interpolate + PartialEq>(
         &self,
         key: MotionKey,
-        curve: Curve,
+        curve: impl Borrow<Curve>,
         target: T,
     ) -> Anim<T> {
+        let curve = curve.borrow();
         let (fresh, compare) = (target.clone(), target.clone());
         let (track, segment) = self.ended_track(
             key,
@@ -684,58 +741,13 @@ impl Motion {
         })
     }
 
-    /// Animates a transform toward `target` the way a CSS `transition` on
-    /// `transform` does.
-    ///
-    /// Like [`transition`](Self::transition) — a progress from 0 to 1 under
-    /// `curve`, idempotent in `view()`, every handle reading one pair of ends
-    /// — except that a transform cannot be blended without the box it
-    /// transforms: its percentages, and the matrix a mismatched pair blends
-    /// through, depend on the box's size. The handle therefore yields a
-    /// [`TransformPose`], which the widget that knows the box
-    /// [resolves](TransformPose::resolve).
-    ///
-    /// A `target` that differs from the last one interrupts the transition.
-    /// The pose it had reached becomes the new start, with every function
-    /// that blended as a function kept as authored (percentages, whole turns)
-    /// and only a remainder that blended as a matrix resolved; the new
-    /// target is kept as authored, and the history before the interruption
-    /// is discarded. That snapshot needs a box only when such a remainder
-    /// holds a percentage; it is then taken against the first box a resolve
-    /// brings, or against the box given to
-    /// [`transform_in`](Self::transform_in).
-    ///
-    /// The resize contract: an interrupted transition starts from its
-    /// resolved pose at interruption; its new authored target continues to
-    /// resolve against the current reference box.
-    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn transform(
+    /// Animates a transform toward `target` with optional `reference` box;
+    /// invoked through [`Target`] for [`TransformList`] ([`to`](Self::to) /
+    /// [`to_with`](Self::to_with)).
+    pub(crate) fn transform_with(
         &self,
         key: MotionKey,
-        curve: Curve,
-        target: TransformList,
-    ) -> Anim<TransformPose> {
-        self.transform_with(key, curve, target, None)
-    }
-
-    /// [`transform`](Self::transform), with the reference box the transform
-    /// is drawn in known now: an interruption is resolved against it at
-    /// once.
-    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn transform_in(
-        &self,
-        key: MotionKey,
-        curve: Curve,
-        target: TransformList,
-        reference: Size,
-    ) -> Anim<TransformPose> {
-        self.transform_with(key, curve, target, Some(reference))
-    }
-
-    fn transform_with(
-        &self,
-        key: MotionKey,
-        curve: Curve,
+        curve: &Curve,
         target: TransformList,
         reference: Option<Size>,
     ) -> Anim<TransformPose> {
@@ -779,7 +791,7 @@ impl Motion {
 
     /// A one-component progress track for `key` and the two ends it blends,
     /// kept together: what [`transition`](Self::transition) and
-    /// [`transform`](Self::transform) are made of.
+    /// [`TransformList`] targets are made of.
     ///
     /// A new key gets `fresh(run)`. An existing one whose ends are
     /// `changed` restarts its progress at 0 under `curve`, and the ends
@@ -791,7 +803,7 @@ impl Motion {
     fn ended_track<S: Send + Sync + 'static>(
         &self,
         key: MotionKey,
-        curve: Curve,
+        curve: &Curve,
         fresh: impl FnOnce(u64) -> S,
         changed: impl FnOnce(&S) -> bool,
         with_rest: impl FnOnce(&S, f32) -> S,
@@ -816,6 +828,7 @@ impl Motion {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (track, created) = self.track_in(
             &mut tracks,
+            Some(&mut segments),
             key,
             curve,
             &declared,
@@ -874,13 +887,20 @@ impl Motion {
     ///
     /// [`to`]: Self::to
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn enter<T: Animatable>(&self, key: MotionKey, curve: Curve, from: T, to: T) -> Anim<T> {
-        let requested = curve;
-        let curve = curve.once();
+    pub fn enter<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        from: T,
+        to: T,
+    ) -> Anim<T> {
+        let curve = curve.borrow();
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
         let (start, goal) = (slots_of(from), slots_of(to));
 
-        let (track, created) = self.track_for(key, curve, &start);
-        if !requested.repetition().is_once() {
+        let (track, created) = self.track_for(key, &curve, &start);
+        if ignored_repeat {
             track.warn_ignored_repeat();
         }
 
@@ -888,9 +908,9 @@ impl Motion {
 
         if created {
             track.set_phase(Phase::Entering);
-            track.restart(curve, &start, &goal);
+            track.restart(&curve, &start, &goal);
         } else {
-            track.retarget(curve, &goal);
+            track.retarget(&curve, &goal);
             // A rebuild mid-entrance keeps `Entering`; only an exit is cancelled.
             if track.phase() == Phase::Exiting {
                 track.set_phase(Phase::Present);
@@ -916,19 +936,25 @@ impl Motion {
     ///
     /// [`presence`]: Self::presence
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn retire<T: Animatable>(&self, key: MotionKey, curve: Curve, to: T) -> Anim<T> {
-        let requested = curve;
-        let curve = curve.once();
+    pub fn retire<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        to: T,
+    ) -> Anim<T> {
+        let curve = curve.borrow();
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
         let goal = slots_of(to);
 
-        let (track, _) = self.track_for(key, curve, &goal);
-        if !requested.repetition().is_once() {
+        let (track, _) = self.track_for(key, &curve, &goal);
+        if ignored_repeat {
             track.warn_ignored_repeat();
         }
 
         track.touch();
         track.set_phase(Phase::Exiting);
-        track.retarget(curve, &goal);
+        track.retarget(&curve, &goal);
 
         // An unseen key rests at `to` already; that is not a missing host.
         if !track.is_settled() {
@@ -1039,23 +1065,30 @@ impl Motion {
         }
 
         let dt = {
-            let mut last = self
+            let mut clock = self
                 .0
-                .last_tick
+                .tick_clock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            match *last {
+            match clock.last {
                 // A repeated or older timestamp advances nothing. Two redraws
                 // can legitimately share an instant; it is not a diagnostic.
-                Some(previous) if now <= previous => return self.pending_status(),
+                Some(previous) if now <= previous => {
+                    drop(clock);
+                    let status = self.pending_status();
+                    self.0.was_moving.store(status.animating, Ordering::Relaxed);
+                    return status;
+                }
                 Some(previous) => {
-                    *last = Some(now);
-                    now.saturating_duration_since(previous)
+                    let raw = now.saturating_duration_since(previous);
+                    clock.last = Some(now);
+                    clock.wall_clock = clock.wall_clock.saturating_add(raw);
+                    raw
                 }
                 None => {
-                    *last = Some(now);
-                    std::time::Duration::ZERO
+                    clock.last = Some(now);
+                    Duration::ZERO
                 }
             }
         };
@@ -1088,26 +1121,50 @@ impl Motion {
             return status;
         }
 
-        let tracks = self
+        let mut tracks = self
             .0
             .tracks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut status = TickStatus::default();
+        let mut settled_parents: Vec<MotionKey> = Vec::new();
 
-        for track in tracks.values() {
-            match track.tick(dt) {
-                Step::Settled => {}
-                Step::Holding => status.animating = true,
-                Step::Moved => {
-                    status.animating = true;
-                    let layout = track.tier() == Some(Tier::Layout);
-                    // Unmarked reads as Paint: a redraw, never a relayout.
-                    status.layout_invalid |= layout;
-                    if layout && track.is_forever() {
-                        track.warn_forever_layout();
-                    }
+        for (&track_key, track) in tracks.iter() {
+            let step = track.tick(dt);
+            status.animating |= step.animating;
+            if step.settled
+                && let TrackKey::Leaf { parent, .. } = track_key
+                && !settled_parents.contains(&parent)
+            {
+                settled_parents.push(parent);
+            }
+            if step.changed {
+                let layout = track.tier() == Some(Tier::Layout);
+                // Unmarked reads as Paint: a redraw, never a relayout.
+                status.layout_invalid |= layout;
+                if layout && track.is_forever() {
+                    track.warn_forever_layout();
                 }
+            }
+        }
+
+        if !settled_parents.is_empty() {
+            let segments = self
+                .0
+                .segments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let build = self.0.build.load(Ordering::Relaxed);
+            let clock = self.0.clock.load(Ordering::Relaxed);
+            let mut pruned_any = false;
+            for parent in settled_parents {
+                if let Some(SegmentState::Structured(group)) = segments.get(&parent) {
+                    pruned_any |= group.prune(&mut tracks, build, clock);
+                }
+            }
+            drop(segments);
+            if pruned_any && status.animating {
+                status.animating = tracks.values().any(|track| !track.is_settled());
             }
         }
 
@@ -1218,6 +1275,19 @@ impl Motion {
         }
     }
 
+    /// Returns the uncapped wall-clock time elapsed since the engine's first
+    /// [`tick`](Self::tick).
+    ///
+    /// Unlike the per-frame step fed to springs (which caps hitches at
+    /// `MAX_FRAME` and pauses across idle stretches), this clock advances by
+    /// the true `now.saturating_duration_since(previous)` on every forward
+    /// tick, keeping timeline-driven animations such as CSS `@keyframes`
+    /// aligned with real elapsed time.
+    #[must_use]
+    pub fn wall_clock(&self) -> Duration {
+        self.0.wall_clock()
+    }
+
     /// Returns the number of live tracks. Intended for demos and diagnostics.
     #[must_use]
     pub fn track_count(&self) -> usize {
@@ -1227,26 +1297,48 @@ impl Motion {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
+
+    /// Returns the number of per-key segment / structured-group entries.
+    #[cfg(test)]
+    pub(crate) fn segment_count(&self) -> usize {
+        self.0
+            .segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
 }
 
-/// A value [`Motion::to`] animates: every [`Animatable`] (component by
-/// component, on one track) and the structured values (leaf by leaf, R4):
+/// A value [`Motion::to`] / [`Motion::to_with`] animates: every [`Animatable`]
+/// (component by component, on one track), [`TransformList`], and the
+/// structured values (leaf by leaf, R4):
 /// [`LengthPercentage`](crate::values::LengthPercentage),
-/// [`TransformOrigin`](crate::transform::TransformOrigin) and
-/// [`Gradient`](crate::gradient::Gradient).
+/// [`TransformOrigin`](crate::transform::TransformOrigin),
+/// [`Gradient`](crate::gradient::Gradient), and
+/// [`FilterList`](crate::filter::FilterList).
 pub trait Target: Clone + 'static {
     /// What the handle reads.
     type Output: Clone + 'static;
 
-    /// Declares the animation; see [`Motion::to`].
+    /// Optional per-declaration settings (defaults to `()` when none apply).
+    type Options: Default;
+
+    /// Declares the animation with `options`; see [`Motion::to_with`].
     #[doc(hidden)]
-    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<Self::Output>;
+    fn animate(
+        self,
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        options: Self::Options,
+    ) -> Anim<Self::Output>;
 }
 
 impl<T: Animatable> Target for T {
     type Output = T;
+    type Options = ();
 
-    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<T> {
+    fn animate(self, motion: &Motion, key: MotionKey, curve: &Curve, (): ()) -> Anim<T> {
         motion.to_slots(key, curve, self)
     }
 }
@@ -1365,8 +1457,8 @@ mod tests {
         let key = key!();
         let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(500));
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
 
         let _ = clock.run(16); // ~0.25s
 
@@ -1390,8 +1482,8 @@ mod tests {
         let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(200))
             .delayed(Duration::from_millis(300));
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
 
         let _ = clock.run(12); // ~0.2s, still inside the delay
 
@@ -1686,10 +1778,10 @@ mod tests {
         let slow = Curve::spring(SpringParams::new(0.0, Duration::from_millis(600)));
         let fast = Curve::spring(SpringParams::new(0.0, Duration::from_millis(200)));
 
-        let _ = m.to(key, slow, 0.0_f32);
-        let _ = m.to(key, slow, 100.0_f32);
+        let _ = m.to(key, &slow, 0.0_f32);
+        let _ = m.to(key, &slow, 100.0_f32);
         let _ = clock.run(6);
-        let before = m.to(key, slow, 100.0_f32).get();
+        let before = m.to(key, &slow, 100.0_f32).get();
         assert!(before > 0.0 && before < 100.0);
 
         // Same target, different tuning: must not snap velocity to zero.
@@ -1766,11 +1858,11 @@ mod tests {
         use crate::track::Track;
         use std::any::TypeId;
         let (scalar, list) = (Some(TypeId::of::<f32>()), Some(TypeId::of::<String>()));
-        let pair = Track::new(FAST, &[1.0, 2.0], None, 0);
+        let pair = Track::new(&FAST, &[1.0, 2.0], None, 0);
         assert_eq!(reuse_mismatch(&pair, 2, None), None);
         assert_eq!(reuse_mismatch(&pair, 1, None), Some(Mismatch::Shape));
         assert_eq!(reuse_mismatch(&pair, 2, scalar), Some(Mismatch::Kind));
-        let progress = Track::new(FAST, &[0.0], scalar, 0);
+        let progress = Track::new(&FAST, &[0.0], scalar, 0);
         assert_eq!(reuse_mismatch(&progress, 1, scalar), None);
         assert_eq!(reuse_mismatch(&progress, 1, None), Some(Mismatch::Kind));
         // The progress of transitions of different end types.
@@ -1875,8 +1967,8 @@ mod tests {
             let before = old.get();
             assert!(before.0 > 0.0 && before.0 < 100.0, "{before:?}");
             let turn = |d: f32| TransformList::new().rotate(iced_core::Degrees(d));
-            let _ = m.transform(k, LINEAR, turn(10.0));
-            let _ = m.transform(k, LINEAR, turn(80.0));
+            let _ = m.to(k, LINEAR, turn(10.0));
+            let _ = m.to(k, LINEAR, turn(80.0));
             let _ = clock.run(3);
             assert_eq!(
                 old.get(),
@@ -1932,8 +2024,8 @@ mod tests {
 
             let (m, k) = (Motion::new(), key!());
             let mut clock = FrameClock::new(&m);
-            let _ = m.transform(k, LINEAR, turn(0.0));
-            let transform = m.transform(k, LINEAR, turn(90.0));
+            let _ = m.to(k, LINEAR, turn(0.0));
+            let transform = m.to(k, LINEAR, turn(90.0));
             let _ = clock.run(2);
             let kept = transform.get().resolve(Size::new(1.0, 1.0));
             let _ = m.transition(k, LINEAR, Scalar(1.0));
@@ -1949,7 +2041,7 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             declare_size(&m, k);
             let list = TransformList::new().rotate(iced_core::Degrees(5.0));
-            let value = m.transform(k, LINEAR, list.clone());
+            let value = m.to(k, LINEAR, list.clone());
             let _ = clock.run_until_settled();
             assert_eq!(value.get().resolve(Size::new(1.0, 1.0)), list);
             // And back to a plain value of yet another shape.
@@ -2100,8 +2192,8 @@ mod tests {
         let key = key!();
         let curve = FAST.delayed(Duration::from_millis(300));
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
         value.mark_tier(Tier::Layout);
 
         let _ = clock.run(1); // starts the clock
@@ -2235,8 +2327,8 @@ mod tests {
         let key = key!();
         let curve = FAST.delayed(Duration::from_millis(100));
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
         let _ = clock.run(1);
         let _ = clock.run(12); // ~100 ms delay burnt, then ~100 ms of motion
         let moving = value.get();
@@ -2246,16 +2338,16 @@ mod tests {
         // curve, retargeted at the same moment.
         let rest = Motion::new();
         let mut rest_clock = FrameClock::new(&rest);
-        let _ = rest.to(key, curve, moving);
+        let _ = rest.to(key, &curve, moving);
         let _ = rest_clock.run(1); // start the clock first, so both see the same elapsed time
-        let from_rest = rest.to(key, curve, 0.0_f32);
+        let from_rest = rest.to(key, &curve, 0.0_f32);
         // This engine has been sitting at rest, so its next frame only
         // restarts the clock, while `m` has been animating without a break.
         // Spending that frame here leaves both advancing frame for frame.
         let _ = rest_clock.run(1);
 
         // Retarget mid-flight: the pose holds for the delay…
-        let _ = m.to(key, curve, 0.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
         let _ = clock.run(3);
         let _ = rest_clock.run(3);
         assert_eq!(value.get(), moving, "held during the new delay");
@@ -2284,8 +2376,8 @@ mod tests {
         let key = key!();
         let curve = Curve::ease(crate::Easing::Custom(quadratic), Duration::from_millis(500));
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
         let _ = clock.run(1);
         let _ = clock.run(8);
         let mid = value.get();
@@ -2308,8 +2400,8 @@ mod tests {
         let key = key!();
         let curve = Curve::ease(crate::Easing::Linear, Duration::ZERO);
 
-        let _ = m.to(key, curve, 0.0_f32);
-        let value = m.to(key, curve, 100.0_f32);
+        let _ = m.to(key, &curve, 0.0_f32);
+        let value = m.to(key, &curve, 100.0_f32);
         let _ = clock.run(1);
         let _ = clock.run(1);
         assert_eq!(value.get(), 100.0);
@@ -2430,6 +2522,252 @@ mod tests {
         assert_eq!(m.track_count(), 1, "asking about a key touches it");
     }
 
+    #[test]
+    fn a_repeated_timestamp_updates_was_moving_when_motion_starts() {
+        let m = Motion::new();
+        let key = key!();
+        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+
+        let _ = m.to(key, &linear, 0.0_f32);
+        let t0 = Instant::now();
+
+        // Pass 1 at `t0`: everything is idle, so `was_moving` is `false`.
+        let idle = m.tick(t0);
+        assert!(!idle.animating);
+
+        // Pass 2 at the same `t0` (e.g. a second `RedrawRequested` pass after
+        // a widget starts an animation): must mark the engine as moving so the
+        // next frame advances instead of stalling for one frame with `dt = 0`.
+        let value = m.to(key, &linear, 100.0_f32);
+        let started = m.tick(t0);
+        assert!(started.animating);
+        assert_eq!(value.get(), 0.0);
+
+        let next = m.tick(t0 + Duration::from_millis(50));
+        assert!(next.animating);
+        assert!(
+            (value.get() - 50.0).abs() < 1e-3,
+            "the first frame after pass 2 must advance immediately, got {}",
+            value.get()
+        );
+    }
+
+    #[test]
+    fn a_repeated_timestamp_clears_was_moving_when_motion_stops() {
+        let m = Motion::new();
+        let key = key!();
+        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+
+        let _ = m.to(key, &linear, 0.0_f32);
+        let value = m.to(key, &linear, 100.0_f32);
+        let t0 = Instant::now();
+        let _ = m.tick(t0);
+        let moving = m.tick(t0 + Duration::from_millis(16));
+        assert!(moving.animating);
+        let stopped_at = value.get();
+        assert!(stopped_at > 0.0 && stopped_at < 100.0);
+
+        // Pass 2 at the same timestamp retargets the track to rest where it
+        // stands: `was_moving` must drop back to `false`.
+        let _ = m.to(key, &linear, stopped_at);
+        let resting = m.tick(t0 + Duration::from_millis(16));
+        assert!(!resting.animating);
+
+        // Seconds later a new animation begins: the idle gap must restart the
+        // clock rather than charging `MAX_FRAME` to its first frame.
+        let later = t0 + Duration::from_secs(5);
+        let restarted = m.to(key, &linear, stopped_at + 100.0);
+        let first = m.tick(later);
+        assert!(first.animating);
+        assert_eq!(
+            restarted.get(),
+            stopped_at,
+            "idle time after pass 2 settled must not be charged to the new animation"
+        );
+    }
+
+    #[test]
+    fn settling_on_frame_k_invalidates_layout_without_requesting_another_frame() {
+        // Eased layout-tier track: lands on 100.0 on the exact 50 ms frame.
+        let m = Motion::new();
+        let key = key!();
+        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(50));
+        let _ = m.to(key, &linear, 0.0_f32);
+        let value = m.to(key, &linear, 100.0_f32);
+        value.mark_tier(Tier::Layout);
+
+        let t0 = Instant::now();
+        let start = m.tick(t0);
+        assert!(start.animating);
+        assert!(!start.layout_invalid);
+
+        let mid = m.tick(t0 + Duration::from_millis(25));
+        assert!(mid.animating);
+        assert!(mid.layout_invalid);
+        assert!((value.get() - 50.0).abs() < 1e-3);
+
+        // Frame K: publishes the final value (100.0) and settles at once.
+        let settled = m.tick(t0 + Duration::from_millis(50));
+        assert_eq!(value.get(), 100.0);
+        assert!(!value.is_animating());
+        assert!(
+            settled.layout_invalid,
+            "layout must still be invalidated on the frame the final value is published"
+        );
+        assert!(
+            !settled.animating,
+            "no extra frame K+1 should be requested once the track has settled"
+        );
+
+        let after = m.tick(t0 + Duration::from_millis(66));
+        assert!(!after.animating);
+        assert!(!after.layout_invalid);
+
+        // Spring layout-tier track: likewise settles with `layout_invalid` true
+        // and `animating` false on the final snapping frame.
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let spring_key = key!();
+        let _ = m.to(spring_key, FAST, 0.0_f32);
+        let spring_val = m.to(spring_key, FAST, 100.0_f32);
+        spring_val.mark_tier(Tier::Layout);
+
+        let mut prev = spring_val.get();
+        let final_status = loop {
+            let status = clock.run(1);
+            if !status.animating {
+                break status;
+            }
+            prev = spring_val.get();
+        };
+        assert_eq!(spring_val.get(), 100.0);
+        assert_ne!(
+            prev, 100.0,
+            "the spring should have snapped from an in-flight value onto 100.0"
+        );
+        assert!(final_status.layout_invalid);
+        assert!(!final_status.animating);
+
+        // Paint-tier track settling on frame K neither invalidates layout nor
+        // asks for frame K+1.
+        let m = Motion::new();
+        let paint_key = key!();
+        let _ = m.to(paint_key, &linear, 0.0_f32);
+        let paint_val = m.to(paint_key, &linear, 100.0_f32);
+        paint_val.mark_tier(Tier::Paint);
+        let _ = m.tick(t0);
+        let _ = m.tick(t0 + Duration::from_millis(25));
+        let paint_settled = m.tick(t0 + Duration::from_millis(50));
+        assert_eq!(paint_val.get(), 100.0);
+        assert!(!paint_settled.animating);
+        assert!(!paint_settled.layout_invalid);
+    }
+
+    #[test]
+    fn changing_curve_or_delay_on_a_settled_spring_does_not_wake_it() {
+        let bouncy = Curve::spring(SpringParams::new(0.4, Duration::from_millis(400)));
+        let delayed = bouncy.delayed(Duration::from_millis(500));
+
+        // 1. Freshly created spring resting at its target.
+        let m = Motion::new();
+        let k = key!();
+        let _ = m.to(k, FAST, 42.0_f32);
+        let value = m.to(k, &delayed, 42.0_f32);
+        assert!(!value.is_animating(), "a resting spring must stay settled");
+        assert_eq!(value.get(), 42.0);
+        // Must not trigger `note_started()` / missing-host warning either.
+        for _ in 0..4 {
+            m.end_build();
+        }
+        assert!(
+            !m.never_ticked_stale(),
+            "retargeting a settled spring to its current pose must not note an animation start"
+        );
+        let status = m.tick(Instant::now());
+        assert!(!status.animating);
+        assert!(!status.layout_invalid);
+
+        // 2. Spring that animated and settled, then receives a new curve/delay
+        // for the same target.
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let _ = m.to(k, FAST, 0.0_f32);
+        let value = m.to(k, FAST, 100.0_f32);
+        let _ = clock.run_until_settled();
+        assert_eq!(value.get(), 100.0);
+        assert!(!value.is_animating());
+
+        let retuned = m.to(k, &delayed, 100.0_f32);
+        assert!(
+            !retuned.is_animating(),
+            "changing curve and delay on a settled spring must not wake it"
+        );
+        let idle = clock.run(1);
+        assert!(
+            !idle.animating,
+            "zero wake or delay frames should be burned"
+        );
+        assert!(!idle.layout_invalid);
+        assert_eq!(retuned.get(), 100.0);
+
+        // 3. The updated curve and delay do take effect once the target changes.
+        let moved = m.to(k, &delayed, 200.0_f32);
+        assert!(moved.is_animating());
+        let _ = clock.run(1); // restart clock
+        let _ = clock.run(5); // ~83 ms, well inside the 500 ms delay
+        assert_eq!(moved.get(), 100.0, "new delay applies to the real move");
+        let _ = clock.run_until_settled();
+        assert_eq!(moved.get(), 200.0);
+    }
+
+    #[test]
+    fn a_moving_spring_retargeted_to_its_current_position_keeps_momentum() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let bouncy = Curve::spring(SpringParams::new(0.3, Duration::from_millis(300)));
+
+        let _ = m.to(k, FAST, 0.0_f32);
+        let value = m.to(k, FAST, 100.0_f32);
+        let _ = clock.run(1);
+        let _ = clock.run(3);
+        let mid = value.get();
+        assert!(mid > 0.0 && mid < 100.0, "in flight: {mid}");
+
+        // Retarget to the exact current position with a different spring curve:
+        // it still has velocity, so it must NOT snap settled at `mid`.
+        let retargeted = m.to(k, bouncy, mid);
+        assert!(
+            retargeted.is_animating(),
+            "a moving spring passing through its target still carries velocity"
+        );
+        let _ = clock.run(1);
+        assert!(
+            retargeted.get() > mid,
+            "momentum carries it past {mid}: {}",
+            retargeted.get()
+        );
+        let _ = clock.run_until_settled();
+        assert_eq!(retargeted.get(), mid);
+    }
+
+    #[test]
+    fn a_settled_spring_retargeted_within_settling_tolerance_still_lands_on_target() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+
+        let _ = m.to(k, FAST, 0.0_f32);
+        // 0.0001 is smaller than `Spring::tolerance()` (5e-4), so `is_settled()`
+        // is already true, yet `current != goal`: the track must still publish
+        // the new target rather than staying stuck at 0.0.
+        let value = m.to(k, FAST, 0.0001_f32);
+        assert!(value.is_animating());
+        let _ = clock.run_until_settled();
+        assert_eq!(value.get(), 0.0001_f32);
+    }
+
     mod transition {
         use std::time::Duration;
 
@@ -2458,7 +2796,7 @@ mod tests {
         #[test]
         fn a_new_key_rests_at_its_target() {
             let m = Motion::new();
-            let value = m.transform(key!(), LINEAR, rotate(30.0));
+            let value = m.to(key!(), LINEAR, rotate(30.0));
             assert!(!value.is_animating());
             assert_eq!(value.get().resolve(BOX), rotate(30.0));
             assert_eq!(value.target().resolve(BOX), rotate(30.0));
@@ -2469,8 +2807,8 @@ mod tests {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let k = key!();
-            let _ = m.transform(k, LINEAR, rotate(0.0));
-            let value = m.transform(k, LINEAR, rotate(90.0));
+            let _ = m.to(k, LINEAR, rotate(0.0));
+            let value = m.to(k, LINEAR, rotate(90.0));
             assert!(value.is_animating());
             assert_eq!(value.target().resolve(BOX), rotate(90.0));
             assert!(
@@ -2491,11 +2829,11 @@ mod tests {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let k = key!();
-            let _ = m.transform(k, LINEAR, rotate(0.0));
-            let first = m.transform(k, LINEAR, rotate(90.0));
+            let _ = m.to(k, LINEAR, rotate(0.0));
+            let first = m.to(k, LINEAR, rotate(90.0));
             let _ = clock.run(2);
             let before = angle(&first.get().resolve(BOX));
-            let again = m.transform(k, LINEAR, rotate(90.0));
+            let again = m.to(k, LINEAR, rotate(90.0));
             assert_eq!(angle(&again.get().resolve(BOX)), before, "no restart");
         }
 
@@ -2504,13 +2842,13 @@ mod tests {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let k = key!();
-            let _ = m.transform(k, LINEAR, rotate(0.0));
+            let _ = m.to(k, LINEAR, rotate(0.0));
             // Kept across rebuilds, as a widget's state would keep it.
-            let held = m.transform(k, LINEAR, rotate(100.0));
+            let held = m.to(k, LINEAR, rotate(100.0));
             let _ = clock.run(3);
             let before = angle(&held.get().resolve(BOX));
 
-            let fresh = m.transform(k, LINEAR, rotate(-50.0));
+            let fresh = m.to(k, LINEAR, rotate(-50.0));
             assert!(
                 (angle(&held.get().resolve(BOX)) - before).abs() < 1e-3,
                 "the old handle does not jump on the retarget frame"
@@ -2541,8 +2879,8 @@ mod tests {
             let k = key!();
             let from = TransformList::new().rotate(Degrees(10.0));
             let to = TransformList::new().skew_x(Degrees(20.0));
-            let _ = m.transform(k, LINEAR, from.clone());
-            let value = m.transform(k, LINEAR, to.clone());
+            let _ = m.to(k, LINEAR, from.clone());
+            let value = m.to(k, LINEAR, to.clone());
             let _ = clock.run(3);
             assert!(
                 matches!(
@@ -2560,7 +2898,7 @@ mod tests {
         fn the_handle_marks_its_progress_and_keeps_its_ends_alive() {
             let m = Motion::new();
             let k = key!();
-            let value = m.transform(k, LINEAR, rotate(5.0));
+            let value = m.to(k, LINEAR, rotate(5.0));
             value.mark_tier(Tier::Composite);
             assert_eq!(value.tier(), Some(Tier::Composite));
 
@@ -2575,7 +2913,7 @@ mod tests {
             m.collect();
             assert_eq!(m.track_count(), 0);
             // A collected key starts afresh, at rest.
-            let again = m.transform(k, LINEAR, rotate(7.0));
+            let again = m.to(k, LINEAR, rotate(7.0));
             assert!(!again.is_animating());
             assert_eq!(again.get().resolve(BOX), rotate(7.0));
         }
@@ -2590,7 +2928,7 @@ mod tests {
             let m = Motion::new();
             let k = key!();
             let _ = m.to(k, LINEAR, 99.0_f32);
-            let _ = m.transform(k, LINEAR, rotate(5.0));
+            let _ = m.to(k, LINEAR, rotate(5.0));
         }
 
         /// And the other way round: a transition's progress is not a value
@@ -2601,7 +2939,7 @@ mod tests {
         fn a_transition_key_reused_for_a_plain_track_is_caught() {
             let m = Motion::new();
             let k = key!();
-            let _ = m.transform(k, LINEAR, rotate(5.0));
+            let _ = m.to(k, LINEAR, rotate(5.0));
             let _ = m.to(k, LINEAR, 99.0_f32);
         }
 
@@ -2614,7 +2952,7 @@ mod tests {
             let m = Motion::new();
             let k = key!();
             let _ = m.transition(k, LINEAR, crate::transform::TransformOrigin::TOP_LEFT);
-            let _ = m.transform(k, LINEAR, rotate(5.0));
+            let _ = m.to(k, LINEAR, rotate(5.0));
         }
 
         /// In release the transition takes the key over, resting at its
@@ -2626,9 +2964,9 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let k = key!();
             let _ = m.to(k, LINEAR, 99.0_f32);
-            let value = m.transform(k, LINEAR, rotate(5.0));
+            let value = m.to(k, LINEAR, rotate(5.0));
             assert_eq!(value.get().resolve(BOX), rotate(5.0));
-            let value = m.transform(k, LINEAR, rotate(15.0));
+            let value = m.to(k, LINEAR, rotate(15.0));
             let _ = clock.run_until_settled();
             assert_eq!(value.get().resolve(BOX), rotate(15.0));
         }
@@ -2643,8 +2981,8 @@ mod tests {
 
             let m = Motion::new();
             let k = key!();
-            let _ = m.transform(k, LINEAR, rotate(42.0));
-            let handle = m.transform(k, LINEAR, rotate(100.0));
+            let _ = m.to(k, LINEAR, rotate(42.0));
+            let handle = m.to(k, LINEAR, rotate(100.0));
             let done = Arc::new(AtomicBool::new(false));
             let reader = {
                 let (handle, done) = (handle.clone(), Arc::clone(&done));
@@ -2660,7 +2998,7 @@ mod tests {
                 })
             };
             for i in 0..20_000 {
-                let _ = m.transform(k, LINEAR, rotate(if i % 2 == 0 { 200.0 } else { 100.0 }));
+                let _ = m.to(k, LINEAR, rotate(if i % 2 == 0 { 200.0 } else { 100.0 }));
             }
             done.store(true, Ordering::Relaxed);
             assert_eq!(reader.join().expect("reader"), 0, "targets read as a start");
@@ -2675,8 +3013,8 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let k = key!();
             let there_and_back = LINEAR.repeat(crate::Repeat::times(2).alternate());
-            let _ = m.transition(k, there_and_back, Scalar(0.0));
-            let value = m.transition(k, there_and_back, Scalar(10.0));
+            let _ = m.transition(k, &there_and_back, Scalar(0.0));
+            let value = m.transition(k, &there_and_back, Scalar(10.0));
             let mapped = value.map(|scalar| scalar.0 * 2.0);
             assert_eq!(value.target(), Scalar(0.0), "it will come back");
             assert_eq!(mapped.target(), 0.0);
@@ -2704,18 +3042,18 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let (scalar, transform, control) = (key!(), key!(), key!());
             let twice = LINEAR.repeat(crate::Repeat::times(2).alternate());
-            let _ = m.transition(scalar, twice, Scalar(0.0));
-            let _ = m.transform(transform, twice, rotate(0.0));
-            let _ = m.transition(control, twice, Scalar(0.0));
-            let value = m.transition(scalar, twice, Scalar(90.0));
-            let pose = m.transform(transform, twice, rotate(90.0));
-            let expected = m.transition(control, twice, Scalar(90.0));
+            let _ = m.transition(scalar, &twice, Scalar(0.0));
+            let _ = m.to(transform, &twice, rotate(0.0));
+            let _ = m.transition(control, &twice, Scalar(0.0));
+            let value = m.transition(scalar, &twice, Scalar(90.0));
+            let pose = m.to(transform, &twice, rotate(90.0));
+            let expected = m.transition(control, &twice, Scalar(90.0));
 
             let _ = clock.run(3);
             assert!(expected.get().0 > 0.0);
             while expected.is_animating() {
-                let _ = m.transition(scalar, twice, Scalar(90.0));
-                let _ = m.transform(transform, twice, rotate(90.0));
+                let _ = m.transition(scalar, &twice, Scalar(90.0));
+                let _ = m.to(transform, &twice, rotate(90.0));
                 let _ = clock.run(1);
                 assert_eq!(value.get(), expected.get());
                 assert!((angle(&pose.get().resolve(BOX)) - expected.get().0).abs() < 1e-4);
@@ -2731,9 +3069,9 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let (scalar, transform) = (key!(), key!());
             let _ = m.transition(scalar, LINEAR, Scalar(0.0));
-            let _ = m.transform(transform, LINEAR, rotate(0.0));
+            let _ = m.to(transform, LINEAR, rotate(0.0));
             let value = m.transition(scalar, LINEAR, Scalar(90.0));
-            let pose = m.transform(transform, LINEAR, rotate(90.0));
+            let pose = m.to(transform, LINEAR, rotate(90.0));
             let _ = clock.run(3);
             let start = value.get();
             let start_pose = pose.get().resolve(BOX);
@@ -2741,8 +3079,8 @@ mod tests {
 
             // The new cycle returns to the progress where the curve changed.
             let twice = LINEAR.repeat(crate::Repeat::times(2).alternate());
-            let _ = m.transition(scalar, twice, Scalar(90.0));
-            let _ = m.transform(transform, twice, rotate(90.0));
+            let _ = m.transition(scalar, &twice, Scalar(90.0));
+            let _ = m.to(transform, &twice, rotate(90.0));
             assert_eq!(value.target(), start);
             assert_eq!(pose.target().resolve(BOX), start_pose);
             let _ = clock.run(2);
@@ -2750,8 +3088,8 @@ mod tests {
             let start_pose = pose.get().resolve(BOX);
             let slower = Curve::ease(Easing::Linear, Duration::from_millis(200))
                 .repeat(crate::Repeat::times(2).alternate());
-            let _ = m.transition(scalar, slower, Scalar(90.0));
-            let _ = m.transform(transform, slower, rotate(90.0));
+            let _ = m.transition(scalar, &slower, Scalar(90.0));
+            let _ = m.to(transform, &slower, rotate(90.0));
             assert_eq!(value.target(), start);
             assert_eq!(pose.target().resolve(BOX), start_pose);
             let _ = clock.run_until_settled();
@@ -2759,7 +3097,7 @@ mod tests {
             assert_eq!(pose.get().resolve(BOX), start_pose);
 
             let _ = m.transition(scalar, LINEAR, Scalar(90.0));
-            let _ = m.transform(transform, LINEAR, rotate(90.0));
+            let _ = m.to(transform, LINEAR, rotate(90.0));
             assert_eq!(value.target(), Scalar(90.0));
             assert_eq!(pose.target().resolve(BOX), rotate(90.0));
             let _ = clock.run_until_settled();
@@ -2877,5 +3215,483 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    mod lifecycle {
+        use std::time::Duration;
+
+        use iced_core::{Color, Degrees};
+
+        use crate::engine::ALLOW_REUSE_IN_TEST;
+        use crate::filter::{Filter, FilterList};
+        use crate::gradient::{Gradient, MixTerm, Position};
+        use crate::testing::FrameClock;
+        use crate::transform::{TransformList, TransformOrigin};
+        use crate::values::{Length, LengthPercentage};
+        use crate::{Curve, Easing, Motion, Repeat, key};
+
+        const LINEAR: Curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+        /// Exercises the release-mode key-reuse recovery path even when tests
+        /// run with `debug_assertions` enabled.
+        fn with_reuse_allowed<R>(f: impl FnOnce() -> R) -> R {
+            struct Guard(bool);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    ALLOW_REUSE_IN_TEST.with(|flag| flag.set(self.0));
+                }
+            }
+            let prev = ALLOW_REUSE_IN_TEST.with(|flag| flag.replace(true));
+            let _guard = Guard(prev);
+            f()
+        }
+
+        fn lp(px: f32, fraction: f32) -> LengthPercentage {
+            LengthPercentage::px(px) + LengthPercentage::fraction(fraction)
+        }
+
+        #[test]
+        fn reusing_a_structured_key_as_a_plain_track_removes_leaves_and_segment() {
+            with_reuse_allowed(|| {
+                let m = Motion::new();
+                let mut clock = FrameClock::new(&m);
+                let k = key!();
+
+                let start = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+                let goal = LengthPercentage::max([lp(80.0, 0.0), lp(0.0, 0.2)]);
+                let _ = m.to(k, LINEAR, start);
+                let old = m.to(k, LINEAR, goal);
+                let _ = clock.run(3);
+                let frozen = old.get().resolve(100.0);
+                assert!(m.track_count() > 3, "anchor + multiple moving leaves");
+                assert_eq!(m.segment_count(), 1);
+
+                // Replacing with a plain resting track must remove the stale
+                // `SegmentState::Structured` and every old leaf track at once.
+                let plain = m.to(k, LINEAR, 42.0_f32);
+                assert_eq!(m.segment_count(), 0, "stale segment removed immediately");
+                assert_eq!(
+                    m.track_count(),
+                    1,
+                    "all old structured leaf tracks removed immediately"
+                );
+                assert_eq!(plain.get(), 42.0);
+
+                // Ticking must report idle (no ghost leaf ticks) and keep the
+                // old handle frozen at its pre-replacement pose.
+                let status = clock.run(5);
+                assert!(!status.animating, "no ghost leaves left ticking");
+                assert_eq!(old.get().resolve(100.0), frozen);
+            });
+        }
+
+        #[test]
+        fn reusing_a_transition_key_as_a_plain_track_removes_stale_segment() {
+            with_reuse_allowed(|| {
+                let m = Motion::new();
+                let mut clock = FrameClock::new(&m);
+                let k = key!();
+
+                let _ = m.to(k, LINEAR, TransformList::new().rotate(Degrees(0.0)));
+                let old = m.to(k, LINEAR, TransformList::new().rotate(Degrees(90.0)));
+                let _ = clock.run(3);
+                let frozen = old.get().resolve(iced_core::Size::new(100.0, 100.0));
+                assert_eq!(m.segment_count(), 1);
+
+                // Check `to`, `play`, `enter`, and `retire` all clean up segments.
+                let plain = m.to(k, LINEAR, 7.0_f32);
+                assert_eq!(m.segment_count(), 0, "stale Ends segment removed by `to`");
+                assert_eq!(m.track_count(), 1);
+                assert!(!clock.run(2).animating);
+                assert_eq!(
+                    old.get().resolve(iced_core::Size::new(100.0, 100.0)),
+                    frozen
+                );
+                assert_eq!(plain.get(), 7.0);
+
+                let _ = m.to(k, LINEAR, TransformList::new().rotate(Degrees(10.0)));
+                assert_eq!(m.segment_count(), 1);
+                let _ = m.play(k, LINEAR, 0.0_f32, 1.0_f32);
+                assert_eq!(m.segment_count(), 0, "stale segment removed by `play`");
+
+                let _ = m.to(k, LINEAR, TransformList::new().rotate(Degrees(10.0)));
+                assert_eq!(m.segment_count(), 1);
+                let _ = m.enter(k, LINEAR, 0.0_f32, 1.0_f32);
+                assert_eq!(m.segment_count(), 0, "stale segment removed by `enter`");
+
+                let _ = m.to(k, LINEAR, TransformList::new().rotate(Degrees(10.0)));
+                assert_eq!(m.segment_count(), 1);
+                let _ = m.retire(k, LINEAR, 0.0_f32);
+                assert_eq!(m.segment_count(), 0, "stale segment removed by `retire`");
+            });
+        }
+
+        #[test]
+        fn reusing_a_structured_key_as_another_structured_type_never_collides_or_leaks_leaves() {
+            with_reuse_allowed(|| {
+                let m = Motion::new();
+                let mut clock = FrameClock::new(&m);
+                let k = key!();
+
+                // Structured type A (`TransformOrigin`) with many moving leaves.
+                let origin_a = TransformOrigin::new(
+                    LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]),
+                    LengthPercentage::max([lp(20.0, 0.0), lp(0.0, 0.3)]),
+                )
+                .z(Length::px(5.0));
+                let origin_b =
+                    TransformOrigin::new(LengthPercentage::px(90.0), LengthPercentage::px(80.0))
+                        .z(Length::px(50.0));
+                let _ = m.to(k, LINEAR, origin_a);
+                let old_origin = m.to(k, LINEAR, origin_b);
+                let _ = clock.run(3);
+                let frozen_x = old_origin.get().x.resolve(100.0);
+                let frozen_y = old_origin.get().y.resolve(100.0);
+                let frozen_z = old_origin.get().z.to_px();
+                assert!(m.track_count() > 6, "many leaves for type A");
+
+                // Replace with smaller structured type B (`LengthPercentage`, 2 leaves).
+                let (new_lp, shared_b) = m.structured(k, &LINEAR, LengthPercentage::px(10.0));
+                assert_eq!(m.segment_count(), 1);
+                assert_eq!(
+                    m.track_count(),
+                    1 + shared_b.leaf_count(),
+                    "only anchor + B's leaves remain in the engine"
+                );
+                assert!(!clock.run(1).animating, "no leftover A leaves ticking");
+
+                // Drive B to a new target; A's handle must remain completely
+                // frozen (no ordinal collision overwriting A's leaves).
+                let _ = m.structured(k, &LINEAR, LengthPercentage::px(90.0));
+                let _ = clock.run_until_settled();
+                assert_eq!(new_lp.get().resolve(100.0), 90.0);
+                assert_eq!(old_origin.get().x.resolve(100.0), frozen_x);
+                assert_eq!(old_origin.get().y.resolve(100.0), frozen_y);
+                assert_eq!(old_origin.get().z.to_px(), frozen_z);
+                assert_eq!(m.track_count(), 1 + shared_b.leaf_count());
+
+                // Also replacing structured B with a `transform` removes all B's leaves.
+                let _ = m.to(k, LINEAR, TransformList::new().rotate(Degrees(15.0)));
+                assert_eq!(m.segment_count(), 1);
+                assert_eq!(m.track_count(), 1, "all B leaves removed immediately");
+            });
+        }
+
+        #[test]
+        fn length_percentage_prunes_dead_nodes_on_settle_without_rebuild() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+
+            let expr = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let _ = m.structured(k, &LINEAR, expr);
+            let (handle, shared) = m.structured(k, &LINEAR, LengthPercentage::px(20.0));
+
+            assert_eq!(shared.published.load().state.node_count(), 1);
+            assert!(shared.leaf_count() > 2);
+            assert_eq!(m.track_count(), 1 + shared.leaf_count());
+
+            // Settle with zero further `view()` / `structured()` / `collect()` calls.
+            let _ = clock.run_until_settled();
+
+            assert_eq!(
+                shared.published.load().state.node_count(),
+                0,
+                "faded-out expression node pruned automatically on settle"
+            );
+            assert_eq!(shared.leaf_count(), 2, "only px and fraction leaves remain");
+            assert_eq!(
+                m.track_count(),
+                3,
+                "dead leaf tracks removed from engine without a view rebuild"
+            );
+            assert_eq!(handle.get().resolve(100.0), 20.0);
+            assert!(!clock.run(3).animating);
+        }
+
+        #[test]
+        fn gradient_cross_fade_prunes_dead_terms_and_leaves_on_settle_without_rebuild() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+
+            let linear = Gradient::linear(Degrees(90.0))
+                .stop(Color::BLACK)
+                .stop(Color::WHITE);
+            let conic = Gradient::conic(Degrees(0.0), Position::center())
+                .stop(Color::from_rgb(1.0, 0.0, 0.0))
+                .stop(Color::from_rgb(0.0, 0.0, 1.0));
+
+            // Establish resting leaf count for `conic` alone.
+            let m_ref = Motion::new();
+            let (_, ref_shared) = m_ref.structured(
+                key!(),
+                &LINEAR,
+                crate::gradient::motion::Animated {
+                    gradient: conic.clone(),
+                    options: crate::gradient::GradientAnimation::default(),
+                },
+            );
+            let resting_leaves = ref_shared.leaf_count();
+
+            let _ = m.structured(
+                k,
+                &LINEAR,
+                crate::gradient::motion::Animated {
+                    gradient: linear,
+                    options: crate::gradient::GradientAnimation::default(),
+                },
+            );
+            let (handle, shared) = m.structured(
+                k,
+                &LINEAR,
+                crate::gradient::motion::Animated {
+                    gradient: conic.clone(),
+                    options: crate::gradient::GradientAnimation::default(),
+                },
+            );
+
+            // Mid cross-fade holds both terms.
+            let _ = clock.run(2);
+            assert!(
+                shared.leaf_count() > resting_leaves,
+                "cross-fade holds both terms while moving"
+            );
+            assert_eq!(handle.get().terms().len(), 2);
+
+            // Settle with no further view rebuilds.
+            let _ = clock.run_until_settled();
+
+            assert_eq!(
+                shared.leaf_count(),
+                resting_leaves,
+                "0-weight cross-fade term and its leaves pruned automatically on settle"
+            );
+            assert_eq!(
+                m.track_count(),
+                1 + resting_leaves,
+                "dead gradient leaves removed from engine immediately"
+            );
+            assert_eq!(handle.get().terms().len(), 1);
+            assert_eq!(handle.get().terms()[0].1, MixTerm::Gradient(conic));
+        }
+
+        #[test]
+        fn filter_list_switch_prunes_timeline_on_settle_without_rebuild() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+
+            let blur = FilterList::new([Filter::Blur(Length::px(4.0))]);
+            let invert = FilterList::new([Filter::Invert(1.0)]);
+
+            let _ = m.to(k, LINEAR, blur);
+            let handle = m.to(k, LINEAR, invert.clone());
+
+            // During the discrete switch, the engine holds anchor + next leaf + timeline leaf.
+            let mid_tracks = m.track_count();
+            assert_eq!(mid_tracks, 3, "anchor + invert leaf + switch timeline leaf");
+
+            // Settle without any further rebuild.
+            let _ = clock.run_until_settled();
+
+            assert_eq!(handle.get(), invert);
+            assert_eq!(
+                m.track_count(),
+                2,
+                "completed switch timeline leaf pruned and removed without rebuild"
+            );
+        }
+
+        #[test]
+        fn idle_pruning_runs_even_while_an_unrelated_track_keeps_animating() {
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k_forever = key!();
+            let k_struct = key!();
+
+            let forever = LINEAR.repeat(Repeat::forever());
+            let _ = m.to(k_forever, &forever, 0.0_f32);
+            let _spinner = m.to(k_forever, &forever, 1.0_f32);
+
+            let expr = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let _ = m.structured(k_struct, &LINEAR, expr);
+            let (handle, shared) = m.structured(k_struct, &LINEAR, LengthPercentage::px(20.0));
+            assert_eq!(shared.published.load().state.node_count(), 1);
+
+            // Advance until the structured animation settles while the spinner keeps running.
+            for _ in 0..20 {
+                let status = clock.run(1);
+                assert!(status.animating, "spinner keeps the engine animating");
+                if !handle.is_animating() {
+                    break;
+                }
+            }
+            assert!(!handle.is_animating());
+            assert_eq!(
+                shared.published.load().state.node_count(),
+                0,
+                "structured group pruned even while another track keeps animating"
+            );
+            assert_eq!(shared.leaf_count(), 2);
+            assert_eq!(
+                m.track_count(),
+                4,
+                "1 forever track + 1 anchor + 2 remaining leaves"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_to_and_to_with_work_uniformly_across_all_target_types() {
+        use crate::filter::{Filter, FilterAnimation, FilterList};
+        use crate::gradient::{Gradient, GradientAnimation, Side};
+        use crate::transform::{Offset, TransformList, TransformOrigin};
+        use crate::values::LengthPercentage;
+        use iced::{Color, Degrees, Size};
+
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(100));
+
+        // f32
+        let k_f32 = key!();
+        let _ = m.to(k_f32, &curve, 0.0_f32);
+        let h_f32 = m.to_with(k_f32, &curve, 10.0_f32, ());
+
+        // TransformList (default None options, and explicit Some(Size) options)
+        let k_tf = key!();
+        let tf_a = TransformList::new().translate(Offset::with_fraction(0.0), 0.0);
+        let tf_b = TransformList::new().translate(Offset::with_fraction(1.0), 20.0);
+        let _ = m.to(k_tf, &curve, tf_a.clone());
+        let h_tf = m.to(k_tf, &curve, tf_b.clone());
+
+        let k_tf_sized = key!();
+        let reference = Size::new(200.0, 100.0);
+        let _ = m.to_with(k_tf_sized, &curve, tf_a, Some(reference));
+        let h_tf_sized = m.to_with(k_tf_sized, &curve, tf_b, Some(reference));
+
+        // Gradient (default and explicit GradientAnimation)
+        let k_grad = key!();
+        let g_a = Gradient::linear(Side::Right)
+            .stop(Color::BLACK)
+            .stop(Color::WHITE);
+        let g_b = Gradient::linear(Side::Right)
+            .stop(Color::from_rgb(1.0, 0.0, 0.0))
+            .stop(Color::from_rgb(0.0, 0.0, 1.0));
+        let _ = m.to(k_grad, &curve, g_a.clone());
+        let h_grad = m.to_with(k_grad, &curve, g_b.clone(), GradientAnimation::default());
+
+        // FilterList (default and explicit FilterAnimation)
+        let k_flt = key!();
+        let f_a = FilterList::none().blur(0.0).brightness(1.0);
+        let f_b = FilterList::none().blur(12.0).brightness(1.5);
+        let _ = m.to(k_flt, &curve, f_a);
+        let h_flt = m.to_with(k_flt, &curve, f_b.clone(), FilterAnimation::default());
+
+        // LengthPercentage
+        let k_lp = key!();
+        let _ = m.to(k_lp, &curve, LengthPercentage::px(0.0));
+        let h_lp = m.to(k_lp, &curve, LengthPercentage::px(80.0));
+
+        // TransformOrigin
+        let k_org = key!();
+        let _ = m.to(k_org, &curve, TransformOrigin::CENTER);
+        let h_org = m.to(k_org, &curve, TransformOrigin::TOP_LEFT);
+
+        // Mid-flight check
+        let _ = clock.run(1); // start clock
+        let _ = clock.run(3); // ~50ms
+        assert!(h_f32.get() > 0.0 && h_f32.get() < 10.0);
+        assert!(h_tf.is_animating());
+        assert!(h_tf_sized.is_animating());
+        assert!(h_grad.is_animating());
+        assert!(h_flt.is_animating());
+        assert!(h_lp.is_animating());
+        assert!(h_org.is_animating());
+
+        // Settle check
+        let _ = clock.run_until_settled();
+        assert_eq!(h_f32.get(), 10.0);
+        let expected_tf = crate::transform::TransformPose::from(
+            TransformList::new().translate(Offset::with_fraction(1.0), 20.0),
+        );
+        assert_eq!(
+            h_tf.get().resolve(reference),
+            expected_tf.resolve(reference)
+        );
+        assert_eq!(
+            h_tf_sized.get().resolve(reference),
+            expected_tf.resolve(reference)
+        );
+        assert_eq!(h_grad.get().as_single(), Some(&g_b));
+        assert_eq!(h_flt.get(), f_b);
+        assert_eq!(
+            h_flt.get().filters()[0],
+            Filter::Blur(crate::values::Length::px(12.0))
+        );
+        assert_eq!(h_lp.get(), LengthPercentage::px(80.0));
+        assert_eq!(h_org.get(), TransformOrigin::TOP_LEFT);
+
+        // Verify `Degrees` works in TransformList too
+        let k_rot = key!();
+        let _ = m.to(k_rot, &curve, TransformList::new().rotate(Degrees(0.0)));
+        let h_rot = m.to(k_rot, &curve, TransformList::new().rotate(Degrees(90.0)));
+        let _ = clock.run_until_settled();
+        assert_eq!(
+            h_rot.get().resolve(Size::UNIT),
+            crate::transform::TransformPose::from(TransformList::new().rotate(Degrees(90.0)))
+                .resolve(Size::UNIT)
+        );
+    }
+
+    #[test]
+    fn wall_clock_is_uncapped_while_spring_dt_is_capped_across_large_gap() {
+        use crate::curves::SMOOTH;
+
+        let m_gap = Motion::new();
+        let m_cap = Motion::new();
+        let k_gap = key!();
+        let k_cap = key!();
+
+        let _ = m_gap.to(k_gap, SMOOTH, 0.0_f32);
+        let h_gap = m_gap.to(k_gap, SMOOTH, 100.0_f32);
+
+        let _ = m_cap.to(k_cap, SMOOTH, 0.0_f32);
+        let h_cap = m_cap.to(k_cap, SMOOTH, 100.0_f32);
+
+        let start = Instant::now();
+        // First tick establishes the previous timestamp.
+        let _ = m_gap.tick(start);
+        let _ = m_cap.tick(start);
+        assert_eq!(m_gap.wall_clock(), Duration::ZERO);
+
+        // Large 500ms frame gap vs MAX_FRAME step.
+        let large_gap = Duration::from_millis(500);
+        let max_frame_dur = Duration::from_secs_f32(MAX_FRAME);
+        let _ = m_gap.tick(start + large_gap);
+        let _ = m_cap.tick(start + max_frame_dur);
+
+        assert_eq!(
+            m_gap.wall_clock(),
+            large_gap,
+            "wall_clock must advance by the true uncapped elapsed duration"
+        );
+        assert_eq!(
+            m_cap.wall_clock(),
+            max_frame_dur,
+            "reference engine advances by MAX_FRAME"
+        );
+        assert!(
+            (h_gap.get() - h_cap.get()).abs() < 1e-5,
+            "spring integration must cap dt at MAX_FRAME ({} vs {})",
+            h_gap.get(),
+            h_cap.get()
+        );
+        assert!(
+            h_gap.get() < 50.0,
+            "a 500ms gap must not jump a smooth spring near its target: {}",
+            h_gap.get()
+        );
     }
 }

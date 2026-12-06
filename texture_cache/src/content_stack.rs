@@ -68,11 +68,9 @@ use crate::record::SnapshotRenderer;
 /// ```
 pub struct ContentStack<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     id: Option<Id>,
-    /// The pages; each made a layer of its own when the widget is first
-    /// used (`layered`), however the stack became an element.
-    children: std::cell::RefCell<Vec<Element<'a, Message, Theme, Renderer>>>,
-    /// Whether `children` are layers yet: see [`Self::layered`].
-    layered: std::cell::Cell<bool>,
+    /// Every page owns its layer as soon as it is pushed, including when the
+    /// stack is used directly as a widget.
+    children: Vec<crate::Layer<'a, Message, Theme, Renderer>>,
     /// `None` takes the width the parent offers.
     width: Option<f32>,
     max_height: f32,
@@ -89,7 +87,7 @@ impl<Message, Theme, Renderer> std::fmt::Debug for ContentStack<'_, Message, The
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContentStack")
             .field("id", &self.id)
-            .field("pages", &self.children.borrow().len())
+            .field("pages", &self.children.len())
             .field("width", &self.width)
             .field("max_height", &self.max_height)
             .field("current", &self.current)
@@ -121,7 +119,7 @@ struct State {
 }
 
 impl State {
-    fn new(motion: Option<&Motion>, curve: Curve, page_count: usize, current: usize) -> Self {
+    fn new(motion: Option<&Motion>, curve: &Curve, page_count: usize, current: usize) -> Self {
         let mut state = Self {
             contacts: crate::pointer::ClipContacts::default(),
             switch: Switch {
@@ -141,7 +139,7 @@ impl State {
     ///
     /// Idempotent, and called on every rebuild so the track is touched each
     /// build and never collected by the engine while the stack lives.
-    fn retarget(&mut self, motion: Option<&Motion>, curve: Curve) {
+    fn retarget(&mut self, motion: Option<&Motion>, curve: &Curve) {
         let target = self.switch.pending.unwrap_or(self.switch.current) as f32;
 
         let Some(motion) = motion else {
@@ -243,8 +241,7 @@ where
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             id: None,
-            children: std::cell::RefCell::new(Vec::with_capacity(capacity)),
-            layered: std::cell::Cell::new(false),
+            children: Vec::with_capacity(capacity),
             width: None,
             max_height: f32::INFINITY,
             current: 0,
@@ -283,7 +280,11 @@ where
     /// including zero-sized ones.
     #[must_use]
     pub fn push(mut self, child: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
-        self.children.get_mut().push(child.into());
+        self.children.push(crate::cached::page_layer(
+            child.into(),
+            self.filter,
+            crate::PixelSnap::LayoutOnly,
+        ));
         self
     }
 
@@ -331,6 +332,9 @@ where
     #[must_use]
     pub fn filter_quality(mut self, filter: impl Into<Option<FilterQuality>>) -> Self {
         self.filter = filter.into();
+        for page in &mut self.children {
+            page.configure_page(self.filter, crate::PixelSnap::LayoutOnly);
+        }
         self
     }
 }
@@ -349,23 +353,30 @@ where
     fn state(&self) -> tree::State {
         tree::State::new(State::new(
             self.motion.as_ref(),
-            self.curve,
-            self.layered().len(),
+            &self.curve,
+            self.children.len(),
             self.current,
         ))
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.layered().iter().map(Tree::new).collect()
+        self.children
+            .iter()
+            .map(|page| Tree::new(page as &dyn Widget<Message, Theme, Renderer>))
+            .collect()
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(&self.layered());
+        tree.diff_children_custom(
+            &self.children,
+            |tree, page| page.diff(tree),
+            |page| Tree::new(page as &dyn Widget<Message, Theme, Renderer>),
+        );
 
         let state = tree.state.downcast_mut::<State>();
 
         // Pages may have been removed since the indices were recorded.
-        let last = self.layered().len().saturating_sub(1);
+        let last = self.children.len().saturating_sub(1);
         state.switch.current = state.switch.current.min(last);
         state.switch.pending = state.switch.pending.map(|pending| pending.min(last));
 
@@ -376,7 +387,7 @@ where
             state.switch.pending = Some(current);
         }
 
-        state.retarget(self.motion.as_ref(), self.curve);
+        state.retarget(self.motion.as_ref(), &self.curve);
     }
 
     fn size(&self) -> Size<Length> {
@@ -387,25 +398,60 @@ where
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> Node {
-        let width = self.width.unwrap_or_else(|| limits.max().width);
         let max_height = limits.max().height.min(self.max_height);
+        // Preserve height compression inside a vertical `Scrollable` so a page
+        // with `Length::Fill` height is measured instead of exploding to infinity.
+        let compression = Size::new(false, limits.compression().height);
 
         let (camera, visible) = {
             let state = tree.state.downcast_ref::<State>();
-            let pages = self.layered().len();
+            let pages = self.children.len();
             let camera = camera(state.position(), pages);
             (camera, visible_indices(camera, pages))
         };
 
-        let child_limits = Limits::new(Size::new(width, 0.0), Size::new(width, max_height));
+        let known_width = self
+            .width
+            .or_else(|| limits.max().width.is_finite().then_some(limits.max().width));
+
         let mut measured: Vec<(usize, Node)> = Vec::with_capacity(visible.len());
-        for &i in &visible {
-            let node = self.pages_mut()[i].as_widget_mut().layout(
-                &mut tree.children[i],
-                renderer,
-                &child_limits,
+        let width = if let Some(width) = known_width {
+            width
+        } else {
+            let measure = Limits::with_compression(
+                Size::ZERO,
+                Size::new(f32::INFINITY, max_height),
+                compression,
             );
-            measured.push((i, node));
+            let mut widest: f32 = 0.0;
+            for &i in &visible {
+                let node = self.children[i].layout(&mut tree.children[i], renderer, &measure);
+                let page_width = node.size().width;
+                if page_width.is_finite() {
+                    widest = widest.max(page_width);
+                }
+                measured.push((i, node));
+            }
+            widest
+        };
+
+        let child_limits = Limits::with_compression(
+            Size::new(width, 0.0),
+            Size::new(width, max_height),
+            compression,
+        );
+        if measured.is_empty() {
+            for &i in &visible {
+                let node = self.children[i].layout(&mut tree.children[i], renderer, &child_limits);
+                measured.push((i, node));
+            }
+        } else {
+            for (i, node) in &mut measured {
+                if node.size().width != width {
+                    *node =
+                        self.children[*i].layout(&mut tree.children[*i], renderer, &child_limits);
+                }
+            }
         }
 
         let height_of = |index: usize| -> f32 {
@@ -443,13 +489,21 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        let visible = tree.state.downcast_ref::<State>().visible.clone();
-
-        operation.container(self.id.as_ref(), layout.bounds());
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        let offset_x = state.position() * bounds.width;
+        let visible = state.visible.clone();
+        operation.container(self.id.as_ref(), bounds);
+        crate::discovery::announce(
+            operation,
+            bounds,
+            crate::discovery::Announcement::Token(u64::from(offset_x.to_bits())),
+        );
+        crate::discovery::announce(operation, bounds, crate::discovery::Announcement::Clip);
         operation.traverse(&mut |operation| {
-            for (i, child_layout) in visible_pages(&visible, layout) {
-                self.pages_mut()[i].as_widget_mut().operate(
-                    &mut tree.children[i],
+            for (page, child_layout) in visible_pages(&visible, layout) {
+                self.children[page].operate(
+                    &mut tree.children[page],
                     child_layout,
                     renderer,
                     operation,
@@ -502,11 +556,13 @@ where
         let sliding = slide.is_animating();
         let offset_x = slide.get() * width;
         let clip = layout.bounds().intersection(viewport).unwrap_or_default();
-        let (event, cursor) = contacts.route(event, cursor, clip);
+        let was_captured = shell.is_event_captured();
+        let (event, cursor, pending_press) = contacts.route(event, cursor, clip);
         let offset = Vector::new(offset_x, 0.0);
         let clip = clip + offset;
         let cursor = cursor + offset;
         let local_event = crate::pointer::translate_pointer_event(event, offset);
+        let had_input_method = shell.input_method().is_enabled();
 
         let visible = visible.clone();
         for (i, child_layout) in visible_pages(&visible, layout) {
@@ -522,7 +578,7 @@ where
                 };
                 let _ = crate::cached::carry(&trees[i], shift, sliding);
             }
-            self.pages_mut()[i].as_widget_mut().update(
+            self.children[i].update(
                 &mut trees[i],
                 local_event.as_ref().unwrap_or(event),
                 child_layout,
@@ -532,6 +588,17 @@ where
                 shell,
                 &clip,
             );
+        }
+        if !had_input_method
+            && let iced_core::InputMethod::Enabled { cursor, .. } = shell.input_method_mut()
+        {
+            *cursor = *cursor - offset;
+        }
+        if let Some(press) = pending_press
+            && !was_captured
+            && shell.is_event_captured()
+        {
+            contacts.claim(press);
         }
     }
 
@@ -555,7 +622,7 @@ where
 
         visible_pages(&state.visible, layout)
             .map(|(i, child_layout)| {
-                self.layered()[i].as_widget().mouse_interaction(
+                self.children[i].mouse_interaction(
                     &tree.children[i],
                     child_layout,
                     cursor,
@@ -577,8 +644,7 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let pages = self.layered();
-        if pages.is_empty() {
+        if self.children.is_empty() {
             return;
         }
 
@@ -590,15 +656,13 @@ where
         let offset_x = state.position() * bounds.width;
         let sliding = state.is_sliding();
 
-        // A page mid-slide overhangs the stack's edges, and the stack itself
-        // may be inside someone else's clip.
-        let Some(clip) = bounds.intersection(viewport) else {
+        let Some(visible_viewport) = bounds.intersection(viewport) else {
             return;
         };
-
-        let cursor = crate::pointer::clipped_cursor(cursor, clip) + Vector::new(offset_x, 0.0);
+        let cursor =
+            crate::pointer::clipped_cursor(cursor, visible_viewport) + Vector::new(offset_x, 0.0);
         let _ = filter;
-        renderer.with_layer(clip, |renderer| {
+        renderer.with_layer(visible_viewport, |renderer| {
             for (i, child_layout) in visible_pages(&state.visible, layout) {
                 let page_bounds = child_layout.bounds();
                 // At rest on the device grid; mid-slide exactly where the
@@ -609,26 +673,22 @@ where
                 } else {
                     Vector::new(origin.x - page_bounds.x, origin.y - page_bounds.y)
                 };
-                let on_screen = Rectangle {
-                    x: page_bounds.x + shift.x,
-                    y: page_bounds.y + shift.y,
-                    ..page_bounds
-                };
-                if on_screen.intersection(&clip).is_none() {
+                let page_screen = page_bounds - Vector::new(offset_x, 0.0);
+                if page_screen.intersection(&visible_viewport).is_none() {
                     continue;
                 }
                 // Each page is a layer, carried by the stack's slide as a
                 // translation retained on its node: the slide moves its
                 // picture and nothing has to be drawn again.
                 let _ = crate::cached::carry(&tree.children[i], shift, sliding);
-                pages[i].as_widget().draw(
+                self.children[i].draw(
                     &tree.children[i],
                     renderer,
                     theme,
                     style,
                     child_layout,
                     cursor,
-                    viewport,
+                    &visible_viewport,
                 );
             }
         });
@@ -652,11 +712,7 @@ where
         let mut overlays = Vec::new();
         let mut layouts = layout.children();
 
-        for (i, (child, child_tree)) in self
-            .pages_mut()
-            .iter_mut()
-            .zip(&mut tree.children)
-            .enumerate()
+        for (i, (child, child_tree)) in self.children.iter_mut().zip(&mut tree.children).enumerate()
         {
             if !visible.contains(&i) {
                 continue;
@@ -666,7 +722,7 @@ where
                 break;
             };
 
-            if let Some(overlay) = child.as_widget_mut().overlay(
+            if let Some(overlay) = child.overlay(
                 child_tree,
                 child_layout,
                 renderer,
@@ -697,42 +753,6 @@ where
     }
 }
 
-impl<'a, Message, Theme, Renderer> ContentStack<'a, Message, Theme, Renderer>
-where
-    Message: 'a,
-    Theme: 'a,
-    Renderer: renderer::Renderer + SnapshotRenderer + 'a,
-{
-    /// The pages, each a [`Layer`](crate::Layer) of its own, so that the
-    /// layers inside a page are members of the page's layer, not baked into
-    /// a texture of the stack's. Pages hold still in the layout; the slide
-    /// is a translation retained on each page's node. A page at rest is
-    /// drawn live; a sliding one is recorded once and carried.
-    ///
-    /// Made layers the first time the widget is used, from any of its
-    /// methods: the stack is the same widget whether it became an element
-    /// through `.into()` or `Element::new`.
-    fn layered(&self) -> std::cell::Ref<'_, Vec<Element<'a, Message, Theme, Renderer>>> {
-        if !self.layered.replace(true) {
-            let filter = self.filter;
-            let pages = std::mem::take(&mut *self.children.borrow_mut());
-            *self.children.borrow_mut() = pages
-                .into_iter()
-                .map(|child| {
-                    crate::cached::page_layer(child, filter, crate::PixelSnap::LayoutOnly).into()
-                })
-                .collect();
-        }
-        self.children.borrow()
-    }
-
-    /// The pages, layers, to change.
-    fn pages_mut(&mut self) -> &mut Vec<Element<'a, Message, Theme, Renderer>> {
-        drop(self.layered());
-        self.children.get_mut()
-    }
-}
-
 /// A [`ContentStack`] over `children`. See the widget for the details.
 #[must_use]
 pub fn content_stack<'a, Message, Theme, Renderer>(
@@ -749,8 +769,8 @@ where
 mod tests {
     use super::*;
     use crate::test_support::Harness;
-    use crate::{button, column};
     use iced::widget::text;
+    use iced::widget::{button, column};
     use iced_core::clipboard;
     use iced_core::time::Instant;
     use iced_core::{Color, Theme};
@@ -1025,6 +1045,182 @@ mod tests {
             Layout::new(&node),
             mouse::Cursor::Unavailable,
             &viewport(),
+        );
+    }
+
+    #[test]
+    fn inside_unbounded_vertical_and_horizontal_scrollables_layout_stays_finite() {
+        let renderer = crate::testing::headless_tiny_skia();
+
+        // Vertical scrollable: height is infinite with height compression enabled.
+        let mut v_stack: TestStack<'_> = ContentStack::new([
+            iced::widget::container(text("page 0")).height(Length::Fill),
+            iced::widget::container(text("page 1")).height(Length::Fill),
+        ]);
+        let mut v_tree = tree_of(&v_stack);
+        let v_limits = Limits::with_compression(
+            Size::ZERO,
+            Size::new(300.0, f32::INFINITY),
+            Size::new(false, true),
+        );
+        let v_node = v_stack.layout(&mut v_tree, &renderer, &v_limits);
+        assert_eq!(v_node.size().width, 300.0);
+        assert!(
+            v_node.size().height.is_finite() && v_node.size().height > 0.0,
+            "vertical scrollable must compress Fill height instead of exploding: {:?}",
+            v_node.size()
+        );
+
+        // Horizontal scrollable: width is infinite.
+        let mut h_stack: TestStack<'_> = ContentStack::new([
+            iced::widget::container(text("short")).width(Length::Fixed(80.0)),
+            iced::widget::container(text("wider")).width(Length::Fixed(140.0)),
+        ])
+        .current(1);
+        let mut h_tree = tree_of(&h_stack);
+        let h_limits = Limits::new(Size::ZERO, Size::new(f32::INFINITY, 200.0));
+        let h_node = h_stack.layout(&mut h_tree, &renderer, &h_limits);
+        assert!(
+            h_node.size().width.is_finite() && (h_node.size().width - 140.0).abs() < 1e-3,
+            "horizontal scrollable must measure finite width: {:?}",
+            h_node.size()
+        );
+    }
+
+    #[test]
+    fn ime_caret_on_page_one_is_translated_back_into_stack_space() {
+        use iced_core::input_method::{self, InputMethod};
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let make = |current: usize| -> ContentStack<'_, String, Theme, crate::Renderer> {
+            ContentStack::new([
+                iced::widget::text_input("", "same")
+                    .on_input(|s| s)
+                    .size(14)
+                    .width(80),
+                iced::widget::text_input("", "same")
+                    .on_input(|s| s)
+                    .size(14)
+                    .width(80),
+            ])
+            .width(200.0)
+            .current(current)
+        };
+
+        let mut stack0 = make(0);
+        let mut tree0 = Tree::new(&stack0 as &dyn Widget<String, Theme, crate::Renderer>);
+        let node0 = stack0.layout(&mut tree0, &renderer, &limits(200.0, 100.0));
+        let mut msgs0 = Vec::new();
+        let mut shell0 = Shell::new(&mut msgs0);
+        let vp = Rectangle::with_size(Size::new(200.0, 100.0));
+        let click = Point::new(10.0, 10.0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let preedit = Event::InputMethod(input_method::Event::Preedit("a".into(), Some(0..1)));
+        let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for ev in [&redraw, &press, &preedit, &redraw] {
+            stack0.update(
+                &mut tree0,
+                ev,
+                Layout::new(&node0),
+                mouse::Cursor::Available(click),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell0,
+                &vp,
+            );
+        }
+        let InputMethod::Enabled { cursor: caret0, .. } = *shell0.input_method() else {
+            panic!("expected enabled IME on page 0");
+        };
+
+        let mut stack1 = make(1);
+        let mut tree1 = Tree::new(&stack1 as &dyn Widget<String, Theme, crate::Renderer>);
+        let node1 = stack1.layout(&mut tree1, &renderer, &limits(200.0, 100.0));
+        let mut msgs1 = Vec::new();
+        let mut shell1 = Shell::new(&mut msgs1);
+        for ev in [&redraw, &press, &preedit, &redraw] {
+            stack1.update(
+                &mut tree1,
+                ev,
+                Layout::new(&node1),
+                mouse::Cursor::Available(click),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell1,
+                &vp,
+            );
+        }
+        let InputMethod::Enabled { cursor: caret1, .. } = *shell1.input_method() else {
+            panic!("expected enabled IME on page 1");
+        };
+
+        assert!(
+            (caret1.x - caret0.x).abs() < 1e-3 && (caret1.y - caret0.y).abs() < 1e-3,
+            "page 1 IME caret {caret1:?} must match page 0 {caret0:?} in stack space (not shifted by +200)"
+        );
+    }
+
+    #[test]
+    fn content_stack_and_pager_work_inside_culled_discovery_layer() {
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let outer = crate::TextureCache::new();
+        let stack = ContentStack::new([text("p0"), text("p1")]).current(1);
+        let pager = crate::Pager::new([text("q0"), text("q1")]).current(1);
+        let mut layer = crate::Layer::with_cache(outer, iced::widget::column![stack, pager])
+            .culled_discovery(true);
+        let mut tree = Tree::new(&layer as &dyn Widget<(), Theme, crate::Renderer>);
+        let vp = Rectangle::with_size(Size::new(300.0, 200.0));
+        let node = layer.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        let now = Instant::now();
+        let mut msgs = Vec::new();
+        let mut shell = Shell::new(&mut msgs);
+        layer.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &vp,
+        );
+        iced_core::Renderer::reset(&mut renderer, vp);
+        layer.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &vp,
+        );
+        // Second frame exercises culled discovery with the DrawReports installed.
+        let mut shell = Shell::new(&mut msgs);
+        layer.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(
+                now + Duration::from_millis(16),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &vp,
+        );
+        iced_core::Renderer::reset(&mut renderer, vp);
+        layer.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &vp,
         );
     }
 }

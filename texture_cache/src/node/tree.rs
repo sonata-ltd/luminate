@@ -1,0 +1,1600 @@
+//! Retained scene [`Node`] tree: cohesive state sub-structs, lifecycle,
+//! membership, versioning, iterative walks, `as_last_drawn` snapshot
+//! restoration, and member damage/visibility tracking.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+use iced_animate::transform::{Affine, Homography, Matrix3d};
+use iced_core::{Point, Rectangle, Size, Vector};
+
+use crate::clip::ClipPolygon;
+use crate::record::{Composite, Record, SnapshotRenderer};
+use crate::texture_cache::TextureCache;
+
+use super::{
+    Area, AreaKey, Attachment, ContextPart, NodeId, PLANNING, Picture, PictureCell, ReadInstance,
+    Reader, ReaderDeclaration, ReaderSelection, Strategy, SurfaceEvidence, Tile, TileEntry,
+    TileKey, backdrop_stamp, hash_attachment, hash_opt_picture, matrix_of, placing, reads_placed,
+    same_content, same_picture, then,
+};
+
+/// One chunk of a picture filtered past one texture: the window it read,
+/// it filtered, and the stamp both are of.
+pub(super) type FilteredChunk = (TextureCache, TextureCache, Option<u64>);
+
+/// Group-surface cache state owned by a [`Node`].
+#[derive(Debug)]
+pub(crate) struct SurfaceState {
+    /// Where it and its members are composited as one, when they must be:
+    /// read through [`Node::surface`], and let go when a frame passes
+    /// without it (see [`Node::release_unused`]).
+    pub(super) surface: RefCell<TextureCache>,
+    /// The sum of versions its surface was last built from.
+    pub(crate) built: Cell<u64>,
+    pub(super) evidence: RefCell<Option<SurfaceEvidence>>,
+    /// The part of the layer its surface holds: all of it, or of a layer
+    /// too large for one texture the part that was visible.
+    pub(crate) region: Cell<Rectangle>,
+    /// The placement its surface was last built under, hashed, when that
+    /// placement decides what it holds (`placed_stamp`, D44 P2).
+    pub(super) placed: Cell<u64>,
+    /// Its group surface in tiles, for a tiled layer drawn as one group: by
+    /// key, with the stamp each was recorded from (see [`surface_stamp`]).
+    pub(crate) tiles: RefCell<HashMap<TileKey, (TextureCache, u64)>>,
+    /// Whether it was last drawn as a group (or a flattened plane) from
+    /// surface tiles rather than one surface: glass over it then reads a
+    /// flattened picture built for it (`flatten_for_glass`).
+    pub(crate) in_tiles: Cell<bool>,
+    /// Whether its surface was last built without the members a 3D
+    /// context keeps (`build_flat_surface`), as what it holds differs.
+    pub(crate) keeps: Cell<Option<bool>>,
+    /// Whether the current group surface includes this node's already
+    /// filtered backdrop. Composition runs keep a picture-only surface so
+    /// the exact reader/picture group folds the backdrop once at its paint
+    /// position; a surface made by the old path is never reused for it.
+    pub(super) has_backdrop: Cell<bool>,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self {
+            surface: RefCell::new(TextureCache::new()),
+            built: Cell::new(u64::MAX),
+            evidence: RefCell::new(None),
+            region: Cell::new(Rectangle::default()),
+            placed: Cell::new(0),
+            tiles: RefCell::new(HashMap::new()),
+            in_tiles: Cell::new(false),
+            keeps: Cell::new(None),
+            has_backdrop: Cell::new(false),
+        }
+    }
+}
+
+/// CSS filter output & chunk cache state owned by a [`Node`].
+#[derive(Debug)]
+pub(super) struct FilterCacheState {
+    /// Its picture through its CSS filter (`draw_filtered`), and what it was
+    /// last filtered from (`stamp`): freed as the surface is.
+    pub(super) filtered: RefCell<TextureCache>,
+    pub(super) stamp: Cell<Option<u64>>,
+    /// The filtered picture reduced for a minified composite (Q6: filtered
+    /// at full resolution, then reduced): its level, the stamp it was
+    /// reduced from, and the texture.
+    pub(super) mip: RefCell<Option<(u32, u64, TextureCache)>>,
+    /// Past one texture (`draw_filtered_windowed`): per chunk, by its texels
+    /// on the picture's grid, the window it read, it filtered, and the stamp
+    /// both are of (`None`: re-filter, a tile it read was missing).
+    pub(super) chunks: RefCell<HashMap<[i64; 4], FilteredChunk>>,
+}
+
+impl Default for FilterCacheState {
+    fn default() -> Self {
+        Self {
+            filtered: RefCell::new(TextureCache::new()),
+            stamp: Cell::new(None),
+            mip: RefCell::new(None),
+            chunks: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+/// Quadtree tile & reduction pyramid state owned by a [`Node`].
+#[derive(Debug)]
+pub(crate) struct TileState {
+    /// Its tiles, by key, with the content version each was recorded from.
+    pub(crate) tiles: RefCell<HashMap<TileKey, TileEntry>>,
+    /// The reduction pyramid of a tiled layer's content, kept between frames:
+    /// see [`Area`].
+    pub(crate) areas: RefCell<HashMap<AreaKey, Area>>,
+    /// The bytes its pyramid held when last counted: see [`evict_areas`].
+    pub(crate) pyramid_bytes: Cell<u64>,
+    /// And the textures.
+    pub(crate) pyramid_textures: Cell<u64>,
+    /// The tiles the latest plan wants, and that plan.
+    pub(crate) wanted: RefCell<(u64, Vec<Tile>)>,
+    /// Bumped when the content changes: every tile is recorded again.
+    pub(crate) version: Cell<u64>,
+    /// Whether a wanted tile is missing or stale.
+    pub(crate) needs_tiles: Cell<bool>,
+    /// The latest plan (`PLAN`) that drew its own plane minified past
+    /// [`EXACT_LEVELS`] somewhere (`0`: none): it is then drawn in tiles
+    /// whether or not one texture holds it ([`minified_past_exact`]).
+    pub(crate) past_exact: Cell<u64>,
+    /// Its tiles were let go of (see [`Node::release_unused`]): the next
+    /// tiling starts over.
+    pub(crate) released: Cell<bool>,
+    /// What of a tiled layer longer than one grid was last in view: the
+    /// window of its grid it addresses lies around it (see [`addressed`]).
+    pub(crate) grid_aim: Cell<Option<Rectangle>>,
+}
+
+impl Default for TileState {
+    fn default() -> Self {
+        Self {
+            tiles: RefCell::new(HashMap::new()),
+            areas: RefCell::new(HashMap::new()),
+            pyramid_bytes: Cell::new(0),
+            pyramid_textures: Cell::new(0),
+            wanted: RefCell::new((u64::MAX, Vec::new())),
+            version: Cell::new(0),
+            needs_tiles: Cell::new(false),
+            past_exact: Cell::new(0),
+            released: Cell::new(false),
+            grid_aim: Cell::new(None),
+        }
+    }
+}
+
+/// Backdrop-filter & named-source reader state owned by a [`Node`].
+#[derive(Debug, Default)]
+pub(crate) struct GlassReaderState {
+    /// Last successfully evaluated immutable F for the composition-run
+    /// form of this pane. Pixels and source placement are published as one
+    /// token for retained/capture reads.
+    pub(super) publication: RefCell<Option<crate::glass_graph::GlassPublication>>,
+    /// For a backdrop filter over a named source read as its snapshot (D8,
+    /// D11): which snapshot it reads (`Reader`, `Snapshot`, D19).
+    pub(super) backdrop_history: RefCell<Option<Reader>>,
+    /// Per-reader binding for the shared D19/D20 named-source resolver.
+    pub(super) source_read: RefCell<ReadInstance>,
+    /// Direct widget readers declared in this node's current layout.
+    /// The source ID does not retain pixels or publication interest.
+    pub(crate) reader_declarations: RefCell<Vec<ReaderDeclaration>>,
+    /// The outermost layer's current renderer space in the window.
+    pub(crate) root_to_window: Cell<Option<Homography>>,
+    /// Where the padded own-plane texture lies for a window-anchored reader.
+    pub(super) reader_to_window: Cell<Option<Homography>>,
+    /// Source selections and pane paint captured by the retained own plane.
+    pub(super) reader_selections: RefCell<Vec<Option<ReaderSelection>>>,
+}
+
+/// 3D rendering context & pointer-capture state owned by a [`Node`].
+#[derive(Debug, Default)]
+pub(crate) struct Context3dState {
+    /// For a context's root drawn inside recordings — the surface tiles of a
+    /// group around it, each a window on part of the picture — its planes as
+    /// drawn into each, this frame: glass reads the one under the pane (see
+    /// `flatten_context_for_glass`).
+    pub(crate) parts: RefCell<Vec<ContextPart>>,
+    /// The planes of the 3D rendering context it establishes, as last drawn,
+    /// with the device scale they were ordered at: for hit testing.
+    pub(crate) context: RefCell<Option<crate::context::LastContext>>,
+    /// Active pointer captures in the context this node establishes.
+    pub(crate) captures: RefCell<crate::pointer::Captures>,
+}
+
+/// Culled-discovery & viewport-coverage tracking state owned by a [`Node`].
+#[derive(Debug, Default)]
+pub(crate) struct DiscoveryState {
+    /// What the last walk of its content found (`crate::discovery`).
+    pub(crate) discovery: RefCell<Option<Rc<crate::discovery::Discovery>>>,
+    /// The layer around it it asked to be reached by while it had not
+    /// joined (`None` for none): it asks once.
+    pub(crate) asked: Cell<Option<NodeId>>,
+    /// What of its layout space is in view, and the frame that was found
+    /// in (`TextureRenderer::frame`): the union of every place it was drawn
+    /// that frame. `None` when not known.
+    pub(crate) visible: Cell<Option<(u64, Rectangle)>>,
+    /// The culled viewport its members were last found for; `None` when
+    /// found by a full traversal (or never).
+    pub(crate) joined_under: Cell<Option<Rectangle>>,
+    /// Whether its members were ever found.
+    pub(crate) joined: Cell<bool>,
+    /// The culled viewport its display list was captured for; `None` when
+    /// captured in full (or not live).
+    pub(crate) covered: Cell<Option<Rectangle>>,
+    /// Whether a culled pass of its content was found unsound since its
+    /// content last reported something new: it traverses in full until then.
+    pub(crate) untrusted: Cell<bool>,
+    /// Whether what is in view left what its last culled passes covered: its
+    /// content is drawn again (its list captured again) next.
+    pub(crate) uncovered: Cell<bool>,
+}
+
+/// Version & member-damage state owned by a [`Node`].
+#[derive(Debug, Default)]
+pub(crate) struct DamageState {
+    /// Bumped whenever what this node draws changes, so that a surface or a
+    /// context built from it knows to be rebuilt.
+    pub(crate) version: Cell<u64>,
+    /// Bumped as `version` is, except when only where or how its picture is
+    /// composited changed (`Picture::composite`): what its own content, and
+    /// a filter of it, depend on (D102, `content_version`).
+    pub(super) content_version: Cell<u64>,
+    /// Per member (by [`NodeId`]), what its group last accounted for it: see
+    /// [`MemberState`] and `member_damage`.
+    pub(crate) member_states: RefCell<HashMap<NodeId, MemberState>>,
+    /// What each member (by [`NodeId`]) told since its group last drew: the
+    /// regions of the group's layout space its change reaches, or `None`
+    /// for "everything it may cover" (see [`Node::tell`]).
+    pub(crate) member_told: RefCell<HashMap<NodeId, Option<Vec<Rectangle>>>>,
+    /// Records of its content that no ancestor was told of (made while its
+    /// texture's generation was not yet propagated): see `member_damage`.
+    pub(crate) untold: Cell<u64>,
+}
+
+/// Frame eviction, mipmap, clip reuse, and display-list lifecycle state owned
+/// by a [`Node`].
+#[derive(Debug, Default)]
+pub(crate) struct LifecycleState {
+    /// The store of the renderer that last drew or updated this layer
+    /// (`SnapshotStore::id`; 0: none yet): the only renderer whose sources
+    /// its reads resolve (D21 review Q10, Q7: never another's by order).
+    pub(super) drawn_by: Cell<usize>,
+    /// The frame it last let go of what it no longer uses in (see
+    /// [`Node::release_unused`]), and whether its prefiltered levels were
+    /// used since.
+    pub(super) released_in: Cell<Option<u64>>,
+    pub(super) mips_used: Cell<bool>,
+    /// A pass of its parent no longer found it (see [`release_dropped`]):
+    /// its textures, its prefiltered levels and tiles included, are
+    /// evictable in the store until it is drawn again.
+    pub(super) dropped: Cell<bool>,
+    /// Prefiltered levels of its own texture, by level, with the record of
+    /// it each was made from: see [`mip`].
+    pub(crate) mips: RefCell<HashMap<u32, (TextureCache, u64)>>,
+    /// The clips it was last drawn under, kept while unchanged
+    /// (`ClipPolygon::reuse`): from the layer around it, and through its
+    /// morph's crop.
+    pub(crate) clips: [RefCell<Option<ClipPolygon>>; 2],
+    /// How its own plane is drawn.
+    pub(crate) strategy: Cell<Strategy>,
+    /// A translation the widget holding the layer carries it by, retained
+    /// here rather than drawn through the renderer: a content stack's slide.
+    /// It moves the picture, never the layer's hit testing (the holder maps
+    /// the pointer itself).
+    pub(crate) carried: Cell<Vector>,
+    /// Whether the holder is carrying it somewhere: see `cached::carry`.
+    pub(crate) carried_moving: Cell<bool>,
+    /// Its content, kept, for the live and tiled strategies.
+    pub(crate) list: RefCell<Option<crate::DisplayList>>,
+    /// Bumped when the list is captured again: tiles older than it are
+    /// recorded again.
+    pub(crate) list_version: Cell<u64>,
+    /// The list version its texture was last recorded from (`record_list`).
+    pub(crate) list_recorded: Cell<Option<u64>>,
+}
+
+/// One layer of the scene.
+#[derive(Debug)]
+pub(crate) struct Node {
+    /// Monotonic, never-reused identity of this node (also its 3D context scope).
+    pub(crate) id: NodeId,
+    /// The texture of its own plane.
+    pub(crate) own: RefCell<TextureCache>,
+    /// Its picture, as last written.
+    pub(crate) picture: PictureCell,
+    /// Its picture, version and content version as they stood when a frame
+    /// first wrote its picture, with that frame (`set_picture`): the layer
+    /// as the frame before left it, its textures' picture, which a feedback
+    /// capture at the boundary draws (`as_last_drawn`, D8), as the frame's
+    /// own pictures are written (by `update`) before the boundary.
+    pub(super) before: RefCell<Option<Before>>,
+    /// Its picture as its widget would draw it now, worked out when it was
+    /// last walked (`operate`) since it was last drawn, and only when its
+    /// transform is not moving: what the walk of the layer around selects
+    /// it by (`crate::discovery`). `None` once it is drawn (the picture
+    /// drawn is then as current), or when it could not be said.
+    pub(crate) walked: PictureCell,
+    /// Where it lies in its parent's content.
+    pub(crate) attachment: Cell<Attachment>,
+    /// Its members, in paint order, as its content was last drawn.
+    pub(crate) members: RefCell<Vec<Rc<Node>>>,
+    /// Its members as its content was last drawn, kept when something other
+    /// than a draw of its content changed `members` since: a member whose
+    /// widget state iced dropped (`State`'s drop: a widget removed, or each
+    /// later sibling of a `Stack` whose child was removed, as iced matches
+    /// state by position), before the next frame's boundary. That boundary
+    /// takes the source as the frame before completed it (D19), members
+    /// included (`as_last_drawn`, D26); the next draw of its content clears
+    /// it (`Node::members_drawn_again`). `None` while `members` are as drawn.
+    pub(super) members_drawn: RefCell<Option<Vec<Rc<Node>>>>,
+    /// The layer whose member it is.
+    pub(crate) parent: RefCell<Weak<Node>>,
+    /// Whether a member somewhere inside needs its texture recorded: its
+    /// content must then be reached.
+    pub(crate) pending: Cell<bool>,
+    /// Group surface cache state.
+    pub(crate) surface_state: SurfaceState,
+    /// CSS filter output & chunk cache state.
+    pub(super) filter_state: FilterCacheState,
+    /// Quadtree tile & reduction pyramid state.
+    pub(crate) tile_state: TileState,
+    /// Backdrop-filter & named-source reader state.
+    pub(crate) glass_state: GlassReaderState,
+    /// 3D rendering context & pointer-capture state.
+    pub(crate) context_state: Context3dState,
+    /// Culled discovery & viewport coverage state.
+    pub(crate) discovery_state: DiscoveryState,
+    /// Version & member-damage state.
+    pub(crate) damage_state: DamageState,
+    /// Frame eviction, mipmap, clip reuse, and display-list lifecycle state.
+    pub(crate) lifecycle_state: LifecycleState,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        crate::diagnostics::sub(
+            |local| &local.pyramid_bytes,
+            self.tile_state.pyramid_bytes.get(),
+        );
+        crate::diagnostics::sub(
+            |local| &local.pyramid_textures,
+            self.tile_state.pyramid_textures.get(),
+        );
+        let mut stack = std::mem::take(self.members.get_mut());
+        if let Some(drawn) = self.members_drawn.get_mut().take() {
+            stack.extend(drawn);
+        }
+        while let Some(child) = stack.pop() {
+            if let Ok(mut inner) = Rc::try_unwrap(child) {
+                stack.extend(std::mem::take(inner.members.get_mut()));
+                if let Some(drawn) = inner.members_drawn.get_mut().take() {
+                    stack.extend(drawn);
+                }
+            }
+        }
+    }
+}
+
+impl Node {
+    pub(crate) fn new(own: TextureCache) -> Rc<Self> {
+        Rc::new(Self {
+            id: NodeId::fresh(),
+            own: RefCell::new(own),
+            picture: PictureCell::default(),
+            before: RefCell::new(None),
+            walked: PictureCell::default(),
+            attachment: Cell::new(Attachment::default()),
+            members: RefCell::new(Vec::new()),
+            members_drawn: RefCell::new(None),
+            parent: RefCell::new(Weak::new()),
+            pending: Cell::new(false),
+            surface_state: SurfaceState::default(),
+            filter_state: FilterCacheState::default(),
+            tile_state: TileState::default(),
+            glass_state: GlassReaderState::default(),
+            context_state: Context3dState::default(),
+            discovery_state: DiscoveryState::default(),
+            damage_state: DamageState::default(),
+            lifecycle_state: LifecycleState::default(),
+        })
+    }
+
+    /// Its map into the layout space of the layer around it, as last drawn:
+    /// its attachment, then its composite's map (the perspective there left
+    /// out). `None` before it is drawn or under a warp.
+    pub(crate) fn place(&self) -> Option<Matrix3d> {
+        let picture = self.picture.get()?;
+        (!picture.composite.warp.is_live()).then(|| {
+            matrix_of(self.attachment.get().relative) * picture.composite.transform.to_matrix()
+        })
+    }
+
+    /// The map carrying its members into the layout space of the layer around
+    /// it when this layer is not grouped (`attachment.relative * picture.children`),
+    /// matching drawing. `None` before it is drawn or under a warp.
+    pub(crate) fn children_place(&self) -> Option<Matrix3d> {
+        let picture = self.picture.get()?;
+        (!picture.composite.warp.is_live())
+            .then(|| matrix_of(self.attachment.get().relative) * picture.children)
+    }
+
+    /// How far, in its layout units, a change of its pixels reaches once a
+    /// composite resamples its textures: `3 · 2^L / s`, for `s` texels per
+    /// unit at full resolution and `L` the coarsest level any of its
+    /// textures is shown at (its tiles, its surface tiles, its prefiltered
+    /// levels). One texel of level `L` for the 2×2 reductions (a changed
+    /// texel changes the one level-`L` texel over it, which is at most one
+    /// level-`L` texel past the change), two for the kernel (Catmull-Rom
+    /// reads two texels each side; bilinear one). See the design note.
+    pub(crate) fn reach(&self) -> f32 {
+        let scale = self
+            .picture
+            .get()
+            .map_or(1.0, |picture| picture.geometry.texture_scale);
+        let level = self
+            .tile_state
+            .tiles
+            .borrow()
+            .keys()
+            .chain(self.surface_state.tiles.borrow().keys())
+            .map(|key| key.0)
+            .chain(self.lifecycle_state.mips.borrow().keys().copied())
+            .max()
+            .unwrap_or(0);
+        3.0 * (1_u32 << level.min(30)) as f32 / scale
+    }
+
+    /// Notes that `member` (a member of this layer) changed: over `regions`
+    /// of this layer's layout space, or `None` for everything it may
+    /// cover. Accounted for when the layer next draws its surface tiles.
+    pub(crate) fn tell(&self, member: &Rc<Node>, regions: Option<Vec<Rectangle>>) {
+        let mut told = self.damage_state.member_told.borrow_mut();
+        let entry = told.entry(member.id).or_insert_with(|| Some(Vec::new()));
+        match (entry.as_mut(), regions) {
+            (Some(mine), Some(regions)) if mine.len() + regions.len() <= 64 => mine.extend(regions),
+            _ => *entry = None,
+        }
+    }
+
+    /// Bumps the version (and the content version).
+    pub(crate) fn changed(&self) {
+        self.damage_state.version.set(
+            self.damage_state
+                .version
+                .get()
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("node version space exhausted")),
+        );
+        self.damage_state.content_version.set(
+            self.damage_state
+                .content_version
+                .get()
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("node content version space exhausted")),
+        );
+    }
+
+    /// Its surface, to draw into or from.
+    pub(crate) fn surface(&self) -> TextureCache {
+        self.surface_state.surface.borrow().clone()
+    }
+
+    /// Its surface, to name it (which texture a region reaches), not use.
+    pub(crate) fn surface_peek(&self) -> TextureCache {
+        self.surface_state.surface.borrow().clone()
+    }
+
+    /// As it is drawn, once a frame: lets go of the textures its way of
+    /// drawing no longer uses, so they go rather than staying for as long
+    /// as the layer lives. Its own texture and its surface (and surface
+    /// tiles) are freed by the store once a whole frame passes without
+    /// anything recording, compositing or reading them, whether or not the
+    /// layer is drawn — the handles stay, and record again when next
+    /// needed (`TextureRenderer::set_evictable`). Its tiles (when it is
+    /// tiled no more), prefiltered levels and glass inputs, which are
+    /// reused without recording, are dropped here when unused since the
+    /// frame before.
+    pub(crate) fn release_unused<R: SnapshotRenderer>(&self, renderer: &mut R) {
+        // A planning pass uses nothing: the drawing pass after it decides.
+        if PLANNING.with(Cell::get) {
+            return;
+        }
+        // Once a frame: a layer drawn again (into each surface tile its
+        // group's members meet, say) keeps what it used this frame.
+        let frame = renderer.frame();
+        if self.lifecycle_state.released_in.replace(Some(frame)) == Some(frame) {
+            return;
+        }
+        renderer.set_evictable(&self.surface_state.surface.borrow().clone(), true);
+        renderer.set_evictable(&self.filter_state.filtered.borrow().clone(), true);
+        if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
+            renderer.set_evictable(mip, true);
+        }
+        for (source, filtered, _) in self.filter_state.chunks.borrow().values() {
+            renderer.set_evictable(source, true);
+            renderer.set_evictable(filtered, true);
+        }
+        for (cache, _) in self.surface_state.tiles.borrow().values() {
+            renderer.set_evictable(cache, true);
+        }
+        if !self.lifecycle_state.mips_used.replace(false) {
+            self.lifecycle_state.mips.borrow_mut().clear();
+        }
+        // Its own texture, when its way of drawing does not keep it —
+        // drawn live, or in tiles — is freed in the store once a frame
+        // passes without anything using it (glass, a flattened plane, a
+        // slide), drawn or not; the handle (the application's own, perhaps)
+        // records again when next needed.
+        let own = self.own.borrow().clone();
+        renderer.set_evictable(
+            &own,
+            self.lifecycle_state.strategy.get() != Strategy::Texture,
+        );
+        // Its tiles and their areas, when it is drawn in tiles no more: a
+        // tiling it enters again starts over (`tiles_released`).
+        if self.lifecycle_state.strategy.get() != Strategy::Tiled
+            && !self.tile_state.tiles.borrow().is_empty()
+        {
+            self.tile_state.tiles.borrow_mut().clear();
+            self.tile_state.areas.borrow_mut().clear();
+            self.tile_state.released.set(true);
+        }
+    }
+
+    /// Its textures and its members', no longer drawn: every one of them
+    /// evictable in the store, which frees each at the first frame
+    /// boundary that ends a whole frame without a use of it — usage the
+    /// store tracks per texture, which this does not touch: a texture used
+    /// earlier in the frame it is dropped in stays for that frame, and one
+    /// still read (by glass, say) stays while it is. The handles stay, and
+    /// [`Node::forget_evicted`] lets go of those the store freed before
+    /// anything reads them. See [`release_dropped`].
+    pub(super) fn release_single<R: SnapshotRenderer>(&self, renderer: &mut R) {
+        self.lifecycle_state.dropped.set(true);
+        self.set_derived_evictable(renderer, true);
+        renderer.set_evictable(&self.own.borrow().clone(), true);
+        renderer.set_evictable(&self.surface_state.surface.borrow().clone(), true);
+        renderer.set_evictable(&self.filter_state.filtered.borrow().clone(), true);
+        if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
+            renderer.set_evictable(mip, true);
+        }
+        for (source, filtered, _) in self.filter_state.chunks.borrow().values() {
+            renderer.set_evictable(source, true);
+            renderer.set_evictable(filtered, true);
+        }
+        for (cache, _) in self.surface_state.tiles.borrow().values() {
+            renderer.set_evictable(cache, true);
+        }
+    }
+
+    pub(super) fn release_all<R: SnapshotRenderer>(&self, renderer: &mut R) {
+        self.release_single(renderer);
+        let mut stack: Vec<Rc<Node>> = self.members.borrow().iter().rev().cloned().collect();
+        while let Some(node) = stack.pop() {
+            node.release_single(renderer);
+            let members = node.members.borrow();
+            stack.extend(members.iter().rev().cloned());
+        }
+    }
+
+    /// Its prefiltered levels and tiles, (not) evictable.
+    pub(super) fn set_derived_evictable<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        evictable: bool,
+    ) {
+        for (cache, _) in self.lifecycle_state.mips.borrow().values() {
+            renderer.set_evictable(cache, evictable);
+        }
+        for entry in self.tile_state.tiles.borrow().values() {
+            renderer.set_evictable(&entry.cache, evictable);
+        }
+    }
+
+    /// Before anything reads what it keeps: a dropped layer lets go of the
+    /// handles whose textures the store freed (a tiling with a tile gone
+    /// starts over), so that each is recorded again before it is read; and
+    /// drawn again (`drawn`), it is dropped no more.
+    pub(crate) fn forget_evicted<R: SnapshotRenderer>(&self, renderer: &mut R, drawn: bool) {
+        if !self.lifecycle_state.dropped.get() {
+            return;
+        }
+        self.lifecycle_state
+            .mips
+            .borrow_mut()
+            .retain(|_, (cache, _)| renderer.holds(cache));
+        let tile_gone = self
+            .tile_state
+            .tiles
+            .borrow()
+            .values()
+            .any(|entry| !renderer.holds(&entry.cache));
+        if tile_gone {
+            self.tile_state.tiles.borrow_mut().clear();
+            self.tile_state.areas.borrow_mut().clear();
+            self.tile_state.released.set(true);
+        }
+        if drawn {
+            self.lifecycle_state.dropped.set(false);
+            self.set_derived_evictable(renderer, false);
+        }
+    }
+
+    /// Stores `picture`, bumping the version when it differs. The first
+    /// store of `frame` (the renderer's, `TextureRenderer::frame`) keeps
+    /// the picture and version it replaces (`as_last_drawn`).
+    pub(crate) fn set_picture(&self, picture: Option<&Picture>, frame: u64) {
+        {
+            let mut before = self.before.borrow_mut();
+            if before.as_ref().is_none_or(|before| before.frame != frame) {
+                *before = Some(Before {
+                    frame,
+                    picture: self.picture.get(),
+                    version: self.damage_state.version.get(),
+                    content_version: self.damage_state.content_version.get(),
+                    publication: self.glass_state.publication.borrow().clone(),
+                });
+            }
+        }
+        let (differs, content_differs) = match (self.picture.get(), picture.cloned()) {
+            (Some(a), Some(b)) => (!same_picture(&a, &b), !same_content(&a, &b)),
+            (None, None) => (false, false),
+            _ => (true, true),
+        };
+        if content_differs {
+            self.changed();
+        } else if differs {
+            // Only where or how it is composited (D102): a surface or a
+            // context built from it is rebuilt, its own content is as it was.
+            self.damage_state.version.set(
+                self.damage_state
+                    .version
+                    .get()
+                    .checked_add(1)
+                    .unwrap_or_else(|| panic!("node version space exhausted")),
+            );
+        }
+        // A widget can outlive its backdrop. Deferred runs and this frame's
+        // previous picture keep the old slot through their own lifetimes.
+        if picture.is_some_and(|picture| picture.effects.backdrop.is_some()) {
+            self.glass_state
+                .publication
+                .borrow_mut()
+                .get_or_insert_with(Default::default);
+        } else {
+            self.glass_state.publication.borrow_mut().take();
+        }
+        self.picture.set(picture.cloned());
+    }
+
+    /// Removes `member` from its members outside a draw of its content (its
+    /// widget state dropped), keeping the members as last drawn for the next
+    /// boundary (`members_drawn`, D26).
+    pub(crate) fn remove_member(&self, member: &Rc<Node>) {
+        let mut members = self.members.borrow_mut();
+        if !members.iter().any(|kept| Rc::ptr_eq(kept, member)) {
+            return;
+        }
+        let mut drawn = self.members_drawn.borrow_mut();
+        if drawn.is_none() {
+            *drawn = Some(members.clone());
+        }
+        members.retain(|kept| !Rc::ptr_eq(kept, member));
+    }
+
+    /// Its content is drawn again: its members are found anew, and those as
+    /// last drawn before are let go of (`members_drawn`).
+    pub(crate) fn members_drawn_again(&self) {
+        *self.members_drawn.borrow_mut() = None;
+    }
+}
+
+/// Runs `f` with `source` and every layer under it as the frame before
+/// `frame` left them (D8): each layer whose picture `frame` already wrote
+/// (`set_picture`; `update` writes it before the boundary) shows the
+/// picture and version it had before, which its textures were recorded
+/// for, and gets the current ones back after. Without it a feedback
+/// capture at the boundary drew the frame's new geometry over the frame
+/// before's textures: after a scale change, a texture recorded at one
+/// scale read as one at the other (a quarter of it at 1 → 2). The version
+/// goes with the picture, so anything recorded meanwhile is stamped as of
+/// the picture it was drawn from. Each layer's members are those it was
+/// last drawn with too (`members_drawn`, D26): without them, the boundary
+/// after a member's removal from a `Stack` took the source with only the
+/// members before it (iced drops the state of every later child).
+pub(super) fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
+    /// Each layer swapped, its picture now, and its version and content
+    /// version now and as the frame before left them.
+    type Swapped = Vec<(Rc<Node>, Before, (u64, u64))>;
+    /// Layers whose members were changed since their content was last drawn
+    /// (`members_drawn`), with their members now.
+    type Listed = Vec<(Rc<Node>, Vec<Rc<Node>>)>;
+
+    struct RestoreLastDrawn {
+        swapped: Swapped,
+        listed: Listed,
+    }
+
+    impl Drop for RestoreLastDrawn {
+        fn drop(&mut self) {
+            let panicking = std::thread::panicking();
+            for (node, current, earlier) in self.swapped.drain(..).rev() {
+                node.picture.set(current.picture);
+                node.glass_state.publication.replace(current.publication);
+                // A change made meanwhile is kept. Avoid double-panicking if
+                // already unwinding.
+                let meanwhile = if panicking {
+                    node.damage_state.version.get().saturating_sub(earlier.0)
+                } else {
+                    node.damage_state
+                        .version
+                        .get()
+                        .checked_sub(earlier.0)
+                        .expect("a temporarily restored node version decreased")
+                };
+                node.damage_state.version.set(if panicking {
+                    current.version.saturating_add(meanwhile)
+                } else {
+                    current
+                        .version
+                        .checked_add(meanwhile)
+                        .unwrap_or_else(|| panic!("node version space exhausted"))
+                });
+                let meanwhile = if panicking {
+                    node.damage_state
+                        .content_version
+                        .get()
+                        .saturating_sub(earlier.1)
+                } else {
+                    node.damage_state
+                        .content_version
+                        .get()
+                        .checked_sub(earlier.1)
+                        .expect("a temporarily restored node content version decreased")
+                };
+                node.damage_state.content_version.set(if panicking {
+                    current.content_version.saturating_add(meanwhile)
+                } else {
+                    current
+                        .content_version
+                        .checked_add(meanwhile)
+                        .unwrap_or_else(|| panic!("node content version space exhausted"))
+                });
+            }
+            for (node, now) in self.listed.drain(..).rev() {
+                *node.members.borrow_mut() = now;
+            }
+        }
+    }
+
+    let mut guard = RestoreLastDrawn {
+        swapped: Vec::new(),
+        listed: Vec::new(),
+    };
+    let mut stack = vec![Rc::clone(source)];
+    while let Some(node) = stack.pop() {
+        // Its members as last drawn (D26): a member whose widget state was
+        // dropped since (by iced's diff, before this boundary) is still one.
+        if let Some(drawn) = node.members_drawn.borrow().clone() {
+            let now = std::mem::replace(&mut *node.members.borrow_mut(), drawn);
+            guard.listed.push((Rc::clone(&node), now));
+        }
+        let earlier = node
+            .before
+            .borrow()
+            .as_ref()
+            .filter(|before| before.frame == frame)
+            .cloned();
+        if let Some(earlier) = earlier {
+            let now = Before {
+                frame,
+                picture: node.picture.get(),
+                publication: node.glass_state.publication.replace(earlier.publication),
+                version: node.damage_state.version.replace(earlier.version),
+                content_version: node
+                    .damage_state
+                    .content_version
+                    .replace(earlier.content_version),
+            };
+            node.picture.set(earlier.picture);
+            guard.swapped.push((
+                Rc::clone(&node),
+                now,
+                (earlier.version, earlier.content_version),
+            ));
+        }
+        let members = node.members.borrow().clone();
+        stack.extend(members.into_iter().rev());
+    }
+    f()
+}
+
+impl Node {
+    pub(super) fn own_total_version(&self) -> u64 {
+        // A backdrop filter's pane draws what lies behind it: a surface
+        // holding it is as stale as that is (`prefix_stamp`).
+        match self.picture.get() {
+            Some(picture) if picture.effects.backdrop.is_some() => self
+                .damage_state
+                .version
+                .get()
+                .wrapping_add(backdrop_stamp(self)),
+            _ => self.damage_state.version.get(),
+        }
+    }
+
+    /// Iteratively folds `root_own` with the `total_version` of every member
+    /// in `root_members`, without holding any `RefCell` borrow across child
+    /// visits or risking call-stack overflow on deep trees.
+    pub(super) fn fold_member_versions(root_own: u64, root_members: Vec<Rc<Node>>) -> u64 {
+        struct Frame {
+            acc: u64,
+            members: Vec<Rc<Node>>,
+            next: usize,
+        }
+        if root_members.is_empty() {
+            return root_own;
+        }
+        let mut stack = vec![Frame {
+            acc: root_own,
+            members: root_members,
+            next: 0,
+        }];
+        while let Some(top) = stack.last_mut() {
+            if top.next < top.members.len() {
+                let child = Rc::clone(&top.members[top.next]);
+                top.next += 1;
+                let child_own = child.own_total_version();
+                let child_members = child.members.borrow().clone();
+                if child_members.is_empty() {
+                    top.acc = top.acc.wrapping_add(child_own).wrapping_mul(31);
+                } else {
+                    stack.push(Frame {
+                        acc: child_own,
+                        members: child_members,
+                        next: 0,
+                    });
+                }
+            } else {
+                let done = stack.pop().expect("non-empty stack").acc;
+                match stack.last_mut() {
+                    Some(parent) => {
+                        parent.acc = parent.acc.wrapping_add(done).wrapping_mul(31);
+                    }
+                    None => return done,
+                }
+            }
+        }
+        root_own
+    }
+
+    /// The versions of this node and everything below it, summed: what a
+    /// surface or a context built from them depends on.
+    pub(crate) fn total_version(&self) -> u64 {
+        let own = self.own_total_version();
+        let members = self.members.borrow().clone();
+        Self::fold_member_versions(own, members)
+    }
+
+    /// The version of this node's picture and members without the selected
+    /// backdrop/root prefix read by this node. Child versions stay whole:
+    /// their own visual operations are part of this picture. This is the
+    /// stamp of the P-only surface used by grouped composition runs.
+    pub(super) fn picture_version(&self) -> u64 {
+        let own = self.damage_state.content_version.get();
+        let members = self.members.borrow().clone();
+        Self::fold_member_versions(own, members)
+    }
+
+    /// What a filter of its picture (its own texture, or its group surface)
+    /// depends on (D102): [`Node::total_version`] less the changes of where
+    /// and how it itself is composited — its members' versions whole, as
+    /// where each lies in it is its picture. A picture that reads a named
+    /// source through its placement (`reads_placed`) depends on where it
+    /// is composited: the full version.
+    pub(crate) fn filtered_version(&self) -> u64 {
+        if reads_placed(self) {
+            return self.total_version();
+        }
+        let own = match self.picture.get() {
+            Some(picture) if picture.effects.backdrop.is_some() => self
+                .damage_state
+                .content_version
+                .get()
+                .wrapping_add(backdrop_stamp(self)),
+            _ => self.damage_state.content_version.get(),
+        };
+        let members = self.members.borrow().clone();
+        Self::fold_member_versions(own, members)
+    }
+
+    /// A retained list or texture holds the snapshot and paint its pane last
+    /// drew. Reach the widget again when either changes, including a
+    /// previously transparent read becoming available.
+    pub(crate) fn refresh_reader_selections<R: SnapshotRenderer>(self: &Rc<Self>, renderer: &R) {
+        let readers = self.glass_state.reader_declarations.borrow();
+        let mut previous = self.glass_state.reader_selections.borrow_mut();
+        if readers.is_empty() && previous.is_empty() {
+            return;
+        }
+        let mut changed = readers.len() != previous.len();
+        previous.resize(readers.len(), None);
+        for (reader, slot) in readers.iter().zip(previous.iter_mut()) {
+            let selection = reader.selection(renderer);
+            if *slot != selection {
+                *slot = selection;
+                changed = true;
+            }
+        }
+        let placed = previous
+            .iter()
+            .flatten()
+            .any(|read| read.placement.anchor == crate::effect::Anchor::Window)
+            .then(|| self.own_plane_to_window())
+            .flatten();
+        changed |= self.glass_state.reader_to_window.replace(placed) != placed;
+        if changed {
+            self.own.borrow().invalidate_layer_recording();
+            self.damage_state
+                .untold
+                .set(self.damage_state.untold.get().wrapping_add(1));
+            self.mark_pending();
+        }
+    }
+
+    /// Walk the same member attachments and transforms as the compositor.
+    /// A membership pass may reach this node through a scratch recording
+    /// or with primitives dropped, so its renderer cannot supply this map.
+    pub(super) fn own_plane_to_window(self: &Rc<Self>) -> Option<Homography> {
+        let picture = self.picture.get()?;
+        let bounds = picture.geometry.cache_bounds;
+        let mut map = picture.composite.transform.to_matrix()
+            * Matrix3d::with_translation(bounds.x, bounds.y, 0.0);
+        let mut node = Rc::clone(self);
+        loop {
+            let parent = node.parent.borrow().upgrade();
+            let Some(parent) = parent else {
+                return Some(node.glass_state.root_to_window.get()? * map.flatten());
+            };
+            let picture = parent.picture.get()?;
+            map = picture.children
+                * then(
+                    picture.perspective,
+                    matrix_of(node.attachment.get().relative),
+                )
+                * map;
+            node = parent;
+        }
+    }
+
+    /// Record the own plane or one of its tiles, offset from its padded corner.
+    pub(crate) fn record_own<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        cache: &TextureCache,
+        size: Size<u32>,
+        scale: f32,
+        offset: Vector,
+        draw: impl FnOnce(&mut R),
+    ) -> Record {
+        let placed = self
+            .glass_state
+            .reader_to_window
+            .get()
+            .map(|map| map * Homography::from(Affine::with_translation(offset)));
+        placing(cache, placed, || renderer.record(cache, size, scale, draw))
+    }
+
+    /// Marks this node and every ancestor as having a member to reach.
+    pub(crate) fn mark_pending(self: &Rc<Self>) {
+        let mut parent = self.parent.borrow().upgrade();
+        while let Some(node) = parent {
+            node.pending.set(true);
+            parent = node.parent.borrow().upgrade();
+        }
+    }
+}
+
+/// `Node::before`: the frame, and the picture, version and content version
+/// as that frame found them.
+#[derive(Debug, Clone)]
+pub(super) struct Before {
+    pub(super) frame: u64,
+    pub(super) picture: Option<Picture>,
+    pub(super) version: u64,
+    pub(super) content_version: u64,
+    pub(super) publication: Option<crate::glass_graph::GlassPublication>,
+}
+
+/// ends a whole frame in which nothing used them, as a fresh window would
+/// never have recorded them; it records again if found again (drawing it
+/// marks its own texture kept). See [`Node::release_all`].
+pub(crate) fn release_dropped<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R) {
+    node.release_all(renderer);
+    node.lifecycle_state.released_in.set(None);
+}
+
+/// Notes that `shown` of `node`'s layout space is in view in `frame` (the
+/// union of every place it is drawn that frame; `Rectangle::INFINITE` when
+/// that cannot be said), and has it draw its content again if its last
+/// culled passes no longer serve that.
+pub(crate) fn note_visible(node: &Rc<Node>, frame: u64, shown: Rectangle, tell: bool) {
+    // Past 1e7 units, `f32` keeps too little of a region for it to be said
+    // (an edge's position rounds by more than a pixel): unknown.
+    let far = |v: f32| !v.is_finite() || v.abs() > 1e7;
+    let shown = if far(shown.x)
+        || far(shown.y)
+        || far(shown.x + shown.width)
+        || far(shown.y + shown.height)
+    {
+        Rectangle::INFINITE
+    } else {
+        shown
+    };
+    let visible = match node.discovery_state.visible.get() {
+        Some((at, before)) if at == frame => before.union(&shown),
+        _ => shown,
+    };
+    node.discovery_state.visible.set(Some((frame, visible)));
+    if !crate::discovery::still_covers(node, visible)
+        && !node.discovery_state.uncovered.replace(true)
+    {
+        node.pending.set(true);
+        // Not while it is drawn inside its parent's pass, which reaches it
+        // there and then.
+        if tell {
+            node.mark_pending();
+        }
+    }
+}
+
+/// What of a layer's layout space `composite` shows within `viewport` and
+/// its clip: like [`visible_local`], but not cut to the layer's own extent
+/// (its members may show past it), nothing as an empty rectangle and what
+/// cannot be said as `Rectangle::INFINITE`.
+pub(crate) fn visible_part(
+    picture: &Picture,
+    composite: &Composite,
+    viewport: Rectangle,
+) -> Rectangle {
+    let content = picture.geometry.cache_bounds;
+    let nothing = Rectangle::new(content.position(), Size::ZERO);
+    let visible = match &composite.clip {
+        Some(clip) => match viewport.intersection(&clip.bounds()) {
+            Some(visible) => visible,
+            None => return nothing,
+        },
+        None => viewport,
+    };
+    if composite.warp.is_live() {
+        return Rectangle::INFINITE;
+    }
+    // Not invertible in fact (edge-on): what shows cannot be said.
+    let Some(inverse) = crate::discovery::usable_inverse(composite.transform.flatten(), visible)
+    else {
+        return Rectangle::INFINITE;
+    };
+    match crate::clip::ClipPolygon::mapped_rect(inverse, visible)
+        .map(|polygon| polygon.bounds())
+        .or_else(|| corners_mapped(inverse, visible))
+    {
+        None => nothing,
+        Some(back) => {
+            if crate::geometry::is_finite(back) {
+                back
+            } else {
+                Rectangle::INFINITE
+            }
+        }
+    }
+}
+
+/// The bounds of `rect`'s corners through `map`, when each has an image:
+/// what a rectangle collapsed by `f32` maps to (a view of a layer far from
+/// its origin, narrower than `f32`'s spacing there, has corners that round
+/// together; it still shows the point they meet at).
+pub(super) fn corners_mapped(map: Homography, rect: Rectangle) -> Option<Rectangle> {
+    let corners = [
+        Point::new(rect.x, rect.y),
+        Point::new(rect.x + rect.width, rect.y),
+        Point::new(rect.x, rect.y + rect.height),
+        Point::new(rect.x + rect.width, rect.y + rect.height),
+    ];
+    let mut points = corners.into_iter().map(|corner| map.map_point(corner));
+    let first = points.next()??;
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+    for point in points {
+        let point = point?;
+        (x0, y0) = (x0.min(point.x), y0.min(point.y));
+        (x1, y1) = (x1.max(point.x), y1.max(point.y));
+    }
+    // Out to the next `f32` either way, so that what it meets is met.
+    let down = |value: f32| value - spacing(value);
+    let up = |value: f32| value + spacing(value);
+    let (x0, y0, x1, y1) = (down(x0), down(y0), up(x1), up(y1));
+    Some(Rectangle::new(
+        Point::new(x0, y0),
+        Size::new(x1 - x0, y1 - y0),
+    ))
+}
+
+/// The spacing of `f32` at `value`: the gap to the next one away from zero.
+pub(super) fn spacing(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let magnitude = value.abs();
+    f32::from_bits(magnitude.to_bits() + 1) - magnitude
+}
+
+/// What of a layer's layout space `composite` shows within `viewport` (and
+/// its clip): the viewport carried back through the map, cut at the eye's
+/// plane, within the layer. A warp moves any of the layer anywhere in it:
+/// all of it.
+pub(super) fn visible_local(
+    picture: &Picture,
+    composite: &Composite,
+    viewport: Rectangle,
+) -> Option<Rectangle> {
+    visible_within(composite, viewport, picture.geometry.cache_bounds)
+}
+
+/// What of `content` (in the layout space `composite` maps from) shows
+/// within `viewport` and the composite's clip: as [`visible_local`], within
+/// any rectangle.
+pub(super) fn visible_within(
+    composite: &Composite,
+    viewport: Rectangle,
+    content: Rectangle,
+) -> Option<Rectangle> {
+    let visible = match &composite.clip {
+        Some(clip) => viewport.intersection(&clip.bounds())?,
+        None => viewport,
+    };
+    if composite.warp.is_live() {
+        return Some(content);
+    }
+    let inverse = composite.transform.flatten().inverse()?;
+    let back = crate::clip::ClipPolygon::mapped_rect(inverse, visible)
+        .map(|polygon| polygon.bounds())
+        .or_else(|| corners_mapped(inverse, visible))?;
+    crate::geometry::is_finite(back)
+        .then(|| back.intersection(&content))
+        .flatten()
+}
+
+/// What a group must record again: nothing, some regions of its layout
+/// space, or everything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum Damage {
+    #[default]
+    None,
+    Regions(Vec<Rectangle>),
+    Whole,
+}
+
+impl Damage {
+    pub(super) fn add(&mut self, footprint: &Damage) {
+        match (&mut *self, footprint) {
+            (Damage::Whole, _) | (_, Damage::None) => {}
+            (_, Damage::Whole) => *self = Damage::Whole,
+            (Damage::None, Damage::Regions(regions)) => *self = Damage::Regions(regions.clone()),
+            (Damage::Regions(mine), Damage::Regions(regions)) => mine.extend(regions),
+        }
+    }
+
+    pub(super) fn meets(&self, rect: Rectangle) -> bool {
+        match self {
+            Damage::None => false,
+            Damage::Whole => true,
+            Damage::Regions(regions) => regions
+                .iter()
+                .any(|region| region.intersection(&rect).is_some()),
+        }
+    }
+}
+
+/// What a group last accounted for one member: the footprint its subtree
+/// may cover in the group's layout space, where and how it is placed
+/// ([`placement`]), and its subtree's records nobody was told of.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MemberState {
+    pub(super) footprint: Damage,
+    pub(super) placement: u64,
+    pub(super) untold: u64,
+}
+
+/// What `node`'s members changed since it last drew, in its layout space.
+/// Each member is accounted for on its own before anything is combined:
+/// the regions it told; where it changed with nothing told for it (an
+/// untold record anywhere in its subtree, or "everything" told), or moved,
+/// grew or shrank, its whole old and new footprints; a member that joins
+/// or leaves, its footprint.
+pub(super) fn member_damage(node: &Node, picture: &Picture) -> Damage {
+    let told = std::mem::take(&mut *node.damage_state.member_told.borrow_mut());
+    let mut states = node.damage_state.member_states.borrow_mut();
+    let members = node.members.borrow();
+    let mut damage = Damage::None;
+    let mut seen = std::collections::HashSet::new();
+    for member in members.iter() {
+        let at = member.id;
+        let _ = seen.insert(at);
+        let to_member = then(
+            picture.perspective,
+            matrix_of(member.attachment.get().relative),
+        );
+        let now = MemberState {
+            footprint: clipped(
+                footprint(member, to_member),
+                member.attachment.get().clip,
+                Matrix3d::IDENTITY,
+            ),
+            placement: placement(member),
+            untold: untold(member),
+        };
+        match states.get(&at) {
+            None => damage.add(&now.footprint),
+            Some(before) => {
+                let both = |damage: &mut Damage| {
+                    damage.add(&before.footprint);
+                    damage.add(&now.footprint);
+                };
+                if *before != now {
+                    both(&mut damage);
+                }
+                match told.get(&at) {
+                    Some(Some(regions)) => damage.add(&Damage::Regions(regions.clone())),
+                    Some(None) => both(&mut damage),
+                    None => {}
+                }
+            }
+        }
+        let _ = states.insert(at, now);
+    }
+    states.retain(|at, before| {
+        let kept = seen.contains(at);
+        if !kept {
+            damage.add(&before.footprint);
+        }
+        kept
+    });
+    damage
+}
+
+/// Records of `node`'s subtree no ancestor was told of.
+pub(super) fn untold(node: &Node) -> u64 {
+    node.members
+        .borrow()
+        .iter()
+        .fold(node.damage_state.untold.get(), |sum, member| {
+            sum.wrapping_add(untold(member))
+        })
+}
+
+/// What `node`'s subtree may cover where `to_current` carries its layout
+/// space (as `render` draws it): each texture's extent grown by its reach
+/// ([`Node::reach`]) and carried, its members' likewise, as bounds cut at
+/// the eye's plane. Everything when a map is not finite, under a warp, or
+/// in a 3D rendering context.
+pub(super) fn footprint(node: &Node, to_current: Matrix3d) -> Damage {
+    covered(node, to_current, true, false)
+}
+
+/// What `node`'s subtree draws where `to_current` carries its layout space:
+/// [`footprint`] without the reach a change spreads by (`grow` off).
+///
+/// `bound`: the bounds of what it draws, even in a 3D rendering context or
+/// under a warp, where a change counts as everything. A context's planes
+/// are each drawn under its own map, the one carried here, and only
+/// ordered and cut against each other — never moved; a warp never leaves
+/// its rectangle (`warp.rs`, `the_map_never_leaves_the_source_rectangle`).
+/// So the union of those maps' bounds holds all of it.
+pub(super) fn covered(node: &Node, to_current: Matrix3d, grow: bool, bound: bool) -> Damage {
+    let Some(picture) = node.picture.get() else {
+        return Damage::None;
+    };
+    if picture.hidden {
+        return Damage::None;
+    }
+    if !bound && (picture.preserves || picture.composite.warp.is_live()) {
+        return Damage::Whole;
+    }
+    let mut covered = Damage::None;
+    let map = to_current * picture.composite.transform.to_matrix();
+    let finite = |values: &[f32]| values.iter().all(|value| value.is_finite());
+    if !finite(&map.to_array()) {
+        return Damage::Whole;
+    }
+    if !picture.effects.filter.is_identity() {
+        return filtered_covered(node, &picture, map, grow, bound);
+    }
+    let base = picture
+        .effects
+        .ink_outset()
+        .expand_rect(picture.geometry.cache_bounds);
+    let extent = if grow {
+        base.expand(node.reach())
+    } else {
+        base
+    };
+    if let Some(shown) = ClipPolygon::mapped_rect(map.flatten(), extent) {
+        let bounds = shown.bounds();
+        if !finite(&[bounds.x, bounds.y, bounds.width, bounds.height]) {
+            return Damage::Whole;
+        }
+        covered.add(&Damage::Regions(vec![bounds]));
+    }
+    let carried = to_current * picture.children;
+    for member in node.members.borrow().iter() {
+        let attachment = member.attachment.get();
+        let to_member = carried * then(picture.perspective, matrix_of(attachment.relative));
+        covered.add(&clipped(
+            self::covered(member, to_member, grow, bound),
+            attachment.clip,
+            carried,
+        ));
+        if covered == Damage::Whole {
+            break;
+        }
+    }
+    covered
+}
+
+/// [`covered`] for a layer drawn through a CSS filter: what it and its
+/// members cover in its own layout space (as its picture holds them),
+/// grown by the filter's extent — every blur's and shadow's reach — and
+/// carried by `map`, its composite's map into the current space.
+pub(super) fn filtered_covered(
+    node: &Node,
+    picture: &Picture,
+    map: Matrix3d,
+    grow: bool,
+    bound: bool,
+) -> Damage {
+    let base = picture
+        .effects
+        .ink_outset()
+        .expand_rect(picture.geometry.cache_bounds);
+    let extent = if grow {
+        base.expand(node.reach())
+    } else {
+        base
+    };
+    let mut local = Damage::Regions(vec![extent]);
+    for member in node.members.borrow().iter() {
+        let attachment = member.attachment.get();
+        let to_member = then(picture.perspective, matrix_of(attachment.relative));
+        local.add(&clipped(
+            covered(member, to_member, grow, bound),
+            attachment.clip,
+            Matrix3d::IDENTITY,
+        ));
+    }
+    let Damage::Regions(regions) = local else {
+        return local;
+    };
+    let scale = picture.geometry.texture_scale;
+    let mut out = Damage::None;
+    for region in regions {
+        let grown = picture.effects.filter.extent(region, scale);
+        if let Some(shown) = ClipPolygon::mapped_rect(map.flatten(), grown) {
+            let bounds = shown.bounds();
+            if ![bounds.x, bounds.y, bounds.width, bounds.height]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                return Damage::Whole;
+            }
+            out.add(&Damage::Regions(vec![bounds]));
+        }
+    }
+    out
+}
+
+/// `covered` cut to an explicit clip of a member (its attachment's, in the
+/// parent's layout space) carried by `carried`, as `render_members` cuts it.
+pub(super) fn clipped(covered: Damage, clip: Option<Rectangle>, carried: Matrix3d) -> Damage {
+    let Some(clip) = clip else {
+        return covered;
+    };
+    let Some(clip) = ClipPolygon::mapped_rect(carried.flatten(), clip).map(|clip| clip.bounds())
+    else {
+        return Damage::None;
+    };
+    match covered {
+        Damage::None => Damage::None,
+        Damage::Whole => Damage::Regions(vec![clip]),
+        Damage::Regions(regions) => {
+            let cut: Vec<Rectangle> = regions
+                .iter()
+                .filter_map(|region| region.intersection(&clip))
+                .collect();
+            if cut.is_empty() {
+                Damage::None
+            } else {
+                Damage::Regions(cut)
+            }
+        }
+    }
+}
+
+/// Where and how `node` and its members, recursively, are placed and drawn
+/// — everything of their pictures but what their textures hold, which
+/// reaches a surface as damage (see `surface_tiles`).
+pub(super) fn placement(node: &Node) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let picture = node.picture.get();
+    hash_opt_picture(picture.as_ref(), &mut hasher);
+    hash_attachment(node.attachment.get(), &mut hasher);
+    (node.lifecycle_state.strategy.get() as u8).hash(&mut hasher);
+    let mut stack: Vec<Rc<Node>> = node.members.borrow().iter().rev().cloned().collect();
+    while let Some(member) = stack.pop() {
+        member.id.hash(&mut hasher);
+        let picture = member.picture.get();
+        hash_opt_picture(picture.as_ref(), &mut hasher);
+        hash_attachment(member.attachment.get(), &mut hasher);
+        (member.lifecycle_state.strategy.get() as u8).hash(&mut hasher);
+        let members = member.members.borrow();
+        stack.extend(members.iter().rev().cloned());
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod scene_graph_invariants_tests {
+    use super::*;
+    use crate::filter::FilterQuality;
+    use crate::geometry::CompositeGeometry;
+    use crate::node::snapshot::with_capturing;
+    use crate::node::tiles::PLAN_SCALE;
+    use crate::node::{
+        CAPTURING, ContextSource, SnapshotStore, TiledSource, VisualEffects, closing_sources,
+        glass_registrations, with_plan_scale, with_store_runtime_mut,
+    };
+    use iced_animate::transform::scene::BackfaceVisibility;
+
+    #[test]
+    fn panic_inside_as_last_drawn_restores_picture_version_and_members() {
+        let parent = Node::new(TextureCache::new());
+        let kept_member = Node::new(TextureCache::new());
+        let removed_member = Node::new(TextureCache::new());
+
+        let old_pic = Picture {
+            layout_origin: Point::new(1.0, 2.0),
+            geometry: CompositeGeometry {
+                physical: Size::new(10, 10),
+                texture_scale: 1.0,
+                cache_bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
+                content_bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
+                inset: 0.0,
+            },
+            content: Rectangle::with_size(Size::new(10.0, 10.0)),
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: false,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects: VisualEffects::default(),
+        };
+        let mut new_pic = old_pic.clone();
+        new_pic.layout_origin = Point::new(99.0, 88.0);
+
+        parent.set_picture(Some(&old_pic), 1);
+        *parent.members.borrow_mut() = vec![Rc::clone(&kept_member), Rc::clone(&removed_member)];
+        parent.remove_member(&removed_member);
+        parent.set_picture(Some(&new_pic), 2);
+        let version_before = parent.damage_state.version.get();
+        let content_version_before = parent.damage_state.content_version.get();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            as_last_drawn(&parent, 2, || {
+                assert_eq!(
+                    parent.picture.get().unwrap().layout_origin,
+                    Point::new(1.0, 2.0)
+                );
+                assert_eq!(parent.members.borrow().len(), 2);
+                panic!("unwind during as_last_drawn");
+            });
+        }));
+        assert!(result.is_err());
+
+        assert_eq!(
+            parent.picture.get().unwrap().layout_origin,
+            Point::new(99.0, 88.0),
+            "picture must be restored on unwind"
+        );
+        assert_eq!(parent.damage_state.version.get(), version_before);
+        assert_eq!(
+            parent.damage_state.content_version.get(),
+            content_version_before
+        );
+        assert_eq!(
+            parent.members.borrow().len(),
+            1,
+            "members must be restored on unwind"
+        );
+        assert_eq!(parent.members.borrow()[0].id, kept_member.id);
+    }
+
+    #[test]
+    fn panic_inside_capturing_and_plan_scale_restores_tls() {
+        assert_eq!(CAPTURING.with(Cell::get), 0);
+        let res = std::panic::catch_unwind(|| {
+            with_capturing(|| {
+                assert_eq!(CAPTURING.with(Cell::get), 1);
+                panic!("unwind during capturing");
+            });
+        });
+        assert!(res.is_err());
+        assert_eq!(CAPTURING.with(Cell::get), 0);
+
+        assert_eq!(PLAN_SCALE.with(Cell::get), None);
+        let res = std::panic::catch_unwind(|| {
+            with_plan_scale(2.5, || {
+                assert_eq!(PLAN_SCALE.with(Cell::get), Some(2.5));
+                with_plan_scale(4.0, || {
+                    assert_eq!(PLAN_SCALE.with(Cell::get), Some(4.0));
+                    panic!("unwind during nested plan_scale");
+                });
+            });
+        });
+        assert!(res.is_err());
+        assert_eq!(PLAN_SCALE.with(Cell::get), None);
+    }
+
+    #[test]
+    fn deep_node_tree_version_walks_are_iterative_and_safe() {
+        let root = Node::new(TextureCache::new());
+        let mut cursor = Rc::clone(&root);
+        for _ in 0..4_000 {
+            let child = Node::new(TextureCache::new());
+            child.changed();
+            cursor.members.borrow_mut().push(Rc::clone(&child));
+            cursor = child;
+        }
+        let v1 = root.total_version();
+        let p1 = root.picture_version();
+        let f1 = root.filtered_version();
+        cursor.changed();
+        assert_ne!(root.total_version(), v1);
+        assert_ne!(root.picture_version(), p1);
+        assert_ne!(root.filtered_version(), f1);
+    }
+
+    #[test]
+    fn dropping_snapshot_store_immediately_frees_runtime_registries() {
+        let store = SnapshotStore::new();
+        let store_id = store.id();
+        let cache = TextureCache::new();
+        let node = Node::new(cache.clone());
+        let ctx_cache = TextureCache::new();
+        let ctx_node = Node::new(ctx_cache.clone());
+
+        with_store_runtime_mut(&store, |runtime| {
+            let _ = runtime.layers.insert(
+                cache.id(),
+                TiledSource {
+                    node: Rc::downgrade(&node),
+                    node_id: node.id,
+                    to_device: Homography::IDENTITY,
+                    space: None,
+                    frame: 1,
+                    device_scale: 1.0,
+                },
+            );
+            let _ = runtime.contexts.insert(
+                ctx_cache.id(),
+                ContextSource {
+                    node: Rc::downgrade(&ctx_node),
+                    node_id: ctx_node.id,
+                },
+            );
+            let _ = runtime.closing.insert(cache.id(), Rc::clone(&node));
+        });
+        assert!(store.note_foreign_seen(cache.id()));
+        assert!(!store.note_foreign_seen(cache.id()));
+        assert_eq!(glass_registrations(store_id), 2);
+        assert_eq!(closing_sources(store_id), 1);
+        assert_eq!(Rc::strong_count(&node), 2);
+
+        drop(store);
+
+        assert_eq!(glass_registrations(store_id), 0);
+        assert_eq!(closing_sources(store_id), 0);
+        assert_eq!(
+            Rc::strong_count(&node),
+            1,
+            "dropping SnapshotStore must release strong closing Rc<Node> immediately"
+        );
+    }
+}

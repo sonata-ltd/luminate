@@ -4,17 +4,17 @@
 //! The arithmetic is backend-free (`iced_animate::gradient`): the
 //! footprint-filtered colour of each destination pixel, the painted shape's
 //! coverage, dithering and quantisation. The software backend runs it per
-//! pixel into a retained image. The GPU runs its fast path (a pixel the
-//! shape covers wholly, every term by its affine footprint) as a shader
-//! (`shader/gradient.wgsl`), with the gradient's segments in a storage
-//! buffer, and every other pixel is computed here and handed to it as
-//! stored bytes (`edges.rs`). See `docs/design/gradient.md`.
+//! pixel into a retained image. The GPU bakes each resolved gradient on the
+//! CPU into premultiplied linear-sRGB piecewise-linear segments and draws it
+//! with one static shader (`shader/gradient.wgsl`) inside iced's active
+//! render pass using hardware premultiplied alpha blending.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use iced_animate::gradient::paint::{self, DeviceShape};
+use iced_animate::dither;
+use iced_animate::geometry::{self, DeviceShape};
 use iced_animate::gradient::{Encoding, Gradient, GradientMix, MixTerm, Resolved};
 use iced_animate::{Anim, Tier};
 use iced_core::widget::{Tree, Widget, tree};
@@ -23,17 +23,11 @@ use iced_core::{
 };
 
 #[cfg(feature = "wgpu")]
-pub(crate) mod edges;
-#[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 pub(crate) mod mix;
-#[cfg(feature = "wgpu")]
-mod raster_blend;
 pub(crate) use mix::{PaintTerm, SnapshotRaster};
 #[cfg(feature = "tiny-skia")]
 pub(crate) mod software;
-pub(crate) mod wake;
-pub use wake::{pipeline_wakes, wake_on_pipelines};
 
 /// Each corner's radii `(rx, ry)` in logical pixels: CSS `border-radius`
 /// with elliptical corners. Radii that overlap are scaled down together
@@ -128,9 +122,42 @@ fn drawable_bounds(rect: Rectangle) -> bool {
 impl GradientPaint {
     /// `resolved` filling `shape`, with the gradient box the shape itself,
     /// square corners, full opacity and dithering on.
+    ///
+    /// `resolved` must have been resolved for the drawing renderer's
+    /// [`GradientRenderer::gradient_encoding`] ([`Gradient::resolve`]
+    /// defaults to [`Encoding::Linear`], matching `wgpu`; use
+    /// [`Gradient::resolve_for`] with `renderer.gradient_encoding()` when
+    /// supporting multiple backends).
     #[must_use]
     pub fn new(resolved: Arc<Resolved>, shape: Rectangle) -> Self {
         Self::mixed(Arc::from([(1.0, PaintTerm::Gradient(resolved))]), shape)
+    }
+
+    /// Checks that every resolved gradient term matches the renderer's
+    /// expected storage encoding so double-gamma or unencoded linear output
+    /// never passes silently.
+    #[cfg_attr(not(any(feature = "wgpu", feature = "tiny-skia")), allow(dead_code))]
+    pub(crate) fn verify_encoding(&self, expected: Encoding) {
+        for (_, term) in self.terms.iter() {
+            if let PaintTerm::Gradient(resolved) = term
+                && resolved.encoding() != expected
+            {
+                debug_assert_eq!(
+                    resolved.encoding(),
+                    expected,
+                    "GradientPaint was resolved for {:?}, but this renderer expects {:?}; \
+                     resolve with Gradient::resolve_for(size, renderer.gradient_encoding())",
+                    resolved.encoding(),
+                    expected,
+                );
+                log::warn!(
+                    "GradientPaint was resolved for {:?}, but this renderer expects {:?}; \
+                     resolve with Gradient::resolve_for(size, renderer.gradient_encoding())",
+                    resolved.encoding(),
+                    expected,
+                );
+            }
+        }
     }
 
     /// A cross-fade of `terms` filling `shape`.
@@ -209,15 +236,15 @@ impl GradientPaint {
     /// RGBA8 pixels in row-major order. Composite them source-over at 1:1.
     /// Coverage and opacity are already applied. RGB is premultiplied in
     /// the paint's blending space ([`GradientRenderer::gradient_encoding`]).
-    /// Use [`paint::Storage::AsComputed`] to store those values directly, or
-    /// [`paint::Storage::Srgb`] to sRGB-encode premultiplied linear RGB.
+    /// Use [`dither::Storage::AsComputed`] to store those values directly, or
+    /// [`dither::Storage::Srgb`] to sRGB-encode premultiplied linear RGB.
     /// Empty draws produce no tiles. Rasterization needs no backend cache.
     pub fn rasterize(
         &self,
         scale: f32,
         offset: [f32; 2],
         clip: [i32; 4],
-        storage: paint::Storage,
+        storage: dither::Storage,
         mut write: impl FnMut([i32; 4], &[[u8; 4]]),
     ) {
         let Some(mut device) = self.device(scale, offset) else {
@@ -303,28 +330,35 @@ impl GradientPaint {
         if !self.drawable() || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
-        let map = |r: Rectangle| {
+        let scale64 = f64::from(scale);
+        let ox = f64::from(offset[0]);
+        let oy = f64::from(offset[1]);
+        let map64 = |r: Rectangle| {
             [
-                r.x * scale + offset[0],
-                r.y * scale + offset[1],
-                (r.x + r.width) * scale + offset[0],
-                (r.y + r.height) * scale + offset[1],
+                f64::from(r.x) * scale64 + ox,
+                f64::from(r.y) * scale64 + oy,
+                (f64::from(r.x) + f64::from(r.width)) * scale64 + ox,
+                (f64::from(r.y) + f64::from(r.height)) * scale64 + oy,
             ]
         };
-        let shape = map(self.shape);
-        let boxed = map(self.gradient_box);
+        let shape64 = map64(self.shape);
+        let boxed64 = map64(self.gradient_box);
         // Painted only inside the shape and inside the single tile (the box).
-        let rect = [
-            shape[0].max(boxed[0]),
-            shape[1].max(boxed[1]),
-            shape[2].min(boxed[2]),
-            shape[3].min(boxed[3]),
+        let rect64 = [
+            shape64[0].max(boxed64[0]),
+            shape64[1].max(boxed64[1]),
+            shape64[2].min(boxed64[2]),
+            shape64[3].min(boxed64[3]),
         ];
-        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        if !(rect64[2] > rect64[0] && rect64[3] > rect64[1]) {
             return None;
         }
+        let clamp_i32 = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let shape = shape64.map(|v| v as f32);
+        let boxed = boxed64.map(|v| v as f32);
+        let rect = rect64.map(|v| v as f32);
         let radii =
-            paint::normalise_radii(self.shape.width, self.shape.height, self.corners.to_array())
+            geometry::normalise_radii(self.shape.width, self.shape.height, self.corners.to_array())
                 .map(|r| r.map(|v| v * scale));
         Some(Device {
             shape: DeviceShape { rect, radii },
@@ -337,29 +371,19 @@ impl GradientPaint {
             box_size: self.gradient_box.size(),
             scale,
             pixels: [
-                rect[0].floor() as i32,
-                rect[1].floor() as i32,
-                rect[2].ceil() as i32,
-                rect[3].ceil() as i32,
+                clamp_i32(rect64[0].floor()),
+                clamp_i32(rect64[1].floor()),
+                clamp_i32(rect64[2].ceil()),
+                clamp_i32(rect64[3].ceil()),
             ],
             // From the box's corner placed in `f64` (as `box_origin`):
             // `boxed`, rounded to `f32`, can be off by whole pixels where
             // the corner is past 2²⁴ and the scale not a power of two.
-            anchor: [0, 1].map(|i| {
-                dither_phase(
-                    f64::from([self.gradient_box.x, self.gradient_box.y][i]) * f64::from(scale)
-                        + f64::from(offset[i]),
-                )
-            }),
-            squares: [0, 1].map(|i| {
-                square_phase(
-                    f64::from([self.gradient_box.x, self.gradient_box.y][i]) * f64::from(scale)
-                        + f64::from(offset[i]),
-                )
-            }),
+            anchor: [0, 1].map(|i| dither_phase(boxed64[i])),
+            squares: [0, 1].map(|i| square_phase(boxed64[i])),
             opacity: self.opacity.min(1.0),
             dither: self.dither,
-            storage: paint::Storage::AsComputed,
+            storage: dither::Storage::AsComputed,
         })
     }
 }
@@ -397,7 +421,7 @@ pub(crate) struct Device {
     /// How the target stores the values (D68: dithered and quantised in
     /// that encoding): as computed, unless a `wgpu` draw into an sRGB
     /// target says otherwise.
-    pub(crate) storage: paint::Storage,
+    pub(crate) storage: dither::Storage,
 }
 
 impl Device {
@@ -476,16 +500,6 @@ impl Device {
         self.device_point([0.0, 0.0])
     }
 
-    /// The box's logical width (`k` 0) or height (1).
-    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
-    pub(crate) fn box_size_side(&self, k: usize) -> f32 {
-        if k == 0 {
-            self.box_size.width
-        } else {
-            self.box_size.height
-        }
-    }
-
     /// The device position of the point `o` of the box (logical, from its
     /// corner), in `f64`.
     fn device_point(&self, o: [f64; 2]) -> [f64; 2] {
@@ -509,7 +523,7 @@ impl Device {
             rect: self.shape.rect,
             radii: [[0.0; 2]; 4],
         };
-        paint::coverage(&straight, centre, size).min(paint::coverage(&corners, centre, size))
+        geometry::coverage(&straight, centre, size).min(geometry::coverage(&corners, centre, size))
     }
 
     /// The stored bytes (premultiplied) of device pixel `(x, y)` of the
@@ -587,7 +601,7 @@ impl Device {
                     color[ch] += value[ch] * weight;
                 }
             }
-            return paint::quantise(color.map(|c| c * self.opacity), noise, self.storage);
+            return dither::quantise(color.map(|c| c * self.opacity), noise, self.storage);
         }
         let n = terms
             .iter()
@@ -606,8 +620,8 @@ impl Device {
             let color = color.map(|c| c * self.opacity);
             let bound = bound * self.opacity;
             if bound > 0.0 && depth < REFINE_LEVELS {
-                let low = paint::quantise(color.map(|c| c - bound), noise, self.storage);
-                let high = paint::quantise(color.map(|c| c + bound), noise, self.storage);
+                let low = dither::quantise(color.map(|c| c - bound), noise, self.storage);
+                let high = dither::quantise(color.map(|c| c + bound), noise, self.storage);
                 if low != high {
                     depth += 1;
                     count_refinement(|r| {
@@ -628,7 +642,7 @@ impl Device {
                     }
                 });
             }
-            return paint::quantise(color, noise, self.storage);
+            return dither::quantise(color, noise, self.storage);
         }
     }
 
@@ -725,7 +739,7 @@ impl Device {
             rect: self.corners_rect,
             radii: self.shape.radii,
         };
-        let k = paint::coverage_box(&corners, c, [0.5 * w, 0.5 * h]);
+        let k = geometry::coverage_box(&corners, c, [0.5 * w, 0.5 * h]);
         if k <= 0.0 {
             return ([0.0; 4], 0.0, 0.0);
         }
@@ -761,7 +775,7 @@ impl Device {
     fn noise(&self, x: i32, y: i32) -> [f32; 4] {
         let u = pixel_phase(x, self.anchor[0]);
         let v = pixel_phase(y, self.anchor[1]);
-        [0, 1, 2, 3].map(|c| paint::noise(u, v, c))
+        [0, 1, 2, 3].map(|c| dither::noise(u, v, c))
     }
 
     /// A horizontal or vertical linear field has one filtered colour per
@@ -869,7 +883,7 @@ impl Device {
                     let (color, dither) =
                         samples.values[([x, y][samples.axis] - samples.start) as usize];
                     let noise = dither.then(|| self.noise(x as i32, y as i32));
-                    paint::quantise(color, noise, self.storage)
+                    dither::quantise(color, noise, self.storage)
                 } else {
                     self.shade_sampled(local, x as i32, y as i32, &mut sampler)
                 };
@@ -935,6 +949,10 @@ pub(crate) const REFINE_LEVELS: u32 = 12;
 /// (`edges.rs`), a worker thread's added to the calling thread's (the
 /// shader does not refine).
 #[doc(hidden)]
+#[cfg_attr(
+    not(any(test, feature = "internal-testing")),
+    allow(dead_code, unreachable_pub)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Refinement {
     /// Pixels with a bound (a corner covering part of a sub-pixel the
@@ -988,6 +1006,7 @@ fn count_refinement(f: impl FnOnce(&mut Refinement)) {
 
 /// The refinement counts on this thread (see [`Refinement`]).
 #[doc(hidden)]
+#[cfg(any(test, feature = "internal-testing"))]
 #[must_use]
 pub fn refinement() -> Refinement {
     REFINEMENT.with(std::cell::Cell::get)
@@ -995,6 +1014,7 @@ pub fn refinement() -> Refinement {
 
 /// Resets this thread's [`refinement`] counts.
 #[doc(hidden)]
+#[cfg(any(test, feature = "internal-testing"))]
 pub fn reset_refinement() {
     REFINEMENT.with(|cell| cell.set(Refinement::default()));
 }
@@ -1062,13 +1082,18 @@ pub(crate) fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
-/// The device pixels a logical clip rectangle covers.
+/// The device pixels a logical clip rectangle covers (computed in `f64`
+/// before rounding so far-translated rectangles keep pixel accuracy).
 pub(crate) fn device_rect(clip: Rectangle, scale: f32, offset: [f32; 2]) -> [i32; 4] {
+    let s = f64::from(scale);
+    let ox = f64::from(offset[0]);
+    let oy = f64::from(offset[1]);
+    let clamp_i32 = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
     [
-        (clip.x * scale + offset[0]).floor() as i32,
-        (clip.y * scale + offset[1]).floor() as i32,
-        ((clip.x + clip.width) * scale + offset[0]).ceil() as i32,
-        ((clip.y + clip.height) * scale + offset[1]).ceil() as i32,
+        clamp_i32((f64::from(clip.x) * s + ox).floor()),
+        clamp_i32((f64::from(clip.y) * s + oy).floor()),
+        clamp_i32(((f64::from(clip.x) + f64::from(clip.width)) * s + ox).ceil()),
+        clamp_i32(((f64::from(clip.y) + f64::from(clip.height)) * s + oy).ceil()),
     ]
 }
 
@@ -1124,30 +1149,6 @@ pub trait GradientRenderer: renderer::Renderer {
 pub struct GradientCache {
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
     pub(crate) raster: Rc<RefCell<Option<RasterSlot>>>,
-    /// On `wgpu`: the pipeline build the last draw waited for, drawing the
-    /// CPU's raster meanwhile (`gpu.rs`); the fill draws again when it is
-    /// done (`GradientLayer::update`).
-    #[cfg(feature = "wgpu")]
-    pub(crate) waiting: Arc<std::sync::Mutex<Option<Arc<dyn gpu::Waited>>>>,
-    /// Weak-record leases for canonical fallbacks displayed by retained sources.
-    #[cfg(feature = "wgpu")]
-    pub(crate) retained_rasters: Arc<std::sync::Mutex<gpu::RetainedRasters>>,
-}
-
-impl GradientCache {
-    /// Whether the last draw waited for a pipeline that is built now: the
-    /// fill must draw again (once; the wait is forgotten).
-    #[cfg_attr(not(feature = "wgpu"), allow(clippy::unused_self))] // no pipelines
-    fn pipeline_arrived(&self) -> bool {
-        #[cfg(feature = "wgpu")]
-        if let Ok(mut waiting) = self.waiting.lock()
-            && waiting.as_ref().is_some_and(|build| build.done())
-        {
-            *waiting = None;
-            return true;
-        }
-        false
-    }
 }
 
 /// A retained software raster.
@@ -1199,8 +1200,10 @@ pub struct GradientLayer {
 /// interpolate).
 #[must_use]
 pub fn gradient(gradient: impl Into<Anim<GradientMix>>) -> GradientLayer {
+    let gradient = gradient.into();
+    gradient.mark_tier(Tier::Paint);
     GradientLayer {
-        gradient: gradient.into(),
+        gradient,
         opacity: 1.0.into(),
         corners: Corners::default(),
         gradient_box: None,
@@ -1397,7 +1400,6 @@ impl State {
                     let made = known.or_else(|| match gradient.resolve_for(size, encoding) {
                         Ok(r) => Some(Arc::new(r)),
                         Err(error) => {
-                            debug_assert!(false, "an invalid gradient: {error}");
                             log::error!("an invalid gradient paints nothing: {error}");
                             None
                         }
@@ -1467,11 +1469,7 @@ impl<Message, Theme, Renderer: GradientRenderer> Widget<Message, Theme, Renderer
         // A retained layer may have drawn more than the update viewport.
         // Track changes across the whole fill so those pixels are invalidated.
         let paint = self.paint(bounds, &bounds, renderer.gradient_encoding());
-        // Drawn from the CPU's raster while its pipeline was built in the
-        // background, now built: drawn again through it (decision 4), as a
-        // change of paint is.
-        let arrived = state.cache.pipeline_arrived();
-        if arrived || state.paint.as_ref() != Some(&paint) {
+        if state.paint.as_ref() != Some(&paint) {
             // Only what this fill covers is stale, before and after, in
             // the enclosing layer's own space: where it was painted at the
             // last draw, and where it will be under the same map. With no

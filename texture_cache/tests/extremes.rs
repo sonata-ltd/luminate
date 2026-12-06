@@ -26,12 +26,13 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::scrollable;
 use iced::widget::{container, row, space};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{content_draws, force_tiles, headless_tiny_skia, tile_work};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{Renderer, layer, scrollable, stack};
+use iced_texture_cache::{Renderer, layer, stack};
 
 /// Video memory a GPU renderer of a test here is expected to use, in MiB,
 /// where it is more than the file's default (`headless_wgpu`); measured
@@ -101,11 +102,7 @@ impl Window {
 /// Content of any size, laid out where it is, the window's size whatever
 /// its own.
 fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(content.into())
         .direction(scrollable::Direction::Both {
             vertical: hidden(),

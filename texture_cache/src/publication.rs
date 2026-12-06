@@ -1,7 +1,9 @@
 //! Application-owned cross-renderer publication domains (D15/D21).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 use iced_core::layout::{self, Layout};
 use iced_core::mouse;
@@ -21,8 +23,9 @@ use crate::wake::WakeSignal;
 /// premultiplied channel, while tiny-skia premultiplies an encoded channel.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferEncoding {
+pub(crate) enum TransferEncoding {
     /// `encode(linear_rgb * alpha)`, as stored by an sRGB wgpu cache.
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     LinearPremultipliedEncodedSrgbRgba8,
     /// `encode(linear_rgb) * alpha`, as stored by tiny-skia.
     EncodedSrgbPremultipliedRgba8,
@@ -31,7 +34,7 @@ pub enum TransferEncoding {
 /// One immutable texture part of a complete source publication.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct TransferImage {
+pub(crate) struct TransferImage {
     pub(crate) size: iced_core::Size<u32>,
     pub(crate) scale: f32,
     pub(crate) encoding: TransferEncoding,
@@ -50,10 +53,32 @@ impl TransferImage {
     }
 }
 
+fn srgb_decode_f64(encoded: f64) -> f64 {
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_encode_f64(linear: f64) -> f64 {
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn round_byte(steps: f64) -> u8 {
+    (steps + 0.5).floor().clamp(0.0, 255.0) as u8
+}
+
 fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncoding) -> Vec<u8> {
     if source == target {
         return bytes.to_vec();
     }
+    let cap = iced_animate::premultiplied::srgb_cap();
     let mut converted = bytes.to_vec();
     for texel in converted.as_chunks_mut::<4>().0 {
         let alpha = texel[3];
@@ -61,16 +86,30 @@ fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncod
             texel[..3].fill(0);
             continue;
         }
+        let a = f64::from(alpha) / 255.0;
+        let alpha_cap = cap[usize::from(alpha)];
         for channel in &mut texel[..3] {
             *channel = match (source, target) {
                 (
                     TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,
                     TransferEncoding::EncodedSrgbPremultipliedRgba8,
-                ) => crate::effect::boundary::to_working(*channel, alpha),
+                ) => {
+                    if *channel >= alpha_cap {
+                        alpha
+                    } else {
+                        let straight = (srgb_decode_f64(f64::from(*channel) / 255.0) / a).min(1.0);
+                        round_byte(255.0 * srgb_encode_f64(straight) * a)
+                    }
+                }
                 (
                     TransferEncoding::EncodedSrgbPremultipliedRgba8,
                     TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,
-                ) => crate::effect::boundary::to_cache((*channel).min(alpha), alpha),
+                ) => {
+                    let p = (*channel).min(alpha);
+                    let straight = (f64::from(p) / f64::from(alpha)).min(1.0);
+                    let byte = round_byte(255.0 * srgb_encode_f64(srgb_decode_f64(straight) * a));
+                    iced_animate::premultiplied::srgb_store(byte, alpha)
+                }
                 _ => unreachable!("equal encodings returned above"),
             };
         }
@@ -82,7 +121,7 @@ fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncod
 /// complete unit. No field becomes eligible before every image is present.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct TransferSnapshot {
+pub(crate) struct TransferSnapshot {
     pub(crate) source: crate::TextureCacheId,
     pub(crate) version: crate::node::SnapshotVersion,
     /// `None` is a complete publication of a closed/unavailable source. It
@@ -130,7 +169,7 @@ impl PublicationScope {
     /// it. Unlike a process-global wake, this subscription is scope-local.
     pub fn wakes(&self) -> Subscription<()> {
         Subscription::run_with(self.domain.id, |id| {
-            let domain = lock(directory()).get(id).and_then(Weak::upgrade);
+            let domain = read(directory()).get(id).cloned().unwrap_or_default();
             publication_events(domain)
         })
     }
@@ -140,25 +179,27 @@ impl PublicationScope {
     /// the task returned by application boot; it does not replace an app's
     /// subscription.
     pub fn wake_task<Message: Send + 'static>(&self) -> Task<Message> {
-        Task::stream(publication_events(Some(Arc::clone(&self.domain))))
+        Task::stream(publication_events(Arc::downgrade(&self.domain)))
             .then(|()| task::effect(Action::Window(window::Action::RedrawAll)))
     }
 
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) async fn wait_for_complete(
         &self,
         publisher: Publisher,
         source: crate::TextureCacheId,
     ) {
         let in_scope = publisher.domain().is_none_or(|id| id == self.domain.id);
+        if !in_scope {
+            return;
+        }
         loop {
             let (ready, seen) = {
                 let state = lock(&self.domain.state);
                 let ready = state
                     .registrations
                     .keys()
-                    .filter_map(|&(store, window)| {
-                        (in_scope && window == publisher.id()).then_some(store)
-                    })
+                    .filter_map(|&(store, window)| (window == publisher.id()).then_some(store))
                     .any(|store| {
                         state
                             .payloads
@@ -197,7 +238,7 @@ impl std::fmt::Debug for PublicationScope {
 pub(crate) struct Domain {
     id: u64,
     state: Mutex<State>,
-    wakes: WakeSignal,
+    wakes: Arc<WakeSignal>,
 }
 
 type SourceKey = (usize, crate::TextureCacheId);
@@ -249,7 +290,7 @@ struct InterestReader {
 /// removes the publisher work immediately; keeping a TextureCache handle is
 /// not itself a read interest.
 #[doc(hidden)]
-pub struct PublicationInterest {
+pub(crate) struct PublicationInterest {
     request: InterestRequest,
     leases: Vec<DemandLease>,
 }
@@ -293,7 +334,7 @@ impl Drop for DemandLease {
 /// store and therefore needs a transported pixel payload.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct PublicationDemand {
+pub(crate) struct PublicationDemand {
     pub(crate) source: crate::TextureCache,
     pub(crate) uses_placement: bool,
     pub(crate) requires_transfer: bool,
@@ -443,7 +484,7 @@ pub(crate) enum Resolution {
 
 #[doc(hidden)]
 #[derive(Debug)]
-pub struct ResolvedTransfer {
+pub(crate) struct ResolvedTransfer {
     pub(crate) store: usize,
     pub(crate) store_generation: u64,
     pub(crate) claim_generation: Option<u64>,
@@ -456,13 +497,13 @@ impl Domain {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let domain = Arc::new(Self {
             id: next_id(&NEXT),
-            wakes: WakeSignal::new(),
+            wakes: Arc::new(WakeSignal::new()),
             state: Mutex::new(State {
                 next_registration: 1,
                 ..State::default()
             }),
         });
-        let mut directory = lock(directory());
+        let mut directory = write(directory());
         directory.retain(|_, weak| weak.strong_count() > 0);
         let old = directory.insert(domain.id, Arc::downgrade(&domain));
         debug_assert!(old.is_none(), "a publication domain id was reused");
@@ -484,6 +525,7 @@ impl Domain {
     }
 
     #[cfg(all(test, feature = "wgpu"))]
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) async fn wait_for_complete(
         self: &Arc<Self>,
         store: usize,
@@ -551,6 +593,7 @@ impl Domain {
 
     pub(crate) fn register_store(self: &Arc<Self>, store: usize) -> StoreRegistration {
         let mut state = lock(&self.state);
+        let mut inserted = false;
         let serial = if let Some(registration) = state.stores.get_mut(&store) {
             registration.holders = registration
                 .holders
@@ -558,6 +601,7 @@ impl Domain {
                 .unwrap_or_else(|| panic!("publication store holder count exhausted"));
             registration.serial
         } else {
+            inserted = true;
             let serial = state.next_registration;
             state.next_registration = state
                 .next_registration
@@ -570,6 +614,9 @@ impl Domain {
             serial
         };
         drop(state);
+        if inserted {
+            remember_store(store, self);
+        }
         StoreRegistration {
             domain: Arc::clone(self),
             store,
@@ -699,7 +746,14 @@ impl Domain {
             Arc::make_mut(&mut state.payloads).insert(key, Arc::new(transfer));
         }
         drop(state);
-        self.notify();
+        // Only wake domain subscribers when a foreign-visible complete
+        // transfer (or closed-source publication) actually changed. Local-only
+        // metadata updates are consumed directly at this store's own frame
+        // boundary; waking on them would trigger a redundant cross-window
+        // redraw before GPU/CPU readback bytes arrive.
+        if foreign_changed {
+            self.notify();
+        }
         true
     }
 
@@ -1184,9 +1238,12 @@ fn resolve_frozen(
             let Some(version) = version else {
                 return Resolution::Missing;
             };
+            let Some(&store_generation) = frozen.stores.get(&store) else {
+                return Resolution::Missing;
+            };
             Resolution::Selected {
                 store,
-                store_generation: frozen.stores[&store],
+                store_generation,
                 claim_generation,
                 version,
             }
@@ -1231,6 +1288,11 @@ impl Drop for StoreRegistration {
             }
             state.boundaries.remove(&self.store);
         }
+        drop(state);
+        if remove {
+            forget_store(self.store, &self.domain);
+            self.domain.notify();
+        }
     }
 }
 
@@ -1269,65 +1331,143 @@ fn next_id(next: &std::sync::atomic::AtomicU64) -> u64 {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        let mut directory = lock(directory());
-        // This is the last strong reference. Remove this exact generation;
-        // never remove a hypothetical newer entry with the same key.
-        if directory
-            .get(&self.id)
-            .is_some_and(|weak| weak.upgrade().is_none())
         {
-            let _ = directory.remove(&self.id);
+            let mut directory = write(directory());
+            // This is the last strong reference. Remove this exact generation;
+            // never remove a hypothetical newer entry with the same key.
+            if directory
+                .get(&self.id)
+                .is_some_and(|weak| weak.upgrade().is_none())
+            {
+                let _ = directory.remove(&self.id);
+            }
+            directory.retain(|_, weak| weak.strong_count() > 0);
         }
-        directory.retain(|_, weak| weak.strong_count() > 0);
+        self.wakes.close();
     }
 }
 
-type Directory = Mutex<HashMap<u64, Weak<Domain>>>;
+type Directory = RwLock<HashMap<u64, Weak<Domain>>>;
 
 fn directory() -> &'static Directory {
     static DIRECTORY: OnceLock<Directory> = OnceLock::new();
-    DIRECTORY.get_or_init(|| Mutex::new(HashMap::new()))
+    DIRECTORY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn live_domains() -> Vec<Arc<Domain>> {
-    let mut directory = lock(directory());
-    let domains = directory.values().filter_map(Weak::upgrade).collect();
-    directory.retain(|_, weak| weak.strong_count() > 0);
-    // Filter these references after releasing the lock. Dropping the last
-    // reference to a domain locks the directory again.
-    domains
-}
-
-fn publication_events(domain: Option<Arc<Domain>>) -> impl Stream<Item = ()> {
-    let seen = domain.as_ref().map_or(0, |domain| domain.finished());
-    stream::unfold((domain, seen), |(domain, seen)| async move {
-        let domain = domain?;
-        let now = domain.wakes.changed_after(seen).await;
-        Some(((), (Some(domain), now)))
+fn publication_events(domain: Weak<Domain>) -> impl Stream<Item = ()> {
+    let initial = domain
+        .upgrade()
+        .map(|live| (Arc::clone(&live.wakes), live.finished()));
+    drop(domain);
+    stream::unfold(initial, |state| async move {
+        let (wakes, seen) = state?;
+        let now = wakes.changed_after_or_closed(seen).await?;
+        Some(((), Some((wakes, now))))
     })
 }
 
-type ReaderDomains = Mutex<HashMap<usize, Vec<Weak<Domain>>>>;
-
-fn reader_domains() -> &'static ReaderDomains {
-    static READERS: OnceLock<ReaderDomains> = OnceLock::new();
-    READERS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct StoreMembership {
+    /// Domains in which this store holds a live [`StoreRegistration`].
+    registered: Vec<Weak<Domain>>,
+    /// Domains in which this store has been remembered as a reader.
+    reader: Vec<Weak<Domain>>,
 }
 
-fn remember_reader(store: usize, domain: &Arc<Domain>) {
-    let mut readers = lock(reader_domains());
-    let domains = readers.entry(store).or_default();
-    domains.retain(|candidate| candidate.strong_count() > 0);
-    if !domains
+type StoreMemberships = RwLock<HashMap<usize, StoreMembership>>;
+
+fn store_memberships() -> &'static StoreMemberships {
+    static MEMBERSHIPS: OnceLock<StoreMemberships> = OnceLock::new();
+    MEMBERSHIPS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_store(store: usize, domain: &Arc<Domain>) {
+    {
+        let memberships = read(store_memberships());
+        if memberships.get(&store).is_some_and(|entry| {
+            entry
+                .registered
+                .iter()
+                .any(|candidate| std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain)))
+        }) {
+            return;
+        }
+    }
+    let mut memberships = write(store_memberships());
+    let entry = memberships.entry(store).or_default();
+    entry
+        .registered
+        .retain(|candidate| candidate.strong_count() > 0);
+    if !entry
+        .registered
         .iter()
         .any(|candidate| std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain)))
     {
-        domains.push(Arc::downgrade(domain));
+        entry.registered.push(Arc::downgrade(domain));
+    }
+}
+
+fn forget_store(store: usize, domain: &Arc<Domain>) {
+    let mut memberships = write(store_memberships());
+    // Re-check under the membership write lock so a concurrent re-registration
+    // of the same `(domain, store)` cannot be removed by an older drop.
+    if lock(&domain.state).stores.contains_key(&store) {
+        return;
+    }
+    if let Some(entry) = memberships.get_mut(&store) {
+        entry.registered.retain(|candidate| {
+            candidate.strong_count() > 0 && !std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain))
+        });
+        entry
+            .reader
+            .retain(|candidate| candidate.strong_count() > 0);
+        if entry.registered.is_empty() && entry.reader.is_empty() {
+            let _ = memberships.remove(&store);
+        }
+    }
+}
+
+fn remember_reader(store: usize, domain: &Arc<Domain>) {
+    {
+        let memberships = read(store_memberships());
+        if memberships.get(&store).is_some_and(|entry| {
+            entry
+                .reader
+                .iter()
+                .any(|candidate| std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain)))
+        }) {
+            return;
+        }
+    }
+    let mut memberships = write(store_memberships());
+    let entry = memberships.entry(store).or_default();
+    entry
+        .reader
+        .retain(|candidate| candidate.strong_count() > 0);
+    if !entry
+        .reader
+        .iter()
+        .any(|candidate| std::ptr::eq(candidate.as_ptr(), Arc::as_ptr(domain)))
+    {
+        entry.reader.push(Arc::downgrade(domain));
     }
 }
 
 pub(crate) fn forget_reader(store: usize) {
-    let domains = lock(reader_domains()).remove(&store).unwrap_or_default();
+    let domains = {
+        let mut memberships = write(store_memberships());
+        let Some(entry) = memberships.get_mut(&store) else {
+            return;
+        };
+        let reader = std::mem::take(&mut entry.reader);
+        entry
+            .registered
+            .retain(|candidate| candidate.strong_count() > 0);
+        if entry.registered.is_empty() {
+            let _ = memberships.remove(&store);
+        }
+        reader
+    };
     for domain in domains.into_iter().filter_map(|weak| weak.upgrade()) {
         let mut state = lock(&domain.state);
         state.boundaries.remove(&store);
@@ -1349,24 +1489,51 @@ pub(crate) fn forget_reader(store: usize) {
 /// An unqualified read can use the renderer's compositor domain and the
 /// domains in which the renderer has a live store registration.
 fn store_domains(default: &Arc<Domain>, store: usize) -> Vec<Arc<Domain>> {
-    let mut domains = live_domains();
-    domains.retain(|domain| {
-        Arc::ptr_eq(default, domain) || lock(&domain.state).stores.contains_key(&store)
-    });
-    domains.sort_unstable_by_key(|domain| domain.id);
+    let mut domains = Vec::with_capacity(2);
+    domains.push(Arc::clone(default));
+    {
+        let memberships = read(store_memberships());
+        if let Some(entry) = memberships.get(&store) {
+            for candidate in &entry.registered {
+                if let Some(domain) = candidate.upgrade()
+                    && !Arc::ptr_eq(&domain, default)
+                {
+                    domains.push(domain);
+                }
+            }
+        }
+    }
+    if domains.len() > 1 {
+        domains.retain(|domain| {
+            Arc::ptr_eq(default, domain) || lock(&domain.state).stores.contains_key(&store)
+        });
+        domains.sort_unstable_by_key(|domain| domain.id);
+        domains.dedup_by_key(|domain| domain.id);
+    }
     domains
 }
 
 /// Explicit reads also need frame boundaries in their publisher's domain.
 /// Remembering that domain for a reader does not bind the renderer to it.
 fn boundary_domains(default: &Arc<Domain>, store: usize) -> Vec<Arc<Domain>> {
-    let mut domains = store_domains(default, store);
-    if let Some(readers) = lock(reader_domains()).get_mut(&store) {
-        readers.retain(|candidate| candidate.strong_count() > 0);
-        domains.extend(readers.iter().filter_map(Weak::upgrade));
+    let mut domains = Vec::with_capacity(2);
+    domains.push(Arc::clone(default));
+    {
+        let memberships = read(store_memberships());
+        if let Some(entry) = memberships.get(&store) {
+            for candidate in entry.registered.iter().chain(&entry.reader) {
+                if let Some(domain) = candidate.upgrade()
+                    && !Arc::ptr_eq(&domain, default)
+                {
+                    domains.push(domain);
+                }
+            }
+        }
     }
-    domains.sort_unstable_by_key(|domain| domain.id);
-    domains.dedup_by_key(|domain| domain.id);
+    if domains.len() > 1 {
+        domains.sort_unstable_by_key(|domain| domain.id);
+        domains.dedup_by_key(|domain| domain.id);
+    }
     domains
 }
 
@@ -1574,7 +1741,9 @@ impl Readback {
             // Native publications can run ahead. Advance the transported timeline
             // independently, retaining native metadata for same-store readers.
             let mut payload = transfer.clone();
-            let local = &state.local_payloads[&self.key];
+            let Some(local) = state.local_payloads.get(&self.key) else {
+                continue;
+            };
             if local.version != payload.version && images_match(&payload, local) {
                 payload.version = local.version;
                 payload.held.clone_from(&local.held);
@@ -1682,11 +1851,20 @@ pub(crate) fn selected(
         };
         return domain.resolved_transfer_at_boundary(reader_store, source, Some(publisher));
     }
-    let mut selected = HashMap::new();
+    let mut selected: HashMap<usize, ResolvedTransfer> = HashMap::new();
     for domain in store_domains(default, reader_store) {
         match domain.resolved_transfer_at_boundary(reader_store, source, None) {
             Ok(Some(transfer)) => {
-                let _ = selected.insert(transfer.store, transfer);
+                if let Some(existing) = selected.get(&transfer.store) {
+                    let same_local = transfer.store == reader_store
+                        && existing.snapshot.version == transfer.snapshot.version
+                        && existing.snapshot.held == transfer.snapshot.held;
+                    if !same_local {
+                        return Err(selected.len().max(1) + 1);
+                    }
+                } else {
+                    let _ = selected.insert(transfer.store, transfer);
+                }
             }
             Ok(None) => {}
             Err(candidates) => return Err(candidates.max(2)),
@@ -1705,6 +1883,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Resolves a publisher into the explicit domain it names. An unscoped
 /// identity follows the application domain already bound to this renderer
 /// store by its outer publishing root; without such a binding it uses the
@@ -1717,12 +1905,22 @@ pub(crate) fn resolve(
     store: usize,
 ) -> Option<Arc<Domain>> {
     if let Some(id) = publisher.domain() {
-        let mut directory = lock(directory());
-        let domain = directory.get(&id).and_then(Weak::upgrade);
-        directory.retain(|_, weak| weak.strong_count() > 0);
-        domain
+        read(directory()).get(&id).and_then(Weak::upgrade)
     } else {
-        let mut bound: Vec<_> = live_domains()
+        let candidates: Vec<_> = {
+            let memberships = read(store_memberships());
+            memberships
+                .get(&store)
+                .map(|entry| {
+                    entry
+                        .registered
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let mut bound: Vec<_> = candidates
             .into_iter()
             .filter(|domain| {
                 lock(&domain.state)
@@ -3406,5 +3604,125 @@ mod tests {
 
         drop(claim);
         assert!(scope.domain.finished() > completion_revision);
+    }
+
+    #[test]
+    fn store_registration_drop_wakes_publication_events() {
+        let scope = PublicationScope::new();
+        let registration = scope.domain.register_store(9101);
+        let mut events = Box::pin(publication_events(Arc::downgrade(&scope.domain)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(events.as_mut().poll_next(&mut cx).is_pending());
+
+        drop(registration);
+        assert_eq!(block_on(events.next()), Some(()));
+    }
+
+    #[test]
+    fn wakes_do_not_pin_domain_and_terminate_cleanly_on_drop() {
+        let scope = PublicationScope::new();
+        let weak = Arc::downgrade(&scope.domain);
+        let mut stream = task::into_stream(scope.wake_task::<()>()).unwrap();
+        let mut events = Box::pin(publication_events(Arc::downgrade(&scope.domain)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(stream.as_mut().poll_next(&mut cx).is_pending());
+        assert!(events.as_mut().poll_next(&mut cx).is_pending());
+
+        drop(scope);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "wake streams must hold Weak<Domain> and never pin the domain"
+        );
+        assert!(block_on(stream.next()).is_none());
+        assert!(block_on(events.next()).is_none());
+    }
+
+    #[test]
+    fn wait_for_complete_returns_immediately_for_mismatched_domain() {
+        let first = PublicationScope::new();
+        let second = PublicationScope::new();
+        let foreign_publisher = second.publisher(iced_core::window::Id::unique());
+        let source = crate::TextureCache::new();
+
+        let mut future = Box::pin(first.wait_for_complete(foreign_publisher, source.id()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(future.as_mut().poll(&mut cx), Poll::Ready(())),
+            "mismatched domain must return immediately instead of hanging forever"
+        );
+    }
+
+    #[test]
+    fn multi_domain_selected_detects_foreign_ambiguity_instead_of_overwriting() {
+        let default = Domain::new();
+        let scoped = Domain::new();
+        let reader_store = 9201;
+        let foreign_store = 9202;
+        let _r1 = default.register_store(reader_store);
+        let _r2 = scoped.register_store(reader_store);
+        let pub_default = Publisher::window(iced_core::window::Id::unique());
+        let pub_scoped = Publisher::in_domain(iced_core::window::Id::unique(), scoped.id());
+        let _c1 = default.claim(foreign_store, pub_default);
+        let _c2 = scoped.claim(foreign_store, pub_scoped);
+        let source = crate::TextureCache::new();
+        assert!(default.demand(reader_store, &source, None));
+        assert!(scoped.demand(reader_store, &source, None));
+        assert!(default.publish_transfer(
+            foreign_store,
+            one_part_transfer(source.id(), version(1, 1), true),
+        ));
+        assert!(scoped.publish_transfer(
+            foreign_store,
+            one_part_transfer(source.id(), version(2, 1), true),
+        ));
+        freeze(&default, reader_store);
+        assert!(
+            matches!(selected(&default, reader_store, source.id(), None), Err(2)),
+            "two domains publishing the same foreign store must be ambiguous, not overwritten"
+        );
+    }
+
+    #[test]
+    fn metadata_only_publish_does_not_wake_foreign_subscribers_before_pixels_arrive() {
+        let domain = Domain::new();
+        let source_store = 9301;
+        let foreign_reader = 9302;
+        let _source = domain.register_store(source_store);
+        let _reader = domain.register_store(foreign_reader);
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(source_store, publisher);
+        let source = crate::TextureCache::new();
+        let _lease = domain.acquire_interest(
+            source_store,
+            &source,
+            1,
+            foreign_reader,
+            Some(publisher),
+            true,
+        );
+        let before = domain.finished();
+
+        // Metadata-only local update must not wake foreign subscribers.
+        assert!(domain.publish_transfer(
+            source_store,
+            one_part_transfer(source.id(), version(1, 1), false),
+        ));
+        assert_eq!(
+            domain.finished(),
+            before,
+            "metadata-only local announcement must not emit a redundant foreign wake"
+        );
+
+        // Full transfer completion wakes foreign subscribers once.
+        assert!(domain.publish_transfer(
+            source_store,
+            one_part_transfer(source.id(), version(1, 1), true),
+        ));
+        assert_eq!(
+            domain.finished(),
+            before + 1,
+            "complete foreign transfer wakes subscribers exactly once"
+        );
     }
 }

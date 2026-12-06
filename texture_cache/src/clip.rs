@@ -31,6 +31,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+#[cfg(any(test, feature = "internal-testing"))]
 use std::sync::atomic::Ordering;
 
 use iced_animate::transform::{Affine, Homography};
@@ -66,6 +67,7 @@ impl Planes {
 pub(crate) struct ClipPolygon {
     points: Arc<[Point]>,
     /// Shared by the polygon's clones, counting it alive while one is.
+    #[cfg(any(test, feature = "internal-testing"))]
     _alive: Arc<Alive>,
 }
 
@@ -73,9 +75,11 @@ pub(crate) struct ClipPolygon {
 /// the thread that made it: a polygon is shared with the primitives that
 /// carry it and may be dropped on any thread, so it takes its count with
 /// it. Diagnostics only.
+#[cfg(any(test, feature = "internal-testing"))]
 #[derive(Debug)]
-struct Alive(Arc<crate::diagnostics::Gpu>);
+struct Alive(crate::diagnostics::GpuCounters);
 
+#[cfg(any(test, feature = "internal-testing"))]
 impl Alive {
     fn new() -> Self {
         let counters = crate::diagnostics::gpu();
@@ -84,6 +88,7 @@ impl Alive {
     }
 }
 
+#[cfg(any(test, feature = "internal-testing"))]
 impl Drop for Alive {
     fn drop(&mut self) {
         let _ = self.0.live_clips.fetch_sub(1, Ordering::Relaxed);
@@ -123,6 +128,7 @@ impl ClipPolygon {
         }
         Some(Self {
             points: Arc::from(points),
+            #[cfg(any(test, feature = "internal-testing"))]
             _alive: Arc::new(Alive::new()),
         })
     }

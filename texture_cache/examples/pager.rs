@@ -10,10 +10,10 @@
 use std::time::Instant;
 
 use iced::widget::{Space, text};
+use iced::widget::{button, column, container, row};
 use iced::{Alignment, Background, Border, Color, Length, Subscription};
 use iced_texture_cache::iced_animate::Motion;
 use iced_texture_cache::{Element, Pager};
-use iced_texture_cache::{button, column, container, row};
 use luminate_examples_support::{Autoplay, RebuildCounter};
 
 /// How many pages the pager holds.

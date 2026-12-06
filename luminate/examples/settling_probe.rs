@@ -29,7 +29,7 @@ use iced_luminate::iced::widget::{column, container, row, space};
 use iced_luminate::iced::{
     self, Color, Element, Event, Length, Rectangle, Size, Subscription, Task, mouse, window,
 };
-use iced_luminate::texture::{TextureCache, cached};
+use iced_luminate::texture::{TextureCache, layer};
 
 thread_local! {
     /// Every frame drawn: its window and instant.
@@ -130,7 +130,7 @@ impl Probe {
                 .border_width(1.0)
                 .border_color(Color::BLACK)
         };
-        let layer = cached(cache, container(edge()).width(50.0).height(50.0));
+        let layer = layer(container(edge()).width(50.0).height(50.0)).cache(cache);
         container(column![
             space().height(top),
             row![layer, space().width(7.3), edge()],

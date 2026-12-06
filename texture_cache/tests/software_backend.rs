@@ -15,13 +15,13 @@ use iced::advanced::widget::{Operation, operation};
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
 use iced::widget::space;
+use iced::widget::{button, container, row};
 use iced::{Color, Event, Length, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::Selector;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
-use iced_texture_cache::{Renderer, TextureCache, cached};
-use iced_texture_cache::{button, container, row};
+use iced_texture_cache::{Layer, Renderer, TextureCache};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const FRAME: Duration = Duration::from_millis(16);
@@ -105,8 +105,8 @@ impl Harness {
     }
 }
 
-fn red_square<'a>(cache: &TextureCache) -> iced_texture_cache::Cached<'a, ()> {
-    cached(cache.clone(), shape().width(50.0).height(50.0).fill(RED))
+fn red_square<'a>(cache: &TextureCache) -> iced_texture_cache::Layer<'a, ()> {
+    Layer::with_cache(cache.clone(), shape().width(50.0).height(50.0).fill(RED))
 }
 
 fn near(actual: [u8; 4], expected: [u8; 3], tolerance: u8) -> bool {
@@ -199,7 +199,6 @@ fn a_scale_change_re_records_exactly_once() {
 
 #[test]
 fn oversized_content_falls_back_inline_at_its_own_position() {
-    iced_texture_cache::testing::composition_runs(true);
     // Wider than the software texture limit (16 384 px): the cache refuses,
     // the widget draws its content in place instead of at the origin.
     let mut h = Harness::new(Size::new(17_000.0, 120.0));
@@ -207,7 +206,7 @@ fn oversized_content_falls_back_inline_at_its_own_position() {
     let view = || {
         row![
             space().width(100.0),
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 shape().width(16_900.0).height(50.0).fill(RED)
             ),
@@ -245,7 +244,7 @@ fn oversized_turned_content_is_drawn_turned_in_tiles() {
         let mut h = Harness::new(Size::new(17_100.0, 100.0));
         let cache = TextureCache::new();
         let view = container(
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 shape().width(17_000.0).height(40.0).fill(RED),
             )
@@ -295,7 +294,7 @@ fn a_press_on_morphed_oversized_turned_content_lands_where_it_is_drawn() {
     let cache = TextureCache::new();
     let view = || {
         container(
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 button(space().width(17_000.0).height(40.0))
                     .padding(0)
@@ -361,7 +360,7 @@ fn a_small_skew_over_a_tall_layer_is_drawn_live_as_composited() {
         let cache = TextureCache::new();
         let view = || {
             container(
-                cached(
+                Layer::with_cache(
                     cache.clone(),
                     shape().width(40.0).height(16_000.0).fill(RED),
                 )
@@ -408,7 +407,7 @@ fn a_scale_whose_area_overflows_is_never_drawn_live() {
         let cache = TextureCache::new();
         let view = || {
             container(
-                cached(cache.clone(), shape().width(40.0).height(40.0).fill(RED))
+                Layer::with_cache(cache.clone(), shape().width(40.0).height(40.0).fill(RED))
                     .transform(TransformList::new().scale(1e20, 2e20))
                     .transform_origin(TransformOrigin::TOP_LEFT)
                     .live_at_rest(live),
@@ -449,17 +448,20 @@ fn extreme_but_finite_maps_never_panic() {
     let away = |map: &Affine| map.translation().x.abs() >= 1e30;
 
     for map in &maps {
-        for origin in [TransformOrigin::CENTRE, TransformOrigin::TOP_LEFT] {
+        for origin in [TransformOrigin::CENTER, TransformOrigin::TOP_LEFT] {
             for live in [false, true] {
                 let mut h = Harness::new(Size::new(80.0, 80.0));
                 let source = TextureCache::new();
                 let view = || {
                     stack![
                         container(
-                            cached(source.clone(), shape().width(40.0).height(40.0).fill(RED),)
-                                .transform(TransformList::new().matrix(*map))
-                                .transform_origin(origin.clone())
-                                .live_at_rest(live),
+                            Layer::with_cache(
+                                source.clone(),
+                                shape().width(40.0).height(40.0).fill(RED),
+                            )
+                            .transform(TransformList::new().matrix(*map))
+                            .transform_origin(origin.clone())
+                            .live_at_rest(live),
                         )
                         .padding(20),
                         frosted(source.clone()).radius(2.0),
@@ -481,7 +483,7 @@ fn extreme_but_finite_maps_never_panic() {
     for map in [maps[0], maps[5], maps[7], maps[10]] {
         let mut h = Harness::new(Size::new(17_100.0, 60.0));
         let view = container(
-            cached(
+            Layer::with_cache(
                 TextureCache::new(),
                 shape().width(17_000.0).height(20.0).fill(RED),
             )
@@ -497,9 +499,11 @@ fn auto_invalidate_off_keeps_the_texture_after_a_click() {
     let mut h = Harness::new(Size::new(300.0, 200.0));
     let cache = TextureCache::new();
     let view = || {
-        container(cached(cache.clone(), button("go").on_press(())).auto_invalidate(false))
-            .width(Length::Fill)
-            .height(Length::Fill)
+        container(
+            Layer::with_cache(cache.clone(), button("go").on_press(())).auto_invalidate(false),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
     };
     let _ = h.frame(view(), &[], 1.0);
     assert_eq!(cache.record_count(), 1);

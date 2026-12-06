@@ -137,11 +137,28 @@ pub(crate) const fn saturate(x: f64) -> f32 {
     x.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
 }
 
+/// Sanitises a scalar parameter for [`Spring`]: a non-finite value is a
+/// programming error (reported by `debug_assert!` and `log::error!`) and
+/// falls back to `0.0`.
+fn sanitise(value: f32, name: &str) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        debug_assert!(false, "Spring {name} must be finite, got {value}");
+        log::error!("Spring {name} is not finite ({value}); falling back to 0.0");
+        0.0
+    }
+}
+
 impl Spring {
     /// Creates a spring resting at `initial`.
+    ///
+    /// A non-finite `initial` is a programming error (debug-asserted and
+    /// logged) and falls back to `0.0`.
     #[must_use]
     pub fn new(params: SpringParams, initial: f32) -> Self {
         let (omega, zeta) = params.coefficients();
+        let initial = sanitise(initial, "initial");
 
         Self {
             omega: f64::from(omega),
@@ -155,9 +172,12 @@ impl Spring {
 
     /// Starts the spring moving at `velocity` units per second, for motion
     /// that takes over from another one without a jolt.
+    ///
+    /// A non-finite `velocity` is a programming error (debug-asserted and
+    /// logged) and falls back to `0.0`.
     #[must_use]
-    pub const fn with_velocity(mut self, velocity: f32) -> Self {
-        self.velocity = velocity as f64;
+    pub fn with_velocity(mut self, velocity: f32) -> Self {
+        self.velocity = f64::from(sanitise(velocity, "velocity"));
         self
     }
 
@@ -786,6 +806,54 @@ mod tests {
                 nearly.position(),
                 exactly.position()
             );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_initial_nan_asserts_in_debug() {
+        let _ = Spring::new(SpringParams::default(), f32::NAN);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_initial_inf_asserts_in_debug() {
+        let _ = Spring::new(SpringParams::default(), f32::INFINITY);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_velocity_nan_asserts_in_debug() {
+        let _ = Spring::new(SpringParams::default(), 0.0).with_velocity(f32::NAN);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "finite")]
+    fn non_finite_velocity_inf_asserts_in_debug() {
+        let _ = Spring::new(SpringParams::default(), 0.0).with_velocity(f32::NEG_INFINITY);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn non_finite_initial_and_velocity_sanitise_in_release() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = Spring::new(SpringParams::default(), bad);
+            assert_eq!(s.position(), 0.0);
+            assert_eq!(s.target(), 0.0);
+            assert!(s.is_settled());
+            s.tick(1.0 / 60.0);
+            assert_eq!(s.position(), 0.0);
+
+            let mut v = Spring::new(SpringParams::default(), 5.0).with_velocity(bad);
+            assert_eq!(v.position(), 5.0);
+            assert_eq!(v.velocity(), 0.0);
+            assert!(v.is_settled());
+            v.tick(1.0 / 60.0);
+            assert_eq!(v.position(), 5.0);
         }
     }
 }

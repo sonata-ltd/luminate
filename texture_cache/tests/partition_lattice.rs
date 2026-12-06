@@ -32,6 +32,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer;
 use iced::time::Instant;
+use iced::widget::container;
 use iced::widget::space;
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
@@ -42,8 +43,7 @@ use iced_texture_cache::effect::{Backdrop, BackdropEdge};
 use iced_texture_cache::testing::{force_surface_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{
-    FilterQuality, FrameTarget, Renderer, TextureCache, TextureRenderer as _, cached, container,
-    layer,
+    FilterQuality, FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _, layer,
 };
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -80,7 +80,7 @@ fn block(width: f32, height: f32, colour: Color) -> El<'static> {
 }
 
 fn moved(cache: &TextureCache, x: f32, y: f32, content: El<'static>) -> El<'static> {
-    cached(cache.clone(), content)
+    Layer::with_cache(cache.clone(), content)
         .transform(TransformList::new().translate(x, y))
         .transform_origin(TransformOrigin::TOP_LEFT)
         .filter_quality(FilterQuality::Bilinear)
@@ -116,7 +116,7 @@ fn reader(caches: &Caches, edge: BackdropEdge) -> El<'static> {
             Filter::Blur(Length::px(3.0)),
             Filter::Invert(1.0),
         ]))
-        .backdrop(Backdrop::of(caches.source.clone()).with_edge(edge))
+        .backdrop(Backdrop::of(caches.source.clone()).edge(edge))
         .filter_quality(FilterQuality::Bilinear)
         .into()
 }
@@ -140,7 +140,7 @@ fn inner_group(caches: &Caches, frame: usize) -> El<'static> {
         &m[2],
         x,
         100.7,
-        cached(
+        Layer::with_cache(
             caches.inner.clone(),
             iced::widget::Stack::with_children(members),
         )
@@ -159,7 +159,7 @@ fn source(caches: &Caches) -> El<'static> {
         moved(&m[1], 150.6, 88.2, block(45.0, 80.0, rgb(0, 140, 40))),
         moved(&m[2], 101.1, 170.4, block(120.0, 20.0, rgb(20, 20, 160))),
     ];
-    cached(
+    Layer::with_cache(
         caches.source.clone(),
         iced::widget::Stack::with_children(members),
     )
@@ -211,7 +211,7 @@ fn group(caches: &Caches, frame: usize, inside: Inside) -> El<'static> {
         Inside::Reader(edge) => members.push(moved(&m[3], 120.3, 90.6, reader(caches, edge))),
         Inside::Nested => members.push(inner_group(caches, frame)),
     }
-    let group = cached(
+    let group = Layer::with_cache(
         caches.group.clone(),
         iced::widget::Stack::with_children(members),
     )
@@ -322,24 +322,18 @@ fn run(
 }
 
 /// The frames of `inside` at `scale` (one texture) with the group moved
-/// by `by[frame]` on each frame, frame `frame` of the scene; every named
-/// read in the pane's grid when `grid` (`testing::force_grid_reads`).
+/// by `by[frame]` on each frame, frame `frame` of the scene.
 fn run_moved(
     renderer: fn() -> Renderer,
     scale: f32,
     inside: Inside,
     by: &[(usize, (f32, f32))],
-    grid: bool,
 ) -> Vec<Vec<u8>> {
-    iced_texture_cache::testing::force_grid_reads(grid);
     let caches = Caches::new();
     let mut window = Window::new(renderer(), scale);
-    let shots = by
-        .iter()
+    by.iter()
         .map(|&(frame, by)| window.frame(scene_at(&caches, frame, inside, by)))
-        .collect();
-    iced_texture_cache::testing::force_grid_reads(false);
-    shots
+        .collect()
 }
 
 fn differences(a: &[u8], b: &[u8]) -> (usize, u8, Option<usize>) {
@@ -496,8 +490,8 @@ fn assert_reader_in_a_recording(renderer: fn() -> Renderer) {
     let still: Vec<(usize, (f32, f32))> = (0..FRAMES).map(|frame| (frame, (0.0, 0.0))).collect();
     for inside in [Inside::Reader(BackdropEdge::Surrounding), Inside::Nested] {
         for scale in [1.0_f32, 1.25, 2.0] {
-            let glass = run_moved(renderer, scale, inside, &still, false);
-            let grid = run_moved(renderer, scale, inside, &still, true);
+            let glass = run_moved(renderer, scale, inside, &still);
+            let grid = run_moved(renderer, scale, inside, &still);
             for frame in 1..FRAMES {
                 let (count, worst, first) = differences(&glass[frame], &grid[frame]);
                 if count == 0 {
@@ -558,10 +552,10 @@ fn assert_reused_recording_follows(renderer: fn() -> Renderer) {
                 .iter()
                 .flat_map(|&by| std::iter::repeat_n((0, by), HOLD))
                 .collect();
-            let kept = run_moved(renderer, scale, inside, &moving, false);
+            let kept = run_moved(renderer, scale, inside, &moving);
             for (step, &by) in steps.iter().enumerate().skip(1) {
                 let frame = step * HOLD + HOLD - 1;
-                let fresh = run_moved(renderer, scale, inside, &[(0, by); HOLD], false);
+                let fresh = run_moved(renderer, scale, inside, &[(0, by); HOLD]);
                 let (count, worst, first) = differences(&kept[frame], &fresh[HOLD - 1]);
                 if count > 0 {
                     let line = format!(

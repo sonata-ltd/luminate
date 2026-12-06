@@ -22,11 +22,11 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 /// [`TextureCache`].
 ///
 /// `Frosted` records nothing. It reads the texture some other
-/// [`Cached`](crate::Cached) wrote and composites a blurred copy of the
+/// [`Layer`](crate::Layer) wrote and composites a blurred copy of the
 /// part of it that lies **under the pane's own bounds on screen** — the
 /// backdrop, not the source stretched across the pane, read through the map
 /// the source was drawn under, so a source turned or skewed by
-/// [`Cached::transform`](crate::Cached::transform) shows through it as
+/// [`Layer::transform`](crate::Layer::transform) shows through it as
 /// drawn. It has no content and no children: it is a leaf that draws a
 /// backdrop.
 ///
@@ -71,11 +71,11 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 ///
 /// ```no_run
 /// use iced::widget::{stack, text};
-/// use iced_texture_cache::{TextureCache, cached, frosted};
+/// use iced_texture_cache::{TextureCache, frosted, layer};
 ///
 /// let page = TextureCache::new();
 /// let _: iced_texture_cache::Element<'_, ()> = stack![
-///     cached(page.clone(), text("the page behind")),
+///     layer(text("the page behind")).cache(page.clone()),
 ///     frosted(page).radius(12.0),
 /// ]
 /// .into();
@@ -164,18 +164,39 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
         }
     }
 
+    fn effective_radius(&self) -> f32 {
+        if self.radius.is_finite() && self.radius > 0.0 {
+            self.radius
+        } else {
+            0.0
+        }
+    }
+
     fn has_effect(&self) -> bool {
-        self.radius.is_finite()
-            && self.radius >= 0.0
-            && (self.radius > 0.0 || !self.filter.filters().is_empty())
+        self.effective_radius() > 0.0 || !self.filter.filters().is_empty()
     }
 
     fn frost(&self) -> crate::Frost {
-        crate::Frost {
-            radius: self.radius,
-            corners: self.corners,
-            filter: self.filter.clone(),
+        use iced_animate::filter::{Filter, FilterList};
+
+        let radius = self.effective_radius();
+        if radius == 0.0
+            && let [Filter::Blur(length), rest @ ..] = self.filter.filters()
+        {
+            let px = length.to_px();
+            if px.is_finite() && px > 0.0 {
+                return crate::Frost::new(px)
+                    .with_corners(self.corners)
+                    .with_filter(if rest.is_empty() {
+                        FilterList::none()
+                    } else {
+                        FilterList::new(rest.iter().copied())
+                    });
+            }
         }
+        crate::Frost::new(radius)
+            .with_corners(self.corners)
+            .with_filter(self.filter.clone())
     }
 
     fn visible_clip(
@@ -193,14 +214,14 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
 
     /// Places the immutable named-source snapshot under this reader.
     #[must_use]
-    pub fn with_mapping(mut self, mapping: impl Into<crate::effect::SourceMapping>) -> Self {
+    pub fn mapping(mut self, mapping: impl Into<crate::effect::SourceMapping>) -> Self {
         self.mapping = mapping.into();
         self
     }
 
     /// Selects the application/window publisher of the named source.
     #[must_use]
-    pub fn with_publisher(mut self, publisher: crate::effect::Publisher) -> Self {
+    pub fn publisher(mut self, publisher: crate::effect::Publisher) -> Self {
         self.publisher = Some(publisher);
         self
     }
@@ -208,10 +229,11 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     /// The blur radius: the standard deviation of a true Gaussian, in
     /// **logical** pixels — CSS's `blur()`, on the kernel both backends
     /// share ([`iced_animate::filter`]), so it is the same picture on wgpu
-    /// and `tiny_skia`. It runs before [`filter`](Self::filter). Zero is no
-    /// blur (with no filter either, the pane draws nothing); negative and
-    /// non-finite values draw nothing. Changing it is a re-filter, so
-    /// animate [`opacity`](Self::opacity) instead.
+    /// and `tiny_skia`. It runs before [`filter`](Self::filter). Zero,
+    /// negative, and non-finite values apply no blur (so with no
+    /// [`filter`](Self::filter) either, the pane draws nothing, while any
+    /// attached [`filter`](Self::filter) still runs). Changing it is a
+    /// re-filter, so animate [`opacity`](Self::opacity) instead.
     #[must_use]
     pub fn radius(mut self, radius: f32) -> Self {
         self.radius = radius;
@@ -231,7 +253,7 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     }
 
     /// Group opacity of the composited pane; the cheapest thing to animate,
-    /// exactly as on [`Cached::opacity`](crate::Cached::opacity). It never
+    /// exactly as on [`Layer::opacity`](crate::Layer::opacity). It never
     /// re-blurs.
     #[must_use]
     pub fn opacity(mut self, opacity: impl Into<Anim<f32>>) -> Self {
@@ -339,12 +361,18 @@ where
             iced_core::Event::Window(iced_core::window::Event::RedrawRequested(_))
         ) {
             let state = tree.state.downcast_mut::<State>();
+            if !self.has_effect() {
+                state.bootstrap = None;
+                *state.read.get_mut() = crate::node::ReadInstance::default();
+                return;
+            }
+            // Do not drop `ReadInstance` publication interest or `bootstrap`
+            // while transiently scrolled offscreen or faded to zero opacity;
+            // retaining interest avoids a 1-frame transparent flash on return.
             if self
                 .visible_clip(layout.bounds(), viewport, self.opacity.get())
                 .is_none()
             {
-                state.bootstrap = None;
-                *state.read.get_mut() = crate::node::ReadInstance::default();
                 return;
             }
             let read = crate::node::SourceRead::configured(
@@ -418,7 +446,7 @@ where
 #[cfg(all(test, feature = "tiny-skia"))]
 mod tests {
     use super::*;
-    use crate::cached;
+    use crate::layer;
     use crate::stack;
     use crate::test_support::Harness;
     use iced_animate::widget::shape;
@@ -498,7 +526,7 @@ mod tests {
     /// own rounding with nothing to cut it back.
     #[test]
     fn a_border_radius_cuts_the_corners_off_the_pane() {
-        use crate::container;
+        use iced::widget::container;
 
         let source = TextureCache::new();
         let square = |color| shape().width(40.0).height(40.0).fill(color);
@@ -507,7 +535,7 @@ mod tests {
         // does is visible at all.
         let pane = |corners: f32| -> crate::Element<'_, ()> {
             stack![
-                container(cached(source.clone(), square(RED)))
+                container(layer(square(RED)).cache(source.clone()))
                     .width(60.0)
                     .height(60.0),
                 frosted(source.clone())
@@ -564,7 +592,7 @@ mod tests {
 
     #[test]
     fn a_pane_blurs_the_texture_of_its_source() {
-        use crate::container;
+        use iced::widget::container;
 
         let source = TextureCache::new();
         let square = |color| shape().width(40.0).height(40.0).fill(color);
@@ -588,7 +616,7 @@ mod tests {
         // is visible: white bleeding into the red the blur pulled past the
         // square's own edge.
         let tree: crate::Element<'_, ()> = stack![
-            container(cached(source.clone(), square(RED)))
+            container(layer(square(RED)).cache(source.clone()))
                 .width(60.0)
                 .height(60.0),
             frosted(source.clone()).radius(6.0).width(50.0).height(50.0),
@@ -611,6 +639,103 @@ mod tests {
         assert!(
             r > 200 && g < 60 && b < 60,
             "the centre stays red, got {r},{g},{b}"
+        );
+    }
+
+    #[test]
+    fn negative_radius_still_applies_attached_filter() {
+        use iced::widget::container;
+        use iced_animate::filter::Filter;
+
+        let source = TextureCache::new();
+        let tree: crate::Element<'_, ()> = stack![
+            container(crate::Layer::with_cache(
+                source.clone(),
+                shape().width(40.0).height(40.0).fill(RED)
+            ))
+            .width(40.0)
+            .height(40.0),
+            frosted(source.clone())
+                .radius(-1.0)
+                .filter(Filter::Brightness(0.5))
+                .width(40.0)
+                .height(40.0),
+        ]
+        .into();
+
+        let mut harness = Harness::new(Size::new(40.0, 40.0), tree);
+        let now = Instant::now();
+        harness.frame(now);
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + std::time::Duration::from_millis(16));
+        let shot = harness.screenshot(1.0);
+        let [r, g, b, a] = shot.pixel(20, 20);
+        assert_eq!(a, 255);
+        assert!(
+            r < 210 && r > 80 && g == 0 && b == 0,
+            "Brightness(0.5) must still darken red even with radius(-1.0), got [{r},{g},{b},{a}]"
+        );
+    }
+
+    #[test]
+    fn filter_blur_normalises_to_radius_fast_path() {
+        use iced_animate::filter::Filter;
+        use iced_animate::values::Length as AnimLength;
+
+        let source = TextureCache::new();
+        let via_radius: Frosted<()> = frosted(source.clone()).radius(8.0);
+        let via_filter: Frosted<()> = frosted(source).filter(Filter::Blur(AnimLength::px(8.0)));
+        assert!(via_filter.has_effect());
+        assert_eq!(via_filter.frost().radius, via_radius.frost().radius);
+        assert_eq!(via_filter.frost().filter.filters(), []);
+    }
+
+    #[test]
+    fn transient_offscreen_update_preserves_publication_interest() {
+        use iced::widget::container;
+
+        let source = TextureCache::new();
+        let make_tree = |offscreen: bool| -> crate::Element<'_, ()> {
+            let pane = frosted(source.clone()).radius(4.0).width(40.0).height(40.0);
+            let placed: crate::Element<'_, ()> = if offscreen {
+                container(pane)
+                    .padding(iced_core::Padding {
+                        top: 200.0,
+                        ..iced_core::Padding::ZERO
+                    })
+                    .width(40.0)
+                    .height(40.0)
+                    .into()
+            } else {
+                pane.into()
+            };
+            stack![
+                container(layer(shape().width(40.0).height(40.0).fill(RED)).cache(source.clone()),)
+                    .width(40.0)
+                    .height(40.0),
+                placed,
+            ]
+            .into()
+        };
+
+        let mut harness = Harness::new(Size::new(40.0, 40.0), make_tree(false));
+        let now = Instant::now();
+        harness.frame(now);
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + std::time::Duration::from_millis(16));
+        let _ = harness.screenshot(1.0);
+        // Scroll offscreen for a frame: publication interest must remain held.
+        harness = harness.rebuild(make_tree(true));
+        harness.frame(now + std::time::Duration::from_millis(32));
+        let _ = harness.screenshot(1.0);
+        // Scroll back onscreen: snapshot is already available immediately.
+        harness = harness.rebuild(make_tree(false));
+        harness.frame(now + std::time::Duration::from_millis(48));
+        let shot = harness.screenshot(1.0);
+        let [r, g, b, a] = shot.pixel(20, 20);
+        assert!(
+            r > 200 && g < 40 && b < 40 && a == 255,
+            "got [{r},{g},{b},{a}]"
         );
     }
 }

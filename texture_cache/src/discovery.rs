@@ -1,27 +1,37 @@
-//! Finding a [`Layer`](crate::Layer)'s members without drawing what is out
-//! of view: the walk of its content's reports, the members it selects, the
-//! culled viewport it draws for, and the check of the culled pass. The
-//! public half of the contract is [`crate::report`]; the design note has
-//! the reasoning.
+//! Universal culled discovery for [`Layer`](crate::Layer): finding a layer's
+//! visible members without drawing what is out of view, working directly with
+//! stock `iced::widget::*` and third-party widgets without any custom widget
+//! forks or reporting trait.
 //!
-//! - *The walk* ([`discover`]): an `operate` over the layer's content.
-//!   Reporting widgets announce a [`DrawReport`]; a layer announces itself
-//!   (a candidate member, with the steps on its way). A widget that asks to
-//!   traverse its children without a report makes the content *unknown*.
-//! - *Selection* ([`Culling::new`]): a candidate is selected when a full
-//!   traversal would draw it (its steps, simulated for the layer's box) and
-//!   its transformed footprint — its own texture's extent and its members',
-//!   recursively, grown by their reach — meets the part of the layer in
-//!   view. The culled viewport is that part, widened by the layout boxes on
-//!   the way to every selected candidate, cut to the layer's box.
-//! - *The check* ([`with_pass`], [`note_join`]): the members that join must
-//!   be exactly those the steps predict under the culled viewport, in
-//!   order, each at its predicted translation, with no clip of unknown
-//!   provenance between; every viewport a reporting widget is handed must
-//!   be the predicted one. Otherwise the pass is unsound and the caller
-//!   traverses in full.
+//! - *The walk* ([`discover`]): a standard `Widget::operate` walk over the
+//!   layer's content (no drawing, no text shaping, no canvas generation). It
+//!   observes standard `Operation::scrollable` scopes (clip bounds and scroll
+//!   offset), `Operation::container` / leaf layout bounds, luminate's own
+//!   clipping containers ([`Announcement::Clip`]), and nested candidate member
+//!   [`Layer`](crate::Layer)s ([`Announcement::Layer`]). Every stock and
+//!   third-party container traverses naturally.
+//! - *Selection* ([`Culling::new`]): a candidate member is selected when it is
+//!   reachable through its ancestor scroll/clip scopes and either a visible
+//!   reader demands its publication or its transformed footprint — its own
+//!   extent and its members', recursively, grown by their reach — meets the
+//!   part of the layer in view. The culled viewport is that visible region,
+//!   widened by each selected candidate's box mapped back through its scroll
+//!   scopes, expanded by a small rounding margin and cut to the layer's box.
+//! - *Refresh* ([`still_covers`]): whenever the visible region inside the
+//!   layer's box leaves the last culled viewport (so any clip opened by a
+//!   stock `Scrollable` or clipping container under the culled viewport is
+//!   re-evaluated for the new view), or a newly visible candidate falls
+//!   outside it, or the walk observes any layout/scroll/structure/transform
+//!   change, the layer runs a fresh culled pass.
+//! - *The safety check* ([`with_pass`], [`note_join`]): every member joining
+//!   during a culled pass must be a known candidate from the walk, joining in
+//!   increasing candidate order and at its predicted scroll translation. Any
+//!   unexpected translation (e.g. a custom widget shifting children without
+//!   `Operation::scrollable`) marks the pass unsound and falls back to a full
+//!   traversal.
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use iced_animate::transform::Matrix3d;
@@ -29,19 +39,53 @@ use iced_core::widget::Operation;
 use iced_core::{Rectangle, Transformation, Vector};
 
 use crate::clip::ClipPolygon;
-use crate::node::{Node, matrix_of};
-use crate::report::{Announcement, DrawReport, Step};
+use crate::node::{Node, NodeId, matrix_of};
 
-/// A layer found in a walk: a member of the layer walking, if drawn.
+/// What luminate's own widgets announce during `Widget::operate`.
+#[derive(Debug)]
+pub(crate) enum Announcement {
+    /// A layer: a member of the layer walking, whose content is its own.
+    Layer(Rc<Node>),
+    /// A luminate container (`Stack::clip(true)`, `Pager`, `ContentStack`)
+    /// that clips its children to its layout bounds.
+    Clip,
+    /// An explicit state token (such as `ContentStack`'s slide offset) that
+    /// refreshes discovery when it changes.
+    Token(u64),
+}
+
+/// Announces `announcement` at `bounds` through `Operation::custom`.
+pub(crate) fn announce(
+    operation: &mut dyn Operation,
+    bounds: Rectangle,
+    announcement: Announcement,
+) {
+    let mut announcement = announcement;
+    operation.custom(None, bounds, &mut announcement as &mut dyn Any);
+}
+
+/// One ancestor clip/translation scope (a stock `Scrollable`, or a clipping
+/// `Stack`, `Pager`, or `ContentStack`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Scope {
+    /// The clip rectangle in the scope's own coordinate space.
+    pub(crate) clip: Rectangle,
+    /// The translation applied to children inside the scope (negative scroll
+    /// offset for a `Scrollable`, zero for a pure clip).
+    pub(crate) translation: Vector,
+}
+
+/// A layer found in a walk: a candidate member of the layer walking.
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     pub(crate) node: Rc<Node>,
-    /// A named reader needs this member (or a descendant) to publish its completed frame.
+    /// A named reader needs this member (or a descendant) to publish its
+    /// completed frame.
     needed_by_reader: bool,
-    /// Its layout bounds.
+    /// Its layout bounds in its innermost scope's coordinate space.
     pub(crate) bounds: Rectangle,
-    /// What the containers on its way do, outermost first.
-    pub(crate) steps: Vec<Step>,
+    /// Ancestor scroll/clip scopes on the way to it, outermost first.
+    pub(crate) scopes: Vec<Scope>,
 }
 
 impl PartialEq for Candidate {
@@ -49,39 +93,45 @@ impl PartialEq for Candidate {
         Rc::ptr_eq(&self.node, &other.node)
             && self.needed_by_reader == other.needed_by_reader
             && self.bounds == other.bounds
-            && self.steps == other.steps
+            && self.scopes == other.scopes
     }
 }
 
 impl Candidate {
-    /// The translation its steps apply: what its attachment must be.
+    /// The net translation its ancestor scopes apply.
     fn translation(&self) -> Vector {
-        self.steps
+        self.scopes
             .iter()
-            .fold(Vector::ZERO, |sum, step| match step {
-                Step::Translated(offset) => sum + *offset,
-                _ => sum,
-            })
+            .fold(Vector::ZERO, |sum, scope| sum + scope.translation)
+    }
+
+    /// The box in the walking layer's space that must intersect a culled
+    /// viewport for the containers on the way to draw this candidate.
+    fn required_box(&self) -> Rectangle {
+        let mut rect = self.bounds;
+        for scope in self.scopes.iter().rev() {
+            rect = rect + scope.translation;
+            rect = cut(scope.clip, rect).unwrap_or(scope.clip);
+        }
+        rect
     }
 }
 
 /// What a walk of a layer's content found.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Discovery {
-    /// Whether every container in the content reported.
-    pub(crate) eligible: bool,
     /// The layer's layout bounds when walked.
     pub(crate) bounds: Rectangle,
-    /// Its candidate members, in drawing order.
+    /// Its candidate members, in operation/drawing order.
     pub(crate) candidates: Vec<Candidate>,
-    /// Every report received, hashed (each child's steps, in order): a
-    /// scroll offset or a layout change of a reporting container changes
-    /// it, members or not.
-    pub(crate) reports: u64,
+    /// Hash of all container/leaf layout bounds, scrollable offsets, and
+    /// explicit state tokens observed during the walk: any layout or scroll
+    /// change updates this hash and refreshes culled passes.
+    pub(crate) state: u64,
     /// Where each candidate shows now, as far as its walk could tell
     /// ([`Node::walked`](crate::node::Node::walked)), hashed in order: a
     /// member moved into or out of view by its own transform alone changes
-    /// it, so that the members are found again.
+    /// this hash, refreshing selection.
     pub(crate) shown: u64,
 }
 
@@ -89,58 +139,98 @@ thread_local! {
     /// The candidates of the walk running (`Operation` must be `Send`; a
     /// node is not).
     static FOUND: RefCell<Vec<Candidate>> = const { RefCell::new(Vec::new()) };
-    /// The passes and viewports of the drawing running, innermost last.
+    /// The passes of the drawing running, innermost last.
     static STACK: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The walk: see the module.
+/// The `Widget::operate` walk: observes standard iced widgets and luminate
+/// announcements without requiring custom container forks.
 #[derive(Debug, Default)]
 struct Walk {
-    unknown: bool,
-    /// The reports of the containers being traversed, and the child each is
-    /// on.
-    frames: Vec<(DrawReport, Option<usize>)>,
+    scopes: Vec<Scope>,
     pending: Pending,
-    reports: std::collections::hash_map::DefaultHasher,
+    state: std::collections::hash_map::DefaultHasher,
 }
 
 #[derive(Debug, Default)]
 enum Pending {
     #[default]
     None,
-    Report(DrawReport),
+    Scope(Scope),
     Layer,
 }
 
 impl Walk {
-    fn steps(&self) -> Option<Vec<Step>> {
-        let mut steps = Vec::new();
-        for (report, child) in &self.frames {
-            let child = report.children.get((*child)?)?;
-            steps.extend_from_slice(&child.steps);
+    fn hash_rect(&mut self, tag: u8, rect: Rectangle) {
+        self.state.write_u8(tag);
+        for value in [rect.x, rect.y, rect.width, rect.height] {
+            self.state.write_u32(value.to_bits());
         }
-        Some(steps)
     }
 }
 
 impl Operation for Walk {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
         match std::mem::take(&mut self.pending) {
-            // A member: its content is its own.
+            // A member layer: its content is its own.
             Pending::Layer => {}
-            Pending::Report(report) => {
-                if self.unknown {
-                    return;
-                }
-                hash_report(&report, &mut self.reports);
-                self.frames.push((report, None));
+            Pending::Scope(scope) => {
+                self.scopes.push(scope);
                 operate(self);
-                let _ = self.frames.pop();
+                let _ = self.scopes.pop();
             }
-            // A container that did not report: unknown, and nothing more to
-            // learn.
-            Pending::None => self.unknown = true,
+            Pending::None => {
+                operate(self);
+            }
         }
+    }
+
+    fn container(&mut self, _id: Option<&iced_core::widget::Id>, bounds: Rectangle) {
+        self.pending = Pending::None;
+        self.hash_rect(0, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&iced_core::widget::Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn iced_core::widget::operation::Scrollable,
+    ) {
+        self.hash_rect(1, bounds);
+        self.hash_rect(2, content_bounds);
+        self.state.write_u32(translation.x.to_bits());
+        self.state.write_u32(translation.y.to_bits());
+        self.pending = Pending::Scope(Scope {
+            clip: bounds,
+            translation: -translation,
+        });
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&iced_core::widget::Id>,
+        bounds: Rectangle,
+        _state: &mut dyn iced_core::widget::operation::Focusable,
+    ) {
+        self.pending = Pending::None;
+        self.hash_rect(3, bounds);
+    }
+
+    fn text_input(
+        &mut self,
+        _id: Option<&iced_core::widget::Id>,
+        bounds: Rectangle,
+        _state: &mut dyn iced_core::widget::operation::TextInput,
+    ) {
+        self.pending = Pending::None;
+        self.hash_rect(4, bounds);
+    }
+
+    fn text(&mut self, _id: Option<&iced_core::widget::Id>, bounds: Rectangle, _text: &str) {
+        self.pending = Pending::None;
+        self.hash_rect(5, bounds);
     }
 
     fn custom(
@@ -153,31 +243,27 @@ impl Operation for Walk {
             return;
         };
         match announcement {
-            Announcement::Report(report) => {
-                self.pending = Pending::Report(std::mem::take(report));
-            }
-            Announcement::Child(index) => {
-                if let Some((report, child)) = self.frames.last_mut() {
-                    if *index < report.children.len() {
-                        *child = Some(*index);
-                    } else {
-                        self.unknown = true;
-                    }
-                }
-            }
             Announcement::Layer(node) => {
-                match self.steps() {
-                    Some(steps) => FOUND.with(|found| {
-                        found.borrow_mut().push(Candidate {
-                            node: Rc::clone(node),
-                            needed_by_reader: false,
-                            bounds,
-                            steps,
-                        });
-                    }),
-                    None => self.unknown = true,
-                }
+                FOUND.with(|found| {
+                    found.borrow_mut().push(Candidate {
+                        node: Rc::clone(node),
+                        needed_by_reader: false,
+                        bounds,
+                        scopes: self.scopes.clone(),
+                    });
+                });
                 self.pending = Pending::Layer;
+            }
+            Announcement::Clip => {
+                self.hash_rect(6, bounds);
+                self.pending = Pending::Scope(Scope {
+                    clip: bounds,
+                    translation: Vector::ZERO,
+                });
+            }
+            Announcement::Token(token) => {
+                self.state.write_u8(7);
+                self.state.write_u64(*token);
             }
         }
     }
@@ -189,10 +275,20 @@ pub(crate) fn discover(
     bounds: Rectangle,
     walk: impl FnOnce(&mut dyn Operation),
 ) -> Discovery {
+    struct RestoreFound(Vec<Candidate>);
+    impl Drop for RestoreFound {
+        fn drop(&mut self) {
+            let outer = std::mem::take(&mut self.0);
+            let _ = FOUND.try_with(|found| *found.borrow_mut() = outer);
+        }
+    }
     let outer = FOUND.with(|found| std::mem::take(&mut *found.borrow_mut()));
+    let mut restore = RestoreFound(outer);
     let mut operation = Walk::default();
     walk(&mut operation);
+    let outer = std::mem::take(&mut restore.0);
     let mut candidates = FOUND.with(|found| std::mem::replace(&mut *found.borrow_mut(), outer));
+    std::mem::forget(restore);
     // A named source can contribute to a visible pane outside its own viewport.
     // Include its path while a reader is interested so the next boundary sees
     // the same completed placement as a full traversal. Reader removal changes
@@ -207,6 +303,7 @@ pub(crate) fn discover(
                 .any(|demand| demand.source.id() == own.id()))
             || candidate
                 .node
+                .discovery_state
                 .discovery
                 .borrow()
                 .as_ref()
@@ -219,77 +316,34 @@ pub(crate) fn discover(
     }
     count(WALKS);
     let shown = {
-        use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for candidate in &candidates {
             match candidate.node.walked.get() {
-                Some(picture) => format!(
-                    "{:?}",
-                    (
-                        picture.composite.transform.to_matrix(),
-                        picture.geometry.cache_bounds,
-                        picture.children,
-                        picture.hidden,
-                    )
-                )
-                .hash(&mut hasher),
+                Some(picture) => {
+                    1_u8.hash(&mut hasher);
+                    for component in picture.composite.transform.to_matrix().to_array() {
+                        crate::node::hash_f32(component, &mut hasher);
+                    }
+                    crate::node::hash_rect(picture.geometry.cache_bounds, &mut hasher);
+                    for component in picture.children.to_array() {
+                        crate::node::hash_f32(component, &mut hasher);
+                    }
+                    picture.hidden.hash(&mut hasher);
+                }
                 None => 0_u8.hash(&mut hasher),
             }
         }
         hasher.finish()
     };
     Discovery {
-        eligible: !operation.unknown,
         bounds,
         candidates,
-        reports: std::hash::Hasher::finish(&operation.reports),
+        state: operation.state.finish(),
         shown,
     }
 }
 
-/// Feeds `report` into `hasher`: its children's steps, every value by its
-/// bits.
-fn hash_report(report: &DrawReport, hasher: &mut impl std::hash::Hasher) {
-    let rect = |hasher: &mut dyn std::hash::Hasher, r: Rectangle| {
-        for v in [r.x, r.y, r.width, r.height] {
-            hasher.write_u32(v.to_bits());
-        }
-    };
-    // Each report's own generation, in order: independent change tokens
-    // must not cancel out (a sum of (0, 1) and of (1, 0) is the same).
-    hasher.write_u64(report.generation);
-    hasher.write_usize(report.children.len());
-    for child in &report.children {
-        hasher.write_usize(child.steps.len());
-        for step in &child.steps {
-            match *step {
-                Step::Culled(r) => {
-                    hasher.write_u8(0);
-                    rect(hasher, r);
-                }
-                Step::Narrowed(r) => {
-                    hasher.write_u8(1);
-                    rect(hasher, r);
-                }
-                Step::NarrowedOrKept(r) => {
-                    hasher.write_u8(2);
-                    rect(hasher, r);
-                }
-                Step::Clipped(r) => {
-                    hasher.write_u8(3);
-                    rect(hasher, r);
-                }
-                Step::Translated(v) => {
-                    hasher.write_u8(4);
-                    hasher.write_u32(v.x.to_bits());
-                    hasher.write_u32(v.y.to_bits());
-                }
-            }
-        }
-    }
-}
-
-// --- Simulation ---------------------------------------------------------
+// --- Geometry helpers ---------------------------------------------------
 
 /// Whether `a` and `b` meet, edges included: a conservative "drawn".
 fn meets(a: Rectangle, b: Rectangle) -> bool {
@@ -310,79 +364,16 @@ fn cut(a: Rectangle, b: Rectangle) -> Option<Rectangle> {
     })
 }
 
-/// iced's own test (`Rectangle::intersects`, and `intersection` being
-/// `Some`): strict, as the containers cull.
-fn strictly_meets(a: Rectangle, b: Rectangle) -> bool {
-    a.intersection(&b).is_some()
-}
-
-/// Whether `steps` draw what they lead to under `culled` (`None`: not
-/// asked) and under `full`, the layer's box: the pair a culled pass keeps.
-/// The full traversal is simulated conservatively (edges meeting count:
-/// "drawn" when in doubt), the culled one with iced's own tests, so that
-/// what it predicts is what a culled pass does.
-fn reaches(steps: &[Step], culled: Option<Rectangle>, full: Rectangle) -> (bool, bool) {
-    let mut full = Some(full);
-    let mut culled = culled;
-    for step in steps {
-        let Some(f) = full else {
-            return (false, false);
+/// Whether `scopes` leave a non-empty viewport under `full`.
+fn reaches_scopes(scopes: &[Scope], full: Rectangle) -> bool {
+    let mut current = full;
+    for scope in scopes {
+        let Some(clipped) = cut(scope.clip, current) else {
+            return false;
         };
-        match *step {
-            Step::Culled(bounds) => {
-                if !meets(bounds, f) {
-                    full = None;
-                }
-                if culled.is_some_and(|c| !strictly_meets(bounds, c)) {
-                    culled = None;
-                }
-            }
-            Step::Narrowed(bounds) | Step::Clipped(bounds) => {
-                full = cut(bounds, f);
-                culled = culled.and_then(|c| bounds.intersection(&c));
-            }
-            Step::NarrowedOrKept(bounds) => {
-                full = Some(cut(bounds, f).unwrap_or(f));
-                culled = culled.map(|c| bounds.intersection(&c).unwrap_or(c));
-            }
-            Step::Translated(offset) => {
-                full = full.map(|f| f - offset);
-                culled = culled.map(|c| c - offset);
-            }
-        }
-        // The culled viewport is handed cut to the full one (`report::hand`).
-        culled = match (culled, full) {
-            (Some(c), Some(f)) => c.intersection(&f),
-            _ => None,
-        };
+        current = clipped - scope.translation;
     }
-    (culled.is_some(), full.is_some())
-}
-
-/// What a culled viewport must hold, in the layer's space, for the
-/// containers on `steps` to draw the member laid out at `member`: each box a
-/// step tests the viewport against must meet it, so the part of that box
-/// over the member (the box itself where the member lies outside it) is
-/// held. Holding whole boxes would hold, say, a whole column.
-fn boxes(steps: &[Step], member: Rectangle, into: &mut Vec<Rectangle>) {
-    let total = steps.iter().fold(Vector::ZERO, |sum, step| match step {
-        Step::Translated(by) => sum + *by,
-        _ => sum,
-    });
-    let member = member + total;
-    let mut offset = Vector::ZERO;
-    for step in steps {
-        match *step {
-            Step::Culled(bounds)
-            | Step::Narrowed(bounds)
-            | Step::NarrowedOrKept(bounds)
-            | Step::Clipped(bounds) => {
-                let bounds = bounds + offset;
-                into.push(cut(bounds, member).unwrap_or(bounds));
-            }
-            Step::Translated(by) => offset += by,
-        }
-    }
+    true
 }
 
 // --- Footprints ---------------------------------------------------------
@@ -421,6 +412,14 @@ impl Footprint {
         }
     }
 
+    fn clipped_to(self, clip: Rectangle) -> Self {
+        match self {
+            Self::Nowhere => Self::Nowhere,
+            Self::At(rect) => cut(rect, clip).map_or(Self::Nowhere, Self::At),
+            Self::Anywhere => Self::At(clip),
+        }
+    }
+
     fn meets(self, rect: Rectangle) -> bool {
         match self {
             Self::Nowhere => false,
@@ -452,46 +451,59 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
     let perspective = picture.perspective.unwrap_or(Matrix3d::IDENTITY);
     // Its members: those its own walk found, or those that joined it in a
     // full pass; otherwise unknown.
-    let members = match node.discovery.borrow().as_deref() {
-        Some(discovery) if discovery.eligible => {
-            discovery
-                .candidates
+    let members = match node.discovery_state.discovery.borrow().as_deref() {
+        Some(discovery) => discovery
+            .candidates
+            .iter()
+            .fold(Footprint::Nowhere, |sum, candidate| {
+                sum.union(candidate_footprint(candidate, perspective, depth + 1))
+            }),
+        None if node.discovery_state.joined_under.get().is_none()
+            && node.discovery_state.joined.get() =>
+        {
+            node.members
+                .borrow()
                 .iter()
-                .fold(Footprint::Nowhere, |sum, candidate| {
-                    let relative = Transformation::translate(
-                        candidate.translation().x,
-                        candidate.translation().y,
-                    );
+                .fold(Footprint::Nowhere, |sum, member| {
                     sum.union(
-                        footprint(&candidate.node, depth + 1)
-                            .carried(perspective * matrix_of(relative)),
+                        footprint(member, depth + 1)
+                            .carried(perspective * matrix_of(member.attachment.get().relative)),
                     )
                 })
         }
-        _ if node.joined_under.get().is_none() && node.joined.get() => node
-            .members
-            .borrow()
-            .iter()
-            .fold(Footprint::Nowhere, |sum, member| {
-                sum.union(
-                    footprint(member, depth + 1)
-                        .carried(perspective * matrix_of(member.attachment.get().relative)),
-                )
-            }),
-        _ => Footprint::Anywhere,
+        None => Footprint::Anywhere,
     };
     own.carried(picture.composite.transform.to_matrix())
         .union(members.carried(picture.children))
+}
+
+/// Where `candidate` shows in its parent layer's space, carried through its
+/// ancestor scroll/clip scopes and the parent's `perspective`.
+fn candidate_footprint(candidate: &Candidate, perspective: Matrix3d, depth: usize) -> Footprint {
+    let mut fp = footprint(&candidate.node, depth);
+    for scope in candidate.scopes.iter().rev() {
+        fp = fp
+            .carried(matrix_of(Transformation::translate(
+                scope.translation.x,
+                scope.translation.y,
+            )))
+            .clipped_to(scope.clip);
+    }
+    fp.carried(perspective)
 }
 
 // --- Selection ----------------------------------------------------------
 
 /// Whether `node`'s content may be drawn culled at all: it is not a 3D
 /// rendering context nor a plane of one (a context orders and splits its
-/// planes as a whole), and no pane of glass reads it or a layer around it
-/// (a blur reads past what is in view).
+/// planes as a whole), and neither it nor any layer around it is a glass
+/// source or filtered (a blur reads past what is in view).
 pub(crate) fn may_cull(node: &Node) -> bool {
-    if node.picture.get().is_none_or(|picture| picture.preserves) {
+    let Some(picture) = node.picture.get() else {
+        return false;
+    };
+    if picture.preserves || !picture.effects.filter.is_none() || picture.effects.backdrop.is_some()
+    {
         return false;
     }
     if node.own.borrow().is_glass_source() {
@@ -500,12 +512,13 @@ pub(crate) fn may_cull(node: &Node) -> bool {
     let mut parent = node.parent.borrow().upgrade();
     let mut first = true;
     while let Some(around) = parent {
+        let around_picture = around.picture.get();
         if around.own.borrow().is_glass_source()
-            || (first
-                && around
-                    .picture
-                    .get()
-                    .is_some_and(|picture| picture.preserves))
+            || around_picture.is_some_and(|p| {
+                !p.effects.filter.is_none()
+                    || p.effects.backdrop.is_some()
+                    || (first && p.preserves)
+            })
         {
             return false;
         }
@@ -515,15 +528,15 @@ pub(crate) fn may_cull(node: &Node) -> bool {
     true
 }
 
-/// A culled pass to draw: its viewport and what it must find.
+/// A culled pass to draw: its viewport and the known candidates it validates
+/// joining members against.
 #[derive(Debug, Clone)]
 pub(crate) struct Culling {
     /// The viewport the content is drawn for.
     pub(crate) viewport: Rectangle,
-    /// The layer's box: the viewport of a full traversal.
-    pub(crate) full: Rectangle,
-    /// The members that must join, in order, with their translations.
-    predicted: Vec<(usize, Vector)>,
+    /// Known candidates from the walk, in order, with their expected
+    /// translations.
+    candidates: Vec<(NodeId, Vector)>,
 }
 
 /// How far the culled viewport is grown past what it must hold: room for
@@ -535,27 +548,20 @@ impl Culling {
     /// is `visible` (its layout space); `None` when a full traversal is
     /// needed or no cheaper.
     pub(crate) fn new(node: &Node, bounds: Rectangle, visible: Rectangle) -> Option<Self> {
-        let discovery = node.discovery.borrow().clone()?;
-        if !discovery.eligible {
-            count(UNKNOWN);
-            return None;
-        }
-        if discovery.bounds != bounds || node.untrusted.get() {
+        let discovery = node.discovery_state.discovery.borrow().clone()?;
+        if discovery.bounds != bounds || node.discovery_state.untrusted.get() {
             return None;
         }
         let picture = node.picture.get()?;
         let perspective = picture.perspective.unwrap_or(Matrix3d::IDENTITY);
         let mut needed = vec![visible];
         for candidate in &discovery.candidates {
-            let (_, drawn) = reaches(&candidate.steps, None, bounds);
-            if !drawn {
+            if !reaches_scopes(&candidate.scopes, bounds) {
                 continue;
             }
-            let offset = candidate.translation();
-            let footprint = footprint(&candidate.node, 0)
-                .carried(perspective * matrix_of(Transformation::translate(offset.x, offset.y)));
-            if candidate.needed_by_reader || footprint.meets(visible) {
-                boxes(&candidate.steps, candidate.bounds, &mut needed);
+            let fp = candidate_footprint(candidate, perspective, 0);
+            if candidate.needed_by_reader || fp.meets(visible) {
+                needed.push(candidate.required_box());
             }
         }
         let wanted = needed
@@ -573,61 +579,64 @@ impl Culling {
             count(WHOLE_IN_VIEW);
             return None;
         }
-        let mut predicted = Vec::new();
-        for candidate in &discovery.candidates {
-            match reaches(&candidate.steps, Some(viewport), bounds) {
-                (true, true) => {
-                    predicted.push((
-                        Rc::as_ptr(&candidate.node) as usize,
-                        candidate.translation(),
-                    ));
-                }
-                // Drawn by the culled pass and not by a full one: never.
-                (true, false) => return None,
-                _ => {}
-            }
-        }
+        let candidates = discovery
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.node.id, candidate.translation()))
+            .collect();
         Some(Self {
             viewport,
-            full: bounds,
-            predicted,
+            candidates,
         })
     }
 }
 
 /// Whether what is in view of `node` (`visible`, its layout space) is
 /// still served by its last culled passes: every candidate it would select
-/// now among those its last culled membership pass drew, and its display
-/// list (when it is live) captured over all of it. If not, it must draw its
-/// content again.
+/// now was covered by its last culled membership pass, any clip opened under
+/// that pass still covers what is in view inside the layer's box, and its
+/// display list (when it is live) captured over all of it. If not, it must
+/// draw its content again.
 pub(crate) fn still_covers(node: &Node, visible: Rectangle) -> bool {
     if node
+        .discovery_state
         .covered
         .get()
         .is_some_and(|covered| !contains(covered, visible))
     {
         return false;
     }
-    let Some(under) = node.joined_under.get() else {
+    let Some(under) = node.discovery_state.joined_under.get() else {
         return true;
     };
-    let Some(discovery) = node.discovery.borrow().clone() else {
+    let Some(discovery) = node.discovery_state.discovery.borrow().clone() else {
         return true;
     };
+    // Any clip opened by a stock Scrollable or clipping container under
+    // `under` was cut to `under`. If what is in view inside the layer's box
+    // leaves `under`, re-run discovery for the new visible region so member
+    // clips cover all of it.
+    if let Some(in_box) = visible.intersection(&discovery.bounds)
+        && !contains(under, in_box)
+    {
+        return false;
+    }
     let Some(picture) = node.picture.get() else {
         return true;
     };
     let perspective = picture.perspective.unwrap_or(Matrix3d::IDENTITY);
     discovery.candidates.iter().all(|candidate| {
-        if !reaches(&candidate.steps, None, discovery.bounds).1 {
+        if !reaches_scopes(&candidate.scopes, discovery.bounds) {
             return true;
         }
-        let offset = candidate.translation();
-        let shows = footprint(&candidate.node, 0)
-            .carried(perspective * matrix_of(Transformation::translate(offset.x, offset.y)))
-            .meets(visible);
-        !(candidate.needed_by_reader || shows)
-            || reaches(&candidate.steps, Some(under), discovery.bounds).0
+        let shows = candidate_footprint(candidate, perspective, 0).meets(visible);
+        if !(candidate.needed_by_reader || shows) {
+            return true;
+        }
+        candidate
+            .required_box()
+            .intersection(&discovery.bounds)
+            .is_none_or(|needed| contains(under, needed))
     })
 }
 
@@ -723,17 +732,13 @@ pub(crate) fn usable_inverse(
 
 #[derive(Debug)]
 enum Entry {
-    /// A culled pass of the layer whose node is at `parent`.
+    /// A culled pass of the layer whose node is `parent`.
     Pass {
-        parent: usize,
-        culled: Rectangle,
-        full: Rectangle,
-        predicted: Vec<(usize, Vector)>,
-        joined: Vec<usize>,
+        parent: NodeId,
+        candidates: Vec<(NodeId, Vector)>,
+        cursor: usize,
         sound: bool,
     },
-    /// The viewports a reporting widget hands its child in a culled pass.
-    Viewports { culled: Rectangle, full: Rectangle },
     /// Drawing that is not a culled pass (a full pass, a member recording
     /// its own texture inside its parent's pass).
     Outside,
@@ -778,65 +783,33 @@ pub(crate) fn with_pass(parent: &Node, culling: Option<&Culling>, f: impl FnOnce
     };
     count(CULLED_PASSES);
     let entry = Entry::Pass {
-        parent: std::ptr::from_ref(parent) as usize,
-        culled: culling.viewport,
-        full: culling.full,
-        predicted: culling.predicted.clone(),
-        joined: Vec::new(),
+        parent: parent.id,
+        candidates: culling.candidates.clone(),
+        cursor: 0,
         sound: true,
     };
     let ((), entry) = with_entry(entry, f);
-    let Entry::Pass {
-        predicted,
-        joined,
-        sound,
-        ..
-    } = entry
-    else {
+    let Entry::Pass { sound, .. } = entry else {
         unreachable!("the entry pushed is the entry popped");
     };
-    let sound = sound
-        && joined.len() == predicted.len()
-        && joined.iter().zip(&predicted).all(|(a, (b, _))| a == b);
     if !sound {
         count(FALLBACKS);
     }
     sound
 }
 
-/// The innermost pass entry, through any viewports, with `f`.
-fn innermost_pass<R>(f: impl FnOnce(Option<&mut Entry>) -> R) -> R {
+/// `member` joins the layer whose node is `parent`, at `relative` from it.
+pub(crate) fn note_join(parent: &Node, member: &Node, relative: Transformation) {
+    let parent = parent.id;
+    let member = member.id;
     STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        let entry = stack
-            .iter_mut()
-            .rev()
-            .find(|entry| !matches!(entry, Entry::Viewports { .. }));
-        f(entry.filter(|entry| matches!(entry, Entry::Pass { .. })))
-    })
-}
-
-fn unsound() {
-    innermost_pass(|entry| {
-        if let Some(Entry::Pass { sound, .. }) = entry {
-            *sound = false;
-        }
-    });
-}
-
-/// `member` joins the layer whose node is `parent`, at `relative` from it;
-/// `raw_clips` says whether a clip of unknown provenance lies between.
-pub(crate) fn note_join(parent: &Node, member: &Node, relative: Transformation, raw_clips: bool) {
-    let parent = std::ptr::from_ref(parent) as usize;
-    let member = std::ptr::from_ref(member) as usize;
-    innermost_pass(|entry| {
         let Some(Entry::Pass {
             parent: passing,
-            predicted,
-            joined,
+            candidates,
+            cursor,
             sound,
-            ..
-        }) = entry
+        }) = stack.last_mut()
         else {
             return;
         };
@@ -844,44 +817,25 @@ pub(crate) fn note_join(parent: &Node, member: &Node, relative: Transformation, 
             *sound = false;
             return;
         }
-        let expected = predicted.iter().find(|(node, _)| *node == member);
+        let found = candidates[*cursor..]
+            .iter()
+            .position(|(node, _)| *node == member)
+            .map(|offset| *cursor + offset);
+        let Some(index) = found else {
+            *sound = false;
+            return;
+        };
+        let (_, offset) = candidates[index];
         let translation = relative.translation();
-        let at = expected.is_some_and(|(_, offset)| {
-            let tolerance = 1.0 / 64.0 + 1e-6 * (offset.x.abs() + offset.y.abs());
-            (relative.scale_factor() - 1.0).abs() <= 1e-6
-                && (translation.x - offset.x).abs() <= tolerance
-                && (translation.y - offset.y).abs() <= tolerance
-        });
-        if raw_clips || !at {
+        let tolerance = 1.0 / 64.0 + 1e-6 * (offset.x.abs() + offset.y.abs());
+        let at = (relative.scale_factor() - 1.0).abs() <= 1e-6
+            && (translation.x - offset.x).abs() <= tolerance
+            && (translation.y - offset.y).abs() <= tolerance;
+        if !at {
             *sound = false;
         }
-        joined.push(member);
+        *cursor = index + 1;
     });
-}
-
-/// The culled and full viewports a reporting widget handed `viewport` is
-/// at, inside a culled pass; `None` outside one. A `viewport` other than
-/// the predicted one (something unreported narrowed or moved it) makes the
-/// pass unsound.
-pub(crate) fn viewports(viewport: &Rectangle) -> Option<(Rectangle, Rectangle)> {
-    let found = STACK.with(|stack| {
-        stack.borrow().last().map(|entry| match entry {
-            Entry::Pass { culled, full, .. } | Entry::Viewports { culled, full } => {
-                Some((*culled, *full))
-            }
-            Entry::Outside => None,
-        })
-    })??;
-    if found.0 != *viewport {
-        unsound();
-        return None;
-    }
-    Some(found)
-}
-
-/// Runs `f` with `culled` and `full` the viewports handed down.
-pub(crate) fn with_viewports<R>(culled: Rectangle, full: Rectangle, f: impl FnOnce() -> R) -> R {
-    with_entry(Entry::Viewports { culled, full }, f).0
 }
 
 // --- Switches and counters ------------------------------------------------
@@ -909,7 +863,6 @@ const WALKS: usize = 0;
 const CULLED_PASSES: usize = 1;
 const FULL_PASSES: usize = 2;
 const FALLBACKS: usize = 3;
-const UNKNOWN: usize = 4;
 const TEXT_DRAWS: usize = 5;
 const TEXTURE_RECORDS: usize = 6;
 const WHOLE_IN_VIEW: usize = 7;
@@ -929,18 +882,28 @@ thread_local! {
 
 /// Runs `f`, a layer's texture recorded in full (counted as such).
 pub(crate) fn recording<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = RECORDING.try_with(|recording| recording.set(self.0));
+        }
+    }
     let before = RECORDING.with(|recording| recording.replace(true));
-    let result = f();
-    RECORDING.with(|recording| recording.set(before));
-    result
+    let _restore = Restore(before);
+    f()
 }
 
 /// Runs `f`, a display list replayed: text drawn there is not counted.
 pub(crate) fn replaying<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = REPLAYING.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
     REPLAYING.with(|depth| depth.set(depth.get() + 1));
-    let result = f();
-    REPLAYING.with(|depth| depth.set(depth.get() - 1));
-    result
+    let _restore = Restore;
+    f()
 }
 
 /// Whether culled passes are used at all: `testing::cull_members`, a
@@ -956,15 +919,45 @@ pub(crate) fn count_text_draw() {
 }
 
 /// This thread's counters: see `testing::DiscoveryCounts`.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn counts() -> [u64; 8] {
     COUNTS.with(|counts| counts.each_ref().map(Cell::get))
 }
 
 /// Zeroes this thread's counters.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn reset_counts() {
     COUNTS.with(|counts| {
         for counter in counts {
             counter.set(0);
         }
     });
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::*;
+
+    #[test]
+    fn panic_inside_recording_and_replaying_restores_tls() {
+        assert!(!RECORDING.with(Cell::get));
+        let res = std::panic::catch_unwind(|| {
+            recording(|| {
+                assert!(RECORDING.with(Cell::get));
+                panic!("unwind during discovery::recording");
+            });
+        });
+        assert!(res.is_err());
+        assert!(!RECORDING.with(Cell::get));
+
+        assert_eq!(REPLAYING.with(Cell::get), 0);
+        let res = std::panic::catch_unwind(|| {
+            replaying(|| {
+                assert_eq!(REPLAYING.with(Cell::get), 1);
+                panic!("unwind during discovery::replaying");
+            });
+        });
+        assert!(res.is_err());
+        assert_eq!(REPLAYING.with(Cell::get), 0);
+    }
 }

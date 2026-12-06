@@ -25,6 +25,37 @@ use crate::{Element, Theme};
 use item::Item;
 pub use style::{Catalog, Status, Style, StyleFn};
 
+const DEFAULT_FIELD_HEIGHT: f32 = 34.0;
+const DEFAULT_HANDLE_SIZE: f32 = 20.0;
+const DEFAULT_MENU_HEIGHT: f32 = 200.0;
+const DEFAULT_MENU_PADDING: f32 = 6.0;
+const DEFAULT_ITEM_HEIGHT: f32 = 34.0;
+
+pub(super) fn sanitize_positive(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.max(1.0)
+    } else {
+        fallback
+    }
+}
+
+pub(super) fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn sanitize_padding(padding: Padding) -> Padding {
+    Padding {
+        top: sanitize_non_negative(padding.top),
+        right: sanitize_non_negative(padding.right),
+        bottom: sanitize_non_negative(padding.bottom),
+        left: sanitize_non_negative(padding.left),
+    }
+}
+
 /// Whether the dropdown is open or focused. Drives the focus ring of a wrapping `multi_border`.
 #[must_use]
 pub fn is_engaged(tree: &iced::advanced::widget::Tree) -> bool {
@@ -48,6 +79,7 @@ static CHECK: LazyLock<svg::Handle> = LazyLock::new(|| {
 /// A dropdown with an optional search field and a virtualized menu.
 pub struct Dropdown<'a, T, Message> {
     options: &'a [T],
+    options_revision: Option<u64>,
     selected: Option<usize>,
     on_select: Option<Box<dyn Fn(T) -> Message + 'a>>,
     view: Option<Box<dyn Fn(&'a T) -> Element<'a, Message> + 'a>>,
@@ -99,6 +131,7 @@ where
 
     Dropdown {
         options,
+        options_revision: None,
         selected,
         on_select: Some(Box::new(on_select)),
         view: None,
@@ -111,12 +144,12 @@ where
         placeholder: "",
         empty: "Nothing found",
         width: Length::Fill,
-        height: 34.0,
+        height: DEFAULT_FIELD_HEIGHT,
         padding: Padding::from([5.0, 8.0]),
-        handle_size: 20.0,
-        menu_height: 200.0,
-        menu_padding: 6.0,
-        item_height: 34.0,
+        handle_size: DEFAULT_HANDLE_SIZE,
+        menu_height: DEFAULT_MENU_HEIGHT,
+        menu_padding: DEFAULT_MENU_PADDING,
+        item_height: DEFAULT_ITEM_HEIGHT,
         item_padding: Padding::from([7.0, 8.0]),
         text_size: None,
         line_height: LineHeight::default(),
@@ -175,6 +208,15 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
         self
     }
 
+    /// Revision counter for the options slice, so in-place mutations while the
+    /// menu is open invalidate the cached search matchers. Replacing the slice
+    /// or changing its length invalidates the cache automatically.
+    #[must_use]
+    pub fn options_revision(mut self, revision: u64) -> Self {
+        self.options_revision = Some(revision);
+        self
+    }
+
     /// Whether Enter selects an exact search-key match when no item is highlighted.
     /// Enabled by default. Empty queries and partial matches never select automatically.
     /// If multiple keys match, the first option is selected.
@@ -212,45 +254,53 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
         self
     }
 
-    /// Height of the field.
+    /// Height of the field. Negative or non-finite values are clamped to `0.0`.
     #[must_use]
     pub fn height(mut self, height: f32) -> Self {
-        self.height = height;
+        self.height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            DEFAULT_FIELD_HEIGHT
+        };
         self
     }
 
     /// Padding of the field.
     #[must_use]
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
-        self.padding = padding.into();
+        self.padding = sanitize_padding(padding.into());
         self
     }
 
     /// Largest height of the menu.
     #[must_use]
     pub fn menu_height(mut self, height: f32) -> Self {
-        self.menu_height = height;
+        self.menu_height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            DEFAULT_MENU_HEIGHT
+        };
         self
     }
 
     /// Padding around the items inside the menu.
     #[must_use]
     pub fn menu_padding(mut self, padding: f32) -> Self {
-        self.menu_padding = padding;
+        self.menu_padding = sanitize_non_negative(padding);
         self
     }
 
     /// Padding inside an item.
     #[must_use]
     pub fn item_padding(mut self, padding: impl Into<Padding>) -> Self {
-        self.item_padding = padding.into();
+        self.item_padding = sanitize_padding(padding.into());
         self
     }
 
     /// Size of the chevron.
     #[must_use]
     pub fn handle_size(mut self, size: f32) -> Self {
-        self.handle_size = size;
+        self.handle_size = sanitize_non_negative(size);
         self
     }
 
@@ -261,16 +311,19 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
     /// Minimum height of an item, shared by all items for virtualization.
     /// Grows to fit the text line height and vertical item padding.
     /// Custom item content may require a larger explicit minimum.
+    /// Non-positive values are clamped to `1.0`; non-finite values fall back to the default.
     #[must_use]
     pub fn item_height(mut self, height: f32) -> Self {
-        self.item_height = height;
+        self.item_height = sanitize_positive(height, DEFAULT_ITEM_HEIGHT);
         self
     }
 
     /// Text size of the field and the items.
+    /// Non-positive or non-finite sizes are ignored in favour of the renderer's default.
     #[must_use]
     pub fn text_size(mut self, size: impl Into<Pixels>) -> Self {
-        self.text_size = Some(size.into());
+        let pixels = size.into();
+        self.text_size = (pixels.0.is_finite() && pixels.0 > 0.0).then_some(pixels);
         self
     }
 
@@ -360,7 +413,10 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
 }
 
 struct Options<'a, Message> {
+    ptr: usize,
     count: usize,
+    revision: Option<u64>,
+    has_search_key: bool,
     view: Box<dyn Fn(usize) -> Element<'a, Message> + 'a>,
     key: Box<dyn Fn(usize) -> String + 'a>,
     select: Option<Box<dyn Fn(usize) -> Message + 'a>>,
@@ -386,10 +442,24 @@ struct TextSettings {
 
 impl TextSettings {
     fn item_height(self, minimum: f32, padding: Padding, default_size: Pixels) -> f32 {
+        let minimum = sanitize_positive(minimum, DEFAULT_ITEM_HEIGHT);
         let line_height = self
             .line_height
-            .to_absolute(self.size.unwrap_or(default_size));
-        minimum.max(line_height.0 + padding.top + padding.bottom)
+            .to_absolute(self.size.unwrap_or(default_size))
+            .0;
+        let line_height = if line_height.is_finite() {
+            line_height.max(0.0)
+        } else {
+            0.0
+        };
+        let computed = line_height
+            + sanitize_non_negative(padding.top)
+            + sanitize_non_negative(padding.bottom);
+        if computed.is_finite() {
+            minimum.max(computed).max(1.0)
+        } else {
+            minimum
+        }
     }
 
     fn text<'a>(self, label: String) -> iced::widget::Text<'a, Theme, crate::Renderer> {
@@ -407,14 +477,19 @@ impl TextSettings {
 impl<'a, Message: 'a> Options<'a, Message> {
     fn new<T: Clone + Display + 'a>(
         options: &'a [T],
+        revision: Option<u64>,
         selected: Option<usize>,
         on_select: Option<Box<dyn Fn(T) -> Message + 'a>>,
         view: Option<Box<dyn Fn(&'a T) -> Element<'a, Message> + 'a>>,
         search_key: Option<Box<dyn Fn(&'a T) -> String + 'a>>,
         settings: TextSettings,
     ) -> Self {
+        let has_search_key = search_key.is_some();
         Self {
+            ptr: options.as_ptr() as usize,
             count: options.len(),
+            revision,
+            has_search_key,
             view: Box::new(move |i| match &view {
                 Some(view) => view(&options[i]),
                 None => settings.text(options[i].to_string()).into(),
@@ -484,6 +559,7 @@ where
     fn from(dropdown: Dropdown<'a, T, Message>) -> Self {
         let Dropdown {
             options,
+            options_revision,
             selected,
             on_select,
             view,
@@ -540,7 +616,13 @@ where
         Element::new(widget::DropdownWidget {
             text_settings: settings,
             options: Rc::new(Options::new(
-                options, selected, on_select, view, search_key, settings,
+                options,
+                options_revision,
+                selected,
+                on_select,
+                view,
+                search_key,
+                settings,
             )),
             field,
             searchable: on_search.is_some(),

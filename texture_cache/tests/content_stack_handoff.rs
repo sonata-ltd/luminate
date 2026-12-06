@@ -84,13 +84,13 @@ impl Harness {
 
         let blank: Element<'_, (), iced::Theme, Renderer> =
             iced::widget::Space::new().height(40.0).into();
-        let block: Element<'_, (), iced::Theme, Renderer> = iced_texture_cache::container(
-            iced_texture_cache::container(iced::widget::Space::new())
+        let block: Element<'_, (), iced::Theme, Renderer> = iced::widget::container(
+            iced::widget::container(iced::widget::Space::new())
                 .width(61.0)
                 .height(41.0)
-                .style(|_: &iced::Theme| iced_texture_cache::container::Style {
+                .style(|_: &iced::Theme| iced::widget::container::Style {
                     background: Some(Color::BLACK.into()),
-                    ..iced_texture_cache::container::Style::default()
+                    ..iced::widget::container::Style::default()
                 }),
         )
         .height(90.0)

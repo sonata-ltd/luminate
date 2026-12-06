@@ -21,35 +21,20 @@
 //! }
 //! ```
 //!
-//! # Reporting containers
+//! # Layout containers and `Stack`
 //!
 //! `column`, `row`, `grid`, `keyed::column`, `container` (and iced's
-//! alignment helpers `center`, `right`, `bottom`, …), `button`,
-//! `scrollable` and `stack`, with the `column!`, `row!` and `stack!`
-//! macros, are Luminate's: iced's API and style types (`button::Style`,
-//! `container::Catalog`, …), plus a report of how they draw
-//! ([`iced_texture_cache::report`]). A [`Layer`] whose content is built from
-//! them, and told it is trusted ([`Layer::culled_discovery`]), finds the
-//! layers inside it by drawing only what is in view and the way to them.
-//! Their types default to Luminate's [`Theme`](crate::Theme) and
-//! [`Renderer`](crate::Renderer); any theme implementing iced's Catalogs and
-//! any renderer implementing [`TextureRenderer`](iced_texture_cache::TextureRenderer)
-//! work too. The scrollable's `Direction`, `Scrollbar`, `Anchor` and
-//! `Viewport` are Luminate's own, with iced's meaning.
+//! alignment helpers `center`, `right`, `bottom`, …), `button`, and
+//! `scrollable` are stock `iced::widget::*` types with type aliases defaulting
+//! to Luminate's [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer);
+//! any theme implementing iced's Catalogs and any iced renderer work too.
+//! Every stock iced container works natively inside a [`Layer`] with
+//! [`Layer::culled_discovery`].
 //!
-//! # Fallback, and what an import cannot do
-//!
-//! Every other iced widget is re-exported here by name (`text`, `checkbox`,
-//! `slider`, `tooltip`, `pane_grid`, `mouse_area`, …; `image` and `canvas`
-//! behind their features), never by wildcard. Those that hold content do
-//! not report: inside a layer they make it traverse its content in full,
-//! which is always correct, only slower. Importing this namespace changes
-//! nothing about widgets constructed elsewhere: an `iced::widget::column`
-//! built in another module, or by a library, stays iced's — a Rust import
-//! cannot intercept another path's constructor — and a generic wrapper
-//! that reports its own clip or translation cannot vouch for what a hidden
-//! child does. Hence trust is a per-layer promise, not something the
-//! namespace grants.
+//! `stack` (`Stack` and `stack!`) is [`iced_texture_cache::Stack`]: identical
+//! to `iced::widget::Stack` except that its layers only stack (so a layer's
+//! members may overflow it unless [`Stack::clip`](iced_texture_cache::Stack::clip)
+//! is set).
 //!
 //! Names Luminate takes for its own widgets: `progress_bar` and `table`
 //! here are Luminate's (`iced::widget::{progress_bar, table}` remain
@@ -150,114 +135,179 @@ pub mod virtual_list;
 
 // --- The canonical widget namespace ---------------------------------------
 //
-// Luminate's containers report how they draw (see
-// `iced_texture_cache::report`); a layer whose content is built from them,
-// and told its content is trusted (`Layer::culled_discovery`), finds its
-// members without drawing what is out of view. Their types default to
-// Luminate's `Theme` and `Renderer`. Every other iced widget is re-exported
-// by name below — never by a wildcard, so that no iced container can stand
-// in for a reporting one unnoticed.
+// Stock `iced::widget::*` containers with type aliases defaulting to
+// Luminate's `Theme` and `Renderer` (and `iced_texture_cache::Stack` for
+// overflow-preserving stacking). Every stock container works natively with
+// `Layer::culled_discovery(true)`.
 
-/// Distribute content vertically: Luminate's reporting column
-/// (`iced::widget::column`'s API; see [`iced_texture_cache::Column`]).
+/// Distribute content vertically (stock [`iced::widget::Column`], defaulting
+/// to Luminate's theme and renderer).
 pub mod column {
-    pub use iced_texture_cache::column::column;
-
     /// A container that distributes its contents vertically.
     pub type Column<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Column<'a, Message, Theme, Renderer>;
+        iced::widget::Column<'a, Message, Theme, Renderer>;
 
-    /// A [`Column`] that wraps its contents.
-    pub type Wrapping<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::column::Wrapping<'a, Message, Theme, Renderer>;
+    /// Creates a [`Column`] with the given children.
+    #[must_use]
+    pub fn column<'a, Message, Theme, Renderer>(
+        children: impl IntoIterator<Item = iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Column<'a, Message, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        Column::with_children(children)
+    }
 }
 pub use column::{Column, column};
 
-/// Distribute content horizontally: Luminate's reporting row.
+/// Distribute content horizontally (stock [`iced::widget::Row`]).
 pub mod row {
-    pub use iced_texture_cache::row::row;
-
     /// A container that distributes its contents horizontally.
     pub type Row<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Row<'a, Message, Theme, Renderer>;
+        iced::widget::Row<'a, Message, Theme, Renderer>;
 
     /// A [`Row`] that wraps its contents.
     pub type Wrapping<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::row::Wrapping<'a, Message, Theme, Renderer>;
+        iced::widget::row::Wrapping<'a, Message, Theme, Renderer>;
+
+    /// Creates a [`Row`] with the given children.
+    #[must_use]
+    pub fn row<'a, Message, Theme, Renderer>(
+        children: impl IntoIterator<Item = iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Row<'a, Message, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        Row::with_children(children)
+    }
 }
 pub use row::{Row, row};
 
-/// Distribute content on a grid: Luminate's reporting grid.
+/// Distribute content on a grid (stock [`iced::widget::Grid`]).
 pub mod grid {
-    pub use iced_texture_cache::grid::{Sizing, aspect_ratio, grid};
+    pub use iced::widget::grid::{Sizing, aspect_ratio};
 
     /// A container that distributes its contents on a responsive grid.
     pub type Grid<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Grid<'a, Message, Theme, Renderer>;
+        iced::widget::Grid<'a, Message, Theme, Renderer>;
+
+    /// Creates a [`Grid`] with the given children.
+    #[must_use]
+    pub fn grid<'a, Message, Theme, Renderer>(
+        children: impl IntoIterator<Item = iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Grid<'a, Message, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        Grid::with_children(children)
+    }
 }
 pub use grid::{Grid, grid};
 
-/// Keyed widgets: Luminate's reporting keyed column.
+/// Keyed widgets (stock [`iced::widget::keyed::Column`]).
 pub mod keyed {
-    pub use iced_texture_cache::keyed::column;
-
     /// A column whose children keep their state by key.
     pub type Column<'a, Key, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::keyed::Column<'a, Key, Message, Theme, Renderer>;
+        iced::widget::keyed::Column<'a, Key, Message, Theme, Renderer>;
+
+    /// Creates a keyed [`Column`] with the given children.
+    #[must_use]
+    pub fn column<'a, Key, Message, Theme, Renderer>(
+        children: impl IntoIterator<Item = (Key, iced::Element<'a, Message, Theme, Renderer>)>,
+    ) -> Column<'a, Key, Message, Theme, Renderer>
+    where
+        Key: Copy + PartialEq,
+        Renderer: iced::advanced::Renderer,
+    {
+        Column::with_children(children)
+    }
 }
 pub use keyed::column as keyed_column;
 
-/// Align content inside a box: Luminate's reporting container, with iced's
-/// style types.
+/// Align content inside a box (stock [`iced::widget::Container`]).
 pub mod container {
-    pub use iced_texture_cache::container::{
-        Catalog, Style, StyleFn, background, bordered_box, bottom, bottom_center, bottom_right,
-        center, center_x, center_y, container, danger, dark, draw_background, layout, primary,
-        right, right_center, rounded_box, secondary, success, transparent, warning,
+    pub use iced::widget::container::{
+        Catalog, Style, StyleFn, background, bordered_box, danger, dark, draw_background, layout,
+        primary, rounded_box, secondary, success, transparent, warning,
+    };
+    pub use iced::widget::{
+        bottom, bottom_center, bottom_right, center, center_x, center_y, right, right_center,
     };
 
     /// A widget that aligns its contents inside its boundaries.
     pub type Container<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Container<'a, Message, Theme, Renderer>;
+        iced::widget::Container<'a, Message, Theme, Renderer>;
+
+    /// Creates a new [`Container`] with the provided content.
+    #[must_use]
+    pub fn container<'a, Message, Theme, Renderer>(
+        content: impl Into<iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Container<'a, Message, Theme, Renderer>
+    where
+        Theme: Catalog + 'a,
+        Renderer: iced::advanced::Renderer,
+    {
+        Container::new(content)
+    }
 }
 pub use container::{
     Container, bottom, bottom_center, bottom_right, center, center_x, center_y, container, right,
     right_center,
 };
 
-/// Buttons: Luminate's reporting button, with iced's style types.
+/// Buttons (stock [`iced::widget::Button`]).
 pub mod button {
-    pub use iced_texture_cache::button::{
-        Catalog, DEFAULT_PADDING, Status, Style, StyleFn, background, button, danger, primary,
-        secondary, subtle, success, text, warning,
+    pub use iced::widget::button::{
+        Catalog, DEFAULT_PADDING, Status, Style, StyleFn, background, danger, primary, secondary,
+        subtle, success, text, warning,
     };
 
     /// A widget that produces a message when pressed.
     pub type Button<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Button<'a, Message, Theme, Renderer>;
+        iced::widget::Button<'a, Message, Theme, Renderer>;
+
+    /// Creates a new [`Button`] with the provided content.
+    #[must_use]
+    pub fn button<'a, Message, Theme, Renderer>(
+        content: impl Into<iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Button<'a, Message, Theme, Renderer>
+    where
+        Theme: Catalog + 'a,
+        Renderer: iced::advanced::Renderer,
+    {
+        Button::new(content)
+    }
 }
 pub use button::{Button, button};
 
-/// Scrollables: Luminate's reporting scrollable. Its style types are iced's;
-/// its [`Direction`](scrollable::Direction), [`Scrollbar`](scrollable::Scrollbar),
-/// [`Anchor`](scrollable::Anchor) and [`Viewport`](scrollable::Viewport) are
-/// Luminate's own (iced keeps theirs' fields private), with iced's meaning.
+/// Scrollables (stock [`iced::widget::Scrollable`]).
 pub mod scrollable {
-    pub use iced_texture_cache::scrollable::{
-        AbsoluteOffset, Anchor, AutoScroll, Catalog, Direction, Gutter, Rail, RelativeOffset,
-        Scrollbar, Scroller, Status, Style, StyleFn, Viewport, default, scrollable,
+    pub use iced::widget::scrollable::{
+        AbsoluteOffset, Anchor, AutoScroll, Catalog, Direction, Rail, RelativeOffset, Scrollbar,
+        Scroller, Status, Style, StyleFn, Viewport, default,
     };
 
     /// A widget that can display an infinite amount of content with a
     /// scrollbar.
     pub type Scrollable<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::Scrollable<'a, Message, Theme, Renderer>;
+        iced::widget::Scrollable<'a, Message, Theme, Renderer>;
+
+    /// Creates a new [`Scrollable`] with the provided content.
+    #[must_use]
+    pub fn scrollable<'a, Message, Theme, Renderer>(
+        content: impl Into<iced::Element<'a, Message, Theme, Renderer>>,
+    ) -> Scrollable<'a, Message, Theme, Renderer>
+    where
+        Theme: Catalog + 'a,
+        Renderer: iced::advanced::text::Renderer,
+    {
+        Scrollable::new(content)
+    }
 }
 pub use scrollable::{Scrollable, scrollable};
 
 /// Content on top of other content: Luminate's stack, whose layers only
-/// stack (so a layer's members may overflow it) and which reports how it
-/// draws.
+/// stack (so a layer's members may overflow it).
 pub mod stack {
     /// A [`Stack`] of the given children (function and `stack!` macro).
     pub use iced_texture_cache::stack;
@@ -274,26 +324,69 @@ pub use stack::{Stack, stack};
 #[doc(inline)]
 pub use crate::{__luminate_column as column, __luminate_row as row};
 
-/// Layers and compositing: what draws a subtree once and composites it every
-/// frame (transforms, 3D, opacity, filters, glass), and the reporting
-/// contract its culled discovery rests on.
 pub mod compositing {
+    //! Layers and compositing: what draws a subtree once and composites it every
+    //! frame (transforms, 3D, opacity, filters, gradients, glass, and
+    //! cross-window publication).
+    //!
+    //! Widget types ([`Layer`], [`Frosted`], [`Pager`], [`ContentStack`],
+    //! [`Stack`], [`Publishing`]) default to Luminate's [`Theme`](crate::Theme)
+    //! and [`Renderer`](crate::Renderer) so they convert directly into
+    //! [`crate::Element`].
     /// CSS filters for [`Layer::filter`] and [`Layer::backdrop_filter`].
     pub use iced_animate::filter::{DropShadow, Filter, FilterList};
-    /// Where a [`Layer::backdrop_filter`] reads, and its edges.
-    pub use iced_texture_cache::effect::{Backdrop, BackdropEdge};
-    pub use iced_texture_cache::{
-        Cached, ContentStack, FilterQuality, Frosted, Layer, Morph, MorphFrame, MorphPath, Pager,
-        PixelSnap, TextureCache, TextureCacheId, cached, content_stack, frosted, layer, pager,
-        report,
+    /// CSS gradients for [`GradientLayer`].
+    pub use iced_animate::gradient::Gradient;
+    /// 2D and 3D transforms for [`Layer::transform`], [`Layer::perspective`],
+    /// and [`Layer::transform_style`].
+    pub use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
+    pub use iced_animate::transform::{TransformList, TransformOrigin};
+    /// CSS length units for filter radii, transform origins, and layouts.
+    pub use iced_animate::values::{Length, LengthPercentage};
+    /// Backdrop configuration, source mapping, and cross-window publishers.
+    pub use iced_texture_cache::effect::{
+        Anchor, Backdrop, BackdropEdge, DesktopOrigins, Fit, FitAlign, Mapping, NamedBackdrop,
+        Publisher, RootBackdrop, SourceMapping,
     };
+    pub use iced_texture_cache::{
+        Corner, Corners, FilterQuality, GenieShape, GradientLayer, Morph, MorphFrame, MorphPath,
+        PixelSnap, PublicationScope, TextureCache, TextureCacheId, Warp, content_stack, frosted,
+        gradient, layer, pager, publishing, stack,
+    };
+
+    /// A compositing layer defaulting to Luminate's [`Theme`](crate::Theme)
+    /// and [`Renderer`](crate::Renderer).
+    pub type Layer<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
+        iced_texture_cache::Layer<'a, Message, Theme, Renderer>;
+
+    /// A pane of frosted glass defaulting to Luminate's [`Theme`](crate::Theme)
+    /// and [`Renderer`](crate::Renderer).
+    pub type Frosted<Message, Theme = crate::Theme, Renderer = crate::Renderer> =
+        iced_texture_cache::Frosted<Message, Theme, Renderer>;
+
+    /// A sliding page container defaulting to Luminate's
+    /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).
+    pub type Pager<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
+        iced_texture_cache::Pager<'a, Message, Theme, Renderer>;
+
+    /// A cross-fading content stack defaulting to Luminate's
+    /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).
+    pub type ContentStack<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
+        iced_texture_cache::ContentStack<'a, Message, Theme, Renderer>;
+
+    /// An overflow-preserving stack defaulting to Luminate's
+    /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).
+    pub type Stack<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
+        iced_texture_cache::Stack<'a, Message, Theme, Renderer>;
+
+    /// A cross-window publication scope wrapper defaulting to Luminate's
+    /// [`Theme`](crate::Theme).
+    pub type Publishing<'a, Message, Theme = crate::Theme> =
+        iced_texture_cache::Publishing<'a, Message, Theme>;
 }
 pub use compositing::{Layer, layer};
 
-// Stock iced widgets and helpers, by name. Containers among them (tooltip,
-// pane_grid, mouse_area, pin, float, sensor, themer, responsive, hover,
-// opaque) do not report how they draw: inside a layer they are drawn in
-// full, or (forwarding invisibly) fall under the layer's trust promise.
+// Other stock iced widgets and helpers, re-exported by name.
 pub use iced::widget::{
     Checkbox, ComboBox, Float, Id, MouseArea, PaneGrid, PickList, Pin, Radio, Responsive, Rule,
     Sensor, Slider, Space, Svg, Text, TextEditor, TextInput, Themer, Toggler, Tooltip,

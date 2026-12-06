@@ -2,33 +2,43 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
 pub(crate) struct WakeSignal(Mutex<State>);
 
 struct State {
     revision: u64,
+    closed: bool,
     next_waiter: u64,
     waiting: BTreeMap<u64, Waker>,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WakeSignal {
     pub(crate) const fn new() -> Self {
         Self(Mutex::new(State {
             revision: 0,
+            closed: false,
             next_waiter: 0,
             waiting: BTreeMap::new(),
         }))
     }
 
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock_unpoisoned(&self.0)
+    }
+
     pub(crate) fn revision(&self) -> u64 {
-        self.0.lock().unwrap().revision
+        self.state().revision
     }
 
     pub(crate) fn notify(&self) {
         let waiting = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state();
             state.revision = state
                 .revision
                 .checked_add(1)
@@ -40,6 +50,20 @@ impl WakeSignal {
         }
     }
 
+    /// Marks the signal closed and wakes every pending waiter so streams
+    /// observing it terminate cleanly.
+    pub(crate) fn close(&self) {
+        let waiting = {
+            let mut state = self.state();
+            state.closed = true;
+            std::mem::take(&mut state.waiting)
+        };
+        for waker in waiting.into_values() {
+            waker.wake();
+        }
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) async fn changed_after(&self, seen: u64) -> u64 {
         let mut registration = Registration {
             signal: self,
@@ -49,9 +73,40 @@ impl WakeSignal {
             // A custom waker may call user code when cloned or dropped.
             // Keep those calls outside the signal lock, including on early return.
             let waker = cx.waker().clone();
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state();
             if state.revision != seen {
                 return Poll::Ready(state.revision);
+            }
+            let id = *registration.id.get_or_insert_with(|| {
+                let id = state.next_waiter;
+                state.next_waiter = id.checked_add(1).expect("wake registration exhausted");
+                id
+            });
+            let previous = state.waiting.insert(id, waker);
+            drop(state);
+            drop(previous);
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Waits for `revision` to advance past `seen`, returning `None` if the
+    /// signal is closed before or after this wait starts.
+    pub(crate) async fn changed_after_or_closed(&self, seen: u64) -> Option<u64> {
+        let mut registration = Registration {
+            signal: self,
+            id: None,
+        };
+        poll_fn(|cx| {
+            // A custom waker may call user code when cloned or dropped.
+            // Keep those calls outside the signal lock, including on early return.
+            let waker = cx.waker().clone();
+            let mut state = self.state();
+            if state.closed {
+                return Poll::Ready(None);
+            }
+            if state.revision != seen {
+                return Poll::Ready(Some(state.revision));
             }
             let id = *registration.id.get_or_insert_with(|| {
                 let id = state.next_waiter;
@@ -75,7 +130,7 @@ struct Registration<'a> {
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id {
-            let removed = self.signal.0.lock().unwrap().waiting.remove(&id);
+            let removed = self.signal.state().waiting.remove(&id);
             drop(removed);
         }
     }
@@ -125,5 +180,34 @@ mod tests {
         assert_eq!(current.0.load(Ordering::Relaxed), 1);
         assert_eq!(poll(&mut second, &current), Poll::Ready(2));
         assert_eq!(Arc::strong_count(&current), 1);
+    }
+
+    #[test]
+    fn poisoned_signal_recovers_without_aborting_on_registration_drop() {
+        let signal = Arc::new(WakeSignal::new());
+        let mut pending = Box::pin(signal.changed_after(0));
+        let task = Arc::new(Counter::default());
+        assert!(
+            Future::poll(
+                pending.as_mut(),
+                &mut Context::from_waker(&Waker::from(task.clone())),
+            )
+            .is_pending()
+        );
+
+        let poison = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison.0.lock().unwrap();
+            panic!("poison wake signal mutex");
+        });
+        assert!(handle.join().is_err());
+        assert!(signal.0.is_poisoned());
+
+        // Dropping a registered future must not double-panic / SIGABRT.
+        drop(pending);
+        assert_eq!(Arc::strong_count(&task), 1);
+        assert_eq!(signal.revision(), 0);
+        signal.notify();
+        assert_eq!(signal.revision(), 1);
     }
 }

@@ -2,8 +2,8 @@
 //! versions were taken from, case by case, against footprints given by hand.
 
 use super::{
-    Damage, Elements, Evidence, Node, Picture, context_snapshot_content, damage_between,
-    damage_reaches, independently_spatial,
+    Damage, Elements, Evidence, Node, Picture, VisualEffects, context_snapshot_content,
+    damage_between, damage_reaches, independently_spatial,
 };
 use crate::clip::ClipPolygon;
 use crate::geometry::CompositeGeometry;
@@ -51,18 +51,19 @@ fn regions(damage: &Damage) -> Option<Vec<Rectangle>> {
 
 #[test]
 fn a_removed_backdrop_publication_lives_through_previous_frame_capture() {
-    use crate::runs::{GlassPicture, PublishedGlass};
+    use crate::glass_graph::{GlassPicture, PublishedGlass};
     let node = Node::new(TextureCache::new());
     let mut pane = flat_picture();
-    pane.backdrop = Some((
+    pane.effects.backdrop = Some((
         FilterList::new([Filter::Invert(1.0)]),
-        crate::effect::Backdrop::root(),
+        crate::effect::Backdrop::root().into(),
     ));
     node.set_picture(Some(&pane), 1);
     let native = TextureCache::new();
     let owner = native.liveness();
     let native_id = native.id();
-    node.glass_publication
+    node.glass_state
+        .publication
         .borrow()
         .as_ref()
         .unwrap()
@@ -80,10 +81,11 @@ fn a_removed_backdrop_publication_lives_through_previous_frame_capture() {
             semantic_version: 1,
         });
     node.set_picture(Some(&flat_picture()), 2);
-    assert!(node.glass_publication.borrow().is_none());
+    assert!(node.glass_state.publication.borrow().is_none());
     super::as_last_drawn(&node, 2, || {
         let held = node
-            .glass_publication
+            .glass_state
+            .publication
             .borrow()
             .as_ref()
             .unwrap()
@@ -91,11 +93,12 @@ fn a_removed_backdrop_publication_lives_through_previous_frame_capture() {
             .unwrap();
         assert_eq!(held.picture.parts[0].cache.id(), native_id);
     });
-    assert!(node.glass_publication.borrow().is_none());
+    assert!(node.glass_state.publication.borrow().is_none());
     node.set_picture(Some(&pane), 3);
     assert!(owner.upgrade().is_none());
     assert!(
-        node.glass_publication
+        node.glass_state
+            .publication
             .borrow()
             .as_ref()
             .unwrap()
@@ -141,8 +144,7 @@ fn flat_picture() -> Picture {
         backface: BackfaceVisibility::default(),
         hidden: false,
         grown_from: None,
-        filter: FilterList::none(),
-        backdrop: None,
+        effects: VisualEffects::default(),
     }
 }
 
@@ -150,7 +152,7 @@ fn flat_picture() -> Picture {
 fn spatial_culling_keeps_filter_support_and_context_sampling_witnesses() {
     let filtered = Node::new(TextureCache::new());
     let mut picture = flat_picture();
-    picture.filter = FilterList::new([Filter::Blur(Length::px(3.0))]);
+    picture.effects.filter = FilterList::new([Filter::Blur(Length::px(3.0))]);
     filtered.picture.set(Some(picture));
     assert!(
         !independently_spatial(&filtered),
@@ -394,7 +396,9 @@ fn completed_source_rejects_actual_record_and_structural_changes() {
     reject(|now| now.picture = None);
     reject(|now| now.picture.as_mut().unwrap().geometry.texture_scale = 2.0);
     reject(|now| now.picture.as_mut().unwrap().content.width += 1.0);
-    reject(|now| now.picture.as_mut().unwrap().filter = FilterList::new([Filter::Invert(1.0)]));
+    reject(|now| {
+        now.picture.as_mut().unwrap().effects.filter = FilterList::new([Filter::Invert(1.0)]);
+    });
     reject(|now| now.tiles.push(((0, 0, 0), 12, true)));
     reject(|now| now.tiles.push(((0, 1, 0), 10, true)));
     reject(|now| now.members.push((None, completed_tiled_content())));

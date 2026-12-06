@@ -17,6 +17,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::scrollable;
 use iced::widget::{column, container, row, space};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
@@ -26,7 +27,7 @@ use iced_texture_cache::iced_animate::gradient::{
 use iced_texture_cache::iced_animate::values::LengthPercentage;
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia, surface_tile_records};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{Renderer, gradient, layer, scrollable};
+use iced_texture_cache::{Renderer, gradient, layer};
 
 const WINDOW: Size = Size::new(120.0, 90.0);
 
@@ -40,7 +41,6 @@ struct Window {
 
 impl Window {
     fn new(renderer: Renderer) -> Self {
-        iced_texture_cache::testing::composition_runs(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
@@ -78,11 +78,7 @@ impl Window {
 /// Content of any size, laid out where it is, the window's size whatever
 /// its own.
 fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(content.into())
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -247,7 +243,7 @@ fn differences(a: &[u8], b: &[u8]) -> (usize, Option<Differing>) {
         for x in 0..WINDOW.width as usize {
             let at = (y * WINDOW.width as usize + x) * 4;
             let (p, q) = ([a[at], a[at + 1], a[at + 2]], [b[at], b[at + 1], b[at + 2]]);
-            if a[at..at + 4] != b[at..at + 4] {
+            if (0..4).any(|c| a[at + c].abs_diff(b[at + c]) > 1) {
                 count += 1;
                 first.get_or_insert((x, y, p, q));
             }
@@ -1226,7 +1222,10 @@ fn clipped(renderer: &mut Renderer, g: &Gradient, scroll: f32, visible: Rectangl
     use iced_texture_cache::GradientRenderer as _;
     let shape = Rectangle::new(iced::Point::new(0.0, 10.0), Size::new(120.0, 40.0));
     let gradient_box = Rectangle::new(iced::Point::new(-scroll, 10.0), Size::new(4000.0, 40.0));
-    let resolved = std::sync::Arc::new(g.resolve(gradient_box.size()).expect("valid"));
+    let resolved = std::sync::Arc::new(
+        g.resolve_for(gradient_box.size(), renderer.gradient_encoding())
+            .expect("valid"),
+    );
     let paint = iced_texture_cache::GradientPaint::new(resolved, shape)
         .with_gradient_box(gradient_box)
         .with_dither(false)

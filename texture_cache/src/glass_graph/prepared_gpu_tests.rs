@@ -66,8 +66,8 @@ fn retained_publication_rebases_translation_scale_and_projective_reader() {
                 vec![(old_region, old_region)]
             };
             let (frozen, parts) = prepared_native_parts(&store, windows);
-            let publication = crate::runs::PublishedGlass {
-                picture: crate::runs::GlassPicture {
+            let publication = crate::glass_graph::PublishedGlass {
+                picture: crate::glass_graph::GlassPicture {
                     parts,
                     region: [8, 4, 16, 8],
                     post: vec![],
@@ -108,7 +108,7 @@ fn retained_publication_rebases_translation_scale_and_projective_reader() {
 fn prepared_native_parts(
     store: &WgpuCacheStore,
     windows: Vec<(Tile, Tile)>,
-) -> (FrozenSources, Vec<crate::runs::GlassPicturePart>) {
+) -> (FrozenSources, Vec<crate::glass_graph::GlassPicturePart>) {
     let mut frozen = FrozenSources::default();
     let mut parts = Vec::new();
     for (storage, owned) in windows {
@@ -148,7 +148,7 @@ fn prepared_native_parts(
         );
         let part = stored_part(store, view, storage, owned).unwrap();
         frozen.views.insert(part.cache.id(), (part.view, size));
-        parts.push(crate::runs::GlassPicturePart {
+        parts.push(crate::glass_graph::GlassPicturePart {
             cache: part.cache,
             to_device: crate::read::Map64::translate(f64::from(storage.x0), f64::from(storage.y0)),
             size,

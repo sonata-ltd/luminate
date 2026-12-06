@@ -24,13 +24,10 @@ mod gpu {
     use iced_core::{Color, Font, Pixels, Point, Rectangle, Renderer as _, Size, alignment};
     use iced_texture_cache::iced_animate::gradient::{Encoding, Gradient, LineOffset, Side};
     use iced_texture_cache::testing::{
-        blend_counts, composition_runs, composition_runs_enabled, force_target_format,
-        force_uncopyable_surface, force_uncopyable_surface_enabled, legacy_frame_format,
-        legacy_frame_format_enabled, present_to, presentation_counts, texture_bytes,
-        write_texture_bytes,
+        blend_counts, force_target_format, force_uncopyable_surface,
+        force_uncopyable_surface_enabled, legacy_frame_format, legacy_frame_format_enabled,
+        present_to, presentation_counts, texture_bytes, write_texture_bytes,
     };
-    #[cfg(feature = "tiny-skia")]
-    use iced_texture_cache::testing::{exact_coverage, exact_coverage_enabled};
     use iced_texture_cache::{
         Composite, FilterQuality, GradientCache, GradientPaint, GradientRenderer as _, Renderer,
         TextureCache, TextureRenderer as _,
@@ -38,9 +35,6 @@ mod gpu {
     use wgpu::TextureFormat as F;
 
     struct RestoreExactBlend {
-        composition_runs: bool,
-        #[cfg(feature = "tiny-skia")]
-        exact_coverage: bool,
         legacy_frame_format: bool,
         uncopyable_surface: bool,
     }
@@ -48,9 +42,6 @@ mod gpu {
     impl RestoreExactBlend {
         fn new() -> Self {
             Self {
-                composition_runs: composition_runs_enabled(),
-                #[cfg(feature = "tiny-skia")]
-                exact_coverage: exact_coverage_enabled(),
                 legacy_frame_format: legacy_frame_format_enabled(),
                 uncopyable_surface: force_uncopyable_surface_enabled(),
             }
@@ -59,9 +50,6 @@ mod gpu {
 
     impl Drop for RestoreExactBlend {
         fn drop(&mut self) {
-            composition_runs(self.composition_runs);
-            #[cfg(feature = "tiny-skia")]
-            exact_coverage(self.exact_coverage);
             legacy_frame_format(self.legacy_frame_format);
             force_uncopyable_surface(self.uncopyable_surface);
         }
@@ -710,9 +698,6 @@ mod gpu {
         };
 
         let _restore = RestoreExactBlend::new();
-        composition_runs(true);
-        #[cfg(feature = "tiny-skia")]
-        exact_coverage(true);
 
         let draw = |legacy, format, uncopyable, background| {
             let _restore_draw = RestoreExactBlend::new();

@@ -9,9 +9,27 @@ use std::hash::Hasher;
 
 use super::lattice::{Element, Evaluate, Glass, Image, Rgba, Scene, Shape};
 use super::{
-    GlassCache, GlassSet, Plan, PlanNode, ResolveError, RunCache, RunGlass, RunScene, RunTile,
-    Tile, named_source_plane, prepare_group_planes, prepare_run_scene, reach,
+    CachedPictureBytes, GlassSet, Plan, PlanNode, ResolveError, RunCache, RunGlass, RunScene,
+    RunTile, Stats, Tile, named_source_plane, prepare_group_planes, prepare_run_scene, reach,
 };
+
+impl CachedPictureBytes for u8 {
+    fn resident_bytes(&self) -> u64 {
+        1
+    }
+}
+
+impl CachedPictureBytes for crate::glass_graph::GlassPicture {
+    fn resident_bytes(&self) -> u64 {
+        self.parts.iter().fold(0_u64, |acc, part| {
+            acc.saturating_add(
+                u64::from(part.size.width)
+                    .saturating_mul(u64::from(part.size.height))
+                    .saturating_mul(4),
+            )
+        })
+    }
+}
 
 const CANVAS: Tile = Tile {
     x0: 0,
@@ -374,11 +392,90 @@ fn acyclic(passes: u32) -> Scene {
     }
 }
 
-fn evaluate(scene: &Scene, visit: Option<&[usize]>) -> (Image, GlassCache<Image>) {
-    let mut cache = GlassCache::default();
-    let _ = cache.evaluate(scene, &mut Evaluate(scene), 1, visit);
-    let picture = scene.compose(CANVAS, &|x| cache.top(x));
-    (picture, cache)
+fn lattice_run_scene(scene: &Scene, ids: &[crate::TextureCacheId]) -> RunScene {
+    RunScene {
+        glasses: (0..scene.glass)
+            .map(|x| {
+                let version = scene.glass_version(x);
+                RunGlass {
+                    inputs: Vec::new(),
+                    output_extra_bytes: 0,
+                    identity: ids[x],
+                    pieces: Vec::new(),
+                    tiles: Vec::new(),
+                    version,
+                    exact_version: super::ExactVersion::fixture(version),
+                }
+            })
+            .collect(),
+        publications: vec![None; scene.glass],
+    }
+}
+
+fn evaluate_in_run_cache(
+    root: crate::TextureCacheId,
+    ids: &[crate::TextureCacheId],
+    scene: &Scene,
+    cache: &mut RunCache<Image>,
+    frame: u64,
+    visit: Option<&[usize]>,
+) -> (Plan, Stats, RunScene) {
+    let reach = reach(scene);
+    let plan = Plan::build(scene, &reach, visit);
+    let run_scene = lattice_run_scene(scene, ids);
+    let versions = plan.exact_run_versions(&run_scene);
+    let mut evaluator = Evaluate(scene);
+    let mut stats = Stats {
+        keys: plan.nodes.len(),
+        ..Stats::default()
+    };
+    for &index in &plan.order {
+        let node = &plan.nodes[index];
+        if cache
+            .get(root, &run_scene, node, &versions[index], frame)
+            .is_some()
+        {
+            continue;
+        }
+        let children: HashMap<usize, usize> = node.children.iter().copied().collect();
+        let nested = |y: usize| {
+            children
+                .get(&y)
+                .and_then(|&child| cache.picture(root, &run_scene, &plan.nodes[child]))
+        };
+        let (backdrop, texels) =
+            evaluator.backdrop(node.glass, &node.excluded, &node.tiles, &nested);
+        let filtered = evaluator.filter(node.glass, &backdrop);
+        stats.backdrops += 1;
+        stats.texels += texels;
+        stats.filter_runs += 1;
+        stats.stores += 2;
+        cache.insert(
+            root,
+            &run_scene,
+            node,
+            std::sync::Arc::clone(&versions[index]),
+            filtered,
+            frame,
+        );
+    }
+    let (entries, peak) = cache.finish(frame);
+    stats.entries = entries;
+    stats.peak_entries = peak;
+    (plan, stats, run_scene)
+}
+
+fn evaluate(scene: &Scene, visit: Option<&[usize]>) -> (Image, Plan) {
+    let root = crate::TextureCache::new().id();
+    let ids: Vec<_> = (0..scene.glass)
+        .map(|_| crate::TextureCache::new().id())
+        .collect();
+    let mut cache = RunCache::default();
+    let (plan, _, run_scene) = evaluate_in_run_cache(root, &ids, scene, &mut cache, 1, visit);
+    let picture = scene.compose(CANVAS, &|x| {
+        cache.picture(root, &run_scene, &plan.nodes[plan.roots[x]])
+    });
+    (picture, plan)
 }
 
 fn assert_equal(got: &Image, want: &[Rgba], what: &str) {
@@ -447,7 +544,7 @@ fn reader_grid_clips_cells_at_the_signed_lattice_ends() {
 fn run_piece(
     identity: crate::TextureCacheId,
     root: crate::TextureCacheId,
-) -> crate::runs::RunElement {
+) -> crate::glass_graph::RunElement {
     use iced_animate::filter::FilterList;
     use iced_animate::transform::Matrix3d;
     use iced_core::{Rectangle, border};
@@ -460,13 +557,13 @@ fn run_piece(
         bounds,
         Matrix3d::IDENTITY,
     );
-    plane.op = crate::runs::RunOp::Replace { opacity: 0.75 };
+    plane.op = crate::glass_graph::RunOp::Replace { opacity: 0.75 };
     let reader = Box::new(plane.clone());
-    plane.glass = Some(crate::runs::GlassPlane {
+    plane.glass = Some(crate::glass_graph::GlassPlane {
         identity,
         root,
         authored_scope: None,
-        backdrop: crate::runs::GlassBackdrop::Root,
+        backdrop: crate::glass_graph::GlassBackdrop::Root,
         reader,
         source,
         picture: None,
@@ -481,7 +578,7 @@ fn run_piece(
         mirror: false,
         filtered: None,
     });
-    crate::runs::RunElement { plane, block: 0 }
+    crate::glass_graph::RunElement { plane, block: 0 }
 }
 
 fn prepared(
@@ -508,7 +605,7 @@ fn production_scene_is_complete_canonical_and_spatial() {
     let root = crate::TextureCache::new();
     let a = crate::TextureCache::new().id();
     let b = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![run_piece(a, root.id()), run_piece(b, root.id())],
         clip: Rectangle::with_size(iced_core::Size::new(32.0, 16.0)),
@@ -558,7 +655,7 @@ fn production_scene_rejects_missing_and_self_dependencies() {
     let root = crate::TextureCache::new();
     let a = crate::TextureCache::new().id();
     let b = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![run_piece(a, root.id()), run_piece(b, root.id())],
         clip: iced_core::Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
@@ -589,7 +686,7 @@ fn production_scene_rejects_reader_grid_gaps_and_overlaps() {
 
     let root = crate::TextureCache::new();
     let identity = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![run_piece(identity, root.id())],
         clip: Rectangle::with_size(iced_core::Size::new(48.0, 16.0)),
@@ -682,15 +779,9 @@ fn production_cache_keys_survive_dense_reordering() {
         order: vec![0],
         roots: vec![usize::MAX, 0],
     };
-    let version_ab = plan_ab.run_versions(&scene_ab)[0];
-    let version_ba = plan_ba.run_versions(&scene_ba)[0];
-    assert_eq!(
-        version_ab, version_ba,
-        "version is identity-, not index-keyed"
-    );
     let exact_ab = plan_ab.exact_run_versions(&scene_ab)[0].clone();
     let exact_ba = plan_ba.exact_run_versions(&scene_ba)[0].clone();
-    assert_eq!(exact_ab, exact_ba, "exact version is also index-neutral");
+    assert_eq!(exact_ab, exact_ba, "exact version is index-neutral");
 
     let mut cache = RunCache::default();
     cache.insert(root.id(), &scene_ab, &plan_ab.nodes[0], exact_ab, 37_u8, 1);
@@ -741,7 +832,6 @@ fn production_cache_rejects_equal_digest_with_different_exact_semantics() {
         order: vec![0],
         roots: vec![0],
     };
-    assert_eq!(plan.run_versions(&first), plan.run_versions(&changed));
     let first_version = plan.exact_run_versions(&first)[0].clone();
     let changed_version = plan.exact_run_versions(&changed)[0].clone();
     assert_ne!(first_version, changed_version);
@@ -790,7 +880,7 @@ fn fresh_sample_family_ids_have_one_structural_equivalence_key() {
         .expect("glass fixture")
         .reader
         .sample_family = 41;
-    let first = crate::runs::Run {
+    let first = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![piece],
         clip: Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
@@ -893,7 +983,7 @@ fn shared_prepare_builds_reader_grid_dependencies_and_versions() {
     let root = crate::TextureCache::new();
     let a = crate::TextureCache::new().id();
     let b = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![run_piece(a, root.id()), run_piece(b, root.id())],
         clip: Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
@@ -960,10 +1050,10 @@ fn shared_prepare_builds_reader_grid_dependencies_and_versions() {
 fn named_run_piece(
     identity: crate::TextureCacheId,
     root: crate::TextureCacheId,
-) -> crate::runs::RunElement {
+) -> crate::glass_graph::RunElement {
     let mut piece = run_piece(identity, root);
     piece.plane.glass.as_mut().unwrap().backdrop =
-        crate::runs::GlassBackdrop::Named(named_glass_source(iced_core::Size::new(16, 16)));
+        crate::glass_graph::GlassBackdrop::Named(named_glass_source(iced_core::Size::new(16, 16)));
     piece
 }
 
@@ -985,7 +1075,6 @@ fn named_glass_source(size: iced_core::Size<u32>) -> crate::node::NamedGlassSour
         sample_owned: None,
         sample_read: None,
         snapshot: None,
-        snapshot_areas: Vec::new(),
         source_clip: None,
         destination_clip: None,
         epoch: 7,
@@ -1000,7 +1089,7 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
     let root = crate::TextureCache::new();
     let a = crate::TextureCache::new().id();
     let b = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![run_piece(a, root.id()), named_run_piece(b, root.id())],
         clip: iced_core::Rectangle::with_size(iced_core::Size::new(16.0, 16.0)),
@@ -1020,7 +1109,7 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
         "unrelated root-prefix pixels do not invalidate selected-source F"
     );
     let mut reallocated = run.clone();
-    let crate::runs::GlassBackdrop::Named(named) = &mut reallocated.elements[1]
+    let crate::glass_graph::GlassBackdrop::Named(named) = &mut reallocated.elements[1]
         .plane
         .glass
         .as_mut()
@@ -1037,7 +1126,7 @@ fn shared_prepare_keeps_named_sources_out_of_root_dependencies() {
         "a fresh frozen allocation is not a selected-source content version"
     );
     let mut changed = run.clone();
-    let crate::runs::GlassBackdrop::Named(named) =
+    let crate::glass_graph::GlassBackdrop::Named(named) =
         &mut changed.elements[1].plane.glass.as_mut().unwrap().backdrop
     else {
         unreachable!()
@@ -1058,7 +1147,7 @@ fn preexisting_target_grid_rejects_a_changed_outer_affine_inside_same_reader_til
     let root = crate::TextureCache::new();
     let rooted = crate::TextureCache::new().id();
     let named = crate::TextureCache::new().id();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![
             run_piece(rooted, root.id()),
@@ -1078,12 +1167,12 @@ fn preexisting_target_grid_rejects_a_changed_outer_affine_inside_same_reader_til
         .reader
         .as_ref();
     let areas = maps.map(|map| {
-        let exact = crate::context::exact_elements(std::slice::from_ref(reader), map);
-        exact[0].footprint.area_enclosure(16, 8, 1e-9).unwrap()
+        let frags = crate::context::build_fragments(std::slice::from_ref(reader), map, None, None);
+        frags[0].edge_coverage(16.5, 8.5)
     });
     // The rightmost pixel is 1/8 versus 5/8 covered, though every
     // integer reader tile and target prefix is identical.
-    assert!(areas[0].hi < 0.2 && areas[1].lo > 0.6, "{areas:?}");
+    assert!(areas[0] < 0.2 && areas[1] > 0.6, "{areas:?}");
     let [before, after] =
         maps.map(|map| prepare_run_scene(&run, map, CANVAS, 17, |_| Some(1.)).unwrap());
     let collisions: Vec<_> = before
@@ -1115,7 +1204,7 @@ fn root_frost_scale_changes_store_evidence_inside_same_filter_reach() {
         plans[1].key(glass.source.id())
     );
 
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root,
         elements: vec![piece],
         clip: Rectangle::with_size(Size::new(24., 24.)),
@@ -1138,9 +1227,9 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
     let root = crate::TextureCache::new();
     let identity = crate::TextureCache::new().id();
     let mut piece = run_piece(identity, root.id());
-    let published = |semantic_version| crate::runs::PublishedGlass {
+    let published = |semantic_version| crate::glass_graph::PublishedGlass {
         reader_to_device: crate::read::Map64::IDENTITY,
-        picture: crate::runs::GlassPicture::one(
+        picture: crate::glass_graph::GlassPicture::one(
             crate::TextureCache::new(),
             crate::read::Map64::translate(0.0, 0.0),
             Size::new(16, 16),
@@ -1152,8 +1241,8 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         semantic_version,
     };
     piece.plane.glass.as_mut().unwrap().backdrop =
-        crate::runs::GlassBackdrop::Prepared(published(23));
-    let run = crate::runs::Run {
+        crate::glass_graph::GlassBackdrop::Prepared(published(23));
+    let run = crate::glass_graph::Run {
         root,
         elements: vec![piece],
         clip: iced_core::Rectangle::with_size(Size::new(16.0, 16.0)),
@@ -1166,7 +1255,7 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         .glass
         .as_mut()
         .unwrap()
-        .backdrop = crate::runs::GlassBackdrop::Prepared(published(23));
+        .backdrop = crate::glass_graph::GlassBackdrop::Prepared(published(23));
     let reallocated =
         prepare_run_scene(&reallocated, Affine::IDENTITY, CANVAS, 99, |_| None).unwrap();
     assert_eq!(
@@ -1182,7 +1271,7 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
         .glass
         .as_mut()
         .unwrap()
-        .backdrop = crate::runs::GlassBackdrop::Prepared(moved_publication);
+        .backdrop = crate::glass_graph::GlassBackdrop::Prepared(moved_publication);
     let moved_frame =
         prepare_run_scene(&moved_frame, Affine::IDENTITY, CANVAS, 31, |_| None).unwrap();
     assert_ne!(
@@ -1192,7 +1281,7 @@ fn shared_prepare_reuses_published_f_by_semantic_version() {
 
     let mut changed = run;
     changed.elements[0].plane.glass.as_mut().unwrap().backdrop =
-        crate::runs::GlassBackdrop::Prepared(published(24));
+        crate::glass_graph::GlassBackdrop::Prepared(published(24));
     let changed = prepare_run_scene(&changed, Affine::IDENTITY, CANVAS, 31, |_| None).unwrap();
     assert_ne!(
         first.glasses[0].version, changed.glasses[0].version,
@@ -1225,7 +1314,7 @@ fn shared_prepare_uses_the_reader_not_an_overflowing_picture_for_b() {
         corners: border::Radius::default(),
         filter: FilterList::none(),
     };
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![piece],
         clip: Rectangle::new(Point::ORIGIN, Size::new(200.0, 160.0)),
@@ -1264,7 +1353,7 @@ fn shared_prepare_depends_on_nested_reader_not_picture_only_coverage() {
     *payload.reader =
         crate::ContextPlane::new(crate::TextureCache::new(), far, far, Matrix3d::IDENTITY);
     let later = run_piece(x, root.id());
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root: root.clone(),
         elements: vec![earlier, later],
         clip: Rectangle::new(Point::ORIGIN, Size::new(1100.0, 32.0)),
@@ -1317,7 +1406,7 @@ fn an_appended_reader_keeps_its_original_group_order_for_dependencies() {
     };
     let (earlier_picture, earlier_reader) = roles();
     let (later_picture, later_reader) = roles();
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root,
         elements: vec![earlier_picture, later_picture, earlier_reader, later_reader],
         clip: Rectangle::with_size(Size::new(16.0, 16.0)),
@@ -1354,7 +1443,7 @@ fn reader_regions_skip_empty_picture_roles() {
         crate::ContextPlane::new(crate::TextureCache::new(), empty, empty, Matrix3d::IDENTITY);
     no_reader.support = picture.plane.support;
     *payload.reader = no_reader;
-    let run = crate::runs::Run {
+    let run = crate::glass_graph::Run {
         root,
         elements: vec![reader, picture],
         clip: Rectangle::with_size(Size::new(16.0, 16.0)),
@@ -1364,10 +1453,9 @@ fn reader_regions_skip_empty_picture_roles() {
     assert_eq!(regions[0].0, 0, "only the Reader-only role owns B");
 }
 
+#[cfg(feature = "tiny-skia")]
 #[test]
 fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
-    use crate::coverage::Q;
-    use crate::coverage::run::{ElementOp, RunElement, Space, evaluate_pixel_grouped};
     use iced_animate::filter::FilterList;
     use iced_animate::transform::{Affine, Matrix3d};
     use iced_core::{Point, Rectangle, Size, border};
@@ -1393,8 +1481,8 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         corners: border::Radius::default(),
         filter: FilterList::none(),
     };
-    piece.plane.op = crate::runs::RunOp::Replace { opacity: 0.5 };
-    let run = crate::runs::Run {
+    piece.plane.op = crate::glass_graph::RunOp::Replace { opacity: 0.5 };
+    let run = crate::glass_graph::Run {
         root,
         elements: vec![piece],
         clip: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
@@ -1407,58 +1495,32 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         reader_family, picture_family,
         "Reader and Picture are distinct operands, not storage windows of one sample",
     );
-    let exact = crate::context::exact_elements(&prepared.planes, Affine::IDENTITY);
-    let elements: Vec<_> = exact
-        .iter()
-        .map(|element| RunElement {
-            footprint: &element.footprint,
-            block: element.block,
-            op: ElementOp::Over,
-        })
-        .collect();
-    let paintings: Vec<_> = exact
-        .iter()
-        .map(|element| prepared.roles[element.plane].painting)
-        .collect();
-    let groups: Vec<_> = exact
-        .iter()
-        .map(|element| prepared.roles[element.plane].group.clone())
-        .collect();
-    let steps = Q::from_integer(255.into());
-    let rgba = |bytes: [u8; 4]| bytes.map(|v| Q::from_integer(v.into()) / &steps);
-    let samples: Vec<_> = exact
-        .iter()
-        .map(
-            |element| match prepared.roles[element.plane].group.as_ref().unwrap().role {
-                crate::coverage::run::GroupRole::Reader => rgba([128, 0, 0, 128]),
-                crate::coverage::run::GroupRole::Picture => rgba([0, 128, 0, 128]),
-            },
-        )
-        .collect();
-    let dst = rgba([0, 0, 255, 255]);
-    // Independently from the grouped fold implementation, in encoded
-    // premultiplied steps with o=1/2, F=(128,0,0,128),
-    // P=(0,128,0,128), S=(0,0,255,255):
-    // reader only: oF+(1-o)S = (64,0,127.5,191.5) -> [64,0,128,192];
-    // both: o(P+(1-Pa)F)+(1-o)S -> [32,64,128,223];
-    // P only: oP+(1-oPa)S = [0,64,191,255]; neither leaves S unchanged.
-    let got: Vec<_> = (0..4)
-        .map(|x| {
-            evaluate_pixel_grouped(
-                &elements,
-                &paintings,
-                &groups,
-                None,
-                &samples,
-                &dst,
-                Space::Encoded,
-                x,
-                0,
-            )
-            .unwrap()
-            .byte
-        })
-        .collect();
+    let paintings: Vec<_> = prepared.roles.iter().map(|role| role.painting).collect();
+    let groups: Vec<_> = prepared.roles.iter().map(|role| role.group).collect();
+    let ctx = crate::context::prepare_with_options(
+        &prepared.planes,
+        Affine::IDENTITY,
+        run.clip,
+        Some(&paintings),
+        None,
+    )
+    .expect("prepared group planes");
+    let mut rgba = [0_u8, 0, 255, 255].repeat(4);
+    crate::context::composite_over_rgba(
+        &ctx,
+        &prepared.planes,
+        &groups,
+        &|plane, _px, _py| match prepared.roles[plane].group.as_ref().unwrap().role {
+            crate::glass_graph::GroupRole::Reader => [128.0_f64 / 255.0, 0.0, 0.0, 128.0 / 255.0],
+            crate::glass_graph::GroupRole::Picture => [0.0, 128.0_f64 / 255.0, 0.0, 128.0 / 255.0],
+        },
+        &mut rgba,
+        Size::new(4, 1),
+        (0, 0),
+        None,
+        None,
+    );
+    let got: Vec<[u8; 4]> = rgba.as_chunks::<4>().0.to_vec();
     assert_eq!(
         got,
         vec![
@@ -1473,15 +1535,14 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
 }
 
 #[test]
-fn named_window_at_unit_scale_uses_point_reconstruction() {
+fn named_window_selects_mip_level_by_minification() {
     use iced_animate::transform::{Affine, Matrix3d};
     use iced_core::{Size, Vector};
 
-    // Unit scale at a fractional translation uses point reconstruction. A
-    // rounded reciprocal of 94 moved the x scale over the AREA threshold.
-    // An actual one-ulp shrink must still select AREA.
+    // Unit scale at a fractional translation stays at base mip level 0;
+    // halving the placed width selects deeper mip levels via the Jacobian.
     let size = Size::new(94, 64);
-    for (placed_width, point) in [(94.0_f32, true), (94.0_f32.next_down(), false)] {
+    for (placed_width, expected_level) in [(94.0_f32, 0), (47.0, 1), (23.5, 2)] {
         let mut source = named_glass_source(size);
         source.window = Some([0.0, 0.0, 94.0, 64.0]);
         source.to_target = Matrix3d::from(
@@ -1490,14 +1551,8 @@ fn named_window_at_unit_scale_uses_point_reconstruction() {
         );
         let plane = named_source_plane(&source).unwrap();
         let read = crate::sampling::WindowRead::new(&plane, Affine::IDENTITY, size).unwrap();
-        let input = read.read.area_input((73, 49), size).unwrap();
-        let (class, visible) = crate::snapshot_stencil::classify(&input).unwrap();
-        assert_eq!(visible, 1.0);
-        if point {
-            assert_eq!(class, crate::snapshot_stencil::Class::Point);
-        } else {
-            assert!(matches!(class, crate::snapshot_stencil::Class::Area(_)));
-        }
+        let level = crate::snapshot::mip_level_for_read(&read.read, (20.0, 20.0), size);
+        assert_eq!(level, expected_level);
     }
 }
 
@@ -1546,7 +1601,6 @@ fn named_window_plane_samples_the_same_global_grid_at_fractional_scale() {
         sample_owned: None,
         sample_read: None,
         snapshot: None,
-        snapshot_areas: Vec::new(),
         source_clip: None,
         destination_clip: None,
         epoch: 1,
@@ -1606,10 +1660,9 @@ fn a_two_plane_blur_cycle_matches_the_reference() {
         for passes in [1, 2, 3] {
             let scene = cycle(slope, passes, 1.0, 0.0);
             let (want, by_definition) = reference(&scene);
-            let (got, cache) = evaluate(&scene, None);
+            let (got, plan) = evaluate(&scene, None);
             assert_equal(&got, &want, &format!("cycle slope {slope} reach {passes}"));
-            let mut keys: Vec<(usize, Vec<usize>)> = cache
-                .plan
+            let mut keys: Vec<(usize, Vec<usize>)> = plan
                 .nodes
                 .iter()
                 .map(|n| (n.glass, n.excluded.iter().collect()))
@@ -1634,9 +1687,9 @@ fn a_triple_intersection_matches_the_reference() {
     for passes in [1, 2] {
         let scene = triple(passes);
         let (want, by_definition) = reference(&scene);
-        let (got, cache) = evaluate(&scene, None);
+        let (got, plan) = evaluate(&scene, None);
         assert_equal(&got, &want, &format!("triple reach {passes}"));
-        let keys = cache.plan.nodes.len();
+        let keys = plan.nodes.len();
         assert!(keys <= 12, "{keys} keys");
         assert!(keys > 3, "the planes do reach one another: {keys} keys");
         println!(
@@ -1651,9 +1704,9 @@ fn a_triple_intersection_matches_the_reference() {
 fn acyclic_glass_needs_one_backdrop_per_plane() {
     let scene = acyclic(2);
     let (want, _) = reference(&scene);
-    let (got, cache) = evaluate(&scene, None);
+    let (got, plan) = evaluate(&scene, None);
     assert_equal(&got, &want, "acyclic");
-    assert_eq!(cache.plan.nodes.len(), 2, "one key per glass plane");
+    assert_eq!(plan.nodes.len(), 2, "one key per glass plane");
     let reach = reach(&scene);
     assert!(!reach[1].contains(0), "B never reaches A");
     assert!(reach[0].contains(1), "A reads B");
@@ -1680,7 +1733,7 @@ fn traversal_order_changes_nothing() {
 #[test]
 fn split_and_unsplit_glass_agree() {
     let whole = cycle(0.25, 2, 1.0, 0.0);
-    let (want, whole_cache) = evaluate(&whole, None);
+    let (want, whole_plan) = evaluate(&whole, None);
     let mut split = cycle(0.25, 2, 1.0, 0.0);
     let piece = split.elements[1];
     let mut left = piece;
@@ -1688,9 +1741,9 @@ fn split_and_unsplit_glass_agree() {
     let mut right = piece;
     right.shape.rect = [30.0, 8.0, 56.0, 40.0];
     split.elements.splice(1..2, [left, right]);
-    let (got, split_cache) = evaluate(&split, None);
+    let (got, split_plan) = evaluate(&split, None);
     assert_eq!(got, want, "split vs unsplit");
-    assert_eq!(split_cache.plan.nodes.len(), whole_cache.plan.nodes.len());
+    assert_eq!(split_plan.nodes.len(), whole_plan.nodes.len());
     let (reference, _) = reference(&split);
     assert_equal(&got, &reference, "split vs the reference");
 }
@@ -1725,13 +1778,7 @@ fn exclusion_reveals_content_not_a_hole() {
         .expect("(B, {A, B})")
         .clone();
     let none = |_: usize| None;
-    let (backdrop, _) = super::GlassEvaluator::backdrop(
-        &mut Evaluate(&scene),
-        1,
-        &node.excluded,
-        &node.tiles,
-        &none,
-    );
+    let (backdrop, _) = Evaluate(&scene).backdrop(1, &node.excluded, &node.tiles, &none);
     // Left of the crossing A lies behind B; it is omitted: stripes, opaque.
     for y in 10..38 {
         for x in 14..30 {
@@ -1784,7 +1831,11 @@ fn measure_repeated_evaluation_and_cache_growth() {
     }
     for (name, scene) in scenes {
         let mut scene = scene;
-        let mut cache: GlassCache<Image> = GlassCache::default();
+        let root = crate::TextureCache::new().id();
+        let ids: Vec<_> = (0..scene.glass)
+            .map(|_| crate::TextureCache::new().id())
+            .collect();
+        let mut cache: RunCache<Image> = RunCache::default();
         let mut frames = Vec::new();
         for frame in 1..=4_u64 {
             if frame == 3 {
@@ -1795,7 +1846,7 @@ fn measure_repeated_evaluation_and_cache_growth() {
                     e.version += 1;
                 }
             }
-            let stats = cache.evaluate(&scene, &mut Evaluate(&scene), frame, None);
+            let (_, stats, _) = evaluate_in_run_cache(root, &ids, &scene, &mut cache, frame, None);
             frames.push(stats);
         }
         let (_, by_definition) = reference(&scene);
@@ -1839,10 +1890,10 @@ fn flat_panes_tie_by_painting_order() {
         reverse_tiles: false,
     };
     let (want, _) = reference(&scene);
-    let (got, cache) = evaluate(&scene, None);
+    let (got, plan) = evaluate(&scene, None);
     assert_equal(&got, &want, "flat panes");
     // Acyclic (painting order): one backdrop per pane.
-    assert_eq!(cache.plan.nodes.len(), 4);
+    assert_eq!(plan.nodes.len(), 4);
 }
 
 /// A lone glass plane behind nothing: its scene evaluates once and the
@@ -1878,7 +1929,7 @@ fn lone_glass_is_the_replace_rule() {
 }
 
 fn cache_lifetime_scene(
-    publication: Option<crate::runs::WeakGlassPublication>,
+    publication: Option<crate::glass_graph::WeakGlassPublication>,
 ) -> (RunScene, Plan) {
     let scene = RunScene {
         glasses: vec![RunGlass {
@@ -1907,7 +1958,7 @@ fn cache_lifetime_scene(
 
 #[test]
 fn production_cache_releases_dead_panes_but_preserves_live_idle_policy() {
-    use crate::runs::GlassPublication;
+    use crate::glass_graph::GlassPublication;
 
     let root = crate::TextureCache::new();
     let pane = GlassPublication::default();
@@ -1947,7 +1998,7 @@ fn production_cache_releases_dead_panes_but_preserves_live_idle_policy() {
 
 #[test]
 fn production_cache_expiry_preserves_captured_immutable_picture() {
-    use crate::runs::{GlassPicture, GlassPublication, PublishedGlass};
+    use crate::glass_graph::{GlassPicture, GlassPublication, PublishedGlass};
 
     let root = crate::TextureCache::new();
     let pane = GlassPublication::default();
@@ -1988,7 +2039,7 @@ fn production_cache_expiry_preserves_captured_immutable_picture() {
 
 #[test]
 fn production_cache_hit_refreshes_only_incidental_pane_lifetime() {
-    use crate::runs::GlassPublication;
+    use crate::glass_graph::GlassPublication;
 
     let root = crate::TextureCache::new();
     let original = GlassPublication::default();
@@ -2011,4 +2062,124 @@ fn production_cache_hit_refreshes_only_incidental_pane_lifetime() {
     assert_eq!(cache.finish(2), (1, 1));
     drop(current);
     assert_eq!(cache.finish(3), (0, 1));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SizedPicture {
+    tag: u32,
+    bytes: u64,
+}
+
+impl CachedPictureBytes for SizedPicture {
+    fn resident_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+#[test]
+fn run_cache_evicts_lru_entries_when_byte_budget_or_entry_cap_is_exceeded() {
+    let root = crate::TextureCache::new().id();
+    let mk = || {
+        let (scene, plan) = cache_lifetime_scene(None);
+        let version = plan.exact_run_versions(&scene)[0].clone();
+        (scene, plan, version)
+    };
+    let (s1, p1, v1) = mk();
+    let (s2, p2, v2) = mk();
+    let (s3, p3, v3) = mk();
+
+    // Budget fits at most 2 × 100 bytes.
+    let mut cache: RunCache<SizedPicture> = RunCache::with_budget(200, 10);
+    cache.insert(
+        root,
+        &s1,
+        &p1.nodes[0],
+        v1.clone(),
+        SizedPicture { tag: 1, bytes: 100 },
+        1,
+    );
+    cache.insert(
+        root,
+        &s2,
+        &p2.nodes[0],
+        v2.clone(),
+        SizedPicture { tag: 2, bytes: 100 },
+        2,
+    );
+    // Touch s1 on frame 3 so s2 becomes the least recently used entry.
+    assert_eq!(
+        cache.get(root, &s1, &p1.nodes[0], &v1, 3),
+        Some(&SizedPicture { tag: 1, bytes: 100 })
+    );
+    // Inserting s3 on frame 4 pushes bytes to 300 > 200; s2 (LRU) must be evicted.
+    cache.insert(
+        root,
+        &s3,
+        &p3.nodes[0],
+        v3.clone(),
+        SizedPicture { tag: 3, bytes: 100 },
+        4,
+    );
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), 200);
+    assert!(
+        cache.picture(root, &s2, &p2.nodes[0]).is_none(),
+        "s2 was LRU and must be evicted"
+    );
+    assert!(
+        cache.picture(root, &s1, &p1.nodes[0]).is_some(),
+        "s1 was recently used and survives"
+    );
+    assert!(
+        cache.picture(root, &s3, &p3.nodes[0]).is_some(),
+        "s3 was just inserted"
+    );
+
+    // Entry cap enforcement: max 2 entries even when bytes easily fit.
+    let mut capped: RunCache<SizedPicture> = RunCache::with_budget(10_000, 2);
+    capped.insert(
+        root,
+        &s1,
+        &p1.nodes[0],
+        v1,
+        SizedPicture { tag: 1, bytes: 16 },
+        1,
+    );
+    capped.insert(
+        root,
+        &s2,
+        &p2.nodes[0],
+        v2,
+        SizedPicture { tag: 2, bytes: 16 },
+        2,
+    );
+    capped.insert(
+        root,
+        &s3,
+        &p3.nodes[0],
+        v3,
+        SizedPicture { tag: 3, bytes: 16 },
+        3,
+    );
+    assert_eq!(capped.len(), 2);
+    assert_eq!(capped.bytes(), 32);
+    assert!(
+        capped.picture(root, &s1, &p1.nodes[0]).is_none(),
+        "oldest entry evicted by entry cap"
+    );
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn root_version_pixels_hashes_content_without_retaining_raw_bytes() {
+    let size = iced_core::Size::new(4, 4);
+    let mut a = vec![12_u8; 64];
+    let v1 = super::RootVersion::pixels(size, (0, 0), &a);
+    let v2 = super::RootVersion::pixels(size, (0, 0), &a);
+    assert_eq!(v1, v2);
+    let shifted = super::RootVersion::pixels(size, (1, 0), &a);
+    assert_ne!(v1, shifted);
+    a[20] ^= 1;
+    let changed = super::RootVersion::pixels(size, (0, 0), &a);
+    assert_ne!(v1, changed);
 }

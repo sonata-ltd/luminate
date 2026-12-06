@@ -20,13 +20,13 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, mouse, overlay};
 use iced::widget::{Space, checkbox, pick_list, slider, text};
+use iced::widget::{column, container, row};
 use iced::{
     Background, Border, Color, Event, Length, Padding, Point, Rectangle, Size, Subscription, Theme,
     Vector,
 };
 use iced_texture_cache::stack;
-use iced_texture_cache::{Element, FilterQuality, PixelSnap, Renderer, TextureCache, cached};
-use iced_texture_cache::{column, container, row};
+use iced_texture_cache::{Element, FilterQuality, PixelSnap, Renderer, TextureCache, layer};
 
 /// Side of one scene cell in logical pixels.
 const CELL: f32 = 14.0;
@@ -205,7 +205,8 @@ impl Benchmark {
         let (cols, rows) = (self.cols as usize, self.rows() as usize);
 
         let scene: Element<'_, Message> = if self.cached_on {
-            let scene = cached(self.scene_cache.clone(), heavy_scene(cols, rows))
+            let scene = layer(heavy_scene(cols, rows))
+                .cache(self.scene_cache.clone())
                 .translate(offset)
                 .pixel_snap(pixel_snap(self.snap))
                 .supersample_in_motion(self.supersample_in_motion);
@@ -244,17 +245,23 @@ impl Benchmark {
 
     /// Red quad, cached green box, blue quad, in one layer and in a `stack`.
     fn zorder_panels(&self) -> Element<'_, Message> {
-        let same_layer = Overlap::new(cached(self.zorder_cache.clone(), zorder_content()).into());
+        let same_layer = Overlap::new(
+            layer(zorder_content())
+                .cache(self.zorder_cache.clone())
+                .into(),
+        );
 
         let stacked = stack![
             container(Space::new().width(BOX.width).height(BOX.height))
                 .style(|_| solid(Color::from_rgb(0.9, 0.3, 0.3))),
-            container(cached(self.zorder_stack_cache.clone(), zorder_content())).padding(Padding {
-                top: 30.0,
-                left: 40.0,
-                right: 0.0,
-                bottom: 0.0,
-            }),
+            container(layer(zorder_content()).cache(self.zorder_stack_cache.clone())).padding(
+                Padding {
+                    top: 30.0,
+                    left: 40.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                }
+            ),
             container(
                 container(Space::new().width(BOX.width).height(BOX.height))
                     .style(|_| solid(Color::from_rgb(0.3, 0.3, 0.9)))
@@ -346,9 +353,9 @@ fn heavy_scene(cols: usize, rows: usize) -> Element<'static, Message> {
                 })
                 .into()
         });
-        iced_texture_cache::Row::with_children(cells).into()
+        iced::widget::Row::with_children(cells).into()
     });
-    iced_texture_cache::Column::with_children(rows).into()
+    iced::widget::Column::with_children(rows).into()
 }
 
 /// The green box the z-order panels cache.

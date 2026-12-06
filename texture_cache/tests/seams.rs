@@ -17,9 +17,9 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::canvas;
+use iced::widget::container;
 use iced::{Color, Degrees, Event, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::container;
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia, texture_count};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
@@ -131,8 +131,8 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Grid {
 /// The checkerboard canvas, its tile corner (at 1022, 1022 in its layout
 /// space) in the window, moved by a fraction of a pixel and `turn`ed.
 fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
-    use iced_texture_cache::scrollable::{Direction, Scrollbar};
-    let hidden = || Scrollbar::new().with_width(0).with_scroller_width(0);
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    let hidden = || Scrollbar::new().width(0).scroller_width(0);
     let placed = layer(canvas(Checks).width(2000.0).height(2000.0))
         .filter_quality(FilterQuality::CatmullRom)
         .transform(
@@ -144,7 +144,7 @@ fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
         .opacity(opacity);
     // In a scrollable, so that the canvas keeps its size whatever the
     // window's.
-    let placed = iced_texture_cache::scrollable(placed).direction(Direction::Both {
+    let placed = iced::widget::scrollable(placed).direction(Direction::Both {
         vertical: hidden(),
         horizontal: hidden(),
     });
@@ -204,7 +204,6 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
 /// A genie and a morph shape the layer as a whole: the same tiled as not,
 /// exactly.
 fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
-    iced_texture_cache::testing::composition_runs(true);
     let warped = |kind: u8, resolution: f32| -> El<'static> {
         // Shrunk twenty times over: the four tiles meet in the window.
         let content = layer(canvas(Grid).width(2000.0).height(2000.0))
@@ -222,14 +221,14 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
             ),
         };
         // Its middle, where the tiles meet, in the window.
-        iced_texture_cache::scrollable(content)
-            .direction(iced_texture_cache::scrollable::Direction::Both {
-                vertical: iced_texture_cache::scrollable::Scrollbar::new()
-                    .with_width(0)
-                    .with_scroller_width(0),
-                horizontal: iced_texture_cache::scrollable::Scrollbar::new()
-                    .with_width(0)
-                    .with_scroller_width(0),
+        iced::widget::scrollable(content)
+            .direction(iced::widget::scrollable::Direction::Both {
+                vertical: iced::widget::scrollable::Scrollbar::new()
+                    .width(0)
+                    .scroller_width(0),
+                horizontal: iced::widget::scrollable::Scrollbar::new()
+                    .width(0)
+                    .scroller_width(0),
             })
             .into()
     };
@@ -264,7 +263,7 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
 /// half opacity, flat or as a plane of a 3D rendering context: the member
 /// is over the content, not blended with it twice — the same tiled as not.
 fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
-    use iced_texture_cache::scrollable;
+    use iced::widget::scrollable;
     use iced_texture_cache::transform::scene::TransformStyle;
     let space = Space::of(&renderer());
     let group = |context: bool| -> El<'static> {
@@ -284,11 +283,7 @@ fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
             )
             .transform_origin(TransformOrigin::TOP_LEFT)
             .opacity(0.5);
-        let hidden = || {
-            scrollable::Scrollbar::new()
-                .with_width(0)
-                .with_scroller_width(0)
-        };
+        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
         let shown: El<'static> = scrollable(group)
             .direction(scrollable::Direction::Both {
                 vertical: hidden(),

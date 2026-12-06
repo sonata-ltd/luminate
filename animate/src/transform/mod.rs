@@ -13,7 +13,7 @@
 //!
 //! let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(20.0, 10.0));
 //! let list = TransformList::new().rotate(Degrees(90.0));
-//! let origin = TransformOrigin::CENTRE.resolve(bounds);
+//! let origin = TransformOrigin::CENTER.resolve(bounds);
 //! let map = list.to_affine(bounds.size()).expect("a 2D list").around(origin);
 //!
 //! // The bar now stands upright about its centre, (10, 5).
@@ -43,7 +43,7 @@
 //!   drawn in, cut where they intersect, and which plane a point is over.
 //! * [`TransformPose`] is a transform transition at one instant, resolved
 //!   against the box it transforms: what
-//!   [`Motion::transform`](crate::Motion::transform) animates.
+//!   [`Motion::to`](crate::Motion::to) animates for a [`TransformList`].
 //! * [`Interpolate`] is how other structured values are animated:
 //!   [`Motion::transition`](crate::Motion::transition) drives a progress
 //!   from 0 to 1 and the value blends its two ends itself.

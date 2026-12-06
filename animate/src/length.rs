@@ -168,7 +168,7 @@ impl From<&Anim<f32>> for AnimLength {
 
 impl From<Anim<iced_core::Pixels>> for AnimLength {
     fn from(value: Anim<iced_core::Pixels>) -> Self {
-        AnimLength::Fixed(value.retype(|pixels| pixels.0))
+        AnimLength::Fixed(value.retype())
     }
 }
 

@@ -6,14 +6,16 @@ use iced::advanced::widget::operation::Focusable;
 use iced::advanced::widget::{Id, Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::keyboard::{self, key};
+use iced::widget::container;
 use iced::widget::{text, text_input};
 use iced::{Event, Length, Padding, Point, Radians, Rectangle, Size, Vector, touch};
 use iced_animate::{Anim, Motion, MotionKey, curves};
-use iced_texture_cache::container;
 
 use super::menu::Menu;
 use super::search;
-use super::{Catalog, Item, Options, Shared, Status, TextSettings};
+use super::{
+    Catalog, Item, Options, Shared, Status, TextSettings, sanitize_non_negative, sanitize_padding,
+};
 use crate::widget::fading_scrollable::fading_scrollable;
 use crate::widget::virtual_list::VirtualList;
 use crate::{Element, Renderer, Theme};
@@ -62,11 +64,15 @@ pub(super) struct State {
 
 #[derive(Default)]
 struct FilterCache {
+    valid: bool,
+    options_ptr: usize,
+    options_len: usize,
+    options_revision: Option<u64>,
+    has_search_key: bool,
     case_sensitive: bool,
     query: String,
-    /// The option keys `matchers` were built from, to notice options that
-    /// were renamed or reordered without changing their count.
-    keys: Vec<String>,
+    /// Normalized search matchers, rebuilt only when option metadata or case
+    /// sensitivity changes.
     matchers: Vec<String>,
     indices: Option<Rc<Vec<usize>>>,
 }
@@ -130,23 +136,22 @@ impl<'a, Message: Clone + 'a> DropdownWidget<'a, Message> {
             return None;
         }
 
-        let stale = cache.case_sensitive != self.search_case_sensitive
-            || cache.keys.len() != self.options.count
-            || cache
-                .keys
-                .iter()
-                .enumerate()
-                .any(|(i, key)| *key != (self.options.key)(i));
+        let stale = !cache.valid
+            || cache.case_sensitive != self.search_case_sensitive
+            || cache.options_ptr != self.options.ptr
+            || cache.options_len != self.options.count
+            || cache.options_revision != self.options.revision
+            || cache.has_search_key != self.options.has_search_key;
 
         if stale {
+            cache.valid = true;
+            cache.options_ptr = self.options.ptr;
+            cache.options_len = self.options.count;
+            cache.options_revision = self.options.revision;
+            cache.has_search_key = self.options.has_search_key;
             cache.case_sensitive = self.search_case_sensitive;
-            cache.keys = (0..self.options.count)
-                .map(|i| (self.options.key)(i))
-                .collect();
-            cache.matchers = cache
-                .keys
-                .iter()
-                .map(|key| search::normalize(key, self.search_case_sensitive))
+            cache.matchers = (0..self.options.count)
+                .map(|i| search::normalize(&(self.options.key)(i), self.search_case_sensitive))
                 .collect();
             cache.indices = None;
         }
@@ -335,25 +340,36 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let limits = limits.width(self.width).height(self.height);
-        let extra = self.padding.left + self.padding.right + self.handle_size + self.padding.right;
+        let height = sanitize_non_negative(self.height);
+        let padding = sanitize_padding(self.padding);
+        let handle_size = sanitize_non_negative(self.handle_size);
+        let limits = limits.width(self.width).height(height);
+        let extra = padding.left + padding.right + handle_size + padding.right;
+        let max_width = limits.max().width;
         let space = Size::new(
-            (limits.max().width - extra).max(0.0),
-            (self.height - self.padding.top - self.padding.bottom).max(0.0),
+            if max_width.is_finite() {
+                (max_width - extra).max(0.0)
+            } else {
+                f32::INFINITY
+            },
+            (height - padding.top - padding.bottom).max(0.0),
         );
 
-        let mut field = self.field.as_widget_mut().layout(
-            &mut tree.children[0],
-            renderer,
-            &layout::Limits::new(Size::ZERO, space),
-        );
-        field.move_to_mut((self.padding.left, self.padding.top));
+        let mut field = match tree.children.first_mut() {
+            Some(child) => self.field.as_widget_mut().layout(
+                child,
+                renderer,
+                &layout::Limits::new(Size::ZERO, space),
+            ),
+            None => layout::Node::new(Size::ZERO),
+        };
+        field.move_to_mut((padding.left, padding.top));
         field.align_mut(iced::Alignment::Start, iced::Alignment::Center, space);
 
         let size = limits.resolve(
             self.width,
-            self.height,
-            Size::new(field.size().width + extra, self.height),
+            height,
+            Size::new(field.size().width + extra, height),
         );
 
         layout::Node::with_children(size, vec![field])
@@ -373,18 +389,21 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
         let Tree {
             state, children, ..
         } = tree;
-        let field_layout = layout.children().next().expect("the field of the dropdown");
 
-        self.field.as_widget_mut().update(
-            &mut children[0],
-            event,
-            field_layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
+        if let (Some(field_tree), Some(field_layout)) =
+            (children.first_mut(), layout.children().next())
+        {
+            self.field.as_widget_mut().update(
+                field_tree,
+                event,
+                field_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
 
         let state = state.downcast_mut::<State>();
         let bounds = layout.bounds();
@@ -393,7 +412,7 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
         let mut lost_focus = false;
         if self.searchable {
             let was_focused = state.focused;
-            state.focused = text_input_focused(&children[0]);
+            state.focused = children.first().is_some_and(text_input_focused);
             lost_focus = was_focused && !state.focused;
         }
 
@@ -511,9 +530,9 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
             paint.placeholder
         };
 
-        if let Some(field) = layout.children().next() {
+        if let (Some(field_tree), Some(field)) = (tree.children.first(), layout.children().next()) {
             self.field.as_widget().draw(
-                &tree.children[0],
+                field_tree,
                 renderer,
                 theme,
                 &renderer::Style { text_color },
@@ -547,17 +566,13 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
         }
 
         if self.searchable && !cursor.is_over(self.handle_bounds(bounds)) {
-            layout
-                .children()
-                .next()
-                .map_or_else(mouse::Interaction::default, |field| {
-                    self.field.as_widget().mouse_interaction(
-                        &tree.children[0],
-                        field,
-                        cursor,
-                        viewport,
-                        renderer,
-                    )
+            tree.children
+                .first()
+                .zip(layout.children().next())
+                .map_or_else(mouse::Interaction::default, |(field_tree, field)| {
+                    self.field
+                        .as_widget()
+                        .mouse_interaction(field_tree, field, cursor, viewport, renderer)
                 })
         } else {
             mouse::Interaction::Pointer
@@ -585,10 +600,12 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
         }
 
         operation.traverse(&mut |operation| {
-            if let Some(field) = layout.children().next() {
+            if let (Some(field_tree), Some(field)) =
+                (children.first_mut(), layout.children().next())
+            {
                 self.field
                     .as_widget_mut()
-                    .operate(&mut children[0], field, renderer, operation);
+                    .operate(field_tree, field, renderer, operation);
             }
         });
     }

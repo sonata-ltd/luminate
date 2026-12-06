@@ -63,19 +63,9 @@ impl Resolved {
         sample_in(&segments[find(segments, x)], x, &self.decoder)
     }
 
-    /// The bare line's jump at `x` (0 where none). `packed` hands the
-    /// shader each segment's start's, so it never decodes a colour to
-    /// find a jump.
+    /// The bare line's jump at `x` (0 where none).
     pub(crate) fn jump_size_at(&self, x: f32) -> f32 {
         gap(self.left_of(x), self.right_of(x))
-    }
-
-    /// The jump at the line's end, its last colour against the pad after
-    /// it (`packed`'s `header[12].z`).
-    pub(crate) fn end_jump_size(&self) -> f32 {
-        self.segments
-            .last()
-            .map_or(0.0, |last| self.jump_size_at(last.end))
     }
 
     /// The first position strictly within `(a, b)` of the bare line where
@@ -127,7 +117,10 @@ impl Resolved {
         let Some(period) = self.period else {
             return self.left_of(u);
         };
-        let r = period.first + (u - period.first).rem_euclid(period.length);
+        let mut r = period.first + (u - period.first).rem_euclid(period.length);
+        if self.segments.last().is_some_and(|last| r >= last.end) {
+            r = period.first;
+        }
         if r == period.first {
             match self.segments.last() {
                 Some(last) => self.left_of(last.end),
@@ -142,7 +135,11 @@ impl Resolved {
     fn repeated_right(&self, u: f32) -> [f32; 4] {
         match self.period {
             Some(period) => {
-                self.right_of(period.first + (u - period.first).rem_euclid(period.length))
+                let mut r = period.first + (u - period.first).rem_euclid(period.length);
+                if self.segments.last().is_some_and(|last| r >= last.end) {
+                    r = period.first;
+                }
+                self.right_of(r)
             }
             None => self.right_of(u),
         }
@@ -523,7 +520,7 @@ mod tests {
         .stop(Color::from_rgb(1.0, 0.0, 0.0))
         .stop(Color::from_rgb(1.0, 1.0, 0.0))
         .stop(Color::from_rgb(0.0, 0.0, 1.0))
-        .resolve(Size::new(96.0, 64.0))
+        .resolve_for(Size::new(96.0, 64.0), super::super::Encoding::Srgb)
         .expect("resolves");
         let inverse = 1.0 / 1.5;
         let rel = [76.5 * inverse - 38.4, 2.5 * inverse - 35.2];
@@ -550,7 +547,7 @@ mod tests {
             .stop(Color::from_rgb(1.0, 0.0, 0.0))
             .stop(Color::from_rgb(0.0, 0.0, 1.0))
             .stop(Color::from_rgb(1.0, 0.0, 0.0))
-            .resolve(Size::new(40.0, 40.0))
+            .resolve_for(Size::new(40.0, 40.0), super::super::Encoding::Srgb)
             .expect("resolves");
         let mut seed = 12345_u64;
         let mut next = || {
@@ -626,7 +623,7 @@ mod tests {
         .stop(Color::from_rgb(1.0, 0.0, 0.0))
         .stop(Color::from_rgb(1.0, 1.0, 0.0))
         .stop(Color::from_rgb(0.0, 0.0, 1.0))
-        .resolve(Size::new(96.0, 64.0))
+        .resolve_for(Size::new(96.0, 64.0), super::super::Encoding::Srgb)
         .expect("resolves");
         for (px, py) in [
             (49.5_f32, 5.5_f32),

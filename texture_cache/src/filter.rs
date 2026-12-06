@@ -10,22 +10,23 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// while the texture moves. The tiers below trade fragment work for sharpness.
 ///
 /// Without an explicit choice the tier is picked from the graphics adapter (see
-/// [`set_filter_quality`]); [`Cached::filter_quality`] overrides it for one
+/// [`set_filter_quality`]); [`Layer::filter_quality`] overrides it for one
 /// widget.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use iced::widget::text;
-/// use iced_texture_cache::{FilterQuality, TextureCache, cached};
+/// use iced_texture_cache::{FilterQuality, TextureCache, layer};
 ///
 /// let cache = TextureCache::new();
-/// let _: iced_texture_cache::Element<'_, ()> = cached(cache, text("sharp in motion"))
+/// let _: iced_texture_cache::Element<'_, ()> = layer(text("sharp in motion"))
+///     .cache(cache)
 ///     .filter_quality(FilterQuality::CatmullRom)
 ///     .into();
 /// ```
 ///
-/// [`Cached::filter_quality`]: crate::Cached::filter_quality
+/// [`Layer::filter_quality`]: crate::Layer::filter_quality
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum FilterQuality {
@@ -54,14 +55,14 @@ pub enum FilterQuality {
     /// holds it is read (a point on a texel's edge belongs to the texel
     /// after it); nothing is drawn where it falls outside the texture.
     ///
-    /// Chosen explicitly ([`Cached::filter_quality`], [`set_filter_quality`],
+    /// Chosen explicitly ([`Layer::filter_quality`], [`set_filter_quality`],
     /// or a [`Composite`](crate::Composite) built with it), that is what it
     /// does. As the tier picked automatically for a software adapter it
     /// snaps the geometry the same way but reads as
     /// [`Bilinear`](Self::Bilinear) does.
     ///
     /// [`PixelSnap`]: crate::PixelSnap
-    /// [`Cached::filter_quality`]: crate::Cached::filter_quality
+    /// [`Layer::filter_quality`]: crate::Layer::filter_quality
     Snap,
 }
 
@@ -133,7 +134,7 @@ static OVERRIDE: AtomicU8 = AtomicU8::new(UNSET);
 /// adapter and takes [`FilterQuality::Bilinear`].
 ///
 /// Call it before `run()`: it affects every window and both backends, and a
-/// widget that sets [`Cached::filter_quality`] still wins over it.
+/// widget that sets [`Layer::filter_quality`] still wins over it.
 ///
 /// # Examples
 ///
@@ -144,7 +145,7 @@ static OVERRIDE: AtomicU8 = AtomicU8::new(UNSET);
 /// set_filter_quality(None); // back to the per-adapter choice
 /// ```
 ///
-/// [`Cached::filter_quality`]: crate::Cached::filter_quality
+/// [`Layer::filter_quality`]: crate::Layer::filter_quality
 pub fn set_filter_quality(quality: impl Into<Option<FilterQuality>>) {
     let tag = quality.into().map_or(UNSET, FilterQuality::tag);
     OVERRIDE.store(tag, Ordering::Relaxed);

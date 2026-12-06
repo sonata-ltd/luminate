@@ -27,15 +27,15 @@ fn a_delayed_spring_holds_through_its_delay_and_then_moves_to_the_latest_target(
     let m = Motion::new();
     let k = key!();
     let delayed = FAST.delayed(Duration::from_millis(100));
-    let _ = m.to(k, delayed, 0.0_f32);
+    let _ = m.to(k, &delayed, 0.0_f32);
     let mut clock = FrameClock::new(&m);
     let _ = clock.run(1); // starts the clock
 
-    let first = m.to(k, delayed, 100.0_f32);
+    let first = m.to(k, &delayed, 100.0_f32);
     let _ = clock.run(3); // ~50 ms: still inside the delay
     assert_eq!(first.get(), 0.0, "the pose is held during the delay");
 
-    let second = m.to(k, delayed, 50.0_f32);
+    let second = m.to(k, &delayed, 50.0_f32);
     let _ = clock.run(2); // ~83 ms: still held
     assert_eq!(second.get(), 0.0);
 
@@ -64,13 +64,13 @@ fn custom_easings_compare_by_function_pointer() {
     let motion = Motion::new();
     let key = key!();
     let curve = Curve::ease(Easing::Custom(linear), duration);
-    let _ = motion.to(key, curve, 0.0_f32);
+    let _ = motion.to(key, &curve, 0.0_f32);
     let mut clock = FrameClock::new(&motion);
-    let first = motion.to(key, curve, 10.0_f32);
+    let first = motion.to(key, &curve, 10.0_f32);
     let _ = clock.run(6);
     let midway = first.get();
     assert!(midway > 0.0 && midway < 10.0, "in flight: {midway}");
-    let again = motion.to(key, curve, 10.0_f32);
+    let again = motion.to(key, &curve, 10.0_f32);
     assert_eq!(
         again.get(),
         midway,
@@ -83,10 +83,10 @@ fn a_zero_duration_ease_settles_on_its_first_frame() {
     let m = Motion::new();
     let k = key!();
     let instant = Curve::ease(Easing::Linear, Duration::ZERO);
-    let _ = m.to(k, instant, 0.0_f32);
+    let _ = m.to(k, &instant, 0.0_f32);
     let mut clock = FrameClock::new(&m);
     let _ = clock.run(1); // starts the clock
-    let a = m.to(k, instant, 10.0_f32);
+    let a = m.to(k, &instant, 10.0_f32);
     // The engine was at rest, so the first frame after the retarget restarts
     // the clock; the second is the first one with time to spend.
     let _ = clock.run(2);

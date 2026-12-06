@@ -8,7 +8,7 @@
 //! whatever the order of evaluation (traversal-order independence is then
 //! a byte comparison).
 
-use super::{GlassEvaluator, GlassScene, GlassSet, Tile};
+use super::{CachedPictureBytes, GlassScene, GlassSet, Tile};
 
 /// Premultiplied RGBA, in the backend's space.
 pub(crate) type Rgba = [f64; 4];
@@ -349,8 +349,10 @@ impl GlassScene for Scene {
             visit(tile, &self.behind_in(x, tile));
         }
     }
+}
 
-    fn version(&self, x: usize) -> u64 {
+impl Scene {
+    pub(crate) fn glass_version(&self, x: usize) -> u64 {
         use std::hash::{Hash, Hasher};
         // The plane and everything in its root scope (one root here).
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -362,13 +364,17 @@ impl GlassScene for Scene {
     }
 }
 
+impl CachedPictureBytes for Image {
+    fn resident_bytes(&self) -> u64 {
+        (self.texels.len() * std::mem::size_of::<Rgba>()) as u64
+    }
+}
+
 /// The evaluator over a [`Scene`] (the scene is read only).
 pub(crate) struct Evaluate<'a>(pub(crate) &'a Scene);
 
-impl GlassEvaluator for Evaluate<'_> {
-    type Picture = Image;
-
-    fn backdrop<'n>(
+impl Evaluate<'_> {
+    pub(crate) fn backdrop<'n>(
         &mut self,
         x: usize,
         excluded: &GlassSet,
@@ -399,7 +405,7 @@ impl GlassEvaluator for Evaluate<'_> {
         (image, texels)
     }
 
-    fn filter(&mut self, x: usize, backdrop: &Image) -> Image {
+    pub(crate) fn filter(&mut self, x: usize, backdrop: &Image) -> Image {
         let Some((out, _)) = self.0.regions(x) else {
             return backdrop.clone();
         };

@@ -27,10 +27,8 @@ use iced_luminate::animate::{
 };
 use iced_luminate::iced::{Alignment, Length, Point, Rectangle, Size};
 use iced_luminate::router::{Action, Page, Registry};
-use iced_luminate::scrollable;
-use iced_luminate::stack;
 use iced_luminate::texture::TextureCache;
-use iced_luminate::widget::{column, text};
+use iced_luminate::widget::{column, scrollable, stack, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 use luminate_examples_support::{ACTIVE, CellStyle, IDLE, MUTED, RebuildCounter, cell, demo};
 

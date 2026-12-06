@@ -8,7 +8,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn advance(counter: &AtomicU64, kind: &str) -> u64 {
     counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             value.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"))
@@ -17,6 +17,21 @@ fn advance(counter: &AtomicU64, kind: &str) -> u64 {
 /// Unique identity of a [`TextureCache`]; shared by all its clones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextureCacheId(u64);
+
+impl TextureCacheId {
+    /// Internal total-ordering key for canonical set storage without exposing
+    /// public ordering semantics on [`TextureCacheId`].
+    pub(crate) const fn sort_key(self) -> u64 {
+        self.0
+    }
+
+    /// Synthetic deterministic identity for direct low-level `draw_frosted`
+    /// panes that do not hold a widget-owned [`TextureCache`] handle. Setting
+    /// the high bit guarantees disjointness from `NEXT_ID` (which starts at 1).
+    pub(crate) const fn synthetic(tag: u64) -> Self {
+        Self(tag | (1_u64 << 63))
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -56,14 +71,14 @@ pub(crate) struct Inner {
 /// A new cache starts invalidated so its first draw records. Call
 /// [`invalidate`](Self::invalidate) whenever the cached content changed
 /// without an event; size and scale changes are detected by the renderer,
-/// and [`Cached`](crate::Cached) invalidates on its own when the content
+/// and [`Layer`](crate::Layer) invalidates on its own when the content
 /// reacts to an event.
 ///
 /// # One writer per renderer publication
 ///
 /// A handle identifies one logical source. Clone it to hold the same handle
 /// in several places (application state and a subscription, say). Within one
-/// renderer publication, do not drive it from two `Cached` widgets: they
+/// renderer publication, do not drive it from two `Layer` widgets: they
 /// re-record the same store entry whenever their sizes differ, and whichever
 /// draws last wins.
 ///
@@ -137,13 +152,13 @@ pub(crate) struct Inner {
 ///
 /// ```no_run
 /// use iced::widget::text;
-/// use iced_texture_cache::{TextureCache, cached};
+/// use iced_texture_cache::{Layer, TextureCache};
 ///
 /// struct App { cache: TextureCache }
 ///
 /// impl App {
 ///     fn view(&self) -> iced_texture_cache::Element<'_, ()> {
-///         cached(self.cache.clone(), text("expensive")).into()
+///         Layer::with_cache(self.cache.clone(), text("expensive")).into()
 ///     }
 ///
 ///     fn content_changed(&mut self) {
@@ -185,12 +200,12 @@ impl TextureCache {
 
     /// Notes that a pane of glass reads this cache.
     pub(crate) fn mark_glass_source(&self) {
-        self.inner.glass_source.store(true, Ordering::Relaxed);
+        self.inner.glass_source.store(true, Ordering::Release);
     }
 
     /// Whether a pane of glass ever read this cache.
     pub(crate) fn is_glass_source(&self) -> bool {
-        self.inner.glass_source.load(Ordering::Relaxed)
+        self.inner.glass_source.load(Ordering::Acquire)
     }
 
     /// The identity shared by every clone of this handle.
@@ -202,8 +217,8 @@ impl TextureCache {
     /// Marks the cached content stale; the next draw re-records it.
     pub fn invalidate(&self) {
         let mut damage = self.damage();
-        let _ = advance(&self.inner.generation, "generation");
         damage.clear();
+        let _ = advance(&self.inner.generation, "generation");
     }
 
     /// Marks only `rect` of the cached content stale, in the layout space of
@@ -215,11 +230,11 @@ impl TextureCache {
     /// everything again.
     pub fn invalidate_region(&self, rect: iced_core::Rectangle) {
         let mut damage = self.damage();
-        let _ = advance(&self.inner.generation, "generation");
         if damage.len() == MAX_REGIONS {
             damage.pop_front();
         }
         damage.push_back(rect);
+        let _ = advance(&self.inner.generation, "generation");
     }
 
     fn damage(&self) -> std::sync::MutexGuard<'_, VecDeque<iced_core::Rectangle>> {
@@ -241,7 +256,7 @@ impl TextureCache {
     /// zero predates the initial whole invalidation, so a tiled layer also
     /// treats its entire recording as stale. Other trees retain their cursors.
     pub(crate) fn invalidate_layer_recording(&self) {
-        self.observed().store(0, Ordering::Relaxed);
+        self.observed().store(0, Ordering::Release);
     }
 
     fn observed(&self) -> &AtomicU64 {
@@ -249,9 +264,9 @@ impl TextureCache {
     }
 
     fn observe(&self, generation: u64) -> u64 {
-        let previous = self.observed().swap(generation, Ordering::Relaxed);
+        let previous = self.observed().swap(generation, Ordering::AcqRel);
         if self.observed.is_some() {
-            self.inner.observed.store(generation, Ordering::Relaxed);
+            self.inner.observed.store(generation, Ordering::Release);
         }
         previous
     }
@@ -283,7 +298,7 @@ impl TextureCache {
         let damage = self.damage();
         Self::regions_since(
             &damage,
-            self.generation() - self.observed().load(Ordering::Relaxed),
+            self.generation() - self.observed().load(Ordering::Acquire),
         )
     }
 
@@ -306,7 +321,7 @@ impl TextureCache {
     /// generation of its own texture before reuse.
     #[must_use]
     pub fn is_invalidated(&self) -> bool {
-        self.observed().load(Ordering::Relaxed) != self.generation()
+        self.observed().load(Ordering::Acquire) != self.generation()
     }
 
     /// Number of whole or regional invalidations,
@@ -315,13 +330,13 @@ impl TextureCache {
     /// propagate an invalidation to their ancestors exactly once.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.generation.load(Ordering::Relaxed)
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     /// Number of times this cache has been rasterized. Diagnostics only.
     #[must_use]
     pub fn record_count(&self) -> u64 {
-        self.inner.records.load(Ordering::Relaxed)
+        self.inner.records.load(Ordering::Acquire)
     }
 
     /// Clears the invalidation flag and returns whether it was set.

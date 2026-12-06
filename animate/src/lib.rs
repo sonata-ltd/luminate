@@ -1,11 +1,14 @@
 #![doc = include_str!("../README.md")]
 
+pub mod color;
 pub mod curves;
+pub mod dither;
 pub mod filter;
+pub mod geometry;
 pub mod gradient;
 pub mod path;
 pub mod premultiplied;
-mod structured;
+pub mod structured;
 pub mod transform;
 pub mod values;
 pub mod widget;
@@ -30,6 +33,7 @@ mod shape;
 mod sized;
 mod slots;
 mod spring;
+mod timing;
 mod track;
 mod value;
 
@@ -38,10 +42,13 @@ pub use engine::{Motion, Presence, Target, TickStatus};
 pub use key::MotionKey;
 pub use length::AnimLength;
 pub use pixel::{DeviceGrid, scale_factor, set_scale_factor, snap_between, snap_toward};
-pub use repeat::Repeat;
+pub use repeat::{Repeat, RepeatDirection};
 pub use set::MotionSet;
 pub use spring::{Spring, SpringParams};
+pub use structured::{ColorAnimation, Discrete};
+pub use timing::{StepPosition, TimingFunction};
 pub use track::{Curve, CurveKind, Easing, Tier};
+pub use transform::Interpolate;
 pub use value::{Anim, Animatable, INLINE_COMPONENTS};
 
 /// Support items the `key!` and `motion_set!` macros expand to.

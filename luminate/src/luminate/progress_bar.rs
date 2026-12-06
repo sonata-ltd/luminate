@@ -3,7 +3,7 @@
 use crate::theme::typography::styled_text;
 use crate::widget::progress_bar::{ProgressBar, fraction};
 use crate::{Element, Luminate, descriptor};
-use iced_texture_cache::{column, row};
+use iced::widget::{column, row};
 
 impl Luminate {
     /// Builds a progress bar, optionally with a styled percentage beside it.

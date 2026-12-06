@@ -6,19 +6,18 @@ keywords = ["iced", "gui", "animation", "spring", "easing"]
 categories = ["gui", "graphics"]
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# Cargo removes path-only dev-dependencies from release manifests. Keep the
-# examples and suites using the workspace reference crates in the checkout.
+# Cargo removes path-only dev-dependencies from release manifests. Keep
+# examples in the checkout; reference-crate tests live in `workspace_tests/`.
 exclude = [
     "*.orig",
     "*.rej",
     "*~",
     "examples/**",
-    "tests/filter_chains.rs",
-    "tests/filter_reference.rs",
 ]
 
 [lints]
@@ -45,8 +44,6 @@ svgtypes = { workspace = true, optional = true }
 iced = { workspace = true, features = ["tiny-skia", "wgpu", "thread-pool", "x11", "wayland", "canvas"] }
 iced_test.workspace = true
 luminate_examples_support = { workspace = true, features = ["stock-renderer"] }
-# The independent f64 reference the filter tests measure against.
-filter_reference.workspace = true
 
 [features]
 # `PathData::parse`: SVG path data (`d`) into cubics.

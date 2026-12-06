@@ -4,7 +4,7 @@
 
 use iced_core::{Point, Rectangle};
 
-use super::homography::clip_near;
+use super::homography::clip_near_quad;
 use super::matrix3d::Matrix3d;
 
 /// CSS `backface-visibility`.
@@ -66,45 +66,51 @@ impl Plane {
     /// A `scale_factor` that is not positive and finite counts as one.
     #[must_use]
     pub fn draws(&self, scale_factor: f32) -> bool {
-        self.is_shown() && polygon_of(0, self).is_some_and(|p| draws(&p, scale_factor))
+        self.is_shown()
+            && clip_plane(self)
+                .is_some_and(|clipped| draws_vertices(clipped.vertices(), scale_factor))
     }
 }
 
-/// Whether a plane's projected, clipped polygon draws at `scale_factor`:
+/// Whether a plane's projected, clipped vertices draw at `scale_factor`:
 /// see [`Plane::draws`].
-fn draws(polygon: &Polygon, scale_factor: f32) -> bool {
+fn draws_vertices(vertices: &[[f64; 3]], scale_factor: f32) -> bool {
     let scale = if scale_factor > 0.0 && scale_factor.is_finite() {
         f64::from(scale_factor)
     } else {
         1.0
     };
     // As drawn: the fragments' points are `f32`.
-    let on_screen = polygon
-        .vertices
+    let on_screen = vertices
         .iter()
         .all(|v| (v[0] as f32).is_finite() && (v[1] as f32).is_finite());
-    on_screen
-        && thickness(polygon.vertices.iter().map(|v| (v[0], v[1])))
-            .is_some_and(|thickness| thickness * scale >= THINNEST)
+    on_screen && thickness(vertices).is_some_and(|thickness| thickness * scale >= THINNEST)
 }
 
-/// How thin a polygon given by its `x, y` vertices is: twice its area over
-/// its diameter (the greatest distance between two vertices). For a convex
-/// polygon of width `w` (its narrowest extent) this lies between `w` and
-/// `2w`, since its area lies between `w·D/2` and `w·D`. `None` when a vertex
-/// is not finite or there are fewer than three.
-fn thickness(vertices: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
-    let points: Vec<(f64, f64)> = vertices.collect();
-    let n = points.len();
-    if n < 3 || !points.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+/// How thin a polygon given by its post-projective vertices is in screen
+/// `(x, y)`: twice its area over its diameter (the greatest distance between
+/// two vertices). For a convex polygon of width `w` (its narrowest extent)
+/// this lies between `w` and `2w`, since its area lies between `w·D/2` and
+/// `w·D`. `None` when a vertex is not finite or there are fewer than three.
+fn thickness(vertices: &[[f64; 3]]) -> Option<f64> {
+    let n = vertices.len();
+    if n < 3
+        || !vertices
+            .iter()
+            .all(|v| v[0].is_finite() && v[1].is_finite())
+    {
         return None;
     }
+    let (x0, y0) = (vertices[0][0], vertices[0][1]);
     let (mut twice_area, mut diameter) = (0.0_f64, 0.0_f64);
     for i in 0..n {
-        let ((ax, ay), (bx, by)) = (points[i], points[(i + 1) % n]);
-        twice_area += ax * by - bx * ay;
-        for &(cx, cy) in &points[i + 1..] {
-            diameter = diameter.max((cx - ax).hypot(cy - ay));
+        let (ax, ay) = (vertices[i][0], vertices[i][1]);
+        if i > 0 && i + 1 < n {
+            let (bx, by) = (vertices[i + 1][0], vertices[i + 1][1]);
+            twice_area += (ax - x0) * (by - y0) - (bx - x0) * (ay - y0);
+        }
+        for c in &vertices[i + 1..] {
+            diameter = diameter.max((c[0] - ax).hypot(c[1] - ay));
         }
     }
     Some(if diameter > 0.0 {
@@ -112,6 +118,45 @@ fn thickness(vertices: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
     } else {
         0.0
     })
+}
+
+/// Allocation-free `O(n)` containment test in `f64` for a convex screen-space
+/// polygon, edges included: rejects non-finite points or vertices and
+/// zero-area polygons without allocating.
+fn polygon_contains(polygon: &[Point], point: Point) -> bool {
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return false;
+    }
+    let n = polygon.len();
+    if n < 3 {
+        return false;
+    }
+    let (x0, y0) = (f64::from(polygon[0].x), f64::from(polygon[0].y));
+    if !(x0.is_finite() && y0.is_finite()) {
+        return false;
+    }
+    let (px, py) = (f64::from(point.x), f64::from(point.y));
+    let mut twice_area = 0.0_f64;
+    let (mut positive, mut negative) = (false, false);
+    let (mut ax, mut ay) = (x0, y0);
+    for i in 0..n {
+        let next = polygon[(i + 1) % n];
+        let (bx, by) = (f64::from(next.x), f64::from(next.y));
+        if !(bx.is_finite() && by.is_finite()) {
+            return false;
+        }
+        if i > 0 && i + 1 < n {
+            twice_area += (ax - x0) * (by - y0) - (bx - x0) * (ay - y0);
+        }
+        let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+        positive |= cross > 0.0;
+        negative |= cross < 0.0;
+        if positive && negative {
+            return false;
+        }
+        (ax, ay) = (bx, by);
+    }
+    twice_area != 0.0 && twice_area.is_finite()
 }
 
 /// What made an edge of a [`Fragment`].
@@ -152,28 +197,7 @@ impl Fragment {
     /// more.
     #[must_use]
     pub fn contains(&self, point: Point) -> bool {
-        if !(point.x.is_finite() && point.y.is_finite()) {
-            return false;
-        }
-        let vertices = self
-            .polygon
-            .iter()
-            .map(|p| (f64::from(p.x), f64::from(p.y)));
-        if !thickness(vertices).is_some_and(|thickness| thickness > 0.0) {
-            return false;
-        }
-        let n = self.polygon.len();
-        let (px, py) = (f64::from(point.x), f64::from(point.y));
-        let (mut positive, mut negative) = (false, false);
-        for i in 0..n {
-            let (a, b) = (self.polygon[i], self.polygon[(i + 1) % n]);
-            let (ax, ay) = (f64::from(a.x), f64::from(a.y));
-            let (bx, by) = (f64::from(b.x), f64::from(b.y));
-            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-            positive |= cross > 0.0;
-            negative |= cross < 0.0;
-        }
-        !(positive && negative)
+        polygon_contains(&self.polygon, point)
     }
 }
 
@@ -183,6 +207,37 @@ impl Fragment {
 /// device scale [`order`] and [`front_most`] are given; the pieces the
 /// ordering cuts a plane into are never measured.
 pub const THINNEST: f64 = 1.0 / 64.0;
+
+/// Maximum number of fragments [`order`] will emit through `BSP` splitting
+/// before falling back to centroid depth sorting (with painting-order ties)
+/// for the remaining batches, bounding worst-case scenes of many mutually
+/// intersecting planes.
+pub const MAX_FRAGMENTS: usize = 16_384;
+
+/// Maximum evenly spaced candidate splitters evaluated per `BSP` node.
+const MAX_SPLITTER_CANDIDATES: usize = 12;
+
+/// A plane's near-clipped polygon in post-projective space, stored inline
+/// without heap allocation.
+struct ClippedQuad {
+    vertices: [[f64; 3]; 8],
+    edges: [Edge; 8],
+    len: usize,
+}
+
+impl ClippedQuad {
+    fn vertices(&self) -> &[[f64; 3]] {
+        &self.vertices[..self.len]
+    }
+
+    fn into_polygon(self, plane: usize) -> Polygon {
+        Polygon {
+            plane,
+            vertices: self.vertices[..self.len].to_vec(),
+            edges: self.edges[..self.len].to_vec(),
+        }
+    }
+}
 
 /// A polygon in post-projective space, where the eye is at infinity along
 /// `+z`: the space the ordering is decided in.
@@ -206,7 +261,13 @@ impl Splitter {
     /// polygon's own centre so its rounding scales with the polygon's size,
     /// not with where it is; `None` for a polygon with no area in 3D.
     fn of(polygon: &Polygon) -> Option<Self> {
-        let v = &polygon.vertices;
+        Self::of_vertices(&polygon.vertices)
+    }
+
+    fn of_vertices(v: &[[f64; 3]]) -> Option<Self> {
+        if v.len() < 3 {
+            return None;
+        }
         let count = v.len() as f64;
         let mut centre = [0.0; 3];
         for p in v {
@@ -246,9 +307,37 @@ impl Splitter {
         for ((coordinate, centre), normal) in p.iter().zip(self.centre).zip(self.normal) {
             let away = coordinate - centre;
             distance += normal * away;
-            scale += normal.abs() * (coordinate.abs() + centre.abs()) + away.abs();
+            scale += normal.abs() * (coordinate.abs() + centre.abs() + away.abs());
         }
         (distance, 16.0 * f64::EPSILON * scale)
+    }
+}
+
+/// Which side of a splitter a polygon falls on, without allocating or
+/// splitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolygonSide {
+    Coplanar,
+    Front,
+    Back,
+    Spanning,
+}
+
+fn classify_side(splitter: &Splitter, polygon: &Polygon) -> PolygonSide {
+    let (mut front, mut back) = (false, false);
+    for p in &polygon.vertices {
+        let (d, tolerance) = splitter.distance(*p);
+        front |= d > tolerance;
+        back |= d < -tolerance;
+        if front && back {
+            return PolygonSide::Spanning;
+        }
+    }
+    match (front, back) {
+        (false, false) => PolygonSide::Coplanar,
+        (true, false) => PolygonSide::Front,
+        (false, true) => PolygonSide::Back,
+        (true, true) => PolygonSide::Spanning,
     }
 }
 
@@ -261,22 +350,68 @@ enum Side {
 }
 
 fn classify(splitter: &Splitter, polygon: Polygon) -> Side {
-    let distances: Vec<(f64, f64)> = polygon
-        .vertices
-        .iter()
-        .map(|p| splitter.distance(*p))
-        .collect();
-    let front = distances.iter().any(|(d, tolerance)| *d > *tolerance);
-    let back = distances.iter().any(|(d, tolerance)| *d < -*tolerance);
-    match (front, back) {
-        (false, false) => Side::Coplanar(polygon),
-        (true, false) => Side::Front(polygon),
-        (false, true) => Side::Back(polygon),
-        (true, true) => {
+    match classify_side(splitter, &polygon) {
+        PolygonSide::Coplanar => Side::Coplanar(polygon),
+        PolygonSide::Front => Side::Front(polygon),
+        PolygonSide::Back => Side::Back(polygon),
+        PolygonSide::Spanning => {
+            let distances: Vec<(f64, f64)> = polygon
+                .vertices
+                .iter()
+                .map(|p| splitter.distance(*p))
+                .collect();
             let (f, b) = split(&polygon, &distances);
-            Side::Spanning(f, b)
+            match (f.vertices.len() >= 3, b.vertices.len() >= 3) {
+                (true, true) => Side::Spanning(f, b),
+                (true, false) => Side::Front(f),
+                (false, true) => Side::Back(b),
+                (false, false) => Side::Coplanar(polygon),
+            }
         }
     }
+}
+
+/// Appends `(vertex, edge)` to `polygon`, collapsing a zero-length duplicate
+/// against the previous vertex while preserving the real outgoing edge tag.
+fn push_vertex(polygon: &mut Polygon, vertex: [f64; 3], edge: Edge) {
+    if polygon.vertices.last() == Some(&vertex) {
+        if let Some(last_edge) = polygon.edges.last_mut() {
+            *last_edge = edge;
+        }
+    } else {
+        polygon.vertices.push(vertex);
+        polygon.edges.push(edge);
+    }
+}
+
+/// Interpolates where segment `(a, b)` with opposite-sign distances `(da, db)`
+/// crosses zero, starting from the endpoint nearer the plane so cancellation
+/// near `t ≈ 1` never loses digits and large distances cannot overflow.
+fn interpolate_cut(a: [f64; 3], b: [f64; 3], da: f64, db: f64) -> [f64; 3] {
+    let (nearer, farther, dn, df) = if da.abs() <= db.abs() {
+        (a, b, da, db)
+    } else {
+        (b, a, db, da)
+    };
+    let r = -dn / df;
+    let t = r / (1.0 + r);
+    if !t.is_finite() {
+        return nearer;
+    }
+    let mut cut = [0.0; 3];
+    for k in 0..3 {
+        let diff = farther[k] - nearer[k];
+        let coord = if diff.is_finite() {
+            nearer[k] + diff * t
+        } else {
+            nearer[k] * (1.0 - t) + farther[k] * t
+        };
+        if !coord.is_finite() {
+            return nearer;
+        }
+        cut[k] = coord;
+    }
+    cut
 }
 
 /// Cuts `polygon` along the plane its vertices are `distances` from (each
@@ -288,10 +423,14 @@ fn split(polygon: &Polygon, distances: &[(f64, f64)]) -> (Polygon, Polygon) {
     let n = polygon.vertices.len();
     let mut front = Polygon {
         plane: polygon.plane,
-        vertices: Vec::new(),
-        edges: Vec::new(),
+        vertices: Vec::with_capacity(n + 1),
+        edges: Vec::with_capacity(n + 1),
     };
-    let mut back = front.clone();
+    let mut back = Polygon {
+        plane: polygon.plane,
+        vertices: Vec::with_capacity(n + 1),
+        edges: Vec::with_capacity(n + 1),
+    };
     // A vertex within its tolerance counts as on the plane, and goes to
     // both pieces.
     let side = |(d, tolerance): (f64, f64)| {
@@ -309,138 +448,410 @@ fn split(polygon: &Polygon, distances: &[(f64, f64)]) -> (Polygon, Polygon) {
         let (sa, sb) = (side(distances[i]), side(distances[j]));
         let edge = polygon.edges[i];
         if sa >= 0 {
-            front.vertices.push(a);
-            front
-                .edges
-                .push(if sa == 0 && sb < 0 { Edge::Split } else { edge });
+            push_vertex(
+                &mut front,
+                a,
+                if sa == 0 && sb < 0 { Edge::Split } else { edge },
+            );
         }
         if sa <= 0 {
-            back.vertices.push(a);
-            back.edges
-                .push(if sa == 0 && sb > 0 { Edge::Split } else { edge });
+            push_vertex(
+                &mut back,
+                a,
+                if sa == 0 && sb > 0 { Edge::Split } else { edge },
+            );
         }
         if sa * sb < 0 {
-            let t = distances[i].0 / (distances[i].0 - distances[j].0);
-            let cut = [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
+            let cut = interpolate_cut(a, b, distances[i].0, distances[j].0);
             // The new vertex starts the rest of edge `i` on the far side
             // and closes the cut on the near one.
             if sa > 0 {
-                front.vertices.push(cut);
-                front.edges.push(Edge::Split);
-                back.vertices.push(cut);
-                back.edges.push(edge);
+                push_vertex(&mut front, cut, Edge::Split);
+                push_vertex(&mut back, cut, edge);
             } else {
-                back.vertices.push(cut);
-                back.edges.push(Edge::Split);
-                front.vertices.push(cut);
-                front.edges.push(edge);
+                push_vertex(&mut back, cut, Edge::Split);
+                push_vertex(&mut front, cut, edge);
             }
+        }
+    }
+    for piece in [&mut front, &mut back] {
+        while piece.vertices.len() > 1 && piece.vertices.last() == piece.vertices.first() {
+            piece.vertices.pop();
+            piece.edges.pop();
         }
     }
     (front, back)
 }
 
-/// Partition each batch with a BSP splitter and visit the partitions in
-/// painting order. A middle splitter halves a depth-sorted stack of parallel
-/// cards in either direction. Each partition preserves input order, including
-/// the polygons coincident with the splitter.
+#[derive(Debug, Clone, Copy)]
+struct Aabb2d {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl Aabb2d {
+    fn of(polygon: &Polygon) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for v in &polygon.vertices {
+            min_x = min_x.min(v[0]);
+            max_x = max_x.max(v[0]);
+            min_y = min_y.min(v[1]);
+            max_y = max_y.max(v[1]);
+        }
+        Self {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.min_x < other.max_x
+            && other.min_x < self.max_x
+            && self.min_y < other.max_y
+            && other.min_y < self.max_y
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        self.min_x <= other.min_x
+            && self.max_x >= other.max_x
+            && self.min_y <= other.min_y
+            && self.max_y >= other.max_y
+    }
+}
+
+struct DisjointSet {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl DisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (mut ra, mut rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        if self.size[ra] < self.size[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+    }
+}
+
+/// Partitions `polygons` into connected components by 2D screen-space `AABB`
+/// overlap, ordering components by their earliest input index and preserving
+/// painting order within each component. Disjoint screen regions can never
+/// occlude or split each other.
+fn connected_components(polygons: Vec<Polygon>) -> Vec<Vec<Polygon>> {
+    let n = polygons.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![polygons];
+    }
+    let aabbs: Vec<Aabb2d> = polygons.iter().map(Aabb2d::of).collect();
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_unstable_by(|&a, &b| {
+        aabbs[a]
+            .min_x
+            .total_cmp(&aabbs[b].min_x)
+            .then_with(|| aabbs[b].max_x.total_cmp(&aabbs[a].max_x))
+    });
+    let mut dsu = DisjointSet::new(n);
+    let mut active: Vec<(usize, Aabb2d)> = Vec::new();
+    for i in by_x {
+        let aabb = aabbs[i];
+        active.retain(|(_, b)| b.max_x > aabb.min_x);
+        let mut covered = false;
+        for &(j, b) in &active {
+            if b.contains(&aabb) {
+                dsu.union(i, j);
+                covered = true;
+                break;
+            }
+            if b.overlaps(&aabb) {
+                dsu.union(i, j);
+            }
+        }
+        if !covered {
+            active.push((i, aabb));
+        }
+    }
+    let mut slot = vec![usize::MAX; n];
+    let mut components: Vec<Vec<Polygon>> = Vec::new();
+    for (i, polygon) in polygons.into_iter().enumerate() {
+        let root = dsu.find(i);
+        let comp = if slot[root] == usize::MAX {
+            let idx = components.len();
+            slot[root] = idx;
+            components.push(Vec::new());
+            idx
+        } else {
+            slot[root]
+        };
+        components[comp].push(polygon);
+    }
+    components
+}
+
+/// Chooses a splitter from a bounded evenly spaced sample (always testing the
+/// middle element first) minimising split count and breaking ties by balance
+/// `|front − back|`. Returns `(pivot, splitter, split_count)`.
+fn select_splitter(polygons: &[Polygon]) -> Option<(usize, Splitter, usize)> {
+    let m = polygons.len();
+    let mid = (m - 1) / 2;
+    let mut candidates = [0_usize; MAX_SPLITTER_CANDIDATES];
+    let mut count = 0;
+    let mut add = |idx: usize| {
+        if count < candidates.len() && !candidates[..count].contains(&idx) {
+            candidates[count] = idx;
+            count += 1;
+        }
+    };
+    add(mid);
+    if m <= MAX_SPLITTER_CANDIDATES {
+        for i in 0..m {
+            add(i);
+        }
+    } else {
+        let samples = MAX_SPLITTER_CANDIDATES - 1;
+        for s in 0..samples {
+            let idx = s * (m - 1) / (samples - 1);
+            add(idx);
+        }
+    }
+
+    let good_balance = (m / 8).max(1);
+    let mut best: Option<(usize, Splitter, usize, usize)> = None;
+    for &idx in &candidates[..count] {
+        let Some(splitter) = Splitter::of(&polygons[idx]) else {
+            continue;
+        };
+        let (mut splits, mut front, mut back) = (0_usize, 0_usize, 0_usize);
+        let mut aborted = false;
+        for (i, polygon) in polygons.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            match classify_side(&splitter, polygon) {
+                PolygonSide::Coplanar => {}
+                PolygonSide::Front => front += 1,
+                PolygonSide::Back => back += 1,
+                PolygonSide::Spanning => {
+                    splits += 1;
+                    front += 1;
+                    back += 1;
+                    if best.is_some_and(|(_, _, best_splits, _)| splits > best_splits) {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if aborted {
+            continue;
+        }
+        let imbalance = front.abs_diff(back);
+        if best.is_none_or(|(_, _, best_splits, best_imbalance)| {
+            (splits, imbalance) < (best_splits, best_imbalance)
+        }) {
+            best = Some((idx, splitter, splits, imbalance));
+            if splits == 0 && imbalance <= good_balance {
+                break;
+            }
+        }
+    }
+
+    if let Some((pivot, splitter, splits, _)) = best {
+        return Some((pivot, splitter, splits));
+    }
+
+    // Fallback when none of the sampled candidates had a usable 3D normal.
+    for (idx, polygon) in polygons.iter().enumerate() {
+        if let Some(splitter) = Splitter::of(polygon) {
+            let splits = polygons
+                .iter()
+                .enumerate()
+                .filter(|&(i, p)| i != idx && classify_side(&splitter, p) == PolygonSide::Spanning)
+                .count();
+            return Some((idx, splitter, splits));
+        }
+    }
+    None
+}
+
+fn centroid_z(polygon: &Polygon) -> f64 {
+    let n = polygon.vertices.len();
+    if n == 0 {
+        return f64::NEG_INFINITY;
+    }
+    polygon.vertices.iter().map(|v| v[2]).sum::<f64>() / n as f64
+}
+
+fn centroid_depth_sort(polygons: &mut [Polygon]) {
+    polygons.sort_by(|a, b| {
+        centroid_z(a)
+            .total_cmp(&centroid_z(b))
+            .then_with(|| a.plane.cmp(&b.plane))
+    });
+}
+
+/// Partition each 2D-overlapping component with a split-minimising `BSP`
+/// splitter and visit the partitions in painting order. Each partition
+/// preserves input order, including polygons coincident with the splitter.
+/// Enforces [`MAX_FRAGMENTS`] as a hard split budget, falling back to centroid
+/// depth sorting with painting-order tie-breaking when exceeded.
 fn order_polygons(polygons: Vec<Polygon>) -> Vec<Polygon> {
     enum Work {
         Partition(Vec<Polygon>),
         Emit(Vec<Polygon>),
     }
-    let mut ordered = Vec::with_capacity(polygons.len());
-    let mut pending = vec![Work::Partition(polygons)];
-    while let Some(work) = pending.pop() {
-        let polygons = match work {
-            Work::Partition(polygons) => polygons,
-            Work::Emit(batch) => {
+    let mut total_fragments = polygons.len();
+    let components = connected_components(polygons);
+    let mut ordered = Vec::with_capacity(total_fragments);
+    let mut budget_hit = false;
+
+    for component in components {
+        if component.len() <= 1 {
+            ordered.extend(component);
+            continue;
+        }
+        let mut pending = vec![Work::Partition(component)];
+        while let Some(work) = pending.pop() {
+            let mut batch = match work {
+                Work::Partition(polygons) => polygons,
+                Work::Emit(batch) => {
+                    ordered.extend(batch);
+                    continue;
+                }
+            };
+            if batch.len() <= 1 {
                 ordered.extend(batch);
                 continue;
             }
-        };
-        if polygons.is_empty() {
-            continue;
-        }
-        // A very thin fragment can have no usable normal of its own.
-        let mid = (polygons.len() - 1) / 2;
-        let candidate = |i: usize| Splitter::of(&polygons[i]).map(|s| (i, s));
-        let Some((pivot, splitter)) =
-            candidate(mid).or_else(|| (0..polygons.len()).find_map(candidate))
-        else {
-            continue;
-        };
-        let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
-        let (front, back) = if splitter.normal[2] >= 0.0 {
-            (&mut near, &mut far)
-        } else {
-            (&mut far, &mut near)
-        };
-        for (i, polygon) in polygons.into_iter().enumerate() {
-            if i == pivot {
-                same.push(polygon);
+            if budget_hit {
+                centroid_depth_sort(&mut batch);
+                ordered.extend(batch);
                 continue;
             }
-            match classify(&splitter, polygon) {
-                Side::Coplanar(p) => same.push(p),
-                Side::Front(p) => front.push(p),
-                Side::Back(p) => back.push(p),
-                Side::Spanning(f, b) => {
-                    front.push(f);
-                    back.push(b);
+            // A very thin fragment can have no usable normal of its own.
+            let Some((pivot, splitter, expected_splits)) = select_splitter(&batch) else {
+                continue;
+            };
+            if expected_splits > 0
+                && total_fragments.saturating_add(expected_splits) > MAX_FRAGMENTS
+            {
+                budget_hit = true;
+                log::warn!(
+                    "3D scene BSP fragment budget ({MAX_FRAGMENTS}) reached; \
+                     falling back to centroid depth sort for remaining polygons"
+                );
+                centroid_depth_sort(&mut batch);
+                ordered.extend(batch);
+                continue;
+            }
+            let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
+            let (front, back) = if splitter.normal[2] >= 0.0 {
+                (&mut near, &mut far)
+            } else {
+                (&mut far, &mut near)
+            };
+            for (i, polygon) in batch.into_iter().enumerate() {
+                if i == pivot {
+                    same.push(polygon);
+                    continue;
+                }
+                match classify(&splitter, polygon) {
+                    Side::Coplanar(p) => same.push(p),
+                    Side::Front(p) => front.push(p),
+                    Side::Back(p) => back.push(p),
+                    Side::Spanning(f, b) => {
+                        total_fragments += 1;
+                        front.push(f);
+                        back.push(b);
+                    }
                 }
             }
-        }
-        // Explicit work also keeps traversal and destruction off the call
-        // stack when a geometric partition is severely unbalanced.
-        if !near.is_empty() {
-            pending.push(Work::Partition(near));
-        }
-        pending.push(Work::Emit(same));
-        if !far.is_empty() {
-            pending.push(Work::Partition(far));
+            // Explicit work also keeps traversal and destruction off the call
+            // stack when a geometric partition is severely unbalanced.
+            if !near.is_empty() {
+                pending.push(Work::Partition(near));
+            }
+            pending.push(Work::Emit(same));
+            if !far.is_empty() {
+                pending.push(Work::Partition(far));
+            }
         }
     }
     ordered
 }
 
-/// The box of `plane` cut at the eye's plane, in post-projective space.
-fn polygon_of(index: usize, plane: &Plane) -> Option<Polygon> {
-    let b = plane.bounds;
-    let m = plane.transform.to_array().map(f64::from);
+/// The box of `plane` cut at the eye's plane, in post-projective space,
+/// without heap allocation.
+fn clip_plane(plane: &Plane) -> Option<ClippedQuad> {
+    let bounds = plane.bounds;
+    let matrix = plane.transform.to_array().map(f64::from);
     let corners = [
-        (b.x, b.y),
-        (b.x + b.width, b.y),
-        (b.x + b.width, b.y + b.height),
-        (b.x, b.y + b.height),
+        (bounds.x, bounds.y),
+        (bounds.x + bounds.width, bounds.y),
+        (bounds.x + bounds.width, bounds.y + bounds.height),
+        (bounds.x, bounds.y + bounds.height),
     ]
     .map(|(x, y)| {
         let (x, y) = (f64::from(x), f64::from(y));
-        [0, 1, 2, 3].map(|row| m[row] * x + m[4 + row] * y + m[12 + row])
+        [0, 1, 2, 3].map(|row| matrix[row] * x + matrix[4 + row] * y + matrix[12 + row])
     });
 
     // The shared cut at the eye's plane, keeping edge kinds.
-    let clipped = clip_near(&corners);
-    let vertices: Vec<[f64; 4]> = clipped.iter().map(|(v, _)| *v).collect();
-    let edges: Vec<Edge> = clipped
-        .iter()
-        .map(|(_, cut)| if *cut { Edge::Near } else { Edge::Original })
-        .collect();
-    if vertices.len() < 3 {
+    let (clipped, len) = clip_near_quad(&corners);
+    if len < 3 {
         return None;
     }
-    let vertices: Vec<[f64; 3]> = vertices
-        .iter()
-        .map(|[x, y, z, w]| [x / w, y / w, z / w])
-        .collect();
-    vertices
-        .iter()
-        .all(|v| v.iter().all(|c| c.is_finite()))
-        .then_some(Polygon {
-            plane: index,
-            vertices,
-            edges,
-        })
+    let mut vertices = [[0.0; 3]; 8];
+    let mut edges = [Edge::Original; 8];
+    for i in 0..len {
+        let ([x, y, z, w], cut) = clipped[i];
+        let projected = [x / w, y / w, z / w];
+        if !projected.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        vertices[i] = projected;
+        edges[i] = if cut { Edge::Near } else { Edge::Original };
+    }
+    Some(ClippedQuad {
+        vertices,
+        edges,
+        len,
+    })
+}
+
+/// The box of `plane` cut at the eye's plane, in post-projective space.
+#[cfg(test)]
+fn polygon_of(index: usize, plane: &Plane) -> Option<Polygon> {
+    clip_plane(plane).map(|clipped| clipped.into_polygon(index))
 }
 
 /// The pieces of `planes` to draw, back to front, so that drawing each over
@@ -455,8 +866,9 @@ fn polygon_of(index: usize, plane: &Plane) -> Option<Polygon> {
 /// behind the eye is cut away, and every piece the ordering cuts it into is
 /// kept, however thin: the pieces tile it exactly, meeting along shared
 /// edges. Planes in one plane draw in their order in `planes`, which is
-/// painting order. The order is exact — there is no depth approximation —
-/// and the pieces are convex.
+/// painting order. The pieces are convex, and `BSP` splitting is bounded by
+/// [`MAX_FRAGMENTS`] (falling back to centroid depth ordering if an
+/// adversarial scene exceeds that budget).
 #[must_use]
 pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
     let mut polygons = Vec::with_capacity(planes.len());
@@ -467,8 +879,10 @@ pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
         if !plane.is_shown() {
             continue;
         }
-        if let Some(polygon) = polygon_of(index, plane).filter(|p| draws(p, scale_factor)) {
-            polygons.push(polygon);
+        if let Some(clipped) =
+            clip_plane(plane).filter(|c| draws_vertices(c.vertices(), scale_factor))
+        {
+            polygons.push(clipped.into_polygon(index));
         }
     }
     order_polygons(polygons)
@@ -489,33 +903,134 @@ pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
 /// test of a 3D rendering context drawn at `scale_factor` device pixels per
 /// unit.
 ///
-/// It is [`order`]'s answer, by construction: the plane of the last fragment
-/// [`order`] draws over `point` at that scale ([`Fragment::contains`]),
-/// whose plane can say where on its box the point is, so hit testing and drawing
-/// share one geometry, one depth comparison (the ordering's, in `f64`) and
-/// one rule for ties — the later plane in `planes`, as painting order draws
-/// it on top. The point of the box comes from that plane's own inverse
-/// map. Planes shown only from behind, or behind the eye, are never hit,
-/// since they are never drawn.
+/// Runs directly in `O(N)` time with zero heap allocations: for each plane
+/// that [draws](Plane::draws) at `scale_factor`, tests `point` against its
+/// near-clipped projected polygon with the same rule as [`Fragment::contains`],
+/// inverts its homography in `f64` to find the local point, evaluates its
+/// post-projective depth `z = Z / W` in `f64`, and returns the nearest plane
+/// (breaking coplanar ties in favour of the later plane in `planes`, matching
+/// [`order`]'s painting order). Planes shown only from behind, or behind the
+/// eye, are never hit, since they are never drawn.
 #[must_use]
 pub fn front_most(planes: &[Plane], scale_factor: f32, point: Point) -> Option<(usize, Point)> {
-    // The last fragment drawn over the point whose plane can say where on
-    // its box the point is; one that cannot is passed over, never the end
-    // of the search.
-    order(planes, scale_factor)
-        .into_iter()
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return None;
+    }
+    let mut best: Option<(usize, Point, f64, f64)> = None;
+    for (index, plane) in planes.iter().enumerate() {
+        if !plane.is_shown() {
+            continue;
+        }
+        let Some(clipped) = clip_plane(plane) else {
+            continue;
+        };
+        let verts = clipped.vertices();
+        if !draws_vertices(verts, scale_factor) {
+            continue;
+        }
+        let mut screen = [Point::ORIGIN; 8];
+        for (dst, src) in screen.iter_mut().zip(verts) {
+            *dst = Point::new(src[0] as f32, src[1] as f32);
+        }
+        if !polygon_contains(&screen[..verts.len()], point) {
+            continue;
+        }
+        let Some((lu, lv, local)) = local_point_wide(plane.transform, point) else {
+            continue;
+        };
+        let Some((z, z_scale)) = depth_at(plane.transform, lu, lv, verts, point) else {
+            continue;
+        };
+        let replaces = match best {
+            None => true,
+            Some((_, _, best_z, best_scale)) => {
+                let tol = 16.0 * f64::EPSILON * (z_scale.max(best_scale) + (z - best_z).abs());
+                // Later planes in painting order win coplanar ties.
+                z >= best_z - tol
+            }
+        };
+        if replaces {
+            best = Some((index, local, z, z_scale));
+        }
+    }
+    best.map(|(index, local, _, _)| (index, local))
+}
+
+/// Which plane of `planes` is drawn at `point` according to precomputed
+/// `fragments` from [`order`], and the point of its box there.
+///
+/// Useful when the caller already holds [`order`]'s fragments for drawing;
+/// otherwise [`front_most`] answers the same query directly in `O(N)` time
+/// without building a `BSP` tree.
+#[must_use]
+pub fn front_most_in(
+    planes: &[Plane],
+    fragments: &[Fragment],
+    point: Point,
+) -> Option<(usize, Point)> {
+    fragments
+        .iter()
         .rev()
         .filter(|f| f.contains(point))
-        .find_map(|f| Some((f.plane, local_point(planes[f.plane].transform, point)?)))
+        .find_map(|f| {
+            let plane = planes.get(f.plane)?;
+            Some((f.plane, local_point(plane.transform, point)?))
+        })
+}
+
+/// Post-projective depth `z = Z / W` at local `(lu, lv)` in `f64`, together
+/// with a scale-invariant rounding magnitude for coplanar tie comparison.
+fn depth_at(
+    transform: Matrix3d,
+    lu: f64,
+    lv: f64,
+    verts: &[[f64; 3]],
+    point: Point,
+) -> Option<(f64, f64)> {
+    let m = transform.to_array().map(f64::from);
+    let z_num = m[2] * lu + m[6] * lv + m[14];
+    let w_den = m[3] * lu + m[7] * lv + m[15];
+    if w_den > 0.0 && w_den.is_finite() {
+        let z = z_num / w_den;
+        if z.is_finite() {
+            let z_mag = (m[2] * lu).abs() + (m[6] * lv).abs() + m[14].abs();
+            let w_mag = (m[3] * lu).abs() + (m[7] * lv).abs() + m[15].abs();
+            let scale = (z_mag + z.abs() * w_mag) / w_den;
+            if scale.is_finite() {
+                return Some((z, scale));
+            }
+        }
+    }
+    // Fallback if `f32` rounding on a near-cut boundary pushed `w_den`
+    // non-positive: evaluate depth on the clipped polygon's supporting plane.
+    let splitter = Splitter::of_vertices(verts)?;
+    if splitter.normal[2] == 0.0 {
+        return None;
+    }
+    let (px, py) = (f64::from(point.x), f64::from(point.y));
+    let dx = px - splitter.centre[0];
+    let dy = py - splitter.centre[1];
+    let z = splitter.centre[2]
+        - (splitter.normal[0] * dx + splitter.normal[1] * dy) / splitter.normal[2];
+    if !z.is_finite() {
+        return None;
+    }
+    let scale = (splitter.normal[0].abs() * (px.abs() + splitter.centre[0].abs() + dx.abs())
+        + splitter.normal[1].abs() * (py.abs() + splitter.centre[1].abs() + dy.abs()))
+        / splitter.normal[2].abs()
+        + z.abs()
+        + splitter.centre[2].abs();
+    Some((z, if scale.is_finite() { scale } else { z.abs() }))
 }
 
 /// The point of a plane's box drawn at `point`: its flattened map inverted
-/// and applied in `f64`. The fragment it lies in has decided the hit, so no
-/// side of the eye is asked again — a point that close to the eye's plane
-/// would only ask `f32` rounding — and the ratio does not depend on the
-/// inverse's scale or sign. `None` only for a map with no inverse.
+/// and applied in `f64`, returning both the `f64` coordinates and the `f32`
+/// [`Point`]. The polygon it lies in has decided the hit, so no side of the
+/// eye is asked again — a point that close to the eye's plane would only ask
+/// `f32` rounding — and the ratio does not depend on the inverse's scale or
+/// sign. `None` only for a map with no inverse.
 #[allow(clippy::many_single_char_names)] // a homography's rows and coordinates
-fn local_point(transform: Matrix3d, point: Point) -> Option<Point> {
+fn local_point_wide(transform: Matrix3d, point: Point) -> Option<(f64, f64, Point)> {
     let m = transform.to_array().map(f64::from);
     // Rows x, y, w; columns x, y and the translation.
     let h = [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]];
@@ -536,8 +1051,13 @@ fn local_point(transform: Matrix3d, point: Point) -> Option<Point> {
     let (x, y) = (f64::from(point.x), f64::from(point.y));
     let [u, v, w] =
         [0, 1, 2].map(|r| adjugate[r * 3] * x + adjugate[r * 3 + 1] * y + adjugate[r * 3 + 2]);
-    let local = Point::new((u / w) as f32, (v / w) as f32);
-    (local.x.is_finite() && local.y.is_finite()).then_some(local)
+    let (lu, lv) = (u / w, v / w);
+    let local = Point::new(lu as f32, lv as f32);
+    (local.x.is_finite() && local.y.is_finite()).then_some((lu, lv, local))
+}
+
+fn local_point(transform: Matrix3d, point: Point) -> Option<Point> {
+    local_point_wide(transform, point).map(|(_, _, local)| local)
 }
 
 #[cfg(test)]
@@ -1247,5 +1767,349 @@ mod tests {
             }
             let _ = front_most(&planes, 1.0, Point::ORIGIN);
         }
+    }
+
+    #[test]
+    fn disjoint_3d_cards_produce_zero_bsp_splits() {
+        let perspective = Matrix3d::with_perspective(Some(800.0));
+        // 30 tilted 3D cards laid out in a 6×5 grid with non-overlapping screen
+        // bounds: tilted planes would otherwise slice through distant cards if
+        // BSP ran globally without 2D-AABB connected-component partitioning.
+        let planes: Vec<Plane> = (0..30)
+            .map(|i| {
+                let col = (i % 6) as f32;
+                let row = (i / 6) as f32;
+                let tx = (col - 2.5) * 140.0;
+                let ty = (row - 2.0) * 140.0;
+                let angle_y = -35.0 + col * 14.0;
+                let angle_x = -20.0 + row * 10.0;
+                let transform = perspective
+                    * Matrix3d::with_translation(tx, ty, (i as f32 - 15.0) * 4.0)
+                    * Matrix3d::with_rotation_y(Degrees(angle_y))
+                    * Matrix3d::with_rotation_x(Degrees(angle_x));
+                Plane {
+                    transform,
+                    bounds: Rectangle::new(Point::new(-30.0, -30.0), Size::new(60.0, 60.0)),
+                    backface: BackfaceVisibility::Visible,
+                }
+            })
+            .collect();
+
+        let fragments = order(&planes, 1.0);
+        assert_eq!(
+            fragments.len(),
+            planes.len(),
+            "disjoint cards must produce zero BSP splits"
+        );
+        assert!(
+            fragments.iter().all(|f| !f.edges.contains(&Edge::Split)),
+            "no fragment should have a split edge"
+        );
+        // Each card is hit accurately at its projected centre by both
+        // `front_most` and `front_most_in`.
+        for (i, plane) in planes.iter().enumerate() {
+            let projected = plane
+                .transform
+                .flatten()
+                .map_point(Point::ORIGIN)
+                .expect("card centre is in front of the eye");
+            let direct = front_most(&planes, 1.0, projected);
+            let cached = front_most_in(&planes, &fragments, projected);
+            assert_eq!(direct.map(|h| h.0), Some(i), "card {i} at {projected:?}");
+            assert_eq!(
+                cached, direct,
+                "front_most_in matches front_most on card {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_mutually_intersecting_planes_respect_fragment_budget() {
+        let perspective = Matrix3d::with_perspective(Some(600.0));
+        // 25 and 40 mutually intersecting planes through the origin: without
+        // the `MAX_FRAGMENTS` budget, BSP splitting blows up exponentially.
+        for count in [25_usize, 40_usize] {
+            let planes: Vec<Plane> = (0..count)
+                .map(|i| {
+                    let yaw = Degrees((i as f32) * 13.7 + 7.0);
+                    let pitch = Degrees(-55.0 + (i as f32) * 3.1);
+                    let roll = Degrees((i as f32) * 29.3);
+                    let dz = ((i % 7) as f32 - 3.0) * 1.25;
+                    card(
+                        perspective
+                            * Matrix3d::with_translation(0.0, 0.0, dz)
+                            * Matrix3d::with_rotation_z(roll)
+                            * Matrix3d::with_rotation_y(yaw)
+                            * Matrix3d::with_rotation_x(pitch),
+                    )
+                })
+                .collect();
+
+            let fragments = order(&planes, 1.0);
+            assert!(
+                !fragments.is_empty(),
+                "{count} intersecting planes still produce drawable fragments"
+            );
+            assert!(
+                fragments.len() <= MAX_FRAGMENTS,
+                "{count} planes: fragments {} exceeded MAX_FRAGMENTS ({MAX_FRAGMENTS})",
+                fragments.len()
+            );
+            assert!(fragments.iter().all(|f| {
+                f.polygon.len() >= 3
+                    && f.polygon.len() == f.edges.len()
+                    && f.polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+            }));
+
+            // `front_most` evaluates exact depth in O(N) without splitting.
+            let hit = front_most(&planes, 1.0, Point::new(5.0, -3.0));
+            assert!(hit.is_some());
+        }
+    }
+
+    #[test]
+    fn splitter_distance_does_not_merge_parallel_planes_at_large_lateral_coords() {
+        // Direct `Splitter::distance` check: a screen-facing splitter at z = 0
+        // must not treat vertices at x = 1e12 or x = 1e15 with z = 0.5 / 1.0
+        // as coplanar.
+        let base = Polygon {
+            plane: 0,
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [100.0, 0.0, 0.0],
+                [100.0, 100.0, 0.0],
+                [0.0, 100.0, 0.0],
+            ],
+            edges: vec![Edge::Original; 4],
+        };
+        let splitter = Splitter::of(&base).expect("screen-facing quad has normal");
+        for (x, z) in [
+            (1e12_f64, 0.5_f64),
+            (1e15_f64, 1.0_f64),
+            (1e15_f64, 0.01_f64),
+        ] {
+            let (dist, tol) = splitter.distance([x, 0.0, z]);
+            assert!(
+                dist.abs() > tol,
+                "at x = {x:e}, z = {z}: |dist| = {} <= tol = {tol}",
+                dist.abs()
+            );
+        }
+
+        // End-to-end `order` + `front_most` check: plane 0 at z = 1.0 is in
+        // front of plane 1 at z = 0.0 even when plane 1 spans out to x = 1e15.
+        for extent in [1e12_f32, 1e15_f32] {
+            let planes = [
+                Plane {
+                    transform: Matrix3d::with_translation(0.0, 0.0, 1.0),
+                    bounds: Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0)),
+                    backface: BackfaceVisibility::Visible,
+                },
+                Plane {
+                    transform: Matrix3d::IDENTITY,
+                    bounds: Rectangle::new(Point::ORIGIN, Size::new(extent, 100.0)),
+                    backface: BackfaceVisibility::Visible,
+                },
+            ];
+            let fragments = order(&planes, 1.0);
+            assert_eq!(
+                fragments.last().map(|f| f.plane),
+                Some(0),
+                "extent {extent:e}: plane 0 (z = 1) must draw over plane 1 (z = 0)"
+            );
+            assert_eq!(
+                front_most(&planes, 1.0, Point::new(50.0, 50.0)).map(|h| h.0),
+                Some(0),
+                "extent {extent:e}: front_most must pick plane 0"
+            );
+        }
+    }
+
+    #[test]
+    fn split_interpolates_from_nearer_endpoint_without_duplicates() {
+        let polygon = Polygon {
+            plane: 0,
+            vertices: vec![
+                [0.0, 0.0, 1.0],
+                [100.0, 0.0, -1e12],
+                [100.0, 100.0, -1e12],
+                [0.0, 100.0, 1.0],
+            ],
+            edges: vec![Edge::Original; 4],
+        };
+        let splitter = Splitter {
+            normal: [0.0, 0.0, 1.0],
+            centre: [0.0, 0.0, 0.0],
+        };
+        // Also test the reversed edge direction (far negative to near positive)
+        // where naive `a + (b - a) * t` has `t ≈ 1.0` and loses precision.
+        let distances: Vec<(f64, f64)> = polygon
+            .vertices
+            .iter()
+            .map(|p| splitter.distance(*p))
+            .collect();
+        let (front, back) = split(&polygon, &distances);
+        for piece in [&front, &back] {
+            assert!(piece.vertices.len() >= 3);
+            assert_eq!(piece.vertices.len(), piece.edges.len());
+            for i in 0..piece.vertices.len() {
+                let a = piece.vertices[i];
+                let b = piece.vertices[(i + 1) % piece.vertices.len()];
+                assert!(a.iter().all(|c| c.is_finite()), "non-finite vertex: {a:?}");
+                assert_ne!(a, b, "duplicate consecutive vertex in {piece:?}");
+            }
+        }
+        // Cut vertices should sit accurately at z ≈ 0 (not shifted by 1e12 * eps).
+        let cut_zs: Vec<f64> = front
+            .vertices
+            .iter()
+            .filter(|v| v[0] > 0.0)
+            .map(|v| v[2])
+            .collect();
+        assert_eq!(cut_zs.len(), 2);
+        for z in cut_zs {
+            assert!(z.abs() < 1e-12, "cut z drifted from 0: {z}");
+        }
+
+        // Underflowing `t` (|da| = 1e-300, |db| = 1e300) must not emit duplicate
+        // consecutive vertices or lose finite coordinates.
+        let extreme = Polygon {
+            plane: 1,
+            vertices: vec![
+                [0.0, 0.0, 1e-300],
+                [10.0, 0.0, -1e300],
+                [10.0, 10.0, -1e300],
+                [0.0, 10.0, 1e-300],
+            ],
+            edges: vec![Edge::Original; 4],
+        };
+        let extreme_distances = [(1e-300, 0.0), (-1e300, 0.0), (-1e300, 0.0), (1e-300, 0.0)];
+        let (ef, eb) = split(&extreme, &extreme_distances);
+        for piece in [&ef, &eb] {
+            assert_eq!(piece.vertices.len(), piece.edges.len());
+            for i in 0..piece.vertices.len() {
+                let a = piece.vertices[i];
+                let b = piece.vertices[(i + 1) % piece.vertices.len()];
+                assert!(a.iter().all(|c| c.is_finite()));
+                assert_ne!(
+                    a, b,
+                    "duplicate consecutive vertex on extreme split: {piece:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_contains_handles_degenerate_and_far_polygons() {
+        let empty = Fragment {
+            plane: 0,
+            polygon: vec![],
+            edges: vec![],
+        };
+        assert!(!empty.contains(Point::ORIGIN));
+
+        let collinear = Fragment {
+            plane: 0,
+            polygon: vec![
+                Point::new(0.0, 0.0),
+                Point::new(50.0, 0.0),
+                Point::new(100.0, 0.0),
+            ],
+            edges: vec![Edge::Original; 3],
+        };
+        assert!(!collinear.contains(Point::new(50.0, 0.0)));
+
+        let non_finite = Fragment {
+            plane: 0,
+            polygon: vec![
+                Point::new(0.0, 0.0),
+                Point::new(f32::NAN, 0.0),
+                Point::new(0.0, 10.0),
+            ],
+            edges: vec![Edge::Original; 3],
+        };
+        assert!(!non_finite.contains(Point::new(1.0, 1.0)));
+
+        // Far-from-origin small quad in both windings.
+        let x0 = 1_000_000.0_f32;
+        let ccw = Fragment {
+            plane: 0,
+            polygon: vec![
+                Point::new(x0, x0),
+                Point::new(x0 + 10.0, x0),
+                Point::new(x0 + 10.0, x0 + 10.0),
+                Point::new(x0, x0 + 10.0),
+            ],
+            edges: vec![Edge::Original; 4],
+        };
+        let mut cw = ccw.clone();
+        cw.polygon.reverse();
+        let inside = Point::new(x0 + 5.0, x0 + 5.0);
+        let on_edge = Point::new(x0, x0 + 5.0);
+        let outside = Point::new(x0 - 1.0, x0 + 5.0);
+        for frag in [&ccw, &cw] {
+            assert!(frag.contains(inside));
+            assert!(frag.contains(on_edge));
+            assert!(!frag.contains(outside));
+            assert!(!frag.contains(Point::new(f32::NAN, x0)));
+        }
+    }
+
+    #[test]
+    fn front_most_handles_hundred_plane_scene_and_edge_cases() {
+        let perspective = Matrix3d::with_perspective(Some(800.0));
+        let mut planes = Vec::with_capacity(100);
+        for i in 0..100 {
+            let z = ((i % 20) as f32 - 10.0) * 5.0;
+            let tx = ((i % 10) as f32 - 4.5) * 20.0;
+            let ty = ((i / 10) as f32 - 4.5) * 20.0;
+            let mut plane = card(
+                perspective
+                    * Matrix3d::with_translation(tx, ty, z)
+                    * Matrix3d::with_rotation_y(Degrees(if i % 7 == 0 { 180.0 } else { 0.0 })),
+            );
+            if i % 7 == 0 {
+                plane.backface = BackfaceVisibility::Hidden;
+            }
+            planes.push(plane);
+        }
+
+        // Exact coplanar ties at the top depth: among planes sharing the
+        // front-most depth covering the query point, the latest visible one
+        // in paint order wins.
+        let query = Point::new(0.0, 0.0);
+        let hit = front_most(&planes, 1.0, query).expect("query hits stack");
+        // Verify against brute-force order + front_most_in on the same scene.
+        let fragments = order(&planes, 1.0);
+        let from_fragments = front_most_in(&planes, &fragments, query);
+        assert_eq!(Some(hit), from_fragments);
+
+        // Coplanar tilted ties prefer later plane in paint order.
+        let tilt = perspective * Matrix3d::with_rotation_y(Degrees(30.0));
+        let coplanar_tilted = [card(tilt), card(tilt), card(tilt)];
+        assert_eq!(
+            front_most(&coplanar_tilted, 1.0, Point::new(5.0, -5.0)).map(|h| h.0),
+            Some(2)
+        );
+
+        // Non-finite query points return `None`.
+        assert_eq!(front_most(&planes, 1.0, Point::new(f32::NAN, 0.0)), None);
+        assert_eq!(
+            front_most(&planes, 1.0, Point::new(f32::INFINITY, 0.0)),
+            None
+        );
+
+        // `front_most_in` safely ignores fragments with out-of-range plane indices.
+        let bogus = [Fragment {
+            plane: 999,
+            polygon: vec![
+                Point::new(-10.0, -10.0),
+                Point::new(10.0, -10.0),
+                Point::new(10.0, 10.0),
+                Point::new(-10.0, 10.0),
+            ],
+            edges: vec![Edge::Original; 4],
+        }];
+        assert_eq!(front_most_in(&planes, &bogus, Point::ORIGIN), None);
     }
 }

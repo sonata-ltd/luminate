@@ -203,6 +203,37 @@ fn omitted_values_and_identities_follow_section_6() {
     assert!(FilterList::new([Filter::Grayscale(0.0), blur(0.0)]).is_identity());
 }
 
+#[test]
+fn fluent_builders_chain_filters_in_order() {
+    let ds = DropShadow::new(Vector::new(2.0, 4.0), Color::BLACK).with_blur(Length::px(6.0));
+    let built = FilterList::none()
+        .blur(12.0)
+        .brightness(1.1)
+        .contrast(0.9)
+        .grayscale(0.5)
+        .hue_rotate(Degrees(45.0))
+        .invert(0.25)
+        .opacity(0.8)
+        .saturate(1.5)
+        .sepia(0.2)
+        .drop_shadow(ds);
+
+    let expected = FilterList::new([
+        blur(12.0),
+        Filter::Brightness(1.1),
+        Filter::Contrast(0.9),
+        Filter::Grayscale(0.5),
+        Filter::HueRotate(Degrees(45.0)),
+        Filter::Invert(0.25),
+        Filter::Opacity(0.8),
+        Filter::Saturate(1.5),
+        Filter::Sepia(0.2),
+        Filter::DropShadow(ds),
+    ]);
+
+    assert_eq!(built, expected);
+}
+
 // ---- matrices -------------------------------------------------------
 
 fn rows(filter: Filter) -> [[f64; 5]; 4] {
@@ -697,40 +728,60 @@ fn downscale_and_prefilter() {
     }
 }
 
-/// C5: a blur followed by a high gain is planned more exactly, and the
-/// plan's reported bound stays within the budget; with no gain after it
-/// the cheapest level suffices.
+/// C5: a blur followed by a high gain is planned more exactly; default
+/// `plan` caps escalation at `DEFAULT_MAX_WORK` so ordinary UI vibrancy
+/// filters never hit a tap-count cliff, while `plan_exact` escalates up to
+/// `MAX_EXACT_WORK` to meet `ERROR_BUDGET`.
 #[test]
 fn gains_after_a_blur_choose_its_accuracy() {
-    let level = |list: FilterList| match &list.plan(1.0).passes()[0] {
+    let level_default = |list: &FilterList| match &list.plan(1.0).passes()[0] {
+        Pass::Blur(b) => (b.accuracy(), b.x().work().max(b.y().work())),
+        other => panic!("{other:?}"),
+    };
+    let level_exact = |list: &FilterList| match &list.plan_exact(1.0).passes()[0] {
         Pass::Blur(b) => b.accuracy(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(level(FilterList::new([blur(20.0)])), Accuracy::Standard);
+    assert_eq!(
+        level_default(&FilterList::new([blur(20.0)])).0,
+        Accuracy::Standard
+    );
+    // Ordinary UI vibrancy filter (`blur(20px) contrast(3) saturate(2)`):
+    // stays within DEFAULT_MAX_WORK instead of escalating to Finest (263 taps).
+    let vibrancy = FilterList::new([blur(20.0), Filter::Contrast(3.0), Filter::Saturate(2.0)]);
+    let (vib_level, vib_work) = level_default(&vibrancy);
+    assert!(vib_level > Accuracy::Standard);
+    assert!(vib_level < Accuracy::Finest, "{vib_level:?}");
+    assert!(vib_work <= super::chain::DEFAULT_MAX_WORK, "{vib_work}");
+
     let high = FilterList::new([blur(20.0), Filter::Contrast(10.0)]);
-    assert!(level(high.clone()) > Accuracy::Standard);
-    assert!(high.plan(1.0).meets_budget());
-    // A gain of 3·30·10 = 900 after the blur takes the exact level; with
-    // pairwise sums (D1) its f32 arithmetic magnified 900 times stays
-    // within the budget (with sequential sums, n·u per axis, it did not).
+    assert!(level_default(&high).0 > Accuracy::Standard);
+    assert!(level_default(&high).1 <= super::chain::DEFAULT_MAX_WORK);
+    assert!(high.plan_exact(1.0).meets_budget());
+
+    // Explicit `plan_exact` escalates `blur(20) brightness(30) contrast(10)`
+    // to `Accuracy::Exact` and meets `ERROR_BUDGET`; default `plan` stays
+    // bounded at `<= DEFAULT_MAX_WORK`.
     let higher = FilterList::new([blur(20.0), Filter::Brightness(30.0), Filter::Contrast(10.0)]);
-    assert_eq!(level(higher.clone()), Accuracy::Exact);
-    let higher = higher.plan(1.0);
+    assert!(level_default(&higher).1 <= super::chain::DEFAULT_MAX_WORK);
+    assert_eq!(level_exact(&higher), Accuracy::Exact);
+    let higher_exact = higher.plan_exact(1.0);
     if std::env::var_os("FILTER_EVIDENCE").is_some() {
         println!(
-            "gain 900: bound {:.4} steps; blur 13, brightness 30: {:.4} steps",
-            higher.error_bound() * 255.0,
+            "gain 601: bound {:.4} steps; blur 13, brightness 30: {:.4} steps",
+            higher_exact.error_bound() * 255.0,
             FilterList::new([blur(13.0), Filter::Brightness(30.0)])
-                .plan(1.0)
+                .plan_exact(1.0)
                 .error_bound()
                 * 255.0
         );
     }
-    assert!(higher.meets_budget());
+    assert!(higher_exact.meets_budget());
+
     // An extreme σ before an extreme gain: no bounded level meets it, and
     // the plan rejects the guarantee (`meets_budget` false) rather than
     // claiming the budget.
-    let extreme = FilterList::new([blur(1e6), Filter::Brightness(1e6)]).plan(1.0);
+    let extreme = FilterList::new([blur(1e6), Filter::Brightness(1e6)]).plan_exact(1.0);
     assert!(extreme.error_bound() > super::chain::ERROR_BUDGET);
     assert!(!extreme.meets_budget());
 }
@@ -774,7 +825,7 @@ fn pairwise_sums_are_the_balanced_tree() {
                 })
             })
             .collect();
-        let mut sum = super::Pairwise::new();
+        let mut sum = super::run::Pairwise::new();
         for &t in &terms {
             sum.push(t);
         }
@@ -786,13 +837,13 @@ fn pairwise_sums_are_the_balanced_tree() {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "n {n}: {got:?} vs the literal tree's {want:?}"
         );
-        assert_eq!(super::Pairwise::depth(n as u64), depth, "n {n}");
+        assert_eq!(super::run::Pairwise::depth(n as u64), depth, "n {n}");
     }
     // And it is not the sequential sum (the test can tell them apart).
     // Sequentially each 4e-8 is below half an ulp of 1 and lost; pairwise
     // two of them meet first and 8e-8 is not.
     let terms = [[1.0_f32; 4], [4e-8; 4], [4e-8; 4], [4e-8; 4]];
-    let mut sum = super::Pairwise::new();
+    let mut sum = super::run::Pairwise::new();
     for t in terms {
         sum.push(t);
     }
@@ -916,8 +967,14 @@ fn the_mirrored_mean_limit_bounds_its_boxes() {
             }
         }
     }
+    // Shifting a periodic signal preserves the DC mean and cannot amplify
+    // any Fourier mode, so `mirrored_mean_limit` matches regardless of shift.
     assert_eq!(
         Axis::new(9.0, 0.5, Accuracy::Fine).mirrored_mean_limit(),
+        Axis::new(9.0, 0.0, Accuracy::Fine).mirrored_mean_limit(),
+    );
+    assert_eq!(
+        Axis::new(0.0, 0.5, Accuracy::Fine).mirrored_mean_limit(),
         None
     );
 }
@@ -1468,6 +1525,265 @@ fn streamed_mirrored_filter_windows_change_no_bit() {
             }
             assert_eq!(bits(&streamed), bits(&expected), "{list:?}, {window:?}");
         }
+    }
+}
+
+/// Issue #7: `mirrored_line` with huge σ and non-zero `shift` stays bounded,
+/// does not OOM, and converges to the exact mirrored mean; `reflect()` handles
+/// `i64::MIN`/`i64::MAX` and empty ranges without overflow; `axis` with
+/// `count == 0` returns empty cleanly; `Image::try_new` rejects huge rects.
+#[test]
+fn mirrored_line_huge_sigma_and_edge_safety() {
+    let line = [
+        [0.1_f32, 0.2, 0.3, 0.4],
+        [0.5, 0.6, 0.7, 0.8],
+        [0.9, 0.4, 0.2, 1.0],
+        [0.3, 0.7, 0.5, 0.6],
+    ];
+    let mut expected_mean = super::run::Pairwise::new();
+    let w = (1.0 / line.len() as f64) as f32;
+    for v in line {
+        expected_mean.push(v.map(|c| c * w));
+    }
+    let expected = expected_mean.total();
+
+    for shift in [0.0, 0.5, -17.25, 1e6] {
+        let axis = Axis::new(1e30, shift, Accuracy::Standard);
+        assert!(axis.mirrored_mean(line.len() as u64), "shift {shift}");
+        let out = super::run::mirrored_line(&axis, &line, -2, 2);
+        assert_eq!(out.len(), line.len());
+        for texel in out {
+            assert_eq!(texel.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+
+    // Periodic mirrored_line on moderate σ with shift != 0 where mirrored_mean is false.
+    let shifted = Axis::new(8.0, 1.25, Accuracy::Standard);
+    assert!(!shifted.mirrored_mean(64));
+    let long: Vec<[f32; 4]> = (0..64).map(|i| [i as f32 / 64.0; 4]).collect();
+    let out = super::run::mirrored_line(&shifted, &long, -10, 54);
+    assert_eq!(out.len(), 64);
+    assert!(out.iter().flatten().all(|c| c.is_finite()));
+
+    // `reflect()` with extreme i64 coordinates and degenerate lo >= hi.
+    for i in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX] {
+        let r = super::run::reflect_for_test(i, -5, 7);
+        assert!((-5..7).contains(&r), "i {i} -> {r}");
+        let hi_range = super::run::reflect_for_test(i, i64::MAX - 10, i64::MAX);
+        assert!((i64::MAX - 10..i64::MAX).contains(&hi_range));
+        let lo_range = super::run::reflect_for_test(i, i64::MIN, i64::MIN + 10);
+        assert!((i64::MIN..i64::MIN + 10).contains(&lo_range));
+    }
+    assert_eq!(super::run::reflect_for_test(5, 10, 10), 10);
+    assert_eq!(super::run::reflect_for_test(5, 12, 10), 12);
+
+    // `axis` with `count == 0`, including reduced axes and extreme `out_first`.
+    for sigma in [0.0, 2.0, 20.0] {
+        let axis = Axis::new(sigma, 0.0, Accuracy::Standard);
+        assert_eq!(
+            super::run::axis_for_test(&axis, &line, 0, 0, 0),
+            Vec::<[f32; 4]>::new()
+        );
+        assert_eq!(
+            super::run::axis_for_test(&axis, &line, 0, i64::MIN, 0),
+            Vec::<[f32; 4]>::new()
+        );
+        assert_eq!(
+            super::run::axis_for_test(&axis, &[], 0, 0, 0),
+            Vec::<[f32; 4]>::new()
+        );
+    }
+
+    // `Image::try_new` and `AlphaImage::try_new` fail cleanly on unallocatable rects.
+    assert!(super::Image::try_new(TexelRect::new(0, 0, i64::MAX, i64::MAX)).is_none());
+    assert!(
+        super::Image::try_new(TexelRect::new(i64::MIN, i64::MIN, i64::MAX, i64::MAX)).is_none()
+    );
+    assert!(super::AlphaImage::try_new(TexelRect::new(0, 0, i64::MAX, i64::MAX)).is_none());
+    assert!(super::Image::try_new(TexelRect::new(5, 5, 5, 5)).is_some());
+}
+
+/// Issue #7: `Pass::Shadow` and `blur_alpha` blur only the single alpha
+/// channel and match 4-channel alpha blur bit for bit.
+#[test]
+fn shadow_single_channel_alpha_blur_matches_four_channel_bit_for_bit() {
+    let rect = TexelRect::new(-4, -3, 20, 17);
+    let mut input = super::Image::new(rect);
+    let mut rng = Rng::new(0xA1FA);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let a = rng.unit() as f32;
+            // Deliberately fill RGB with distinct values to prove alpha blur
+            // ignores RGB completely.
+            input.set(
+                x,
+                y,
+                [
+                    rng.unit() as f32 * a,
+                    rng.unit() as f32 * a,
+                    rng.unit() as f32 * a,
+                    a,
+                ],
+            );
+        }
+    }
+    let output = TexelRect::new(-12, -10, 28, 25);
+    for sigma in [0.0_f32, 1.7, 9.5, 25.0] {
+        let color = Color::from_rgba(0.25, 0.5, 0.75, 0.8);
+        let plan = FilterList::new([shadow(4.25, -2.5, sigma, color)]).plan(1.0);
+        let fast = plan.run(&input, output);
+        let reference = super::run::run_recursive(&plan, &input, output);
+        let fast_bits: Vec<u32> = fast
+            .texels()
+            .iter()
+            .flatten()
+            .map(|c| c.to_bits())
+            .collect();
+        let ref_bits: Vec<u32> = reference
+            .texels()
+            .iter()
+            .flatten()
+            .map(|c| c.to_bits())
+            .collect();
+        assert_eq!(fast_bits, ref_bits, "shadow σ {sigma}");
+
+        // Direct `blur_alpha` API matches a 4-channel `Pass::Blur` on channel 3.
+        let blur_plan = FilterList::new([blur(sigma)]).plan(1.0);
+        let rgba_blurred = blur_plan.run(&input, output);
+        let alpha_in = super::AlphaImage::from_alpha(&input);
+        let axis = Axis::new(f64::from(sigma), 0.0, Accuracy::Standard);
+        let alpha_blurred = super::blur_alpha(&alpha_in, &axis, &axis, output);
+        for y in output.y0..output.y1 {
+            for x in output.x0..output.x1 {
+                assert_eq!(
+                    alpha_blurred.at(x, y).to_bits(),
+                    rgba_blurred.at(x, y)[3].to_bits(),
+                    "blur_alpha σ {sigma} at ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #7: `stream.rs` sizes per-stage caches dynamically so wide blurs
+/// (>1,024 taps) and wide mirrored means (>1,024 texels) run without LRU
+/// thrashing (each source texel read at most once for an output tile).
+#[test]
+fn streamed_wide_blur_and_wide_mean_do_not_thrash() {
+    // 1) Wide unreduced blur: σ = 80 at Exact has 2 * floor(7*80 + 1) + 1 = 1123 taps (> 1024).
+    let plan = FilterList::new([blur(80.0), Filter::Brightness(30.0), Filter::Contrast(10.0)])
+        .plan_exact(1.0);
+    let Pass::Blur(b) = &plan.passes()[0] else {
+        panic!("expected blur");
+    };
+    assert_eq!(b.accuracy(), Accuracy::Exact);
+    assert!(
+        b.x().taps().weights().len() > 1024,
+        "expected > 1024 taps, got {}",
+        b.x().taps().weights().len()
+    );
+
+    let input_rect = TexelRect::new(0, 0, 1400, 16);
+    let output = TexelRect::new(600, 0, 616, 4);
+    let reads = std::cell::RefCell::new(std::collections::HashSet::new());
+    let streamed = plan.run_streamed(input_rect, output, |x, y| {
+        assert!(
+            reads.borrow_mut().insert((x, y)),
+            "LRU thrash: repeated source read at ({x}, {y})"
+        );
+        let v = ((x + y) % 17) as f32 / 1000.0;
+        [v, v, v, 1.0]
+    });
+    assert!(streamed.texels().iter().flatten().all(|c| c.is_finite()));
+
+    // 2) Wide mirrored mean (> 1024 texels across): 1,500 texels wide.
+    let mean_bounds = TexelRect::new(0, 0, 1500, 4);
+    let mean_plan = FilterList::new([blur(5000.0)]).plan(1.0);
+    let Pass::Blur(mb) = &mean_plan.passes()[0] else {
+        panic!("expected blur");
+    };
+    assert!(mb.x().mirrored_mean(1500));
+    let mean_reads = std::cell::RefCell::new(std::collections::HashSet::new());
+    let mean_out =
+        mean_plan.run_mirrored_streamed(mean_bounds, TexelRect::new(0, 0, 32, 4), |x, y| {
+            assert!(
+                mean_reads.borrow_mut().insert((x, y)),
+                "LRU thrash on wide mean at ({x}, {y})"
+            );
+            [(x % 29) as f32 / 29.0, 0.5, 0.25, 1.0]
+        });
+    assert_eq!(mean_reads.borrow().len(), 1500 * 4);
+    assert!(mean_out.texels().iter().flatten().all(|c| c.is_finite()));
+}
+
+/// Issue #7: a blur-free high-gain chain must not emit a blur warning, while
+/// a chain with a blur past the budget does; `extent_after` matches
+/// incremental `stage_extents` without cloning passes.
+#[test]
+fn blur_free_high_gain_emits_no_blur_warning_and_extents_match() {
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if record.level() == log::Level::Warn {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static LOGGER: Capture = Capture;
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+
+    WARNINGS.with(|w| w.borrow_mut().clear());
+    let no_blur = FilterList::new([Filter::Brightness(1000.0), Filter::Contrast(1000.0)]).plan(1.0);
+    assert!(!no_blur.meets_budget());
+    WARNINGS.with(|w| {
+        assert!(
+            w.borrow().is_empty(),
+            "blur-free chain logged unexpected warnings: {:?}",
+            *w.borrow()
+        );
+    });
+
+    WARNINGS.with(|w| w.borrow_mut().clear());
+    let with_blur = FilterList::new([blur(1e6), Filter::Brightness(1e6)]).plan(1.0);
+    assert!(!with_blur.meets_budget());
+    WARNINGS.with(|w| {
+        assert!(
+            w.borrow().iter().any(|msg| msg.contains("blur")),
+            "expected blur warning, got {:?}",
+            *w.borrow()
+        );
+    });
+
+    // `extent_after` matches single-pass incremental `stage_extents`.
+    let chain = FilterList::new([
+        blur(3.0),
+        shadow(12.0, -5.0, 2.0, Color::BLACK),
+        Filter::Brightness(1.2),
+        blur(6.0),
+        shadow(-8.0, 10.0, 1.5, Color::WHITE),
+    ])
+    .plan(1.0);
+    let input = [TexelRect::new(10, 20, 30, 45)];
+    let incremental = chain.stage_extents(&input);
+    assert_eq!(incremental.len(), chain.passes().len() + 1);
+    for (k, expected) in incremental.iter().enumerate() {
+        assert_eq!(&chain.extent_after(k, &input), expected, "stage {k}");
     }
 }
 

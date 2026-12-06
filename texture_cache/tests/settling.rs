@@ -33,7 +33,7 @@ use iced_animate::widget::shape;
 use iced_animate::{Motion, curves::QUICK, key, settle};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
-use iced_texture_cache::{FrameTarget, Renderer, TextureCache, TextureRenderer as _, cached};
+use iced_texture_cache::{FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -227,7 +227,7 @@ fn scene(cache: &TextureCache, view: View, motion: Option<&Motion>) -> El<'stati
     } else {
         column(inside).into()
     };
-    let layer = cached(cache.clone(), container(inner).width(50.0).height(50.0));
+    let layer = Layer::with_cache(cache.clone(), container(inner).width(50.0).height(50.0));
     let top: El<'static> = match motion {
         // A box bound to a track: the spacer itself never asks.
         Some(motion) => shape()
@@ -395,7 +395,8 @@ fn assert_roots_side_by_side_are_diagnosed(renderer: fn() -> Renderer) {
     let id = window::Id::unique();
     let halves = |cache: &TextureCache, top: f32| -> El<'static> {
         let half = |cache: &TextureCache| {
-            let layer = cached(cache.clone(), container(edge()).width(50.0).height(50.0));
+            let layer =
+                Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
             settle::root(id, column![space().height(top), layer])
         };
         container(row![
@@ -534,7 +535,7 @@ impl Widget<(), iced::Theme, Renderer> for Cycler {
 }
 
 fn cycling(cache: &TextureCache, period: usize, under: Under) -> El<'static> {
-    let layer = cached(cache.clone(), container(edge()).width(50.0).height(50.0));
+    let layer = Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
     let body = column![
         iced_texture_cache::Element::new(Cycler { period }),
         row![layer, space().width(7.3), edge()]
@@ -752,7 +753,7 @@ fn spaced(
     at: Option<Instant>,
     to: Option<u32>,
 ) -> El<'static> {
-    let layer = cached(cache.clone(), container(edge()).width(50.0).height(50.0));
+    let layer = Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
     let mut body: Vec<El<'static>> = vec![iced_texture_cache::Element::new(Spacer {
         step: Rc::clone(step),
         at,
@@ -832,7 +833,7 @@ impl Widget<(), iced::Theme, Renderer> for Grower {
 /// A scene under a root and `top` of space, centred, with a [`Grower`]
 /// last (updated after every layer).
 fn grown(cache: &TextureCache, top: f32, grown: bool) -> El<'static> {
-    let layer = cached(cache.clone(), container(edge()).width(50.0).height(50.0));
+    let layer = Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
     let body = column![
         space().height(top),
         row![layer, space().width(7.3), edge()],

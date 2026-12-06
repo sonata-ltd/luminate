@@ -92,25 +92,26 @@ impl Homography {
         self.h.map(f64::from)
     }
 
-    pub(super) fn wide_determinant(self) -> f64 {
+    fn wide_determinant(self) -> f64 {
         determinant3(&self.wide())
     }
 
     /// The same map as an [`Affine`], when it is one: its `W` row is
-    /// `(0, 0, w)` with `w > 0`. Exact when `w` is one, which every map
-    /// built from a 2D matrix has.
+    /// `(0, 0, w)` with `w > 0` and every scaled entry fits in `f32`. Exact
+    /// when `w` is one, which every map built from a 2D matrix has.
     #[must_use]
     pub fn to_affine(self) -> Option<Affine> {
         let h = &self.h;
-        let affine = h[6] == 0.0 && h[7] == 0.0 && h[8] > 0.0 && self.is_finite();
-        affine.then(|| {
-            let w = h[8];
-            if w == 1.0 {
-                Affine::new(h[0], h[3], h[1], h[4], h[2], h[5])
-            } else {
-                Affine::new(h[0] / w, h[3] / w, h[1] / w, h[4] / w, h[2] / w, h[5] / w)
-            }
-        })
+        if !(h[6] == 0.0 && h[7] == 0.0 && h[8] > 0.0 && self.is_finite()) {
+            return None;
+        }
+        let w = h[8];
+        let affine = if w == 1.0 {
+            Affine::new(h[0], h[3], h[1], h[4], h[2], h[5])
+        } else {
+            Affine::new(h[0] / w, h[3] / w, h[1] / w, h[4] / w, h[2] / w, h[5] / w)
+        };
+        affine.is_finite().then_some(affine)
     }
 
     /// `W` at `point`: positive in front of the eye.
@@ -465,18 +466,17 @@ impl Mul for Homography {
 ///
 /// Returns the vertices in order, each with whether the edge from it to the
 /// next is the cut.
-pub(super) fn clip_near<const N: usize>(polygon: &[[f64; N]]) -> Vec<([f64; N], bool)> {
+fn clip_near_with<const N: usize>(polygon: &[[f64; N]], mut push: impl FnMut([f64; N], bool)) {
     let w = N - 1;
     let near = near_w(polygon.iter().map(|p| p[w]));
-    let mut out = Vec::with_capacity(polygon.len() + 1);
     if !near.is_finite() {
-        return out;
+        return;
     }
     for (i, current) in polygon.iter().enumerate() {
         let next = polygon[(i + 1) % polygon.len()];
         let (inside, next_inside) = (current[w] >= near, next[w] >= near);
         if inside {
-            out.push((*current, false));
+            push(*current, false);
         }
         if inside != next_inside {
             let (nearer, farther) = if (current[w] - near).abs() <= (next[w] - near).abs() {
@@ -492,10 +492,29 @@ pub(super) fn clip_near<const N: usize>(polygon: &[[f64; N]]) -> Vec<([f64; N], 
             cut[w] = near;
             // Leaving, the edge from here runs along the cut; entering, it
             // is the rest of the edge being entered.
-            out.push((cut, inside));
+            push(cut, inside);
         }
     }
+}
+
+pub(super) fn clip_near<const N: usize>(polygon: &[[f64; N]]) -> Vec<([f64; N], bool)> {
+    let mut out = Vec::with_capacity(polygon.len() + 1);
+    clip_near_with(polygon, |v, cut| out.push((v, cut)));
     out
+}
+
+/// Allocation-free [`clip_near`] for a 4-corner quad: returns the clipped
+/// vertices (with whether each outgoing edge is the near cut) and their count.
+pub(super) fn clip_near_quad<const N: usize>(
+    corners: &[[f64; N]; 4],
+) -> ([([f64; N], bool); 8], usize) {
+    let mut out = [([0.0; N], false); 8];
+    let mut len = 0;
+    clip_near_with(corners, |v, cut| {
+        out[len] = (v, cut);
+        len += 1;
+    });
+    (out, len)
 }
 
 /// The `w` a point must reach to count as in front of the eye, for a box
@@ -513,7 +532,15 @@ fn in_front(inverse: Homography, near: f64, point: Point) -> bool {
 }
 
 pub(super) fn near_w(ws: impl Iterator<Item = f64>) -> f64 {
-    let largest = ws.fold(0.0_f64, f64::max);
+    let mut largest = 0.0_f64;
+    for w in ws {
+        if w.is_nan() {
+            return f64::INFINITY;
+        }
+        if w > largest {
+            largest = w;
+        }
+    }
     if largest > 0.0 {
         NEAR_W * largest
     } else {
@@ -797,5 +824,37 @@ mod tests {
         assert_eq!(broken.affine_approximation(rect).1, f32::INFINITY);
         assert_eq!(broken.inverse(), None);
         assert_eq!(broken.map_point(Point::ORIGIN), None);
+    }
+
+    #[test]
+    fn to_affine_returns_none_when_division_by_w_overflows_f32() {
+        let overflowing = Homography::new([10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 1e-38]);
+        assert!(overflowing.is_finite());
+        assert_eq!(overflowing.to_affine(), None);
+
+        let scaled = Homography::new([4.0, 0.0, 6.0, 0.0, 8.0, -2.0, 0.0, 0.0, 2.0]);
+        assert_eq!(
+            scaled.to_affine(),
+            Some(Affine::new(2.0, 0.0, 0.0, 4.0, 3.0, -1.0))
+        );
+    }
+
+    #[test]
+    fn near_w_and_clip_quad_reject_nan_corners() {
+        assert_eq!(near_w([1.0, f64::NAN, 2.0, 1.0].into_iter()), f64::INFINITY);
+        assert_eq!(near_w([f64::NAN].into_iter()), f64::INFINITY);
+
+        // A perspective homography with a NaN corner in the rect produces a
+        // NaN `w` for some corners and finite `w = 1` for others; `clip_quad`
+        // must reject the quad cleanly rather than emitting NaN vertices.
+        let h = Homography::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
+        let rect_with_nan_width = Rectangle::new(Point::new(0.0, 0.0), Size::new(f32::NAN, 10.0));
+        assert_eq!(h.clip_quad(rect_with_nan_width), Vec::<Point>::new());
+        assert!(h.bounds_of(rect_with_nan_width).x.is_nan());
+        assert!(!h.hits(rect_with_nan_width, Point::ORIGIN));
+
+        // A homography with NaN in its W row also rejects cleanly.
+        let nan_w = Homography::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, f32::NAN, 0.0, 1.0]);
+        assert_eq!(nan_w.clip_quad(square(10.0)), Vec::<Point>::new());
     }
 }

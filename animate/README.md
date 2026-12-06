@@ -82,13 +82,14 @@ makes exit animations possible.
 
 | Call | Meaning |
 |---|---|
-| `to(key, curve, target)` | Animate towards `target`; idempotent per rebuild. |
+| `to(key, curve, target)` | Animate any `Target` (`Animatable` values, `TransformList`, `LengthPercentage`, `TransformOrigin`, `Gradient`, `FilterList`) towards `target`; idempotent per rebuild. |
+| `to_with(key, curve, target, options)` | Same with explicit per-target options (`Option<Size>` for `TransformList`, `GradientAnimation` for `Gradient`, `FilterAnimation` for `FilterList`). |
 | `to_set(key, curve, set)` | Same for a `motion_set!` struct: every field gets its own track under one curve. |
 | `play(key, curve, from, to)` | One-shot: restart from `from` every time it is called. |
 | `enter(key, curve, from, to)` | Like `play`, but replays only the first time the key is seen. |
 | `retire(key, curve, to)` | Start the exit animation; `presence(key)` reports `Exiting` then `Gone`. |
 | `get::<T>(key)` | Look a track up without retargeting it. |
-| `transition(key, curve, value)` | Animate a structured value (a `TransformList`) towards `value` through a 0→1 progress; idempotent, and a retarget starts from the current pose. |
+| `transition(key, curve, value)` | Animate a custom `Interpolate` value towards `value` through a 0→1 progress; idempotent, and a retarget starts from the current pose. |
 | `host(content)` | Wrap the root of the view; ticks the engine on every redraw. |
 
 `Motion::end_build()` and `Motion::collect()` are for hosts that are not the
@@ -100,7 +101,7 @@ collectable), the second drops tracks nobody holds any more.
 
 Every track has a `Tier` set by the widget that binds it: `Composite`
 (redraw without recording cached textures again, used by
-`iced_texture_cache::Cached`), `Paint` (redraw), `Layout` (relayout and
+`iced_texture_cache::Layer`), `Paint` (redraw), `Layout` (relayout and
 redraw). The host invalidates exactly what the moving tracks require. A track
 no widget has marked yet is treated as `Paint`.
 
@@ -109,9 +110,11 @@ no widget has marked yet is treated as `Paint`.
 `curves::SMOOTH`, `QUICK`, `BOUNCY`, and `STRUCTURAL` are springs. They keep
 velocity across retargets and use a closed-form calculation, so any frame
 interval is exact. `FADE` and `COLLAPSE` are eases. Build your own with
-`Curve::spring(SpringParams::new(bounce, duration))` or
-`Curve::ease(Easing::EaseInOut, duration)`; `.delayed(duration)` sets the
-delay before the curve runs.
+`Curve::spring(SpringParams::new(bounce, duration))`,
+`Curve::ease(Easing::EaseInOut, duration)`, or
+`Curve::timing(TimingFunction::..., duration)` (CSS Easing Functions Levels 1
+& 2: `CubicBezier`, `Steps` with `StepPosition`, `PiecewiseLinear`, `Linear`);
+`.delayed(duration)` sets the delay before the curve runs.
 
 A spring's `duration` is a *perceptual* duration, calibrated exactly as
 `SwiftUI`'s `Spring(duration:bounce:)` is — `stiffness = (2π / duration)²`,
@@ -147,8 +150,20 @@ to the value is too loose on a long axis.
 `widget::Shape` (`shape()`): a rectangle whose fill, radius and border are
 animated; resolved in `draw`. `widget::Sized` (`sized(content)`): a box whose
 width, height, padding and collapse are animated; resolved in `layout`.
-`widget::Host` (`host(motion, content)`): the clock. All three are generic over
-iced's `Theme` and `Renderer`.
+`Sized` requires its renderer to implement `DeviceGrid` — enable the matching
+`wgpu` and/or `tiny-skia` features on `iced_animate` when using iced's stock
+renderer. `widget::Host` (`host(motion, content)`): the clock. All three are
+generic over iced's `Theme` and `Renderer`.
+
+### Settling frames
+
+Widgets whose resting appearance differs from their moving appearance (such as
+`widget::Shape` or `iced_texture_cache::Layer`) request a single settling frame
+via `settle::ask` when they draw soft-edged after a discrete change. Requests
+are served by one outermost `settle::root` (or a top-level `widget::Host`)
+wrapping the complete view of each window, guaranteeing at most one settling
+frame per ordinary frame with no redraw loops. `iced_luminate::application`
+and `iced_luminate::daemon` install `settle::root` automatically.
 
 ### Paths
 
@@ -200,8 +215,9 @@ assert!(map.hits(bounds, map.map_point(Point::new(90.0, 10.0))));
 Interpolation follows CSS Transforms 1 §9 and Transforms 2 §13–14: the
 shorter list is padded with identity functions, pairs are interpolated while
 they share a name or a primitive, and the remainder is blended by matrix
-decomposition — 2D, or 3D with a quaternion slerp. `Motion::transform`
-animates a list through a progress from 0 to 1; its handle yields a
+decomposition — 2D, or 3D with a quaternion slerp. `Motion::to` (or
+`Motion::to_with` with an optional `Option<Size>` reference box) animates a
+`TransformList` through a progress from 0 to 1; its handle yields a
 `TransformPose`, which the widget that knows the box resolves. An
 interrupted transition starts from its resolved pose at interruption; its
 new authored target continues to resolve against the current reference
@@ -209,7 +225,7 @@ box. Every handle on the key shares the ends behind a lock-free `ArcSwap`,
 so a handle kept from before a retarget follows the new transition without
 a jump.
 
-### Values and gradients
+### Values, gradients, filters and shared CSS modules
 
 `values` holds the CSS value types that resolve against a box: `Length`
 (absolute) and `LengthPercentage`, which is an allocation-free affine
@@ -220,37 +236,48 @@ Values 4 mixes.
 `gradient` is CSS gradients as backend-free arithmetic: linear, radial and
 conic, repeating, hints, every CSS Color 4 interpolation space, missing
 components, and gamut mapping. `Resolved::pixel` gives the box-filtered
-colour of a destination pixel. `iced_texture_cache` paints these on both of
-its backends. `docs/design/gradient.md` pins the CSS drafts the semantics
-follow and lists every extension and departure.
+colour of a destination pixel. `filter` is CSS Filter Effects 1 & 2
+(`Filter`, `FilterList`, `DropShadow`, colour matrices, Gaussian kernels and
+plans). `iced_texture_cache` paints both on its wgpu and software backends.
+`docs/design/gradient.md` and `docs/design/filter.md` pin the CSS drafts the
+semantics follow and list every extension and departure.
 
-```
-use iced_animate::gradient::{Gradient, Side};
+Supporting backend-free CSS building blocks are also public at the crate root:
+`color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut
+mapping), `geometry` (device-pixel `RoundedRect` geometry and exact sub-pixel
+area coverage), `dither` (64×64 blue-noise triangular dithering and
+quantisation), `premultiplied` (sRGB premultiplied validity caps), and
+`TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2).
+
+```rust
+use iced_animate::gradient::{Encoding, Gradient, Side};
 use iced_core::{Color, Size};
 
 let line = Gradient::linear(Side::Right)
     .stop(Color::BLACK)
     .stop(Color::WHITE)
-    .resolve(Size::new(100.0, 10.0))
+    .resolve_for(Size::new(100.0, 10.0), Encoding::Srgb)
     .unwrap();
-// Half way along, mid grey (sRGB, the default for iced colours).
+// Half way along, mid grey in sRGB storage encoding (default `resolve` stores
+// linear light for `wgpu`).
 let grey = line.sample(50.0);
 assert!((grey[0] - 0.5).abs() < 1e-6);
 ```
 
 Structured values — a `LengthPercentage` expression, a
-`transform::TransformOrigin`, a `Gradient` — animate under `Motion::to`
-number by number (*structured springs*): each number is its own spring (or
-ease) and keeps its velocity across a retarget; parts a new target lacks fade
-their coefficient to zero and are removed exactly once they rest there; parts
-new in it enter at zero. Gradients follow CSS Images 4 §7.4: corresponding
-gradients move stop by stop, repeating ones meet in their common cycle, and
-the rest cross-fade, each weight a spring whose rendered value is clamped to
-[0, 1] (so under overshoot the blend can hold still, then move back).
-`Motion::gradient` adds the gradient box, a space for stop colours, and the
-timing of §7.4's abrupt switch.
+`transform::TransformOrigin`, a `Gradient`, a `FilterList` — animate under
+`Motion::to` number by number (*structured springs*): each number is its own
+spring (or ease) and keeps its velocity across a retarget; parts a new target
+lacks fade their coefficient to zero and are removed exactly once they rest
+there; parts new in it enter at zero. Gradients follow CSS Images 4 §7.4:
+corresponding gradients move stop by stop, repeating ones meet in their common
+cycle, and the rest cross-fade, each weight a spring whose rendered value is
+clamped to [0, 1] (so under overshoot the blend can hold still, then move
+back). Pass `gradient::GradientAnimation` or `filter::FilterAnimation` to
+`Motion::to_with` to configure the reference box, colour interpolation space,
+or discrete switch timing.
 
-```
+```rust
 use iced_animate::gradient::{Gradient, Side};
 use iced_animate::{Motion, curves, key};
 use iced_core::{Color, Degrees};
@@ -282,12 +309,14 @@ The animation engine and path math build with no features or renderer backend.
 
 ## Limitations
 
-* Values are interpolated per component (`Animatable`, at most
-  `MAX_COMPONENTS` = 4); a path and a transform list are animated through a
-  progress instead (see Paths and Transforms, above), and there is still no
-  keyframe or timeline animation.
-* A `transition` restarts its progress at each retarget: it starts from the
-  current pose but not with the previous run's velocity.
+* `Animatable` values are interpolated per component on a single track,
+  storing up to `INLINE_COMPONENTS` (= 4) scalars inline with no heap
+  allocation and spilling larger values onto the heap; a path or
+  `TransformList` is animated through a 0→1 progress instead (see Paths and
+  Transforms, above), and there is still no keyframe or timeline animation.
+* A progress-based transition (`Motion::to` on `TransformList`, or
+  `Motion::transition`) restarts its progress at each retarget: it starts from
+  the current pose, not with the previous run's velocity.
 * Non-finite targets are replaced by the current value and logged as an error.
 * A track is advanced only while a `Host` is in the view; without one, nothing
   moves. One `Motion` per window: two hosts ticking one engine in the same
@@ -302,7 +331,8 @@ The animation engine and path math build with no features or renderer backend.
 ## Related crates
 
 * [`iced_texture_cache`](https://crates.io/crates/iced_texture_cache): the
-  compositor tier: `Cached` moves, scales and fades a recorded texture.
+  compositor tier: `Layer` moves, scales, transforms and fades a recorded
+  texture.
 * [`iced_page_router`](https://crates.io/crates/iced_page_router): pages and
   history, independent of this crate.
 * [`iced_luminate`](https://crates.io/crates/iced_luminate): a design kit built on

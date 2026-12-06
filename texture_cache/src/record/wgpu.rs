@@ -1,0 +1,1381 @@
+//! GPU cache store (`WgpuCacheStore`), shared device context (`GpuContext`) and
+//! `StoredView` lifecycle management for the wgpu backend.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+use iced_animate::transform::Homography;
+use iced_core::{Font, Pixels, Rectangle, Size};
+use iced_graphics::Viewport;
+
+use super::Record;
+use super::entries::{
+    Entries, Entry, GlassRead, PlacedTexture, Pool, Source, Texture, UNPLACED, Window, clamp_size,
+    fits, needs_record, next_epoch,
+};
+use super::transfer::{ReadbackPart, ReadbackReservations, TransferPump, release_readback};
+use crate::filter::FilterQuality;
+use crate::texture_cache::{Inner, TextureCache, TextureCacheId as Id};
+
+/// GPU objects shared by the compositor and every renderer it creates.
+#[derive(Clone)]
+pub(crate) struct GpuContext {
+    /// The window's engine: pipelines for the window's frame,
+    /// [`frame_format`](Self::frame_format).
+    pub engine: iced_wgpu::Engine,
+    /// The engine recordings render with: pipelines for
+    /// [`CACHE_FORMAT`](crate::CACHE_FORMAT). A clone of `engine` when
+    /// the window presents to that format.
+    pub cache_engine: iced_wgpu::Engine,
+    pub device: wgpu::Device,
+    /// The device's queue. `iced_wgpu::Engine` owns its own clone; the
+    /// blur chain submits its passes on this one, during the draw pass,
+    /// so they land in the queue before the frame that samples them.
+    pub queue: wgpu::Queue,
+    /// The presentation target's format. Caches never take it: they
+    /// are [`CACHE_FORMAT`](crate::CACHE_FORMAT).
+    pub format: wgpu::TextureFormat,
+    /// The format the window's frame is drawn in (D70): `format` when
+    /// the exact blend takes it (8-bit sRGB), else
+    /// [`CACHE_FORMAT`](crate::CACHE_FORMAT), converted to `format` at
+    /// presentation (`blend::Presenter`).
+    pub frame_format: wgpu::TextureFormat,
+    /// `max_texture_dimension_2d` of `device`; bounds cache sizes.
+    pub max_texture_dimension: u32,
+    /// Software Vulkan adapter with LLVM rasterization.
+    pub is_lavapipe: bool,
+    /// The tier this adapter gets when the app sets no override.
+    pub filter_quality: FilterQuality,
+    /// Per-device compiled pipelines and layouts for `context_gpu`.
+    /// Owned by the device context so resources are never shared across
+    /// distinct `wgpu::Device` instances and are released on drop.
+    pub context_resources: Arc<OnceLock<Mutex<crate::context_gpu::ContextResources>>>,
+    /// Per-device parked-when-idle GPU readback pump and staging buffer
+    /// pool shared by every window on this device.
+    pub transfer_pump: Arc<TransferPump>,
+}
+
+impl GpuContext {
+    /// Returns this device's lazily-initialised `context_gpu` pipeline cache.
+    pub(crate) fn context_resources(&self) -> &Mutex<crate::context_gpu::ContextResources> {
+        self.context_resources
+            .get_or_init(|| Mutex::new(crate::context_gpu::ContextResources::new(&self.device)))
+    }
+}
+
+/// A cache recorded on wgpu.
+struct WgpuTexture {
+    /// Cache generation captured before native recording, zero for other producers.
+    recorded_generation: u64,
+    /// The view keeps its texture alive; the composite pipeline keys its
+    /// bindings by this `Arc`'s identity.
+    stored: crate::stored_view::StoredView,
+    size: Size<u32>,
+    scale_factor: f32,
+    liveness: Weak<Inner>,
+    /// Epoch of the last rasterisation, from [`next_epoch`]: a
+    /// derived blur texture compares it against its own to decide
+    /// whether it is still current.
+    epoch: u64,
+    /// Where this texture was last composited: see
+    /// [`Source::placement`]. [`UNPLACED`], which no
+    /// pane of glass can read through, until the first composite.
+    placement: Homography,
+    /// The frame (`Entries::frame`) in which `view` was last handed to
+    /// a draw that reads it at the present: such a draw keeps this
+    /// version, so a record later in that frame writes a new texture
+    /// rather than this one (see [`WgpuCacheStore::reusable`]).
+    read_in: Option<u64>,
+}
+
+impl Texture for WgpuTexture {
+    fn liveness(&self) -> &Weak<Inner> {
+        &self.liveness
+    }
+
+    fn recorded(&self) -> (Size<u32>, f32) {
+        (self.size, self.scale_factor)
+    }
+
+    fn source(&self) -> Source {
+        Source {
+            epoch: self.epoch,
+            placement: self.placement,
+            size: self.size,
+            scale: self.scale_factor,
+        }
+    }
+
+    fn note_composited(&mut self, placement: Homography) {
+        self.placement = placement;
+    }
+}
+
+/// An area's hash slot, alive while its `TextureCache` is.
+type Slot = (Weak<Inner>, Arc<wgpu::Buffer>);
+
+/// Cache storage of the wgpu backend: the device, one texture per live
+/// cache and a pool of nested renderers.
+pub(crate) struct WgpuCacheStore {
+    gpu: GpuContext,
+    /// Application publication namespace shared by sibling windows.
+    /// Their cache entries are deliberately not shared.
+    publication: Arc<crate::publication::Domain>,
+    /// Installed only when this store belongs to a top-level renderer;
+    /// compositor factory stores never register as publishers.
+    registration: OnceLock<crate::publication::StoreRegistration>,
+    default_font: Font,
+    default_text_size: Pixels,
+    entries: Entries<WgpuTexture>,
+    pub(crate) pool: Pool<iced_wgpu::Renderer>,
+    /// Immutable named F shared by nested capture renderers in this store.
+    pub(crate) named_f: Mutex<crate::glass_graph::gpu::named_cache::Cache>,
+    /// Built on the first reduction.
+    reduce: OnceLock<crate::reduce_gpu::ReducePipeline>,
+    /// Built on the first CSS filter.
+    filters: OnceLock<crate::effect::gpu::FilterPipelines>,
+    /// Built on the first area hash.
+    hash: OnceLock<crate::hash_gpu::HashPipeline>,
+    /// The GPU slot of each hashed area: its kept hash and changed flag.
+    slots: Mutex<HashMap<Id, Slot>>,
+    /// Readings of slots, as the GPU delivers them.
+    pub(crate) readings: Arc<Mutex<Vec<crate::hash_gpu::Reading>>>,
+    /// Built on the first texture comparison (D12).
+    change: OnceLock<crate::change_gpu::ChangePipeline>,
+    /// Texture comparisons decided, by tag, as the GPU delivers them.
+    changes: Arc<Mutex<Vec<(u64, bool)>>>,
+    /// Glass inputs that are windows of a grid: see `note_window`.
+    windows: Mutex<HashMap<Id, Window>>,
+    /// The gradient snapshots drawn, for the frame boundary.
+    pub(crate) grids: crate::gradient::mix::Grids,
+    /// Texture versions kept for a draw of the frame they were replaced
+    /// in, ever: see [`WgpuCacheStore::reusable`].
+    versions: AtomicU64,
+    /// The versions so kept, watched until released.
+    retained: Mutex<Vec<crate::stored_view::WeakStoredView>>,
+    /// Latest in-flight readback per source. Completion releases its
+    /// reservation. Completed versions are owned by the publication
+    /// domain for as long as readers need them.
+    transfer_versions: ReadbackReservations,
+    /// A headless store's share of the cross-process device budget
+    /// (see `crate::gpu_permit`). Last, so it is released after every
+    /// field above that holds the device has dropped.
+    permit: Option<crate::gpu_permit::GpuPermit>,
+}
+
+impl crate::node::GlassPlaces for WgpuCacheStore {
+    fn placed_within(&self, id: Id) -> Option<PlacedTexture> {
+        self.placed(id)
+    }
+
+    fn glass_read(&self, id: Id) -> Option<GlassRead> {
+        WgpuCacheStore::glass_read(self, id)
+    }
+}
+
+impl WgpuCacheStore {
+    /// Whether a texture of `size` fits the device.
+    pub(crate) fn fits(&self, size: Size<u32>) -> bool {
+        fits(clamp_size(size), self.gpu.max_texture_dimension)
+    }
+
+    pub(crate) fn new(gpu: GpuContext, default_font: Font, default_text_size: Pixels) -> Self {
+        Self::in_domain(
+            gpu,
+            default_font,
+            default_text_size,
+            crate::publication::Domain::new(),
+        )
+    }
+
+    fn in_domain(
+        gpu: GpuContext,
+        default_font: Font,
+        default_text_size: Pixels,
+        publication: Arc<crate::publication::Domain>,
+    ) -> Self {
+        Self {
+            gpu,
+            publication,
+            registration: OnceLock::new(),
+            default_font,
+            default_text_size,
+            entries: Entries::new(),
+            pool: Pool::new(),
+            named_f: Mutex::new(crate::glass_graph::gpu::named_cache::Cache::default()),
+            reduce: OnceLock::new(),
+            filters: OnceLock::new(),
+            hash: OnceLock::new(),
+            slots: Mutex::new(HashMap::new()),
+            readings: Arc::new(Mutex::new(Vec::new())),
+            change: OnceLock::new(),
+            changes: Arc::new(Mutex::new(Vec::new())),
+            windows: Mutex::new(HashMap::new()),
+            grids: crate::gradient::mix::Grids::default(),
+            versions: AtomicU64::new(0),
+            retained: Mutex::new(Vec::new()),
+            transfer_versions: Arc::new(Mutex::new(HashMap::new())),
+            permit: None,
+        }
+    }
+
+    /// Makes a top-level window's private content namespace. The GPU
+    /// objects and publication domain stay shared with the compositor;
+    /// entries, snapshots, frame clock, derivatives and nested pools do
+    /// not. Nested renderers clone the returned store's `Arc`.
+    pub(crate) fn fork_window(&self) -> Self {
+        let _span = crate::timing::cpu_span("GPU store fork_window");
+        Self::in_domain(
+            self.gpu.clone(),
+            self.default_font,
+            self.default_text_size,
+            Arc::clone(&self.publication),
+        )
+    }
+
+    pub(crate) fn publication_domain(&self) -> &Arc<crate::publication::Domain> {
+        &self.publication
+    }
+
+    pub(crate) fn ensure_publication_registration(&self) {
+        let _ = self
+            .registration
+            .get_or_init(|| self.publication.register_store(self.entries.snapshots.id()));
+    }
+
+    /// Keeps `permit` until the store, and with it the device, is gone.
+    pub(crate) fn holding(mut self, permit: crate::gpu_permit::GpuPermit) -> Self {
+        self.permit = Some(permit);
+        self
+    }
+
+    pub(crate) fn gpu(&self) -> &GpuContext {
+        &self.gpu
+    }
+
+    /// Marks a frame boundary: drops the state of caches whose last
+    /// handle died. Called once per `present`/`screenshot`.
+    pub(crate) fn begin_frame(&self) {
+        self.entries.trim();
+        // Snapshot tiles follow the same rule as textures.
+        self.grids.frame_boundary();
+        // Canonical glass derivatives (D56) not drawn lately.
+        crate::node::canonical_glass_frame_boundary(self.snapshots(), self);
+        // An area's hash slot dies with the area; readings nobody takes
+        // (only tests do) do not pile up.
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        {
+            let mut readings = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
+            let excess = readings.len().saturating_sub(1024);
+            let _ = readings.drain(..excess);
+        }
+        {
+            let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            let excess = changes.len().saturating_sub(1024);
+            let _ = changes.drain(..excess);
+        }
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        self.retained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(crate::stored_view::WeakStoredView::is_alive);
+        crate::timing::prune_stale();
+
+        self.named_f
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frame_boundary();
+        // The filters' intermediates age as derivatives do.
+        if let Some(filters) = self.filters.get() {
+            filters.frame_boundary();
+        }
+    }
+
+    /// The bytes the CSS filters' pools hold between runs. Diagnostics
+    /// only.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn filter_pool_bytes(&self) -> u64 {
+        self.filters
+            .get()
+            .map_or(0, crate::effect::gpu::FilterPipelines::pool_bytes)
+    }
+
+    /// A renderer for recordings, on this store's cache engine (shares
+    /// the glyph atlas and pipelines; owns its own staging belt).
+    pub(crate) fn new_renderer(&self) -> iced_wgpu::Renderer {
+        iced_wgpu::Renderer::new(
+            self.gpu.cache_engine.clone(),
+            self.default_font,
+            self.default_text_size,
+        )
+    }
+
+    /// A renderer for a window (or a headless target), on the engine
+    /// of the presentation format.
+    pub(crate) fn new_window_renderer(&self) -> iced_wgpu::Renderer {
+        iced_wgpu::Renderer::new(
+            self.gpu.engine.clone(),
+            self.default_font,
+            self.default_text_size,
+        )
+    }
+
+    fn create_view(&self, size: Size<u32>) -> crate::stored_view::StoredView {
+        crate::stored_view::StoredView::create(
+            &self.gpu.device,
+            &wgpu::TextureDescriptor {
+                label: Some("iced_texture_cache cache"),
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::CACHE_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        )
+    }
+
+    /// See [`TextureRenderer::hash_area`](super::TextureRenderer::hash_area):
+    /// left on the GPU.
+    pub(crate) fn hash_area(&self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
+        let (view, encoded, size) = {
+            let entries = self.entries.lock();
+            let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                return Some(true);
+            };
+            let (read, encoded) = texture.stored.read().into_parts();
+            (read, encoded, texture.size)
+        };
+        let buffer = Arc::clone(
+            &self
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(slot.id())
+                .or_insert_with(|| {
+                    (
+                        slot.liveness(),
+                        Arc::new(crate::hash_gpu::HashPipeline::slot(&self.gpu.device)),
+                    )
+                })
+                .1,
+        );
+        let pipeline = self
+            .hash
+            .get_or_init(|| crate::hash_gpu::HashPipeline::new(&self.gpu.device));
+        pipeline.run(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &view,
+            size,
+            !encoded && view.texture().format().is_srgb(),
+            slot.id(),
+            &buffer,
+            Arc::clone(&self.readings),
+        );
+        // Deliver whatever readings are ready; never wait.
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        None
+    }
+
+    /// See [`TextureRenderer::compare_textures`](super::TextureRenderer::compare_textures):
+    /// left on the GPU, unless a texture is missing or the sizes or scales
+    /// differ (one store, one format).
+    pub(crate) fn compare(&self, a: &TextureCache, b: &TextureCache, tag: u64) -> Option<bool> {
+        let (va, vb, size) = {
+            let entries = self.entries.lock();
+            let (Some(Entry::Recorded(a)), Some(Entry::Recorded(b))) =
+                (entries.get(&a.id()), entries.get(&b.id()))
+            else {
+                return Some(true);
+            };
+            if a.size != b.size || a.scale_factor.to_bits() != b.scale_factor.to_bits() {
+                return Some(true);
+            }
+            (a.stored.render().clone(), b.stored.render().clone(), a.size)
+        };
+        if va.texture().format() != vb.texture().format() {
+            return Some(true);
+        }
+        let pipeline = self
+            .change
+            .get_or_init(|| crate::change_gpu::ChangePipeline::new(&self.gpu.device));
+        pipeline.run(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &va,
+            &vb,
+            size,
+            tag,
+            Arc::clone(&self.changes),
+        );
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        None
+    }
+
+    /// See [`TextureRenderer::take_changes`](super::TextureRenderer::take_changes):
+    /// delivers what is ready, never waits.
+    pub(crate) fn take_changes(&self) -> Vec<(u64, bool)> {
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The slot buffer of `slot`, if it was ever hashed.
+    pub(crate) fn slot(&self, slot: &TextureCache) -> Option<Arc<wgpu::Buffer>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&slot.id())
+            .map(|(_, buffer)| Arc::clone(buffer))
+    }
+
+    /// Waits for every reading in flight. Tests only.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn settle(&self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// The CPU store's `TinySkiaCacheStore::reduce` on the GPU:
+    /// `shader/reduce.wgsl`, the same bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+    ) -> bool {
+        let size = clamp_size(size);
+        if !self.fits(size) {
+            log::warn!(
+                "skipping GPU reduce: target size {}x{} exceeds max texture dimension {}",
+                size.width,
+                size.height,
+                self.gpu.max_texture_dimension
+            );
+            return false;
+        }
+        self.entries.touch(source.id());
+        let (source_view, source_size, existing) = {
+            let entries = self.entries.lock();
+            let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                return false;
+            };
+            let existing = match entries.get(&target.id()) {
+                Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
+                _ => None,
+            };
+            (texture.stored.clone(), texture.size, existing)
+        };
+        let pipeline = self.reduce.get_or_init(|| {
+            crate::reduce_gpu::ReducePipeline::new(&self.gpu.device, crate::CACHE_FORMAT)
+        });
+        let gate = gate.and_then(|gate| self.slot(gate));
+        let view = pipeline.run_stored(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &source_view,
+            source_size,
+            levels,
+            existing,
+            size,
+            offset,
+            gate.as_deref(),
+        );
+        let mut entries = self.entries.lock();
+        let placement = match entries.get(&target.id()) {
+            Some(Entry::Recorded(texture)) => texture.placement,
+            _ => UNPLACED,
+        };
+        let _ = entries.insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: view,
+                size,
+                scale_factor,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement,
+                read_in: None,
+            }),
+        );
+        drop(entries);
+        target.note_record();
+        true
+    }
+
+    /// Standard mip reduction / level-0 copy for snapshots and multipart
+    /// filter inputs, reusing the batched `reduce_gpu` pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_reduce(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+    ) -> bool {
+        self.snapshot_reduce_clipped(source, target, levels, offset, size, scale_factor, None)
+    }
+
+    /// Level-0 placement (or multi-level mip halving) with an optional
+    /// destination clip rectangle (`[x, y, width, height]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_reduce_clipped(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
+        let size = clamp_size(size);
+        if !self.fits(size) {
+            log::warn!(
+                "skipping GPU snapshot_reduce_clipped: target size {}x{} exceeds max texture dimension {}",
+                size.width,
+                size.height,
+                self.gpu.max_texture_dimension
+            );
+            return false;
+        }
+        self.entries.touch(source.id());
+        let (source_view, source_size, existing) = {
+            let entries = self.entries.lock();
+            let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                return false;
+            };
+            let existing = match entries.get(&target.id()) {
+                Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
+                _ => None,
+            };
+            (texture.stored.clone(), texture.size, existing)
+        };
+        let pipeline = self.reduce.get_or_init(|| {
+            crate::reduce_gpu::ReducePipeline::new(&self.gpu.device, crate::CACHE_FORMAT)
+        });
+        let stored = pipeline.run_stored_clipped(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &source_view,
+            source_size,
+            levels,
+            existing,
+            size,
+            offset,
+            None,
+            clip,
+        );
+        let mut entries = self.entries.lock();
+        let placement = match entries.get(&target.id()) {
+            Some(Entry::Recorded(texture)) => texture.placement,
+            _ => UNPLACED,
+        };
+        let _ = entries.insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored,
+                size,
+                scale_factor,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement,
+                read_in: None,
+            }),
+        );
+        drop(entries);
+        target.note_record();
+        true
+    }
+
+    /// Records into the texture of `cache` (see
+    /// [`TextureRenderer::record`](super::TextureRenderer::record)).
+    /// `run` receives a nested renderer and the texture's viewport, draws
+    /// with it and hands it back.
+    pub(crate) fn record<R: crate::renderer::GpuRecording>(
+        &self,
+        cache: &TextureCache,
+        size: Size<u32>,
+        scale_factor: f32,
+        run: impl FnOnce(iced_wgpu::Renderer, &Viewport) -> R,
+    ) -> Record {
+        let _span = crate::timing::cpu_span("GPU native store record");
+        let size = clamp_size(size);
+        let (generation, invalidated) = cache.take_generation();
+
+        if !fits(size, self.gpu.max_texture_dimension) {
+            self.entries.mark_uncacheable(
+                cache,
+                size,
+                format_args!("{} px device texture limit", self.gpu.max_texture_dimension),
+            );
+            return Record::Uncacheable;
+        }
+
+        // The texture is chosen (or created) before the closure runs but
+        // registered only after `present`, like the CPU path: a panicking
+        // closure must not leave a blank texture recorded as valid.
+        let view = {
+            let _span = crate::timing::cpu_span("GPU record choose or create target");
+            let entries = self.entries.lock();
+            let existing = match entries.get(&cache.id()) {
+                Some(Entry::Recorded(texture)) if texture.recorded_generation == generation => {
+                    Some(texture.recorded())
+                }
+                _ => None,
+            };
+            if !needs_record(existing, size, scale_factor, invalidated) {
+                return Record::Reused;
+            }
+
+            match entries.get(&cache.id()) {
+                Some(Entry::Recorded(texture))
+                    if texture.size == size && texture.scale_factor == scale_factor =>
+                {
+                    self.reusable(texture)
+                        .unwrap_or_else(|| self.create_view(size))
+                }
+                _ => self.create_view(size),
+            }
+        };
+
+        let viewport = Viewport::with_physical_size(size, scale_factor);
+        let recording = self.entries.begin_record(cache.id());
+        if crate::timing::cpu_enabled() {
+            eprintln!(
+                "GPU record metadata: cache={:?} size={size:?} scale={scale_factor}",
+                cache.id()
+            );
+        }
+        let renderer = {
+            let _span = crate::timing::cpu_span("GPU record pool take or new renderer");
+            self.pool.take(|| self.new_renderer())
+        };
+        let renderer = {
+            let _span = crate::timing::cpu_span("GPU record run closure");
+            run(renderer, &viewport)
+        };
+        // `iced_wgpu::Renderer::present` submits and then trims the
+        // shared engine (its API offers no way to skip the trim), so a
+        // nested record trims mid-frame. That only evicts atlas/cache
+        // entries unused since the last trim, which costs re-uploads
+        // solely for apps that re-record every frame.
+        let renderer = {
+            let _span = crate::timing::cpu_span("GPU record finish render");
+            renderer.finish_record(view.render(), &viewport)
+        };
+        {
+            let _span = crate::timing::cpu_span("GPU record pool return");
+            self.pool.return_renderer(renderer);
+        }
+
+        let _commit_span = crate::timing::cpu_span("GPU record publish version");
+        let mut entries = self.entries.lock();
+        let placement = match entries.get(&cache.id()) {
+            Some(Entry::Recorded(texture)) => texture.placement,
+            _ => UNPLACED,
+        };
+        let _ = entries.insert(
+            cache.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: generation,
+                stored: view,
+                size,
+                scale_factor,
+                liveness: cache.liveness(),
+                epoch: next_epoch(),
+                placement,
+                read_in: None,
+            }),
+        );
+        drop(entries);
+        recording.finish();
+        cache.note_record();
+
+        Record::Fresh
+    }
+
+    /// The stored texels of `id`, premultiplied RGBA, read back
+    /// (blocking): `testing::texture_bytes`.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn texture_bytes(&self, id: Id) -> Option<(Size<u32>, Vec<u8>)> {
+        self.transfer_bytes(id)
+            .map(|(size, _, bytes)| (size, bytes))
+    }
+
+    /// Canonical bytes and scale captured from one immutable entry.
+    pub(crate) fn transfer_bytes(&self, id: Id) -> Option<(Size<u32>, f32, Vec<u8>)> {
+        let (view, size, scale) = {
+            match self.entries.lock().get(&id)? {
+                Entry::Recorded(texture) => (
+                    texture.stored.render().clone(),
+                    texture.size,
+                    texture.scale_factor,
+                ),
+                Entry::Uncacheable { .. } => return None,
+            }
+        };
+        let mut bytes = crate::renderer::read_back(&self.gpu, &view, size);
+        if bytes.is_empty() && size.width > 0 && size.height > 0 {
+            return None;
+        }
+        if matches!(
+            view.texture().format(),
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for texel in bytes.chunks_mut(4) {
+                texel.swap(0, 2);
+            }
+        }
+        Some((size, scale, bytes))
+    }
+
+    /// Stages every part of one coherent source version without waiting
+    /// on the UI thread. A shared per-device parked-when-idle pump drives
+    /// map callbacks; only the last callback publishes the complete payload.
+    pub(crate) fn complete_transfer(
+        &self,
+        transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        if textures.is_empty() {
+            return crate::publication::publish(&self.publication, self.snapshots().id(), transfer);
+        }
+        // Bind this readback to each domain that announced these pixels and
+        // still has a foreign reader, before any GPU callbacks can run.
+        let _ =
+            crate::publication::publish(&self.publication, self.snapshots().id(), transfer.clone());
+        let Some(job) = crate::publication::Readback::begin(
+            &self.publication,
+            self.snapshots().id(),
+            &transfer,
+        ) else {
+            return false;
+        };
+        {
+            let mut versions = self
+                .transfer_versions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if versions
+                .get(&transfer.source)
+                .is_some_and(|current| current.covers(&job))
+            {
+                return false;
+            }
+            let _ = versions.insert(transfer.source, Arc::clone(&job));
+        }
+        let recorded: Vec<_> = {
+            let entries = self.entries.lock();
+            let Some(recorded) = textures
+                .iter()
+                .map(|texture| match entries.get(&texture.id()) {
+                    Some(Entry::Recorded(texture)) => Some(ReadbackPart {
+                        view: texture.stored.render().clone(),
+                        size: texture.size,
+                        scale: texture.scale_factor,
+                        format: texture.stored.render().texture().format(),
+                    }),
+                    Some(Entry::Uncacheable { .. }) | None => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                release_readback(&self.transfer_versions, transfer.source, &job);
+                return false;
+            };
+            recorded
+        };
+        self.gpu.transfer_pump.submit_readback(
+            &self.gpu.device,
+            &self.gpu.queue,
+            transfer,
+            job,
+            Arc::clone(&self.transfer_versions),
+            recorded,
+        )
+    }
+
+    /// Imports tagged canonical RGBA bytes into this store's private
+    /// texture namespace, converting between the GPU and software
+    /// premultiplication spaces at this receiver boundary.
+    pub(crate) fn import_transfer_image(
+        &self,
+        image: &crate::TransferImage,
+    ) -> Option<TextureCache> {
+        if image.size.width == 0
+            || image.size.height == 0
+            || !image.scale.is_finite()
+            || image.scale <= 0.0
+            || !self.fits(image.size)
+            || image.bytes.len() != image.size.width as usize * image.size.height as usize * 4
+        {
+            return None;
+        }
+        let target = TextureCache::new();
+        let view = self.create_view(image.size);
+        let bytes = image.bytes_for(crate::WGPU_TRANSFER_ENCODING);
+        self.gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: view.render().texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(image.size.width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: image.size.width,
+                height: image.size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let old = self.entries.lock().insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: view,
+                size: image.size,
+                scale_factor: image.scale,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement: UNPLACED,
+                read_in: None,
+            }),
+        );
+        debug_assert!(old.is_none());
+        target.note_record();
+        Some(target)
+    }
+
+    /// Writes `bytes` (RGBA, rows packed) as the stored texels of `id`'s
+    /// texture: `testing::write_texture_bytes`. `false` when `id` holds
+    /// no texture, or the bytes do not fill it.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn write_texture_bytes(&self, id: Id, bytes: &[u8]) -> bool {
+        let held = match self.entries.lock().get(&id) {
+            Some(Entry::Recorded(texture)) => Some((texture.stored.render().clone(), texture.size)),
+            _ => None,
+        };
+        let Some((view, size)) = held else {
+            return false;
+        };
+        if bytes.len() != size.width as usize * size.height as usize * 4 {
+            return false;
+        }
+        self.gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: view.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// The format of `id`'s texture: `testing::texture_format`.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn texture_format(&self, id: Id) -> Option<wgpu::TextureFormat> {
+        match self.entries.lock().get(&id)? {
+            Entry::Recorded(texture) => Some(texture.stored.render().texture().format()),
+            Entry::Uncacheable { .. } => None,
+        }
+    }
+
+    pub(crate) fn view_and_size(&self, id: Id) -> Option<(Arc<wgpu::TextureView>, Size<u32>)> {
+        self.stored_view_and_size(id)
+            .map(|(stored, size)| (stored.render().clone(), size))
+    }
+
+    pub(crate) fn stored_view_and_size(
+        &self,
+        id: Id,
+    ) -> Option<(crate::stored_view::StoredView, Size<u32>)> {
+        self.entries.touch(id);
+        let frame = self.frame();
+        match self.entries.lock().get_mut(&id)? {
+            Entry::Recorded(texture) => {
+                texture.read_in = Some(frame);
+                Some((texture.stored.clone(), texture.size))
+            }
+            Entry::Uncacheable { .. } => None,
+        }
+    }
+
+    pub(crate) fn read_view_and_size(
+        &self,
+        id: Id,
+    ) -> Option<(crate::stored_view::ReadView, Size<u32>)> {
+        self.stored_view_and_size(id)
+            .map(|(stored, size)| (stored.read(), size))
+    }
+
+    /// Registers an already evaluated immutable glass lattice under a
+    /// node-owned cache token. The view itself is retained (not copied
+    /// or rounded through a store), so a recursive/capturing reader sees
+    /// exactly the F that the graph produced with its published map.
+    pub(crate) fn store_glass_view(
+        &self,
+        target: &TextureCache,
+        view: crate::stored_view::StoredView,
+        size: Size<u32>,
+    ) -> bool {
+        if size.width == 0
+            || size.height == 0
+            || !fits(size, self.gpu.max_texture_dimension)
+            || view.render().texture().format() != crate::CACHE_FORMAT
+        {
+            return false;
+        }
+        let mut entries = self.entries.lock();
+        let _ = entries.insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: view,
+                size,
+                scale_factor: 1.0,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement: UNPLACED,
+                read_in: None,
+            }),
+        );
+        drop(entries);
+        target.note_record();
+        true
+    }
+
+    /// The texture of `id`, if recorded, for a draw that reads it at
+    /// the present: this version is kept for it (see
+    /// [`Self::reusable`]).
+    #[cfg(test)]
+    pub(crate) fn view(&self, id: Id) -> Option<Arc<wgpu::TextureView>> {
+        self.view_and_size(id).map(|(view, _)| view)
+    }
+
+    /// The view of `texture` to record into again in place, unless a
+    /// draw of this frame still reads it at the present: that draw
+    /// keeps its version, and the record writes a new texture
+    /// (`None`), counted and watched until released (see
+    /// [`Self::retained_versions`]). Without this a record later in the
+    /// frame would overwrite what an earlier draw shows: the record is
+    /// submitted at once, the draw only at the present.
+    fn reusable(&self, texture: &WgpuTexture) -> Option<crate::stored_view::StoredView> {
+        let native_owner = self
+            .entries
+            .reader()
+            .sampling
+            .values()
+            .any(|(epoch, _)| *epoch == texture.epoch);
+        if texture.read_in != Some(self.frame()) && !native_owner {
+            return Some(texture.stored.clone());
+        }
+        let _ = self.versions.fetch_add(1, Ordering::Relaxed);
+        self.retained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(texture.stored.downgrade());
+        None
+    }
+
+    pub(crate) fn mark_reader(&self) {
+        self.entries.mark_reader();
+    }
+
+    pub(crate) fn inherit_reader_provenance(&self, source: &TextureCache, target: &TextureCache) {
+        self.entries
+            .set_reader(target.id(), self.reader_derived(source));
+    }
+
+    pub(crate) fn reader_derived(&self, cache: &TextureCache) -> bool {
+        self.entries.reader_derived(cache.id())
+    }
+
+    pub(crate) fn reader_sampling(&self, cache: &TextureCache) -> Option<crate::ReaderSampling> {
+        if let Some(sampling) = self.entries.reader_sampling(cache.id()) {
+            return Some(sampling);
+        }
+        let (view, size) = self.stored_view_and_size(cache.id())?;
+        let held = TextureCache::new();
+        if !self.store_glass_view(&held, view, size) {
+            return None;
+        }
+        let sampling = crate::snapshot::Sampling::filtered(size, vec![(held, (0, 0), size)])?;
+        self.entries
+            .keep_reader_sampling(cache.id(), sampling.clone());
+        Some(sampling)
+    }
+
+    /// Texture versions kept for a draw of the frame they were replaced
+    /// in: how many were ever kept, and how many are still alive. A
+    /// kept version lives until the draws holding it are gone: the
+    /// frame's primitives, dropped when the renderer is next reset,
+    /// and the composite pipeline's binding, trimmed at the next
+    /// present after that.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn retained_versions(&self) -> (u64, usize) {
+        let mut retained = self.retained.lock().unwrap_or_else(PoisonError::into_inner);
+        retained.retain(crate::stored_view::WeakStoredView::is_alive);
+        (self.versions.load(Ordering::Relaxed), retained.len())
+    }
+
+    /// Records where the texture of `id` was just composited, so a pane
+    /// of glass over it can work out which part of it lies underneath.
+    /// `bounds` is in the drawing renderer's coordinates and `transform`
+    /// maps them to its target; see `Entries::note_composited`.
+    pub(crate) fn note_composited(
+        &self,
+        id: Id,
+        bounds: Rectangle,
+        transform: impl Into<Homography>,
+    ) {
+        self.entries.note_composited(id, bounds, transform.into());
+    }
+
+    /// See [`TextureRenderer::note_flattened`](super::TextureRenderer::note_flattened).
+    pub(crate) fn note_flattened(&self, id: Id, surface: Option<Id>) -> bool {
+        self.entries.note_flattened(id, surface)
+    }
+
+    /// See [`TextureRenderer::placement_of`](super::TextureRenderer::placement_of).
+    pub(crate) fn placement_of(&self, id: Id) -> Option<Homography> {
+        let placement = self.entries.source(id)?.placement;
+        (placement != UNPLACED).then_some(placement)
+    }
+
+    /// See `GlassPlaces::placed_within`.
+    pub(crate) fn placed(&self, id: Id) -> Option<PlacedTexture> {
+        self.entries.placed(id)
+    }
+
+    pub(crate) fn records_precede(&self, epoch: u64) -> bool {
+        self.entries.lock().values().all(|entry| match entry {
+            Entry::Recorded(texture) => texture.source().epoch < epoch,
+            Entry::Uncacheable { .. } => true,
+        })
+    }
+
+    /// See [`TextureRenderer::recorded_of`](super::TextureRenderer::recorded_of).
+    pub(crate) fn recorded_of(&self, id: Id) -> Option<(Size<u32>, f32)> {
+        Entries::recorded(&self.entries.lock(), id)
+    }
+
+    /// Named glass source scale captured at the original run boundary.
+    pub(crate) fn glass_source_scale(&self, id: Id) -> Option<f32> {
+        self.entries.source(id).map(|source| source.scale)
+    }
+
+    /// Filters one graph-owned coherent glass picture without registering
+    /// it as an application cache. The returned view is retained by the
+    /// exclusion-keyed graph cache; no root/source readback is involved.
+    pub(crate) fn filter_glass_picture(
+        &self,
+        source: &crate::stored_view::ReadView,
+        source_size: Size<u32>,
+        job: &crate::effect::FilterJob,
+    ) -> Option<crate::stored_view::StoredView> {
+        let pipelines = self.filters.get_or_init(|| {
+            crate::effect::gpu::FilterPipelines::new(
+                &self.gpu.device,
+                &self.gpu.queue,
+                crate::CACHE_FORMAT,
+            )
+        });
+        pipelines.run_stored_read(
+            &self.gpu.device,
+            &self.gpu.queue,
+            source,
+            source_size,
+            job,
+            None,
+        )
+    }
+
+    /// Filters one bounded native input window whose texels occupy an
+    /// explicit rectangle in the job's global lattice. The explicit
+    /// rectangle keeps reductions anchored to the complete picture when
+    /// a multipart backdrop is assembled from several GPU views.
+    pub(crate) fn filter_glass_picture_window(
+        &self,
+        source: &crate::stored_view::ReadView,
+        source_rect: iced_animate::filter::chain::TexelRect,
+        job: &crate::effect::FilterJob,
+    ) -> Option<crate::stored_view::StoredView> {
+        let pipelines = self.filters.get_or_init(|| {
+            crate::effect::gpu::FilterPipelines::new(
+                &self.gpu.device,
+                &self.gpu.queue,
+                crate::CACHE_FORMAT,
+            )
+        });
+        pipelines.run_stored_read_rect(
+            &self.gpu.device,
+            &self.gpu.queue,
+            source,
+            source_rect,
+            job,
+            None,
+        )
+    }
+
+    /// Filters a finite logical cache store that is retained as bounded
+    /// windows rather than one texture. `sample` supplies native cache
+    /// RGBA bytes and may lazily render/read the window containing the
+    /// requested texel.
+    pub(crate) fn filter_streamed_glass_picture(
+        &self,
+        source: iced_animate::filter::chain::TexelRect,
+        job: &crate::effect::FilterJob,
+        sample: impl Fn(i64, i64) -> [u8; 4],
+    ) -> Option<crate::stored_view::StoredView> {
+        let pipelines = self.filters.get_or_init(|| {
+            crate::effect::gpu::FilterPipelines::new(
+                &self.gpu.device,
+                &self.gpu.queue,
+                crate::CACHE_FORMAT,
+            )
+        });
+        pipelines.run_streamed_stored(&self.gpu.device, &self.gpu.queue, source, job, sample)
+    }
+
+    /// See [`TextureRenderer::note_window`](super::TextureRenderer::note_window).
+    pub(crate) fn note_window(&self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        windows.retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        match window {
+            Some(window) => {
+                let _ = windows.insert(cache.id(), (cache.liveness(), window));
+            }
+            None => {
+                let _ = windows.remove(&cache.id());
+            }
+        }
+    }
+
+    /// Notes where the texture of `id` is composited, as a composite of
+    /// it would: see [`TextureRenderer::note_placed`](super::TextureRenderer::note_placed).
+    pub(crate) fn note_placed(&self, id: Id, bounds: Rectangle, to_root: Homography) {
+        self.note_composited(id, bounds, to_root);
+    }
+
+    /// What a pane of glass over `id` reads from the live store: see
+    /// [`GlassRead`].
+    pub(crate) fn glass_read(&self, id: Id) -> Option<GlassRead> {
+        self.entries.glass_read(id, &self.windows)
+    }
+
+    /// See [`TextureRenderer::filter_texture`](super::TextureRenderer::filter_texture):
+    /// `shader/effect.wgsl`, the software store's arithmetic (`effect::gpu`).
+    pub(crate) fn filter(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        job: &crate::effect::FilterJob,
+    ) -> bool {
+        let reader = self.reader_derived(source);
+        let size = clamp_size(job.size());
+        if size != job.size() {
+            return false;
+        }
+        if !self.fits(size) {
+            log::warn!(
+                "skipping GPU filter: target size {}x{} exceeds max texture dimension {}",
+                size.width,
+                size.height,
+                self.gpu.max_texture_dimension
+            );
+            return false;
+        }
+        self.entries.touch(source.id());
+        let (source_view, source_size, existing) = {
+            let entries = self.entries.lock();
+            let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                return false;
+            };
+            let existing = match entries.get(&target.id()) {
+                Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
+                _ => None,
+            };
+            (texture.stored.read(), texture.size, existing)
+        };
+        let pipelines = self.filters.get_or_init(|| {
+            crate::effect::gpu::FilterPipelines::new(
+                &self.gpu.device,
+                &self.gpu.queue,
+                crate::CACHE_FORMAT,
+            )
+        });
+        let Some(view) = pipelines.run_stored_read(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &source_view,
+            source_size,
+            job,
+            existing,
+        ) else {
+            return false;
+        };
+        let mut entries = self.entries.lock();
+        let placement = match entries.get(&target.id()) {
+            Some(Entry::Recorded(texture)) => texture.placement,
+            _ => UNPLACED,
+        };
+        let _ = entries.insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: view,
+                size,
+                scale_factor: job.scale(),
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement,
+                read_in: None,
+            }),
+        );
+        drop(entries);
+        self.entries.set_reader(target.id(), reader);
+        target.note_record();
+        true
+    }
+
+    /// Whether the texture of `id` is freed once a frame passes
+    /// unused: see `Entries::set_evictable`.
+    pub(crate) fn set_evictable(&self, id: Id, evictable: bool) {
+        self.entries.set_evictable(id, evictable);
+    }
+
+    /// Frame boundaries so far.
+    pub(crate) fn frame(&self) -> u64 {
+        self.entries.frame.load(Ordering::Relaxed)
+    }
+
+    /// The store's source snapshots (D22).
+    pub(crate) fn snapshots(&self) -> &crate::SnapshotStore {
+        &self.entries.snapshots
+    }
+
+    /// Whether the store holds a texture of `id`. Diagnostics only.
+    pub(crate) fn holds(&self, id: Id) -> bool {
+        self.entries.lock().contains_key(&id)
+    }
+
+    /// Textures the store is holding. Diagnostics only.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn texture_count(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_frame_prunes_dead_retained_versions_and_caps_changes() {
+        let gpu = iced_test::futures::futures::executor::block_on(async {
+            let _probe = crate::compositor::ProbeLock::acquire_async().await;
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+                flags: crate::compositor::instance_flags(),
+                ..Default::default()
+            });
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .ok()?;
+            crate::compositor::request_gpu(
+                &adapter,
+                crate::compositor::headless_format(),
+                None,
+                iced_graphics::Shell::headless(),
+                "retained prune test",
+            )
+            .await
+            .ok()
+        });
+        let Some(gpu) = gpu else {
+            return;
+        };
+        let store = WgpuCacheStore::new(gpu, Font::DEFAULT, Pixels(16.0));
+        let cache = TextureCache::new();
+        let size = Size::new(4, 4);
+        let record_once = || {
+            let _ = store.record(&cache, size, 1.0, |mut r, viewport| {
+                iced_core::Renderer::reset(&mut r, Rectangle::with_size(viewport.logical_size()));
+                r
+            });
+        };
+        record_once();
+        // Simulate a draw reading this version in the current frame, then
+        // re-recording in the same frame so `reusable()` pushes a weak into `retained`.
+        let kept = store.view(cache.id()).expect("recorded view");
+        cache.invalidate();
+        record_once();
+        assert_eq!(store.retained.lock().unwrap().len(), 1);
+        drop(kept);
+
+        // Push > 1024 entries into `changes` and a dead entry into `windows`.
+        {
+            let mut changes = store.changes.lock().unwrap();
+            for i in 0..1500_u64 {
+                changes.push((i, true));
+            }
+        }
+        {
+            let ephemeral = TextureCache::new();
+            store.note_window(&ephemeral, Some([0.0, 0.0, 1.0, 1.0]));
+            assert_eq!(store.windows.lock().unwrap().len(), 1);
+        }
+
+        // `begin_frame()` must prune dead weaks from `retained` & `windows`
+        // and cap `changes` at 1024 without waiting for `retained_versions()`.
+        store.begin_frame();
+        assert_eq!(
+            store.retained.lock().unwrap().len(),
+            0,
+            "begin_frame must prune dead retained weak views"
+        );
+        assert_eq!(store.changes.lock().unwrap().len(), 1024);
+        assert_eq!(store.windows.lock().unwrap().len(), 0);
+    }
+}

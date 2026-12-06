@@ -5,9 +5,15 @@ use iced_texture_cache::{Composite, Record, TextureCache, TextureRenderer};
 
 use super::Axis;
 
+/// Maximum number of alpha strips issued for each faded edge along an axis.
+///
+/// Caps compositing work to O(1) draw calls per scrollable regardless of DPI or
+/// fade length while staying visually smooth across typical edge fades.
+const MAX_EDGE_BANDS: u32 = 16;
+
 /// Record content once. With fades on both axes, a second viewport-sized cache
 /// applies the vertical mask before the horizontal pass. This keeps composition
-/// linear in the edge lengths instead of building a pixel grid at the corners.
+/// bounded in both axes instead of building a pixel grid at the corners.
 #[allow(clippy::too_many_arguments)]
 fn draw<Renderer: TextureRenderer>(
     renderer: &mut Renderer,
@@ -22,7 +28,13 @@ fn draw<Renderer: TextureRenderer>(
     let Some(visible) = bounds.intersection(viewport) else {
         return;
     };
-    if opacity <= 0.0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+    if !opacity.is_finite()
+        || opacity <= 0.0
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
         return;
     }
     let vertical = edges.top > 0.0 || edges.bottom > 0.0;
@@ -33,6 +45,10 @@ fn draw<Renderer: TextureRenderer>(
     }
 
     let scale = renderer.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        renderer.with_layer(visible, &mut *content);
+        return;
+    }
     let x = (bounds.x * scale).floor();
     let y = (bounds.y * scale).floor();
     let width = ((bounds.x + bounds.width) * scale).ceil() - x;
@@ -94,8 +110,8 @@ fn draw<Renderer: TextureRenderer>(
     );
 }
 
-/// Composite pixel-wide bands with shared physical boundaries and one opaque
-/// middle band. Corners multiply alpha because each axis is applied once.
+/// Composite bounded alpha bands with shared physical-pixel boundaries and one
+/// opaque middle band. Corners multiply alpha because each axis is applied once.
 #[allow(clippy::too_many_arguments)]
 fn composite_axis<Renderer: TextureRenderer>(
     renderer: &mut Renderer,
@@ -112,11 +128,10 @@ fn composite_axis<Renderer: TextureRenderer>(
         Axis::Vertical => (bounds.y, bounds.height, edges.top, edges.bottom),
         Axis::Horizontal => (bounds.x, bounds.width, edges.left, edges.right),
     };
-    let first_pixel = (origin * scale).floor();
-    let pixel_count = (((origin + length) * scale).ceil() - first_pixel) as u32;
     // The renderer's tier as it reads (an automatic `Snap` bilinearly).
     let filter = renderer.read_quality();
-    let mut composite_band = |start: f32, end: f32, alpha: f32| {
+
+    for_each_axis_band(origin, length, near, far, scale, |start, end, alpha| {
         let strip = match axis {
             Axis::Vertical => Rectangle {
                 y: start,
@@ -138,26 +153,107 @@ fn composite_axis<Renderer: TextureRenderer>(
                 Composite::new(filter).opacity(opacity * alpha),
             );
         }
-    };
-    if near == 0.0 && far == 0.0 {
-        composite_band(origin, origin + length, 1.0);
+    });
+}
+
+fn emit_subdivided_pixels(
+    start_px: u32,
+    end_px: u32,
+    max_bands: u32,
+    mut emit: impl FnMut(u32, u32),
+) {
+    let total = end_px.saturating_sub(start_px);
+    if total == 0 {
+        return;
+    }
+    let bands = total.min(max_bands.max(1));
+    for i in 0..bands {
+        let a = start_px + ((u64::from(total) * u64::from(i)) / u64::from(bands)) as u32;
+        let b = start_px + ((u64::from(total) * u64::from(i + 1)) / u64::from(bands)) as u32;
+        if b > a {
+            emit(a, b);
+        }
+    }
+}
+
+fn for_each_axis_band(
+    origin: f32,
+    length: f32,
+    near: f32,
+    far: f32,
+    scale: f32,
+    mut emit: impl FnMut(f32, f32, f32),
+) {
+    if !origin.is_finite()
+        || !length.is_finite()
+        || !scale.is_finite()
+        || length <= 0.0
+        || scale <= 0.0
+    {
+        return;
+    }
+    if near <= 0.0 && far <= 0.0 {
+        emit(origin, origin + length, 1.0);
         return;
     }
 
-    let mut pixel = 0;
-    while pixel < pixel_count {
-        let start = (first_pixel + pixel as f32) / scale;
-        let center = start + 0.5 / scale;
+    let first_pixel = (origin * scale).floor();
+    let pixel_count = (((origin + length) * scale).ceil() - first_pixel).max(0.0) as u32;
+    if pixel_count == 0 {
+        return;
+    }
+
+    let active_start_px =
+        ((origin * scale - first_pixel + 0.5).floor()).clamp(0.0, pixel_count as f32) as u32;
+    let active_end_px = (((origin + length) * scale - first_pixel - 0.5).ceil())
+        .clamp(active_start_px as f32, pixel_count as f32) as u32;
+
+    let start_px = if near > 0.0 { active_start_px } else { 0 };
+    let end_px = if far > 0.0 {
+        active_end_px
+    } else {
+        pixel_count
+    };
+    if start_px >= end_px {
+        return;
+    }
+
+    let mut emit_px_band = |a: u32, b: u32| {
+        let start = (first_pixel + a as f32) / scale;
+        let end = (first_pixel + b as f32) / scale;
+        let center = f32::midpoint(start, end);
         let alpha = edge_alpha(center - origin, origin + length - center, near, far);
-        let end_pixel = if alpha >= 1.0 {
-            (((origin + length - far) * scale - first_pixel).floor() as u32)
-                .max(pixel + 1)
-                .min(pixel_count)
-        } else {
-            pixel + 1
-        };
-        composite_band(start, (first_pixel + end_pixel as f32) / scale, alpha);
-        pixel = end_pixel;
+        if alpha > 0.0 {
+            emit(start, end, alpha);
+        }
+    };
+
+    let near_end_px = if near > 0.0 {
+        (((origin + near) * scale).ceil() - first_pixel).clamp(start_px as f32, end_px as f32)
+            as u32
+    } else {
+        start_px
+    };
+    let far_start_px = if far > 0.0 {
+        (((origin + length - far) * scale).floor() - first_pixel)
+            .clamp(start_px as f32, end_px as f32) as u32
+    } else {
+        end_px
+    };
+
+    if near_end_px <= far_start_px {
+        emit_subdivided_pixels(start_px, near_end_px, MAX_EDGE_BANDS, &mut emit_px_band);
+        if near_end_px < far_start_px {
+            emit_px_band(near_end_px, far_start_px);
+        }
+        emit_subdivided_pixels(far_start_px, end_px, MAX_EDGE_BANDS, &mut emit_px_band);
+    } else {
+        // Fades overlap: split at the peak where near and far ramps meet.
+        let crossover = origin + length * (near / (near + far));
+        let mid_px = ((crossover * scale).round() - first_pixel)
+            .clamp(start_px as f32, end_px as f32) as u32;
+        emit_subdivided_pixels(start_px, mid_px, MAX_EDGE_BANDS, &mut emit_px_band);
+        emit_subdivided_pixels(mid_px, end_px, MAX_EDGE_BANDS, &mut emit_px_band);
     }
 }
 
@@ -399,5 +495,48 @@ mod tests {
             left: 12.0,
         });
         assert_eq!(fade.lengths, Padding::ZERO.left(12));
+    }
+
+    #[test]
+    fn band_count_is_bounded_even_at_huge_fade_lengths_and_hidpi_scales() {
+        let collect = |origin: f32, length: f32, near: f32, far: f32, scale: f32| {
+            let mut bands = Vec::new();
+            for_each_axis_band(origin, length, near, far, scale, |start, end, alpha| {
+                bands.push((start, end, alpha));
+            });
+            bands
+        };
+
+        // Single huge edge at 4x HiDPI (20,000 physical pixels in the fade alone).
+        let single = collect(0.0, 10_000.0, 5_000.0, 0.0, 4.0);
+        assert!(
+            single.len() <= (MAX_EDGE_BANDS + 1) as usize,
+            "single-edge fade emitted {} bands",
+            single.len()
+        );
+        assert!(single.len() >= 2);
+        for pair in single.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-4, "gap between bands");
+            assert!(pair[1].2 >= pair[0].2, "alpha must ramp monotonically");
+        }
+
+        // Two huge non-overlapping edges at 4x HiDPI.
+        let both = collect(0.0, 20_000.0, 5_000.0, 5_000.0, 4.0);
+        assert!(
+            both.len() <= (2 * MAX_EDGE_BANDS + 1) as usize,
+            "double-edge fade emitted {} bands",
+            both.len()
+        );
+
+        // Overlapping huge fades on a small viewport at 4x HiDPI.
+        let overlap = collect(10.0, 200.0, 5_000.0, 5_000.0, 4.0);
+        assert!(
+            overlap.len() <= (2 * MAX_EDGE_BANDS) as usize,
+            "overlapping fade emitted {} bands",
+            overlap.len()
+        );
+        for pair in overlap.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-4, "gap in overlap");
+        }
     }
 }

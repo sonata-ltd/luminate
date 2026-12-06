@@ -6,31 +6,21 @@ keywords = ["iced", "gui", "wgpu", "cache", "texture"]
 categories = ["gui", "graphics", "rendering"]
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+rust-version.workspace = true
+license = "LGPL-2.1-or-later AND MIT"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# Cargo removes path-only dev-dependencies from release manifests. Keep the
-# examples and suites using the workspace reference crates in the checkout.
+build = false
+# Cargo removes path-only dev-dependencies from release manifests. Keep
+# examples and workspace-only test fixtures in the checkout.
 exclude = [
     "*.orig",
     "*.rej",
     "*~",
     "examples/**",
     "build.rs",
-    "src/snapshot_quality_tests.rs",
-    "src/snapshot_quality_perimeter_tests.rs",
-    "src/snapshot_quality_baselines.tsv",
-    "tests/backdrop.rs",
-    "tests/backend.rs",
-    "tests/filters.rs",
-    "tests/frosted_compat.rs",
     "tests/data/frosted_compat/**",
-    "tests/gradient_evidence.rs",
-    "tests/gradient_storage.rs",
-    "tests/named_group.rs",
-    "tests/transform.rs",
-    "tests/transform3d.rs",
 ]
 
 [lints]
@@ -40,9 +30,7 @@ workspace = true
 iced_core.workspace = true
 iced_graphics.workspace = true
 iced_renderer.workspace = true
-iced_widget.workspace = true
-# Waking windows when a gradient pipeline built in the background is ready
-# (`gradient::wake`: a `Task`'s `RedrawAll`, a `Subscription`).
+# Waking windows when a published texture is ready (`publication`: a `Task`'s `RedrawAll`).
 iced_runtime.workspace = true
 iced_wgpu = { workspace = true, optional = true }
 iced_tiny_skia = { workspace = true, optional = true }
@@ -55,14 +43,11 @@ softbuffer = { version = "0.4", default-features = false, optional = true }
 iced_animate.workspace = true
 log.workspace = true
 rayon = "1.12"
-# D71's exact geometry and coverage core (`coverage`): exact rationals for the
-# certified tiers (already in Cargo.lock through image's dependencies).
-num-bigint = "=0.4.8"
-num-rational = "=0.4.2"
-num-traits = "0.2"
-num-integer = "0.1"
 
 [dev-dependencies]
+# Integration tests and examples opt into white-box testing hooks; normal
+# library/production builds never enable `internal-testing`.
+iced_texture_cache = { workspace = true, features = ["internal-testing"] }
 # The redraw tests locate iced_winit's source in Cargo metadata for the test target.
 serde_json = "1"
 target-triple = "1"
@@ -86,12 +71,6 @@ naga = { version = "27", features = ["wgsl-in", "spv-out"] }
 # surface-format choice.
 env_logger = "0.11"
 luminate_examples_support = { workspace = true, features = ["texture"] }
-# The independent f64 reference the gradient evidence tests measure against.
-gradient_reference.workspace = true
-# And the filter tests'.
-filter_reference.workspace = true
-# And D71's exact coverage reference (the `coverage` core's tests).
-coverage_reference.workspace = true
 
 [features]
 default = ["wgpu", "tiny-skia", "crisp", "x11", "wayland"]
@@ -105,9 +84,10 @@ wgpu = ["dep:iced_wgpu", "dep:wgpu", "dep:bytemuck", "iced_renderer/wgpu", "iced
 tiny-skia = ["dep:iced_tiny_skia", "dep:tiny-skia", "dep:softbuffer", "dep:bytemuck", "iced_renderer/tiny-skia", "iced_tiny_skia/image", "iced_tiny_skia/geometry", "iced_animate/tiny-skia"]
 # Pass-throughs.
 crisp = ["iced_core/crisp"]
-# There is no `web-colors` pass-through: the crate's colour contract is
-# gamma-correct linear colour only, and iced's `web-colors` must be off in
-# the application's own `iced` line (see the README's "Colour").
+# `web-colors` is not enabled by default (gamma-correct linear colour is the
+# default), but if another crate enables `iced/web-colors` via Cargo feature
+# unification, `CACHE_FORMAT` and the wgpu renderer automatically adapt to
+# `Rgba8Unorm` / sRGB encoding to match `iced_wgpu`.
 x11 = ["iced_renderer/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
 wayland = ["iced_renderer/wayland", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
 image = ["iced_renderer/image"]
@@ -116,6 +96,9 @@ canvas = ["iced_renderer/geometry", "iced_animate/geometry"]
 # Enables wgpu's validation layers (`InstanceFlags::debugging()`), like iced's
 # feature of the same name.
 strict-assertions = ["iced_renderer/strict-assertions"]
+# Opt-in white-box testing hooks (`testing` module, `Layer::test_resolution`,
+# and thread-local diagnostic toggles). Never enabled in default/production builds.
+internal-testing = []
 
 [package.metadata.docs.rs]
 features = ["wgpu", "tiny-skia", "image", "svg", "canvas"]

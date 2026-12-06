@@ -4,7 +4,7 @@
 use iced_core::{Point, Rectangle, Size};
 
 use super::cubic::Cubic;
-use super::data::{PathData, Subpath};
+use super::data::{MAX_PATH_SEGMENTS, PathData, Subpath};
 
 /// Closed subpaths with more nodes than this try rotations on a stride, so
 /// matching stays near-linear in the size of the path.
@@ -193,26 +193,78 @@ fn match_pair(a: &Subpath, b: &Subpath) -> Matched {
     }
 }
 
-/// Splits the longest segment in half by length until there are `n`.
+/// Subdivides `segments` to `n` pieces (capped at [`MAX_PATH_SEGMENTS`]) in
+/// `O(n)` time into a fresh vector, allocating splits proportionally to
+/// segment arc length so the new nodes fall evenly without quadratic
+/// `Vec::insert` shifting.
 fn subdivide_to(segments: &[Cubic], n: usize) -> Vec<Cubic> {
-    let mut out = segments.to_vec();
-    let mut lengths: Vec<f32> = out.iter().map(Cubic::length).collect();
-
-    while out.len() < n {
-        let (longest, _) = lengths
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .expect("a subpath has at least one segment");
-        let (left, right) = out[longest].split(out[longest].half_length_t());
-
-        out[longest] = left;
-        out.insert(longest + 1, right);
-        lengths[longest] = left.length();
-        lengths.insert(longest + 1, right.length());
+    let m = segments.len();
+    let target = n.min(MAX_PATH_SEGMENTS);
+    if m == 0 || target <= m {
+        return segments.to_vec();
     }
 
+    let lengths: Vec<f32> = segments.iter().map(Cubic::length).collect();
+    let total: f64 = lengths.iter().map(|&l| f64::from(l)).sum();
+    let extra = target - m;
+    let mut counts = vec![1_usize; m];
+
+    if total > 0.0 {
+        let mut remaining = extra;
+        for (count, &len) in counts.iter_mut().zip(&lengths) {
+            let share = ((f64::from(len) / total) * extra as f64).floor() as usize;
+            let add = share.min(remaining);
+            *count += add;
+            remaining -= add;
+        }
+        if remaining >= m {
+            let uniform = remaining / m;
+            for count in &mut counts {
+                *count += uniform;
+            }
+            remaining %= m;
+        }
+        if remaining > 0 {
+            let mut order: Vec<usize> = (0..m).collect();
+            let piece_len = |i: usize| f64::from(lengths[i]) / counts[i] as f64;
+            let cmp =
+                |&a: &usize, &b: &usize| piece_len(b).total_cmp(&piece_len(a)).then(b.cmp(&a));
+            if remaining < m {
+                order.select_nth_unstable_by(remaining - 1, cmp);
+            }
+            for &idx in &order[..remaining] {
+                counts[idx] += 1;
+            }
+        }
+    } else {
+        let base = extra / m;
+        let rem = extra % m;
+        for (i, count) in counts.iter_mut().enumerate() {
+            *count += base + usize::from(i < rem);
+        }
+    }
+
+    let mut out = Vec::with_capacity(target);
+    for (&segment, count) in segments.iter().zip(counts) {
+        split_into(segment, count, &mut out);
+    }
+    debug_assert_eq!(out.len(), target);
     out
+}
+
+/// Recursively splits `cubic` into `count` equal-arc-length pieces by binary
+/// de Casteljau subdivision (`O(count)` splits, `O(log count)` stack depth).
+fn split_into(cubic: Cubic, count: usize, out: &mut Vec<Cubic>) {
+    if count <= 1 {
+        out.push(cubic);
+        return;
+    }
+    let left_count = count / 2;
+    let right_count = count - left_count;
+    let fraction = left_count as f32 / count as f32;
+    let (left, right) = cubic.split(cubic.fraction_length_t(fraction));
+    split_into(left, left_count, out);
+    split_into(right, right_count, out);
 }
 
 /// A pair matched in structure, its alignment still an open choice.
@@ -855,5 +907,69 @@ mod tests {
                 "room for the mid-flight speed above"
             );
         };
+    }
+
+    #[test]
+    fn subdivide_to_preserves_geometry_in_linear_time_and_respects_budget() {
+        use crate::path::ArcLength;
+        use crate::path::data::{MAX_PATH_SEGMENTS, Subpath};
+
+        // Curve with mixed straight and bent segments of unequal lengths.
+        let original = PathData::builder()
+            .move_to(Point::new(0.0, 0.0))
+            .cubic_to(
+                Point::new(0.0, 80.0),
+                Point::new(100.0, 80.0),
+                Point::new(100.0, 0.0),
+            )
+            .line_to(Point::new(120.0, 0.0))
+            .line_to(Point::new(120.0, 40.0))
+            .build()
+            .unwrap();
+        let orig_len = ArcLength::new(&original);
+
+        // Subdivide to 10,000 segments in O(N) — would be ~10^8 shifts under O(N^2).
+        let subdivided_segs = super::subdivide_to(&original.subpaths[0].segments, 10_000);
+        assert_eq!(subdivided_segs.len(), 10_000);
+
+        // Continuous chain from start to end.
+        assert_eq!(subdivided_segs[0].p0, original.subpaths[0].segments[0].p0);
+        assert_eq!(
+            subdivided_segs.last().unwrap().p3,
+            original.subpaths[0].segments.last().unwrap().p3
+        );
+        for pair in subdivided_segs.windows(2) {
+            assert!(
+                pair[0].p3.distance(pair[1].p0) < 1e-4,
+                "gap between {:?} and {:?}",
+                pair[0].p3,
+                pair[1].p0
+            );
+        }
+
+        let subdivided = PathData::from_subpaths_unchecked(vec![Subpath {
+            segments: subdivided_segs,
+            closed: false,
+        }]);
+        let sub_len = ArcLength::new(&subdivided);
+        assert!(
+            (orig_len.length() - sub_len.length()).abs() < 0.25,
+            "arc length drifted: {} vs {}",
+            orig_len.length(),
+            sub_len.length()
+        );
+        for k in 0..=40 {
+            let u = k as f32 / 40.0;
+            let p_orig = orig_len.point_at(&original, u);
+            let p_sub = sub_len.point_at(&subdivided, u);
+            assert!(
+                p_orig.distance(p_sub) < 0.2,
+                "geometry drifted at u={u}: {p_orig:?} vs {p_sub:?}"
+            );
+        }
+
+        // Requesting past MAX_PATH_SEGMENTS caps cleanly at MAX_PATH_SEGMENTS.
+        let capped = super::subdivide_to(&original.subpaths[0].segments, MAX_PATH_SEGMENTS + 500);
+        assert_eq!(capped.len(), MAX_PATH_SEGMENTS);
     }
 }

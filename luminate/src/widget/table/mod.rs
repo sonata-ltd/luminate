@@ -23,6 +23,35 @@ use crate::{Element, Theme};
 
 pub use style::{Catalog, Status, Style, StyleFn};
 
+const DEFAULT_ROW_HEIGHT: f32 = 32.0;
+const DEFAULT_HEADER_HEIGHT: f32 = 28.0;
+const DEFAULT_CELL_PADDING_X: f32 = 8.0;
+
+pub(super) fn sanitize_row_height(height: f32) -> f32 {
+    if height.is_finite() {
+        height.max(1.0)
+    } else {
+        DEFAULT_ROW_HEIGHT
+    }
+}
+
+pub(super) fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn sanitize_padding(padding: Padding) -> Padding {
+    Padding {
+        top: sanitize_non_negative(padding.top),
+        right: sanitize_non_negative(padding.right),
+        bottom: sanitize_non_negative(padding.bottom),
+        left: sanitize_non_negative(padding.left),
+    }
+}
+
 /// A table column: a header and a function that builds the cell of a row.
 pub struct Column<'a, T, Message> {
     header: Element<'a, Message>,
@@ -112,9 +141,9 @@ pub fn table<'a, T, Message>(
         placeholder: None,
         width: Length::Fill,
         height: Length::Shrink,
-        row_height: 32.0,
-        header_height: 28.0,
-        cell_padding_x: 8.0,
+        row_height: DEFAULT_ROW_HEIGHT,
+        header_height: DEFAULT_HEADER_HEIGHT,
+        cell_padding_x: DEFAULT_CELL_PADDING_X,
         inset: Padding::default(),
         indicator: Some(pick_indicator::Metrics::default()),
         striped: false,
@@ -196,30 +225,33 @@ impl<'a, T, Message> Table<'a, T, Message> {
     }
 
     /// Height of a row. The same for all rows, which virtualization needs.
+    /// Non-positive values are clamped to `1.0`; non-finite values fall back to the default.
     #[must_use]
     pub fn row_height(mut self, height: f32) -> Self {
-        self.row_height = height;
+        self.row_height = sanitize_row_height(height);
         self
     }
 
     /// Height of the header.
+    /// Negative or non-finite values are clamped to `0.0`.
     #[must_use]
     pub fn header_height(mut self, height: f32) -> Self {
-        self.header_height = height;
+        self.header_height = sanitize_non_negative(height);
         self
     }
 
     /// Horizontal padding of a cell.
+    /// Negative or non-finite values are clamped to `0.0`.
     #[must_use]
     pub fn cell_padding_x(mut self, padding: f32) -> Self {
-        self.cell_padding_x = padding;
+        self.cell_padding_x = sanitize_non_negative(padding);
         self
     }
 
     /// Padding between the table edge and its rows.
     #[must_use]
     pub fn inset(mut self, inset: impl Into<Padding>) -> Self {
-        self.inset = inset.into();
+        self.inset = sanitize_padding(inset.into());
         self
     }
 

@@ -31,6 +31,11 @@ use iced_core::Rectangle;
 /// `2^24`, and `pixel − L` stays exact in `f32` below `2^22` (D53's limit).
 const ANCHOR_LIMIT: f64 = 8_388_608.0; // 2^23
 
+/// Translation-invariant operands of a [`ReadMap`] relative to an integer
+/// device origin: `(h_bits, rel_anchor, source_anchor, limit_bits, is_copy)`.
+#[cfg(feature = "wgpu")]
+pub(crate) type TranslationInvariantKey = ([u32; 9], [i64; 2], (i64, i64), u32, bool);
+
 /// A homography in `f64`, row-major: `x' = (h0·x + h1·y + h2) / w`,
 /// `y' = (h3·x + h4·y + h5) / w`, `w = h6·x + h7·y + h8`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,121 +157,18 @@ pub(crate) struct ReadMap {
     copy: bool,
 }
 
-/// One visible projective footprint for R2-F. `points` is the projected
-/// source polygon; `sum` and `det2` are the explicitly defined LOD metrics.
-/// A clipped near-eye footprint may have more than four vertices.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AreaFootprint {
-    pub(crate) points: Vec<[f32; 2]>,
-    pub(crate) sum: f32,
-    pub(crate) det2: f32,
-    pub(crate) visible_fraction: f32,
-    pub(crate) domain: AreaDomain,
-}
-
-/// Projection domain of one destination lattice square. A nonsingular
-/// homography which crosses inverse `w=0` covers an unbounded source area;
-/// against a finite logical snapshot with transparent exterior its exact
-/// area mean is therefore transparent. This is distinct from a square with
-/// no point in front of the eye and from invalid/degenerate arithmetic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AreaDomain {
-    Finite,
-    NoFront,
-    Unbounded,
-}
-
-#[derive(Clone, Copy)]
-struct FootprintVertex {
-    lattice: [f32; 2],
-    value: [f32; 3],
-}
-
-fn clip_footprint(input: Vec<FootprintVertex>, edge: f32, greater: bool) -> Vec<FootprintVertex> {
-    let inside = |v: FootprintVertex| {
-        if greater {
-            v.value[2] >= edge
-        } else {
-            v.value[2] <= edge
-        }
-    };
-    let mut out = Vec::with_capacity(input.len() + 1);
-    let Some(mut previous) = input.last().copied() else {
-        return out;
-    };
-    let mut previous_in = inside(previous);
-    for current in input {
-        let current_in = inside(current);
-        if current_in != previous_in {
-            let t = (edge - previous.value[2]) / (current.value[2] - previous.value[2]);
-            out.push(FootprintVertex {
-                lattice: std::array::from_fn(|i| {
-                    previous.lattice[i] + t * (current.lattice[i] - previous.lattice[i])
-                }),
-                value: [
-                    previous.value[0] + t * (current.value[0] - previous.value[0]),
-                    previous.value[1] + t * (current.value[1] - previous.value[1]),
-                    edge,
-                ],
-            });
-        }
-        if current_in {
-            out.push(current);
-        }
-        previous = current;
-        previous_in = current_in;
-    }
-    out
-}
-
-fn projected_footprint(polygon: &[FootprintVertex], source: (i64, i64)) -> Option<AreaFootprint> {
-    let lattice: Vec<_> = polygon.iter().map(|v| v.lattice).collect();
-    let points: Vec<_> = polygon
-        .iter()
-        .map(|v| {
-            [
-                source.0 as f32 + v.value[0] / v.value[2],
-                source.1 as f32 + v.value[1] / v.value[2],
-            ]
-        })
-        .collect();
-    let lattice_area = rebased_area(&lattice);
-    let projected_area = rebased_area(&points);
-    if !(lattice_area > 0.0 && projected_area.is_finite()) {
-        return None;
-    }
-    let mut maximum = 0.0_f32;
-    for index in 0..points.len() {
-        let next = (index + 1) % points.len();
-        let dl = [
-            lattice[next][0] - lattice[index][0],
-            lattice[next][1] - lattice[index][1],
-        ];
-        let dp = [
-            points[next][0] - points[index][0],
-            points[next][1] - points[index][1],
-        ];
-        let l2 = dl[0] * dl[0] + dl[1] * dl[1];
-        if l2 > 0.0 {
-            maximum = maximum.max((dp[0] * dp[0] + dp[1] * dp[1]) / l2);
-        }
-    }
-    if !(maximum > 0.0 && maximum.is_finite()) {
-        return None;
-    }
-    let determinant = projected_area / lattice_area;
-    let det2 = determinant * determinant;
-    let sum = maximum + det2 / maximum;
-    (sum.is_finite() && det2.is_finite()).then_some(AreaFootprint {
-        points,
-        sum,
-        det2,
-        visible_fraction: lattice_area,
-        domain: AreaDomain::Finite,
-    })
-}
-
 impl ReadMap {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for v in self.h {
+            crate::node::hash_f32(v, hasher);
+        }
+        self.anchor.hash(hasher);
+        self.source.hash(hasher);
+        crate::node::hash_f32(self.limit, hasher);
+        self.copy.hash(hasher);
+    }
+
     /// The read of a texel grid spanning `layer` (local units) with
     /// `texels` texels a side, drawn through `to_device` (local units to the
     /// device pixels of the target's grid, in `f64` from the scene's own
@@ -418,9 +320,28 @@ impl ReadMap {
     }
 
     /// Whether each pixel reads one texel alone, exactly (D52.3).
-    #[cfg(test)]
     pub(crate) fn copies(&self) -> bool {
         self.copy
+    }
+
+    /// Translation-invariant operands of a [`ReadMap`] relative to an integer
+    /// device origin.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn translation_invariant_key(
+        &self,
+        origin: (i32, i32),
+    ) -> Option<TranslationInvariantKey> {
+        let rel = [
+            i64::from(origin.0).checked_sub(self.anchor.0)?,
+            i64::from(origin.1).checked_sub(self.anchor.1)?,
+        ];
+        Some((
+            self.h.map(f32::to_bits),
+            rel,
+            self.source,
+            self.limit.to_bits(),
+            self.copy,
+        ))
     }
 
     /// The texel coordinate in the layer's grid that the device pixel
@@ -433,10 +354,7 @@ impl ReadMap {
         self.eval_at(pixel, (0.5, 0.5))
     }
 
-    /// The source-grid point at one offset in `pixel`'s unit square. R2-F
-    /// evaluates `(0,0)`, `(1,0)`, `(1,1)`, `(0,1)` with this exact same
-    /// guarded sequence; neighbouring pixels therefore share identical
-    /// footprint corners.
+    /// The source-grid point at one offset in `pixel`'s unit square.
     #[allow(clippy::cast_precision_loss)] // within 2^22: exact
     #[allow(clippy::many_single_char_names)]
     pub(crate) fn eval_at(&self, pixel: (i64, i64), offset: (f32, f32)) -> Option<(f32, f32)> {
@@ -458,129 +376,6 @@ impl ReadMap {
         Some((self.source.0 as f32 + u, self.source.1 as f32 + v))
     }
 
-    /// Four source-grid corners of one destination pixel, in clockwise
-    /// order. `None` when any corner is behind the eye; the clipped
-    /// projective-footprint path handles mixed-front pixels separately.
-    pub(crate) fn footprint(&self, pixel: (i64, i64)) -> Option<[[f32; 2]; 4]> {
-        let point = |offset| self.eval_at(pixel, offset).map(|(x, y)| [x, y]);
-        Some([
-            point((0.0, 0.0))?,
-            point((1.0, 0.0))?,
-            point((1.0, 1.0))?,
-            point((0.0, 1.0))?,
-        ])
-    }
-
-    /// The visible source polygon of a destination lattice square. Fully
-    /// visible quads retain the original mid-edge LOD arithmetic exactly.
-    /// A square crossing the authored near cut is clipped in destination
-    /// lattice space before projection. Its LOD proxy is explicit: the
-    /// greatest projected edge stretch supplies `sigma_max²`, while the
-    /// projected/lattice area ratio supplies the determinant; the other
-    /// singular value follows from their product. This is the explicit
-    /// clipped-footprint quality proxy (not a bound on every interior
-    /// Jacobian) and is shared literally with `snapshot_area.wgsl`.
-    pub(crate) fn area_footprint(&self, pixel: (i64, i64)) -> Option<AreaFootprint> {
-        if self.limit == 0.0 {
-            let points = self.footprint(pixel)?;
-            let (sum, det2) = footprint_metrics(points);
-            return Some(AreaFootprint {
-                points: points.into(),
-                sum,
-                det2,
-                visible_fraction: 1.0,
-                domain: AreaDomain::Finite,
-            });
-        }
-        let raw = |offset: (f32, f32)| {
-            let h = self.h;
-            let x = (pixel.0 - self.anchor.0) as f32 + offset.0;
-            let y = (pixel.1 - self.anchor.1) as f32 + offset.1;
-            FootprintVertex {
-                lattice: [offset.0, offset.1],
-                value: [
-                    (h[0] * x + h[1] * y) + h[2],
-                    (h[3] * x + h[4] * y) + h[5],
-                    (h[6] * x + h[7] * y) + h[8],
-                ],
-            }
-        };
-        let mut polygon = vec![
-            raw((0.0, 0.0)),
-            raw((1.0, 0.0)),
-            raw((1.0, 1.0)),
-            raw((0.0, 1.0)),
-        ];
-        if polygon
-            .iter()
-            .all(|vertex| vertex.value[2] > 0.0 && vertex.value[2] <= self.limit)
-        {
-            let points: Vec<_> = polygon
-                .iter()
-                .map(|v| {
-                    [
-                        self.source.0 as f32 + v.value[0] / v.value[2],
-                        self.source.1 as f32 + v.value[1] / v.value[2],
-                    ]
-                })
-                .collect();
-            let corners: [[f32; 2]; 4] = points.clone().try_into().ok()?;
-            let (sum, det2) = footprint_metrics(corners);
-            return Some(AreaFootprint {
-                points,
-                sum,
-                det2,
-                visible_fraction: 1.0,
-                domain: AreaDomain::Finite,
-            });
-        }
-        let any_front = polygon.iter().any(|vertex| vertex.value[2] > 0.0);
-        if !any_front {
-            return Some(AreaFootprint {
-                points: Vec::new(),
-                sum: 0.0,
-                det2: 0.0,
-                visible_fraction: 0.0,
-                domain: AreaDomain::NoFront,
-            });
-        }
-        if polygon.iter().any(|vertex| vertex.value[2] <= 0.0) {
-            // For a nonsingular projective map, approaching inverse w=0
-            // sends the projected footprint to infinity. A finite logical
-            // source with transparent exterior has exact mean zero over
-            // that unbounded area. Reject a degenerate test-only map rather
-            // than assigning that proof to it.
-            let h = self.h;
-            let determinant = (h[0] * (h[4] * h[8] - h[5] * h[7])
-                - h[1] * (h[3] * h[8] - h[5] * h[6]))
-                + h[2] * (h[3] * h[7] - h[4] * h[6]);
-            if determinant == 0.0 || !determinant.is_finite() {
-                return None;
-            }
-            return Some(AreaFootprint {
-                points: Vec::new(),
-                sum: 0.0,
-                det2: 0.0,
-                visible_fraction: 0.0,
-                domain: AreaDomain::Unbounded,
-            });
-        }
-        // The authored forward near plane is the sole finite cut. In the
-        // normalised inverse map it is the upper bound `limit`; there is no
-        // invented reciprocal lower epsilon.
-        polygon = clip_footprint(polygon, self.limit, false);
-        if polygon.len() < 3 {
-            return Some(AreaFootprint {
-                points: Vec::new(),
-                sum: 0.0,
-                det2: 0.0,
-                visible_fraction: 0.0,
-                domain: AreaDomain::NoFront,
-            });
-        }
-        projected_footprint(&polygon, self.source)
-    }
-
     /// The shader's four `read_*` rows (`composite.wgsl`): `H′` by rows
     /// with `L` in the first two `w`s, then `U`, the guard's zero, and
     /// `1` to read through it (`2` for a copy).
@@ -594,25 +389,6 @@ impl ReadMap {
             [h[6], h[7], h[8], if self.copy { 2.0 } else { 1.0 }],
             [self.source.0 as f32, self.source.1 as f32, 0.0, self.limit],
         ]
-    }
-
-    /// Preserve integer lattice/source anchors for canonical AREA geometry;
-    /// transport uniforms intentionally narrow them only at the GPU boundary.
-    pub(crate) fn area_input(
-        &self,
-        pixel: (i64, i64),
-        logical: iced_core::Size<u32>,
-    ) -> Option<crate::snapshot_stencil::Input> {
-        Some(crate::snapshot_stencil::Input {
-            h: self.h,
-            pixel: [
-                pixel.0.checked_sub(self.anchor.0)?,
-                pixel.1.checked_sub(self.anchor.1)?,
-            ],
-            source: [self.source.0, self.source.1],
-            near: self.limit,
-            logical: [logical.width, logical.height],
-        })
     }
 
     /// Recover the exact read object carried by the GPU sample parameters,
@@ -630,37 +406,6 @@ impl ReadMap {
             copy: rows[2][3] == 2.0,
         }
     }
-}
-
-fn rebased_area(points: &[[f32; 2]]) -> f32 {
-    let Some(origin) = points.first().copied() else {
-        return 0.0;
-    };
-    let mut twice = 0.0;
-    for index in 0..points.len() {
-        let a = [points[index][0] - origin[0], points[index][1] - origin[1]];
-        let b = [
-            points[(index + 1) % points.len()][0] - origin[0],
-            points[(index + 1) % points.len()][1] - origin[1],
-        ];
-        twice += a[0] * b[1] - a[1] * b[0];
-    }
-    twice.abs() * 0.5
-}
-
-fn footprint_metrics(corners: [[f32; 2]; 4]) -> (f32, f32) {
-    let half = |a: f32, b: f32, c: f32, d: f32| ((a + b) - (c + d)) * 0.5;
-    let e1 = [
-        half(corners[1][0], corners[2][0], corners[0][0], corners[3][0]),
-        half(corners[1][1], corners[2][1], corners[0][1], corners[3][1]),
-    ];
-    let e2 = [
-        half(corners[3][0], corners[2][0], corners[0][0], corners[1][0]),
-        half(corners[3][1], corners[2][1], corners[0][1], corners[1][1]),
-    ];
-    let sum = ((e1[0] * e1[0] + e1[1] * e1[1]) + e2[0] * e2[0]) + e2[1] * e2[1];
-    let determinant = e1[0] * e2[1] - e1[1] * e2[0];
-    (sum, determinant * determinant)
 }
 
 /// `value`'s floor, held within the anchors' range.
@@ -715,10 +460,6 @@ mod tests {
         );
         let layer = Rectangle::with_size(Size::new(262., 260.));
         let read = ReadMap::new(map, layer, (262., 260.)).unwrap();
-        assert_eq!(
-            read.area_footprint((80, 10)).unwrap().visible_fraction,
-            0.125
-        );
         // The previous intermediate f32 normalization changes the map.
         let old = ReadMap::new(
             Map64::from_homography(matrix.flatten()),
@@ -726,10 +467,8 @@ mod tests {
             (262., 260.),
         )
         .unwrap();
-        assert_ne!(
-            old.area_footprint((80, 10)).unwrap().visible_fraction,
-            0.125
-        );
+        assert_ne!(read, old);
+        assert_ne!(read.eval((80, 10)), old.eval((80, 10)));
         assert_eq!(read.eval((80, 10)), read.eval_at((80, 10), (0.5, 0.5)));
     }
 
@@ -829,80 +568,5 @@ mod tests {
         }
         // Device x past 1/0.0005·… maps behind: the inverse's w is negative.
         assert!(read.eval((-1_000_000, 20)).is_none());
-    }
-
-    #[test]
-    fn near_eye_square_is_clipped_before_projection() {
-        let read = ReadMap {
-            h: [4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 1.0, 0.5],
-            anchor: (0, 0),
-            source: (0, 0),
-            limit: 1.75,
-            copy: false,
-        };
-        let footprint = read.area_footprint((0, 0)).unwrap();
-        assert_eq!(footprint.domain, AreaDomain::Finite);
-        assert!(
-            footprint.points.len() > 4,
-            "a diagonal near cut is not a four-corner footprint"
-        );
-        assert!(
-            footprint
-                .points
-                .iter()
-                .flatten()
-                .all(|value| value.is_finite())
-        );
-        assert!(footprint.visible_fraction > 0.0 && footprint.visible_fraction < 1.0);
-        assert!(
-            matches!(
-                crate::snapshot_mip::choose_metrics(footprint.sum, footprint.det2),
-                crate::snapshot_mip::FootprintLevels::Minified(_)
-            ),
-            "the finite clipped footprint has an explicit R2-F LOD"
-        );
-    }
-
-    #[test]
-    fn inverse_eye_crossing_and_touch_are_explicit_unbounded_area() {
-        let read = |h| ReadMap {
-            h,
-            anchor: (0, 0),
-            source: (0, 0),
-            limit: 4.0,
-            copy: false,
-        };
-        let crossing = read([4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, -0.5]);
-        assert_eq!(
-            crossing.area_footprint((0, 0)).unwrap().domain,
-            AreaDomain::Unbounded
-        );
-        let touching = read([4.0, 0.0, 1.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0]);
-        assert_eq!(
-            touching.area_footprint((0, 0)).unwrap().domain,
-            AreaDomain::Unbounded
-        );
-        let no_front = read([4.0, 0.0, 1.0, 0.0, 4.0, 0.0, -1.0, 0.0, -0.5]);
-        assert_eq!(
-            no_front.area_footprint((0, 0)).unwrap().domain,
-            AreaDomain::NoFront
-        );
-        let degenerate = read([4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0]);
-        assert!(degenerate.area_footprint((0, 0)).is_none());
-    }
-
-    #[test]
-    fn neighbouring_footprints_share_the_same_evaluated_corners() {
-        let read = ReadMap::new(
-            Map64([1.0, 0.2, 3.0, -0.1, 1.0, 4.0, 0.000_2, -0.000_1, 1.0]),
-            layer(),
-            (600.0, 400.0),
-        )
-        .unwrap();
-        let left = read.footprint((90, 40)).unwrap();
-        let right = read.footprint((91, 40)).unwrap();
-        assert_eq!(left[1], right[0]);
-        assert_eq!(left[2], right[3]);
-        assert_eq!(read.eval((90, 40)), read.eval_at((90, 40), (0.5, 0.5)));
     }
 }

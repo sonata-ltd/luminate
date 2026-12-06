@@ -14,16 +14,16 @@ use std::time::Duration;
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::row;
 use iced::{Color, Event, Font, Pixels, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
 use iced_animate::transform::{Affine, Homography};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::{Backdrop, BackdropEdge, Mapping};
-use iced_texture_cache::row;
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    backdrop_filter_runs, final_reader_footprint_samples, gpu_filter_executor_fallbacks,
+    final_reader_footprint_samples, gpu_filter_executor_fallbacks,
     multipart_gpu_filter_input_assemblies, multipart_gpu_filter_input_fallbacks,
     multipart_gpu_filter_input_host_readbacks, multipart_gpu_filter_input_readback_cache_evictions,
     multipart_gpu_filter_input_readback_cache_hits, multipart_gpu_filter_input_source_parts,
@@ -31,7 +31,7 @@ use iced_texture_cache::testing::{
     streamed_filter_chunks, streamed_filter_windows,
 };
 use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted, layer};
+use iced_texture_cache::{Layer, Renderer, TextureCache, frosted, layer};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 
@@ -100,7 +100,6 @@ impl Harness {
 }
 
 struct RestoreD4 {
-    composition_runs: bool,
     force_tiles: bool,
     snapshot_tiling: iced_texture_cache::testing::SnapshotTiling,
     glass_tiles: Option<u32>,
@@ -109,7 +108,6 @@ struct RestoreD4 {
 impl RestoreD4 {
     fn new() -> Self {
         Self {
-            composition_runs: iced_texture_cache::testing::composition_runs_enabled(),
             force_tiles: iced_texture_cache::testing::force_tiles_setting(),
             snapshot_tiling: iced_texture_cache::testing::snapshot_tiling_setting(),
             glass_tiles: iced_texture_cache::testing::force_glass_tiles_setting(),
@@ -121,7 +119,6 @@ impl Drop for RestoreD4 {
     fn drop(&mut self) {
         iced_texture_cache::testing::force_surface_tiles(None);
         iced_texture_cache::testing::simulate_max_texture_size(None);
-        iced_texture_cache::testing::composition_runs(self.composition_runs);
         iced_texture_cache::testing::force_tiles(self.force_tiles);
         iced_texture_cache::testing::snapshot_tiling(self.snapshot_tiling);
         iced_texture_cache::testing::force_glass_tiles(self.glass_tiles);
@@ -136,7 +133,7 @@ fn glass_over_split(source: &TextureCache, radius: f32) -> El<'_> {
         shape().width(80.0).height(40.0).fill(Color::WHITE),
     ];
     stack![
-        cached(source.clone(), content),
+        Layer::with_cache(source.clone(), content),
         frosted(source.clone())
             .radius(radius)
             .width(160.0)
@@ -221,7 +218,6 @@ fn the_gpu_chain_delivers_the_sigma_it_was_asked_for() {
 #[ignore = "needs a GPU adapter"]
 fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(40.0, 1.0);
 
     let backdrop_scene = || {
@@ -267,17 +263,11 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
     iced_texture_cache::testing::force_surface_tiles(Some(8));
     iced_texture_cache::testing::simulate_max_texture_size(Some(16));
 
-    let before_legacy = backdrop_filter_runs();
     let mut bounded_backdrop = Harness::new(window);
     let mut actual_backdrop = Vec::new();
     for _ in 0..6 {
         actual_backdrop = bounded_backdrop.frame(backdrop_scene());
     }
-    assert_eq!(
-        backdrop_filter_runs() - before_legacy,
-        0,
-        "runs-on backdrop-only glass must not enter the legacy single-B bake",
-    );
     assert_eq!(actual_backdrop, expected_backdrop);
 
     let before_streamed = streamed_filter_chunks();
@@ -303,7 +293,6 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
 #[ignore = "needs a GPU adapter"]
 fn oversized_mirrored_blur_streams_bounded_windows() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(36.0, 10.0);
     let scene = |pane_width: f32| {
         stack![
@@ -351,7 +340,6 @@ fn oversized_mirrored_blur_streams_bounded_windows() {
 #[ignore = "needs a GPU adapter"]
 fn multipart_child_f_keeps_nested_offscreen_reach() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(40.0, 1.0);
 
     for (name, parent) in [
@@ -453,7 +441,7 @@ fn multipart_nested_scene(parent: Color) -> El<'static> {
         .backdrop_filter(FilterList::new([Filter::Blur(
             iced_animate::values::Length::px(4.0),
         )]))
-        .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding));
+        .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding));
     stack![
         shape()
             .width(40.0)
@@ -520,7 +508,6 @@ fn assert_feasible_nested_input(name: &str, parent: Color, window: Size, expecte
 #[ignore = "needs a GPU adapter"]
 fn multipart_child_f_keeps_fractional_parent_placement() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(40.0, 1.0);
     let scene = || {
         let child = layer(row![
@@ -584,14 +571,13 @@ fn multipart_child_f_keeps_fractional_parent_placement() {
 #[ignore = "needs a GPU adapter"]
 fn multipart_named_mirror_exterior_matches_finite_source() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(16.0, 2.0);
     let scene = |source: TextureCache| {
         stack![
             iced::widget::space()
                 .width(window.width)
                 .height(window.height),
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 shape()
                     .width(8.0)
@@ -601,7 +587,7 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
             // The 10-texel reader spans more than one forced 8-texel graph window.
             layer(shape().width(10.0).height(2.0).fill(Color::TRANSPARENT))
                 .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
-                .backdrop(Backdrop::of(source).with_edge(BackdropEdge::Mirror))
+                .backdrop(Backdrop::of(source).edge(BackdropEdge::Mirror))
                 .translate(iced::Vector::new(6.0, 0.0)),
         ]
     };
@@ -667,7 +653,6 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
 #[ignore = "needs a GPU adapter"]
 fn multipart_named_translated_translucent_source_assembles_natively() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(64.0, 4.0);
     let scene = |source: TextureCache| {
         let stripes = iced::widget::Row::with_children(
@@ -690,12 +675,12 @@ fn multipart_named_translated_translucent_source_assembles_natively() {
             .expect("translated source map is invertible");
         stack![
             shape().width(64.0).height(4.0).fill(Color::WHITE),
-            cached(source.clone(), stripes),
+            Layer::with_cache(source.clone(), stripes),
             layer(shape().width(8.0).height(2.0).fill(Color::TRANSPARENT))
                 .backdrop_filter(FilterList::new([Filter::Blur(
                     iced_animate::values::Length::px(1.0),
                 )]))
-                .backdrop(Backdrop::of(source).with_mapping(mapping))
+                .backdrop(Backdrop::of(source).mapping(mapping))
                 .translate(iced::Vector::new(20.0, 1.0)),
         ]
     };
@@ -846,7 +831,7 @@ fn reader_lattice_scene(
     let map = reader_lattice_map(project, active_warp);
     let pane = layer(
         frosted(source.clone())
-            .with_mapping(Mapping::at_origin())
+            .mapping(Mapping::at_origin())
             .filter(FilterList::new([Filter::Brightness(1.0)]))
             .width(64.0)
             .height(64.0),
@@ -884,7 +869,7 @@ fn reader_lattice_scene(
     // independent byte oracle at window x=64..68 (source x=32..36).
     let control = layer(
         frosted(source.clone())
-            .with_mapping(Mapping::at_origin())
+            .mapping(Mapping::at_origin())
             .filter(FilterList::new([Filter::Brightness(1.0)]))
             .width(64.0)
             .height(64.0),
@@ -908,7 +893,12 @@ fn reader_lattice_scene(
     } else {
         stripes.into()
     };
-    stack![cached(source.clone(), source_picture), pane, control].into()
+    stack![
+        Layer::with_cache(source.clone(), source_picture),
+        pane,
+        control
+    ]
+    .into()
 }
 
 fn assert_reader_lattice_reference(
@@ -1009,7 +999,6 @@ fn assert_minifying_reader_lattice(
     diagnostic: Option<bool>,
 ) {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     if diagnostic == Some(true) {
         iced_texture_cache::testing::force_surface_tiles(Some(8));
         iced_texture_cache::testing::simulate_max_texture_size(Some(16));
@@ -1211,7 +1200,6 @@ fn assert_ordinary_ancestor_mip(
 #[ignore = "needs a GPU adapter"]
 fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let window = Size::new(96.0, 64.0);
     let render = |reader: bool, css: bool| {
         let source = TextureCache::new();
@@ -1232,7 +1220,7 @@ fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
         let scene = || {
             let content: El<'_> = if reader {
                 frosted(source.clone())
-                    .with_mapping(Mapping::at_origin())
+                    .mapping(Mapping::at_origin())
                     .filter(FilterList::new([Filter::Brightness(1.0)]))
                     .width(64.0)
                     .height(64.0)
@@ -1250,12 +1238,12 @@ fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
                     0.5, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
                 ])))
                 .transform_origin(TransformOrigin::TOP_LEFT);
-            let ancestor = cached(ancestor_cache.clone(), inner)
+            let ancestor = Layer::with_cache(ancestor_cache.clone(), inner)
                 .filter(FilterList::new([Filter::Invert(1.0)]))
                 .filter_quality(iced_texture_cache::FilterQuality::Bilinear)
                 .scale(0.25)
                 .transform_origin(TransformOrigin::TOP_LEFT);
-            stack![cached(source.clone(), stripes()), ancestor]
+            stack![Layer::with_cache(source.clone(), stripes()), ancestor]
         };
         let before = final_reader_footprint_samples();
         let mut harness = Harness::new(window);
@@ -1290,7 +1278,6 @@ fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
 #[ignore = "needs a GPU adapter"]
 fn cap16_source_only_first_frame_matches_whole() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     let render = |bounded: bool| {
         iced_texture_cache::testing::force_surface_tiles(bounded.then_some(8));
         iced_texture_cache::testing::simulate_max_texture_size(bounded.then_some(16));
@@ -1306,7 +1293,7 @@ fn cap16_source_only_first_frame_matches_whole() {
                 })
                 .into()
         }));
-        Harness::new(Size::new(96., 64.)).frame(cached(source, stripes))
+        Harness::new(Size::new(96., 64.)).frame(Layer::with_cache(source, stripes))
     };
     let whole = render(false);
     let bounded = render(true);
@@ -1416,7 +1403,6 @@ fn assert_unpublished_reader_operands(
 #[ignore = "needs a GPU adapter"]
 fn unpublished_reader_keeps_ordinary_minification_in_tiled_scopes() {
     let _restore = RestoreD4::new();
-    iced_texture_cache::testing::composition_runs(true);
     iced_texture_cache::testing::simulate_max_texture_size(None);
     for nested in [false, true] {
         let render = |reader: bool, tiled: bool| {
@@ -1452,13 +1438,13 @@ fn unpublished_reader_keeps_ordinary_minification_in_tiled_scopes() {
                 };
                 let content: El<'_> = stack![stripes, overlay].into();
                 let content: El<'_> = if nested {
-                    cached(inner.clone(), content)
+                    Layer::with_cache(inner.clone(), content)
                         .filter_quality(iced_texture_cache::FilterQuality::Bilinear)
                         .into()
                 } else {
                     content
                 };
-                cached(outer.clone(), content)
+                Layer::with_cache(outer.clone(), content)
                     .filter_quality(iced_texture_cache::FilterQuality::Bilinear)
                     .scale(0.25)
                     .transform_origin(TransformOrigin::TOP_LEFT)

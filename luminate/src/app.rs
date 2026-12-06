@@ -20,13 +20,6 @@
 //! except its devtools (iced's `debug` feature), which wrap the program
 //! outside any view: their widgets are outside the root.
 //!
-//! Both also start [`iced_texture_cache::wake_on_pipelines`] with the
-//! application: a window's gradient whose `wgpu` pipeline is built in the
-//! background is drawn from the CPU's raster meanwhile, and every window
-//! draws again when the pipeline is ready. An application started
-//! otherwise batches that task with its boot task, or adds
-//! [`iced_texture_cache::pipeline_wakes`] to its subscription.
-//!
 //! Both return iced's own builder: every option of it applies.
 
 use iced::application::{self, BootFn, UpdateFn};
@@ -122,10 +115,8 @@ where
     )
 }
 
-/// An application's `boot`, its task batched with
-/// [`iced_texture_cache::wake_on_pipelines`]: every window draws again when
-/// a gradient pipeline built in the background is ready, so a gradient
-/// drawn from the CPU's raster meanwhile is drawn by its pipeline. A task,
+/// An application's `boot`, its task batched with the publication scope's
+/// wake task so foreign published textures redraw readers when ready. A task,
 /// not a subscription: iced's builder replaces the program's subscription
 /// with the application's own `.subscription(..)`, so one added here would
 /// not survive it.
@@ -141,14 +132,7 @@ where
 {
     fn boot(&self) -> (State, Task<Message>) {
         let (state, task) = self.boot.boot();
-        (
-            state,
-            Task::batch([
-                task,
-                iced_texture_cache::wake_on_pipelines(),
-                self.scope.wake_task(),
-            ]),
-        )
+        (state, Task::batch([task, self.scope.wake_task()]))
     }
 }
 

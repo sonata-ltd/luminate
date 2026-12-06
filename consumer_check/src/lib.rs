@@ -25,7 +25,7 @@ pub fn empty<'a>() -> (Column<'a, Message>, Row<'a, Message>, Stack<'a, Message>
     (column![], row![], stack![])
 }
 
-/// Every reporting container, built by its function and its macro, its
+/// Every layout container, built by its function and its macro, its
 /// type inferred into an [`Element`].
 #[must_use]
 pub fn inferred<'a>() -> Element<'a, Message> {
@@ -39,12 +39,10 @@ pub fn inferred<'a>() -> Element<'a, Message> {
     let list: keyed::Column<'a, usize, Message> =
         keyed::column((0..3).map(|i| (i, text(i.to_string()).into())));
     let cells: Grid<'a, Message> = grid((0..4).map(|i| text(i.to_string()).into())).columns(2);
-    let scrolled: Scrollable<'a, Message> = scrollable(column(
-        (0..20).map(|i| text(format!("row {i}")).into()),
-    ))
-    .direction(widget::scrollable::Direction::Vertical(
-        widget::scrollable::Scrollbar::new().with_width(6),
-    ));
+    let scrolled: Scrollable<'a, Message> =
+        scrollable(column((0..20).map(|i| text(format!("row {i}")).into()))).direction(
+            widget::scrollable::Direction::Vertical(widget::scrollable::Scrollbar::new().width(6)),
+        );
     let boxed: Container<'a, Message> = container(scrolled).height(120);
     let pressed: Button<'a, Message> = button("three");
     column![
@@ -64,26 +62,89 @@ pub fn inferred<'a>() -> Element<'a, Message> {
 /// over a named source with a chain.
 #[must_use]
 pub fn filtered<'a>() -> Element<'a, Message> {
-    use lum::animate::values::Length;
     use lum::iced::{Color, Vector};
     use widget::compositing::{
-        Backdrop, BackdropEdge, DropShadow, Filter, FilterList, TextureCache, frosted,
+        Anchor, Backdrop, BackdropEdge, BackfaceVisibility, ContentStack, Corner, Corners,
+        DesktopOrigins, DropShadow, Filter, FilterList, FilterQuality, Fit, FitAlign, Frosted,
+        GenieShape, Gradient, GradientLayer, Layer, Length, LengthPercentage, Mapping, Morph,
+        NamedBackdrop, Pager, PixelSnap, PublicationScope, Publisher, Publishing, RootBackdrop,
+        SourceMapping, Stack, TextureCache, TransformList, TransformOrigin, TransformStyle, Warp,
+        content_stack, frosted, gradient, layer, pager, publishing, stack,
     };
     let source = TextureCache::new();
     let chain = FilterList::new([
         Filter::Blur(Length::px(2.0)),
         Filter::DropShadow(DropShadow::new(Vector::new(0.0, 4.0), Color::BLACK)),
     ]);
+    let root_bg: RootBackdrop = Backdrop::root().edge(BackdropEdge::Surrounding);
+    let named_bg: NamedBackdrop = Backdrop::of(source.clone())
+        .edge(BackdropEdge::Mirror)
+        .mapping(Mapping::at_origin());
+    let _: SourceMapping = SourceMapping::from(Mapping::at_origin());
+    let _: (Anchor, Fit, FitAlign) = (Anchor::Pane, Fit::Fill, FitAlign::CENTER);
+    let _: (
+        PixelSnap,
+        FilterQuality,
+        TransformOrigin,
+        TransformStyle,
+        BackfaceVisibility,
+        LengthPercentage,
+        Corner,
+        Warp,
+        Corners,
+    ) = (
+        PixelSnap::LayoutOnly,
+        FilterQuality::Bilinear,
+        TransformOrigin::CENTER,
+        TransformStyle::Flat,
+        BackfaceVisibility::Visible,
+        LengthPercentage::fraction(0.5),
+        Corner::BottomRight,
+        Warp::None,
+        Corners::default(),
+    );
+    let scope = PublicationScope::new();
+    let _: Publishing<'a, Message> = publishing(
+        scope.publisher(lum::iced::window::Id::unique()),
+        text("pub"),
+    );
+    let _ = (
+        std::any::type_name::<DesktopOrigins>(),
+        std::any::type_name::<GenieShape>(),
+        std::any::type_name::<Morph>(),
+        std::any::type_name::<Publisher>(),
+        std::any::type_name::<Gradient>(),
+        std::any::type_name::<GradientLayer>(),
+        gradient as fn(Gradient) -> GradientLayer,
+    );
+    // Verify `widget::compositing` widget types default to `lum::Theme` and
+    // convert directly into `lum::Element<'_, Message>`.
+    let typed_layer: Layer<'a, Message> = Layer::new(text("filtered"))
+        .filter(chain)
+        .transform(TransformList::new());
+    let typed_cached: Layer<'a, Message> = Layer::with_cache(source.clone(), text("source"));
+    let typed_frosted: Frosted<Message> = frosted(source.clone())
+        .radius(6.0)
+        .filter(Filter::Grayscale(1.0))
+        .mapping(Mapping::at_origin())
+        .height(20);
+    let typed_pager: Pager<'a, Message> = pager([text("p0")]);
+    let typed_cstack: ContentStack<'a, Message> = content_stack([text("c0")]);
+    let typed_stack: Stack<'a, Message> = stack(vec![text("s0").into()]);
+    let _: Element<'a, Message> = Layer::new(text("direct")).into();
     column![
-        layer(text("filtered")).filter(chain),
+        typed_layer,
         layer(text("backdrop"))
             .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-            .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
-        layer(text("source")).cache(source.clone()),
-        frosted(source)
-            .radius(6.0)
-            .filter(Filter::Grayscale(1.0))
-            .height(20),
+            .backdrop(root_bg),
+        layer(text("named"))
+            .backdrop_filter(FilterList::new([Filter::Invert(0.5)]))
+            .backdrop(named_bg),
+        typed_cached,
+        typed_frosted,
+        typed_pager,
+        typed_cstack,
+        typed_stack,
     ]
     .into()
 }
@@ -156,14 +217,62 @@ pub fn custom_theme<'a>() -> Column<'a, Message, Plain> {
     ]
 }
 
-/// ... and under any renderer of the application's own: the namespace's
-/// containers take every renderer that implements
-/// [`TextureRenderer`](lum::texture::TextureRenderer) (what reporting and
-/// compositing need), as iced's take every `iced::advanced::Renderer`.
+/// ... and under any renderer of the application's own: `stack!` takes any
+/// renderer implementing [`TextureRenderer`](lum::texture::TextureRenderer),
+/// and stock containers take every `iced::advanced::Renderer`.
 #[must_use]
 pub fn custom_renderer<'a, R>() -> Column<'a, Message, Plain, R>
 where
     R: lum::texture::TextureRenderer + lum::iced::advanced::text::Renderer + 'a,
 {
     column![row![text("a")], container(text("b")), stack![text("c")]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositing_widgets_default_to_luminate_theme_and_element() {
+        use widget::compositing::{
+            Backdrop, BackdropEdge, ContentStack, Frosted, Layer, Pager, PublicationScope,
+            Publishing, Stack, TextureCache, content_stack, frosted, layer, pager, publishing,
+            stack,
+        };
+
+        let cache = TextureCache::new();
+        let scope = PublicationScope::new();
+
+        // Each widget alias defaults to `Theme = lum::Theme, Renderer = lum::Renderer`
+        // and converts straight into `lum::Element<'_, ()>`.
+        let l: Layer<'_, ()> = layer(text("hello"));
+        let _: Element<'_, ()> = l.into();
+
+        let l_cached: Layer<'_, ()> = Layer::with_cache(cache.clone(), text("cached"))
+            .backdrop(Backdrop::root().edge(BackdropEdge::Mirror));
+        let _: Element<'_, ()> = l_cached.into();
+
+        let f: Frosted<()> = frosted(cache).radius(8.0);
+        let _: Element<'_, ()> = f.into();
+
+        let p: Pager<'_, ()> = pager([text("a")]);
+        let _: Element<'_, ()> = p.into();
+
+        let cs: ContentStack<'_, ()> = content_stack([text("a")]);
+        let _: Element<'_, ()> = cs.into();
+
+        let s: Stack<'_, ()> = stack(vec![text("a").into()]);
+        let _: Element<'_, ()> = s.into();
+
+        let pub_w: Publishing<'_, ()> =
+            publishing(scope.publisher(lum::iced::window::Id::unique()), text("p"));
+        let _: Element<'_, ()> = pub_w.into();
+
+        // Exercise the top-level view helpers as well.
+        let _ = empty();
+        let _ = inferred();
+        let _ = filtered();
+        let _ = styled();
+        let _ = custom_theme();
+    }
 }

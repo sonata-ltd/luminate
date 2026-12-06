@@ -23,6 +23,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use iced_animate::settle;
@@ -35,7 +36,7 @@ use iced_luminate::iced::time::Instant;
 use iced_luminate::iced::widget::{column, container, row, space};
 use iced_luminate::iced::{self, Color, Event, Length, Program, Rectangle, Size, mouse, window};
 use iced_runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::{TextureCache, cached};
+use iced_texture_cache::{TextureCache, layer};
 
 type Renderer = iced_luminate::Renderer;
 type El<'a> = iced_texture_cache::Element<'a, Msg, iced::Theme>;
@@ -149,10 +150,7 @@ impl App {
 
     fn view(&self, id: window::Id) -> El<'_> {
         let scene = &self.scenes[&id];
-        let layer = cached(
-            scene.cache.clone(),
-            container(edge()).width(50.0).height(50.0),
-        );
+        let layer = layer(container(edge()).width(50.0).height(50.0)).cache(scene.cache.clone());
         let mut body: Vec<El<'_>> = vec![
             space().height(scene.top).into(),
             El::new(Spacer {
@@ -747,6 +745,10 @@ fn make<R: Headless>(backend: Backend) -> R {
     }
 }
 
+/// Serialises `run` calls because `iced_luminate`'s entry points bump the
+/// process-wide `settle::message()` counter on every message.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 /// Runs `script` on `program`, as `iced_winit` would.
 #[allow(clippy::too_many_lines, clippy::items_after_statements)]
 fn run<P>(program: &P, backend: Backend, script: &[Step<P::Message>]) -> Log
@@ -754,6 +756,7 @@ where
     P: Program<Theme = iced::Theme>,
     P::Message: Copy,
 {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let diagnosed = (settle::unserved_asks(), settle::duplicate_roots());
     let (mut state, _) = program.boot();
     let mut slots: Vec<Option<Win<P::Renderer>>> = (0..SLOTS).map(|_| None).collect();

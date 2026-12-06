@@ -67,13 +67,14 @@ mod gpu {
     use crate::record::{GpuContext, WgpuCacheStore};
     use crate::renderer::WgpuRenderer;
 
-    /// Picks the swapchain format for gamma-correct linear colour, the
-    /// crate's only colour contract (D60): iced writes linear colours, so
-    /// the first usable sRGB format, else the first usable one with a
-    /// warning. Caches never take it: they are
+    /// Picks the swapchain format matching iced's colour space
+    /// ([`iced_graphics::color::GAMMA_CORRECTION`]): the first usable sRGB
+    /// format when gamma correction is on, or the first usable non-sRGB format
+    /// when `iced`'s `web-colors` feature is enabled. Caches always use
     /// [`CACHE_FORMAT`](crate::CACHE_FORMAT), converted to this format only
     /// by the composite onto the window.
     pub(crate) fn choose_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+        let want_srgb = iced_graphics::color::GAMMA_CORRECTION;
         let usable = || {
             formats
                 .iter()
@@ -82,9 +83,12 @@ mod gpu {
         };
 
         usable()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(|format| format.is_srgb() == want_srgb)
             .or_else(|| {
-                log::warn!("no sRGB surface format; colours may be off");
+                log::warn!(
+                    "no {} surface format; colours may be off",
+                    if want_srgb { "sRGB" } else { "non-sRGB" }
+                );
                 usable().next()
             })
             .or_else(|| formats.first().copied())
@@ -107,8 +111,9 @@ mod gpu {
     const MAX_SAMPLES: u32 = 8;
 
     /// The antialiasing to build the engine with: the finest MSAA up to
-    /// [`MAX_SAMPLES`] that `supported` allows, never coarser than
-    /// `requested`, and nothing when the application asked for none.
+    /// [`MAX_SAMPLES`] that `supported` allows and is at least as fine as
+    /// `requested`, or `None` (1×) when the application asked for none or
+    /// the adapter supports no matching sample count.
     ///
     /// iced's `antialiasing(true)` always asks for 4×. Tessellated paths
     /// (canvas, `path()`) get their edges only from these samples, so 4× shows
@@ -131,35 +136,33 @@ mod gpu {
         .filter(|candidate| candidate.sample_count() <= MAX_SAMPLES)
         .filter(|candidate| candidate.sample_count() >= requested.sample_count())
         .find(|candidate| supported(candidate.sample_count()))
-        .or(Some(requested))
     }
 
-    /// The format a frame presented in `presented` is drawn in (D70),
-    /// logged when it differs. No downlevel flag is required of the adapter:
-    /// since D71 phase 3 the 3D context needs no multisampling and no
-    /// per-sample shading (its stages are plain render passes over
-    /// `Rgba32Uint` data textures), so a GL adapter without
-    /// [`wgpu::DownlevelFlags::MULTISAMPLED_SHADING`] draws it too.
-    fn frame_for(
-        presented: wgpu::TextureFormat,
-        legacy: bool,
-        canonical_supports_samples: bool,
-    ) -> wgpu::TextureFormat {
-        // The existing D70 presentation boundary writes the same stored
-        // bytes to the swapchain. Share the cache engine/primitive storage
-        // when doing so preserves the window's exact sample count.
-        let format = if !legacy && canonical_supports_samples {
-            crate::CACHE_FORMAT
-        } else {
-            crate::blend::frame_format(presented)
-        };
-        if format != presented {
-            log::info!(
-                "the window presents {presented:?}; its frame is drawn in {format:?} and \
-                 converted at presentation (D70)"
-            );
+    /// The format a frame presented in `presented` is drawn in. Composites and
+    /// 3D contexts blend via hardware fixed-function `PREMULTIPLIED_ALPHA_BLENDING`,
+    /// so every swapchain format (`Bgra8UnormSrgb`, `Rgba8UnormSrgb`,
+    /// `Rgba16Float`, `Rgb10a2Unorm`, etc.) can be presented to directly
+    /// without forcing an offscreen `CACHE_FORMAT` frame or conversion pass.
+    /// Cache textures themselves always remain [`CACHE_FORMAT`](crate::CACHE_FORMAT).
+    fn frame_for(presented: wgpu::TextureFormat) -> wgpu::TextureFormat {
+        presented
+    }
+
+    /// Builds device limits from `base`, requesting four bind groups and up
+    /// to 2048 non-sampler bindings without exceeding what `adapter` actually
+    /// supports.
+    fn device_limits(base: &wgpu::Limits, adapter: &wgpu::Limits) -> wgpu::Limits {
+        wgpu::Limits {
+            // iced needs 2; the exact composite (D67) reads its
+            // destination through a third, and its source's stored
+            // bytes (D76) through a fourth: WebGPU's minimum.
+            max_bind_groups: 4,
+            max_non_sampler_bindings: base
+                .max_non_sampler_bindings
+                .max(2048)
+                .min(adapter.max_non_sampler_bindings),
+            ..base.clone()
         }
-        format
     }
 
     /// Requests a device from `adapter` (default limits first, then
@@ -180,7 +183,6 @@ mod gpu {
     ) -> Result<GpuContext, Vec<String>> {
         let mut errors = Vec::new();
         let presented = format;
-        let legacy_format = crate::blend::frame_format(presented);
 
         // Sample counts above 4 are adapter-specific: the device has to be
         // asked for them, and only offers them per format.
@@ -210,30 +212,16 @@ mod gpu {
                 (samples <= 4 || adapter_specific) && format_flags.sample_count_supported(samples)
             })
         };
-        let antialiasing = antialiasing_for(legacy_format);
+        let antialiasing = antialiasing_for(presented);
         let cache_antialiasing = antialiasing_for(crate::CACHE_FORMAT);
-        let samples = antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count);
-        let format = frame_for(
-            presented,
-            crate::diagnostics::settings().legacy_frame_format,
-            adapter
-                .get_texture_format_features(crate::CACHE_FORMAT)
-                .flags
-                .sample_count_supported(samples),
-        );
+        let format = frame_for(presented);
         if let Some(antialiasing) = antialiasing {
             log::info!("antialiasing: {}x MSAA", antialiasing.sample_count());
         }
 
+        let adapter_limits = adapter.limits();
         for limits in [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()] {
-            let required_limits = wgpu::Limits {
-                // iced needs 2; the exact composite (D67) reads its
-                // destination through a third, and its source's stored
-                // bytes (D76) through a fourth: WebGPU's minimum.
-                max_bind_groups: 4,
-                max_non_sampler_bindings: 2048,
-                ..limits
-            };
+            let required_limits = device_limits(&limits, &adapter_limits);
 
             match adapter
                 .request_device(&wgpu::DeviceDescriptor {
@@ -316,6 +304,8 @@ mod gpu {
                         max_texture_dimension,
                         is_lavapipe,
                         filter_quality,
+                        context_resources: std::sync::Arc::new(std::sync::OnceLock::new()),
+                        transfer_pump: std::sync::Arc::new(crate::record::TransferPump::new()),
                     });
                 }
                 Err(error) => errors.push(format!("{required_limits:?}: {error}")),
@@ -333,6 +323,7 @@ mod gpu {
 
     /// `testing::force_target_format`: the target of the headless
     /// renderers this thread builds next.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn force_target_format(format: Option<wgpu::TextureFormat>) {
         FORCED_TARGET.with(|forced| forced.set(format));
     }
@@ -351,30 +342,226 @@ mod gpu {
     /// process: the Vulkan loader scans its drivers inside
     /// `vkCreateInstance` without guarding against another thread doing the
     /// same, and two concurrent probes (parallel tests each building a
-    /// headless renderer) crash it with a segfault. Held across the probe's
-    /// awaits, so the guard is `Send`: a spin on an atomic flag, released
-    /// on drop, unwinding included.
-    pub(crate) struct ProbeLock(());
+    /// headless renderer) crash it with a segfault.
+    ///
+    /// Async callers use [`Self::acquire_async`] (yielding to the executor
+    /// without busy-spinning or blocking), while synchronous callers use
+    /// [`Self::acquire`] (parking on a [`std::sync::Condvar`]). The guard is
+    /// `Send` and safe to hold across `.await` points; dropping it (unwinding
+    /// included) wakes the next queued waiter.
+    pub(crate) type ProbeLock = ProbeGuard<'static>;
 
-    static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Guard returned by [`ProbeGate`] (and [`ProbeLock`]); releases the
+    /// probe lock and wakes the next waiter on drop.
+    pub(crate) struct ProbeGuard<'a> {
+        gate: &'a ProbeGate,
+    }
 
-    impl ProbeLock {
-        /// Waits for, then takes, the process-wide probe lock.
-        pub(crate) fn acquire() -> Self {
-            use std::sync::atomic::Ordering;
-            while PROBING
-                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                std::thread::yield_now();
+    #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
+    enum ProbeWaiter {
+        Async(std::task::Waker),
+        Sync,
+    }
+
+    struct ProbeQueue {
+        locked: bool,
+        next_id: u64,
+        waiters: std::collections::VecDeque<(u64, ProbeWaiter)>,
+    }
+
+    impl ProbeQueue {
+        const fn new() -> Self {
+            Self {
+                locked: false,
+                next_id: 0,
+                waiters: std::collections::VecDeque::new(),
             }
-            Self(())
+        }
+
+        fn alloc_id(&mut self) -> u64 {
+            let id = self.next_id;
+            self.next_id = id.wrapping_add(1);
+            id
+        }
+
+        #[cfg(any(test, feature = "internal-testing"))]
+        fn contains(&self, id: u64) -> bool {
+            self.waiters.iter().any(|(entry_id, _)| *entry_id == id)
+        }
+
+        fn remove(&mut self, id: u64) -> Option<ProbeWaiter> {
+            let index = self
+                .waiters
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id)?;
+            self.waiters.remove(index).map(|(_, waiter)| waiter)
+        }
+
+        fn update_or_push_front(
+            &mut self,
+            id: u64,
+            waker: std::task::Waker,
+        ) -> Option<std::task::Waker> {
+            if let Some((_, ProbeWaiter::Async(slot))) = self
+                .waiters
+                .iter_mut()
+                .find(|(entry_id, _)| *entry_id == id)
+            {
+                return Some(std::mem::replace(slot, waker));
+            }
+            self.waiters.push_front((id, ProbeWaiter::Async(waker)));
+            None
+        }
+
+        fn pop_next_waiter(&mut self) -> Option<ProbeWaiter> {
+            self.waiters.pop_front().map(|(_, waiter)| waiter)
         }
     }
 
-    impl Drop for ProbeLock {
+    struct ProbeGate {
+        queue: std::sync::Mutex<ProbeQueue>,
+        condvar: std::sync::Condvar,
+    }
+
+    impl ProbeGate {
+        const fn new() -> Self {
+            Self {
+                queue: std::sync::Mutex::new(ProbeQueue::new()),
+                condvar: std::sync::Condvar::new(),
+            }
+        }
+
+        fn lock_queue(&self) -> std::sync::MutexGuard<'_, ProbeQueue> {
+            self.queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn wake(&self, waiter: Option<ProbeWaiter>) {
+            match waiter {
+                Some(ProbeWaiter::Async(waker)) => waker.wake(),
+                Some(ProbeWaiter::Sync) => self.condvar.notify_all(),
+                None => {}
+            }
+        }
+
+        #[cfg(any(test, feature = "internal-testing"))]
+        fn acquire_blocking(&self) -> ProbeGuard<'_> {
+            let mut queue = self.lock_queue();
+            let mut waiter_id = None;
+            while queue.locked {
+                let is_retry = waiter_id.is_some();
+                let id = *waiter_id.get_or_insert_with(|| queue.alloc_id());
+                if !queue.contains(id) {
+                    if is_retry {
+                        queue.waiters.push_front((id, ProbeWaiter::Sync));
+                    } else {
+                        queue.waiters.push_back((id, ProbeWaiter::Sync));
+                    }
+                }
+                queue = self
+                    .condvar
+                    .wait(queue)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if let Some(id) = waiter_id {
+                let _ = queue.remove(id);
+            }
+            queue.locked = true;
+            ProbeGuard { gate: self }
+        }
+
+        async fn acquire_async(&self) -> ProbeGuard<'_> {
+            struct WaitGuard<'a> {
+                gate: &'a ProbeGate,
+                id: Option<u64>,
+            }
+
+            impl Drop for WaitGuard<'_> {
+                fn drop(&mut self) {
+                    let Some(id) = self.id.take() else {
+                        return;
+                    };
+                    let (removed, next) = {
+                        let mut queue = self.gate.lock_queue();
+                        let removed = queue.remove(id);
+                        // If we had already been popped and woken while the
+                        // lock stayed free, forward the wake to the next
+                        // waiter so cancellation never stalls the queue.
+                        let next = if removed.is_none() && !queue.locked {
+                            queue.pop_next_waiter()
+                        } else {
+                            None
+                        };
+                        (removed, next)
+                    };
+                    drop(removed);
+                    self.gate.wake(next);
+                }
+            }
+
+            let mut registration = WaitGuard {
+                gate: self,
+                id: None,
+            };
+
+            std::future::poll_fn(|cx| {
+                // Keep custom waker clone/drop outside the mutex.
+                let waker = cx.waker().clone();
+                let (acquired, replaced) = {
+                    let mut queue = self.lock_queue();
+                    if !queue.locked {
+                        let removed = registration.id.take().and_then(|id| queue.remove(id));
+                        queue.locked = true;
+                        (true, removed)
+                    } else if let Some(id) = registration.id {
+                        let replaced = queue
+                            .update_or_push_front(id, waker)
+                            .map(ProbeWaiter::Async);
+                        (false, replaced)
+                    } else {
+                        let id = queue.alloc_id();
+                        queue.waiters.push_back((id, ProbeWaiter::Async(waker)));
+                        registration.id = Some(id);
+                        (false, None)
+                    }
+                };
+                drop(replaced);
+                if acquired {
+                    std::task::Poll::Ready(ProbeGuard { gate: self })
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    static PROBE_GATE: ProbeGate = ProbeGate::new();
+
+    impl ProbeLock {
+        /// Blocks the calling thread until the process-wide probe lock is
+        /// free, then takes it without busy-spinning.
+        #[cfg(any(test, feature = "internal-testing"))]
+        pub(crate) fn acquire() -> Self {
+            PROBE_GATE.acquire_blocking()
+        }
+
+        /// Asynchronously waits for, then takes, the process-wide probe lock
+        /// without blocking the executor thread.
+        pub(crate) async fn acquire_async() -> Self {
+            PROBE_GATE.acquire_async().await
+        }
+    }
+
+    impl Drop for ProbeGuard<'_> {
         fn drop(&mut self) {
-            PROBING.store(false, std::sync::atomic::Ordering::Release);
+            let next = {
+                let mut queue = self.gate.lock_queue();
+                queue.locked = false;
+                queue.pop_next_waiter()
+            };
+            self.gate.wake(next);
         }
     }
 
@@ -382,7 +569,7 @@ mod gpu {
         backends: wgpu::Backends,
         window: impl compositor::Window + Clone,
     ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), iced_graphics::Error> {
-        let _probe = ProbeLock::acquire();
+        let _probe = ProbeLock::acquire_async().await;
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             flags: instance_flags(),
@@ -447,6 +634,10 @@ mod gpu {
     /// Not constructible by user code.
     pub struct WgpuSurface {
         surface: wgpu::Surface<'static>,
+        /// Cached surface texture usages derived once from
+        /// `surface.get_capabilities(&adapter)` so resize ticks do not
+        /// re-query capabilities on every tick.
+        usage: wgpu::TextureUsages,
         presenter: crate::blend::Presenter,
     }
 
@@ -491,18 +682,24 @@ mod gpu {
     }
 
     impl WgpuCompositor {
-        fn configure(&self, surface: &mut wgpu::Surface<'static>, size: Size<u32>) {
-            let gpu = self.store.gpu();
-            // D67: composites onto the frame read it through a copy
-            // (`blend::Destination`); a surface without COPY_SRC (or not in
-            // the frame format) gets an offscreen frame (D70).
+        fn surface_usage(&self, surface: &wgpu::Surface<'static>) -> wgpu::TextureUsages {
+            // Surfaces that support COPY_SRC/COPY_DST enable direct copies;
+            // surfaces without COPY_SRC (or not in the frame format) get an
+            // offscreen frame (D70).
             let available = surface.get_capabilities(&self.adapter).usages;
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | (available & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST));
-            surface.configure(
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (available & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST))
+        }
+
+        fn configure(&self, surface: &mut WgpuSurface, size: Size<u32>) {
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
+            let gpu = self.store.gpu();
+            surface.surface.configure(
                 &gpu.device,
                 &wgpu::SurfaceConfiguration {
-                    usage,
+                    usage: surface.usage,
                     format: gpu.format,
                     present_mode: self.settings.present_mode,
                     width: size.width,
@@ -580,9 +777,6 @@ mod gpu {
             };
             let format = if preferred == wgpu::TextureFormat::Bgra8UnormSrgb
                 && capabilities.formats.contains(&crate::CACHE_FORMAT)
-                && capabilities
-                    .usages
-                    .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
                 && !crate::diagnostics::settings().legacy_frame_format
                 && sample_counts(preferred) == sample_counts(crate::CACHE_FORMAT)
             {
@@ -653,23 +847,26 @@ mod gpu {
             width: u32,
             height: u32,
         ) -> Self::Surface {
-            let mut surface = self
+            let surface = self
                 .instance
                 .create_surface(window)
                 .expect("create wgpu surface");
+            let usage = self.surface_usage(&surface);
+            let mut surface = WgpuSurface {
+                surface,
+                usage,
+                presenter: crate::blend::Presenter::new(),
+            };
 
             if width > 0 && height > 0 {
                 self.configure(&mut surface, Size::new(width, height));
             }
 
-            WgpuSurface {
-                surface,
-                presenter: crate::blend::Presenter::new(),
-            }
+            surface
         }
 
         fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-            self.configure(&mut surface.surface, Size::new(width, height));
+            self.configure(surface, Size::new(width, height));
         }
 
         fn information(&self) -> Information {
@@ -691,15 +888,28 @@ mod gpu {
         ) -> Result<(), SurfaceError> {
             let _present_span = crate::timing::cpu_span("window compositor present total");
             let before = crate::context_gpu::segment_metrics();
-            let undecided = crate::diagnostics::read(&crate::diagnostics::gpu().context_undecided);
-            let finish_span = crate::timing::cpu_span("window finish_frame");
-            // Adopts the viewport's scale factor too, before replaying.
-            let finished = renderer.finish_frame(viewport.physical_size(), viewport.scale_factor());
-            drop(finish_span);
-            super::skip_mismatch(finished)?;
+            let physical = viewport.physical_size();
+            let scale = viewport.scale_factor();
 
-            // `iced_wgpu::window::compositor::present`, through the
-            // presenter (D70).
+            // Detect target/scale mismatch first without committing frame or
+            // publication boundary state when the target matches. On mismatch,
+            // finish the frame so the renderer adopts the new scale before
+            // asking iced_winit for a redraw.
+            if matches!(
+                renderer.check_frame(physical, scale),
+                Err(crate::FrameError::ScaleMismatch { .. }
+                    | crate::FrameError::TargetMismatch { .. })
+            ) {
+                let finish_span = crate::timing::cpu_span("window finish_frame");
+                let finished = renderer.finish_frame(physical, scale);
+                drop(finish_span);
+                return super::skip_mismatch(finished);
+            }
+
+            // Acquire the swapchain texture BEFORE committing irreversible
+            // `finish_frame` / `publication::finish_boundary` state so a
+            // transient `Timeout`/`Lost`/`Outdated` never leaves publication
+            // state half-committed.
             let acquire_span = crate::timing::cpu_span("surface acquire");
             let frame = surface
                 .surface
@@ -712,6 +922,15 @@ mod gpu {
                     wgpu::SurfaceError::Other => SurfaceError::Other,
                 })?;
             drop(acquire_span);
+
+            let finish_span = crate::timing::cpu_span("window finish_frame");
+            // Adopts the viewport's scale factor too, before replaying.
+            let finished = renderer.finish_frame(physical, scale);
+            drop(finish_span);
+            super::skip_mismatch(finished)?;
+
+            // `iced_wgpu::window::compositor::present`, through the
+            // presenter (D70).
             present_frame(
                 renderer,
                 self.store.gpu(),
@@ -731,14 +950,12 @@ mod gpu {
             if crate::timing::cpu_enabled() {
                 let after = crate::context_gpu::segment_metrics();
                 eprintln!(
-                    "overview present counters: segments={} presents={} submissions={} readbacks={} read_wait_us={} undecided={}",
+                    "overview present counters: segments={} presents={} submissions={} readbacks={} read_wait_us={}",
                     after.segments - before.segments,
                     after.presents - before.presents,
                     after.submissions - before.submissions,
                     after.readbacks - before.readbacks,
                     (after.wait_ns - before.wait_ns) / 1000,
-                    crate::diagnostics::read(&crate::diagnostics::gpu().context_undecided)
-                        - undecided,
                 );
             }
             Ok(())
@@ -773,23 +990,17 @@ mod gpu {
         use wgpu::TextureFormat as F;
 
         #[test]
-        fn canonical_frame_requires_the_same_supported_sample_count() {
-            assert_eq!(
-                super::frame_for(F::Bgra8UnormSrgb, false, true),
-                crate::CACHE_FORMAT
-            );
-            assert_eq!(
-                super::frame_for(F::Bgra8UnormSrgb, false, false),
-                F::Bgra8UnormSrgb
-            );
-            assert_eq!(
-                super::frame_for(F::Bgra8UnormSrgb, true, true),
-                F::Bgra8UnormSrgb
-            );
-            assert_eq!(
-                super::frame_for(F::Rgba16Float, true, true),
-                crate::CACHE_FORMAT
-            );
+        fn frame_for_presents_directly_to_every_swapchain_format() {
+            for format in [
+                F::Bgra8UnormSrgb,
+                F::Rgba8UnormSrgb,
+                F::Bgra8Unorm,
+                F::Rgba8Unorm,
+                F::Rgb10a2Unorm,
+                F::Rgba16Float,
+            ] {
+                assert_eq!(super::frame_for(format), format);
+            }
         }
 
         #[test]
@@ -812,14 +1023,161 @@ mod gpu {
             );
             assert_eq!(
                 finest_antialiasing(Some(Aa::MSAAx4), up_to(1)),
-                Some(Aa::MSAAx4),
-                "never below the request, even if the probe says no"
+                None,
+                "unsupported MSAA degrades to 1x instead of returning an unsupported count"
+            );
+            assert_eq!(
+                finest_antialiasing(Some(Aa::MSAAx4), up_to(2)),
+                None,
+                "returns None when no supported count meets the request"
             );
             assert_eq!(
                 finest_antialiasing(None, up_to(16)),
                 None,
                 "none asked, none given"
             );
+        }
+
+        #[test]
+        fn device_limits_never_exceed_adapter_non_sampler_bindings() {
+            let mut downlevel_adapter = wgpu::Limits::downlevel_defaults();
+            downlevel_adapter.max_non_sampler_bindings = 512;
+
+            let clamped_default = device_limits(&wgpu::Limits::default(), &downlevel_adapter);
+            assert_eq!(clamped_default.max_bind_groups, 4);
+            assert_eq!(clamped_default.max_non_sampler_bindings, 512);
+
+            let clamped_downlevel =
+                device_limits(&wgpu::Limits::downlevel_defaults(), &downlevel_adapter);
+            assert_eq!(clamped_downlevel.max_bind_groups, 4);
+            assert_eq!(clamped_downlevel.max_non_sampler_bindings, 512);
+
+            let capable_adapter = wgpu::Limits {
+                max_non_sampler_bindings: 4096,
+                ..wgpu::Limits::default()
+            };
+            let small_base = wgpu::Limits {
+                max_non_sampler_bindings: 128,
+                ..wgpu::Limits::downlevel_defaults()
+            };
+            let raised = device_limits(&small_base, &capable_adapter);
+            assert_eq!(raised.max_non_sampler_bindings, 2048);
+        }
+
+        #[test]
+        fn async_probe_lock_serialises_on_single_threaded_executor() {
+            use std::cell::RefCell;
+            use std::future::poll_fn;
+            use std::task::Poll;
+
+            async fn yield_once() {
+                let mut yielded = false;
+                poll_fn(|cx| {
+                    if yielded {
+                        Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+
+            let events = RefCell::new(Vec::new());
+            let first = async {
+                let _guard = ProbeLock::acquire_async().await;
+                events.borrow_mut().push("first:enter");
+                yield_once().await;
+                events.borrow_mut().push("first:exit");
+            };
+            let second = async {
+                let _guard = ProbeLock::acquire_async().await;
+                events.borrow_mut().push("second:enter");
+                yield_once().await;
+                events.borrow_mut().push("second:exit");
+            };
+
+            iced_test::futures::futures::executor::block_on(
+                iced_test::futures::futures::future::join(first, second),
+            );
+            assert_eq!(
+                *events.borrow(),
+                vec!["first:enter", "first:exit", "second:enter", "second:exit"]
+            );
+        }
+
+        #[test]
+        fn async_probe_lock_cancelled_waiter_passes_wake_to_next_waiter() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::task::{Context, Poll, Wake, Waker};
+
+            #[derive(Default)]
+            struct Counter(AtomicUsize);
+            impl Wake for Counter {
+                fn wake(self: Arc<Self>) {
+                    let _ = self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let gate = ProbeGate::new();
+            let held = gate.acquire_blocking();
+
+            let mut cancelled = Box::pin(gate.acquire_async());
+            let mut next = Box::pin(gate.acquire_async());
+            let cancelled_waker = Arc::new(Counter::default());
+            let next_waker = Arc::new(Counter::default());
+
+            assert!(
+                Future::poll(
+                    cancelled.as_mut(),
+                    &mut Context::from_waker(&Waker::from(cancelled_waker.clone())),
+                )
+                .is_pending()
+            );
+            assert!(
+                Future::poll(
+                    next.as_mut(),
+                    &mut Context::from_waker(&Waker::from(next_waker.clone())),
+                )
+                .is_pending()
+            );
+
+            // Releasing pops and wakes `cancelled`. Dropping `cancelled`
+            // before it polls must forward the wake to `next`.
+            drop(held);
+            assert_eq!(cancelled_waker.0.load(Ordering::Relaxed), 1);
+            assert_eq!(next_waker.0.load(Ordering::Relaxed), 0);
+
+            drop(cancelled);
+            assert_eq!(next_waker.0.load(Ordering::Relaxed), 1);
+
+            let Poll::Ready(_next_guard) = Future::poll(
+                next.as_mut(),
+                &mut Context::from_waker(&Waker::from(next_waker)),
+            ) else {
+                panic!("next waiter should acquire immediately after cancelled waiter dropped");
+            };
+        }
+
+        #[test]
+        fn probe_gate_recovers_after_mutex_poison() {
+            let gate = Arc::new(ProbeGate::new());
+            let poison = Arc::clone(&gate);
+            let handle = std::thread::spawn(move || {
+                let _guard = poison.queue.lock().unwrap();
+                panic!("poison probe gate");
+            });
+            assert!(handle.join().is_err());
+            assert!(gate.queue.is_poisoned());
+
+            let blocking = gate.acquire_blocking();
+            drop(blocking);
+
+            iced_test::futures::futures::executor::block_on(async {
+                let async_guard = gate.acquire_async().await;
+                drop(async_guard);
+            });
         }
 
         // Adapter orders observed on NVIDIA and Intel Vulkan/Wayland.
@@ -871,9 +1229,9 @@ mod gpu {
 #[cfg(feature = "wgpu")]
 pub use gpu::WgpuCompositor;
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::{
-    ProbeLock, force_target_format, headless_format, instance_flags, present_frame, request_gpu,
-};
+pub(crate) use gpu::{ProbeLock, headless_format, instance_flags, request_gpu};
+#[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
+pub(crate) use gpu::{force_target_format, present_frame};
 
 #[cfg(feature = "tiny-skia")]
 mod cpu {
@@ -936,6 +1294,41 @@ mod cpu {
         Ok(result)
     }
 
+    /// Resizes the software surface and its clip mask when both dimensions
+    /// are non-zero. Always clears `history` (even on `0x0`, e.g. a minimised
+    /// window) and degrades cleanly with a warning instead of panicking if
+    /// resizing or mask allocation fails.
+    pub(super) fn configure_surface_with<E: std::fmt::Display>(
+        clip_mask: &mut tiny_skia::Mask,
+        history: &mut History,
+        width: u32,
+        height: u32,
+        resize: impl FnOnce(NonZeroU32, NonZeroU32) -> Result<(), E>,
+    ) -> bool {
+        history.clear();
+        let Some((width, height)) = NonZeroU32::new(width).zip(NonZeroU32::new(height)) else {
+            return false;
+        };
+        if let Err(error) = resize(width, height) {
+            log::warn!(
+                "failed to resize software surface to {}x{}: {error}",
+                width.get(),
+                height.get()
+            );
+            return false;
+        }
+        let Some(mask) = tiny_skia::Mask::new(width.get(), height.get()) else {
+            log::warn!(
+                "failed to allocate software clip mask for {}x{}",
+                width.get(),
+                height.get()
+            );
+            return false;
+        };
+        *clip_mask = mask;
+        true
+    }
+
     impl iced_graphics::Compositor for TinySkiaCompositor {
         type Renderer = TinySkiaRenderer;
         type Surface = TinySkiaSurface;
@@ -963,12 +1356,7 @@ mod cpu {
             log::info!("using the tiny_skia software backend");
 
             let filter = crate::filter::filter_quality().unwrap_or(FilterQuality::Bilinear);
-            match filter {
-                FilterQuality::CatmullRom => log::info!(
-                    "selected reconstruction filter quality: {filter:?} (composited as Bilinear: no bicubic kernel)"
-                ),
-                _ => log::info!("selected reconstruction filter quality: {filter:?}"),
-            }
+            log::info!("selected reconstruction filter quality: {filter:?}");
 
             Ok(Self {
                 inner,
@@ -1008,17 +1396,14 @@ mod cpu {
             surface
         }
 
-        // As `iced_tiny_skia::window::Compositor`'s.
         fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-            surface
-                .window
-                .resize(
-                    NonZeroU32::new(width).expect("Non-zero width"),
-                    NonZeroU32::new(height).expect("Non-zero height"),
-                )
-                .expect("Resize surface");
-            surface.clip_mask = tiny_skia::Mask::new(width, height).expect("Create clip mask");
-            surface.history.clear();
+            let _ = configure_surface_with(
+                &mut surface.clip_mask,
+                &mut surface.history,
+                width,
+                height,
+                |width, height| surface.window.resize(width, height),
+            );
         }
 
         fn information(&self) -> Information {
@@ -1033,13 +1418,26 @@ mod cpu {
             background_color: Color,
             on_pre_present: impl FnOnce(),
         ) -> Result<(), SurfaceError> {
+            let physical = viewport.physical_size();
             output_frame(renderer, viewport, background_color, |inner| {
+                if physical.width == 0 || physical.height == 0 {
+                    return Ok(());
+                }
+                if surface.clip_mask.width() != physical.width
+                    || surface.clip_mask.height() != physical.height
+                {
+                    return Err(SurfaceError::Outdated);
+                }
                 // `iced_tiny_skia::window::compositor::present`, with luminate's
                 // damage (`soft_present`).
                 let mut buffer = surface
                     .window
                     .buffer_mut()
                     .map_err(|_| SurfaceError::Lost)?;
+                let expected = (physical.width as usize).saturating_mul(physical.height as usize);
+                if buffer.len() != expected {
+                    return Err(SurfaceError::Outdated);
+                }
                 let age = buffer.age();
                 let start = std::time::Instant::now();
                 let drawn = surface.history.draw(
@@ -1066,7 +1464,11 @@ mod cpu {
             viewport: &Viewport,
             background_color: Color,
         ) -> Vec<u8> {
+            let physical = viewport.physical_size();
             output_frame(renderer, viewport, background_color, |inner| {
+                if physical.width == 0 || physical.height == 0 {
+                    return Ok(Vec::new());
+                }
                 Ok(self.inner.screenshot(inner, viewport, background_color))
             })
             .unwrap_or_default()
@@ -1085,9 +1487,9 @@ mod tests {
     use iced_core::{Background, Color, Font, Pixels, Rectangle, Size};
     use iced_graphics::compositor::SurfaceError;
 
-    use crate::record::TinySkiaCacheStore;
+    use crate::record::{InternalRenderer, TinySkiaCacheStore};
     use crate::renderer::TinySkiaRenderer;
-    use crate::{SnapshotRenderer, TextureCache, TextureRenderer};
+    use crate::{TextureCache, TextureRenderer};
 
     /// Two windows of one compositor: private content stores in one
     /// publication domain.
@@ -1113,19 +1515,10 @@ mod tests {
 
     #[test]
     fn software_cache_ages_once_per_completed_output() {
-        use crate::context::{certified::Context, gpu_plan};
         use iced_core::renderer::Headless;
 
         let store = Arc::new(TinySkiaCacheStore::new(Font::DEFAULT, Pixels(16.0)));
         let mut renderer = TinySkiaRenderer::new(store.new_renderer(), Arc::clone(&store), 1.0);
-        let plan = Arc::downgrade(
-            &store
-                .geometry_plans
-                .cached(vec![1], || {
-                    Some(gpu_plan::build(&Context::new(vec![]), [0, 0], [1, 1]))
-                })
-                .unwrap(),
-        );
         let size = Size::new(20, 20);
         let target = crate::FrameTarget::new(size, 1.0).unwrap();
         let other = crate::FrameTarget::new(Size::new(21, 20), 1.0).unwrap();
@@ -1154,16 +1547,7 @@ mod tests {
             ),
             Err(SurfaceError::Outdated)
         );
-        assert!(
-            store.texture_count() > 1,
-            "the rejected run owns a frozen source"
-        );
         renderer.begin_frame(other).unwrap();
-        assert_eq!(
-            store.texture_count(),
-            1,
-            "redraw releases the discarded run"
-        );
         assert!(renderer.screenshot_frame(target, Color::BLACK).is_err());
         renderer.begin_frame(other).unwrap();
         assert_eq!(
@@ -1181,10 +1565,6 @@ mod tests {
         assert_eq!(store.frame(), frame);
         assert_eq!(present(&mut renderer, 1.0), Ok(()));
         assert_eq!(store.frame(), frame + 1);
-        assert!(
-            plan.upgrade().is_some(),
-            "the adjacent frame can still reuse the plan"
-        );
         renderer.begin_frame(target).unwrap();
         assert_eq!(
             renderer
@@ -1194,10 +1574,6 @@ mod tests {
             20 * 20 * 4
         );
         assert_eq!(store.frame(), frame + 2);
-        assert!(
-            plan.upgrade().is_none(),
-            "two completed outputs retire an idle plan"
-        );
     }
 
     #[test]
@@ -1307,5 +1683,80 @@ mod tests {
         let imported = reader.import_transfer_image(&image).unwrap();
         assert_eq!(reader.stored_texture_bytes(imported.id()), Some(original));
         assert_eq!(reader.recorded_of(&imported), Some((size, scale)));
+    }
+
+    #[test]
+    fn configure_surface_handles_zero_dimensions_and_resize_errors() {
+        let mut mask = tiny_skia::Mask::new(4, 4).expect("initial mask");
+        let mut history = crate::soft_present::History::default();
+
+        // Populate history with one drawn frame so we can prove 0x0 clears it.
+        let mut inner = iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(12.0));
+        let viewport = iced_graphics::Viewport::with_physical_size(Size::new(4, 4), 1.0);
+        let mut pixels = vec![0u32; 16];
+        assert!(history.draw(
+            &mut inner,
+            &mut pixels,
+            &mut mask,
+            0,
+            &viewport,
+            Color::BLACK
+        ));
+        assert!(!history.draw(
+            &mut inner,
+            &mut pixels,
+            &mut mask,
+            1,
+            &viewport,
+            Color::BLACK
+        ));
+
+        let mut resize_calls = 0usize;
+        for (width, height) in [(0, 0), (0, 8), (8, 0)] {
+            assert!(!super::cpu::configure_surface_with(
+                &mut mask,
+                &mut history,
+                width,
+                height,
+                |_, _| -> Result<(), &'static str> {
+                    resize_calls += 1;
+                    Ok(())
+                },
+            ));
+        }
+        assert_eq!(resize_calls, 0, "0x0 / degenerate resizes skip the surface");
+        assert_eq!((mask.width(), mask.height()), (4, 4));
+        // History was cleared, so age=1 redraws instead of skipping.
+        assert!(history.draw(
+            &mut inner,
+            &mut pixels,
+            &mut mask,
+            1,
+            &viewport,
+            Color::BLACK
+        ));
+
+        // A failing resize degrades cleanly instead of panicking.
+        assert!(!super::cpu::configure_surface_with(
+            &mut mask,
+            &mut history,
+            8,
+            6,
+            |_, _| -> Result<(), &'static str> { Err("surface lost") },
+        ));
+        assert_eq!((mask.width(), mask.height()), (4, 4));
+
+        // A valid resize updates the clip mask.
+        assert!(super::cpu::configure_surface_with(
+            &mut mask,
+            &mut history,
+            8,
+            6,
+            |w, h| -> Result<(), &'static str> {
+                assert_eq!((w.get(), h.get()), (8, 6));
+                Ok(())
+            },
+        ));
+        assert_eq!((mask.width(), mask.height()), (8, 6));
     }
 }

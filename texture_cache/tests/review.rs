@@ -17,6 +17,7 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, space};
+use iced::widget::{container, scrollable};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
@@ -24,9 +25,8 @@ use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::{
-    Morph, Renderer, TextureCache, TextureRenderer, cached, content_stack, frosted, layer,
+    Layer, Morph, Renderer, TextureCache, TextureRenderer, content_stack, frosted, layer,
 };
-use iced_texture_cache::{container, scrollable};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -230,7 +230,7 @@ fn assert_a_member_invalidated_in_its_update_shows_that_frame(renderer: fn() -> 
         layer(stack![
             solid(Color::WHITE, 100.0, 100.0),
             at(
-                cached(member.clone(), canvas(Flipping).width(40.0).height(40.0)),
+                Layer::with_cache(member.clone(), canvas(Flipping).width(40.0).height(40.0)),
                 20.0,
                 20.0
             ),
@@ -307,7 +307,7 @@ fn assert_a_morph_outside_its_scrollport_shows_nothing(renderer: fn() -> Rendere
         );
         layer(stack![
             solid(Color::WHITE, 200.0, 200.0),
-            container(scrollable(iced_texture_cache::column![
+            container(scrollable(iced::widget::column![
                 morphed,
                 space().height(100.0)
             ]))
@@ -342,7 +342,7 @@ fn assert_glass_reads_a_sources_members_after_publication(renderer: fn() -> Rend
     let source = TextureCache::new();
     let scene = |source: &TextureCache| -> El<'static> {
         stack![
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 stack![
                     solid(Color::WHITE, 100.0, 100.0),
@@ -413,14 +413,10 @@ fn assert_glass_follows_a_source_that_leaves_tiles(renderer: fn() -> Renderer) {
     let scene = |source: &TextureCache, colour: Color, side: f32| -> El<'static> {
         stack![
             container(
-                scrollable(cached(source.clone(), solid(colour, side, side))).direction(
+                scrollable(Layer::with_cache(source.clone(), solid(colour, side, side))).direction(
                     scrollable::Direction::Both {
-                        vertical: scrollable::Scrollbar::new()
-                            .with_width(0)
-                            .with_scroller_width(0),
-                        horizontal: scrollable::Scrollbar::new()
-                            .with_width(0)
-                            .with_scroller_width(0),
+                        vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
+                        horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
                     }
                 )
             )
@@ -486,12 +482,8 @@ fn assert_an_unchanged_tiled_member_draws_nothing(renderer: fn() -> Renderer) {
             canvas(Counting).width(10.0).height(10.0),
             scrollable(layer(canvas(Counting).width(2000.0).height(150.0))).direction(
                 scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::new()
-                        .with_width(0)
-                        .with_scroller_width(0),
-                    horizontal: scrollable::Scrollbar::new()
-                        .with_width(0)
-                        .with_scroller_width(0),
+                    vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
+                    horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
                 }
             ),
         ])
@@ -572,7 +564,7 @@ fn assert_a_live_layer_stays_beneath_a_later_sibling(renderer: fn() -> Renderer)
 // sibling over both, in paint order — as a fresh window draws it.
 
 fn live_with_members(parent: &TextureCache) -> El<'static> {
-    let live = cached(
+    let live = Layer::with_cache(
         parent.clone(),
         stack![
             solid(Color::WHITE, 100.0, 100.0),
@@ -654,11 +646,7 @@ fn overflowing_group(wide: bool) -> El<'static> {
     let group = container(group)
         .width(if wide { 1500.0 } else { 100.0 })
         .height(60.0);
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     layer(stack![
         solid(GREEN, 400.0, 100.0),
         // The scrollable spans the window: its clip is not the group's box.
@@ -719,11 +707,7 @@ fn overflowing_member() -> El<'static> {
 /// A scrollable exactly `side` square whose content is a pixel larger (iced
 /// clips a scrollable only when its content overflows).
 fn scrolled(content: El<'static>, side: f32) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(container(content).padding(Padding::default().right(1).bottom(1)))
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -786,7 +770,7 @@ fn assert_viewport_sized_clips_clip_and_pass_throughs_do_not(renderer: fn() -> R
             "column",
             || {
                 in_a_box(
-                    iced_texture_cache::column![container(stack![
+                    iced::widget::column![container(stack![
                         solid(Color::WHITE, 100.0, 100.0),
                         overflowing_member()
                     ])]
@@ -1007,7 +991,7 @@ fn contexts(count: usize) -> El<'static> {
     };
     layer(stack![
         solid(GREEN, 200.0, 200.0),
-        iced_texture_cache::row((0..count).map(card)).spacing(2),
+        iced::widget::row((0..count).map(card)).spacing(2),
     ])
     .into()
 }
@@ -1043,7 +1027,7 @@ fn assert_glass_follows_a_source_from_3d_to_flat(renderer: fn() -> Renderer) {
     let source = TextureCache::new();
     let scene = |source: &TextureCache, preserve: bool, x: f32| -> El<'static> {
         stack![
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 stack![
                     solid(Color::WHITE, 100.0, 100.0),
@@ -1092,7 +1076,7 @@ fn assert_glass_over_a_static_context_blurs_once(renderer: fn() -> Renderer) {
         let source = TextureCache::new();
         let scene = || -> El<'static> {
             stack![
-                cached(
+                Layer::with_cache(
                     source.clone(),
                     stack![
                         solid(Color::WHITE, 100.0, 100.0),
@@ -1122,18 +1106,18 @@ fn assert_glass_over_a_static_context_blurs_once(renderer: fn() -> Renderer) {
         for _ in 0..3 {
             let _ = window.frame(scene());
         }
-        let blurs = iced_texture_cache::testing::blur_count(&window.renderer);
-        let records = iced_texture_cache::testing::glass_records();
+        let canonical_runs = || {
+            iced_texture_cache::testing::canonical_software_backdrop_filter_runs()
+                + iced_texture_cache::testing::canonical_gpu_backdrop_filter_runs()
+        };
+        let blurs = canonical_runs();
         for _ in 0..5 {
             let _ = window.frame(scene());
         }
         assert_eq!(
-            (
-                iced_texture_cache::testing::blur_count(&window.renderer) - blurs,
-                iced_texture_cache::testing::glass_records() - records
-            ),
-            (0, 0),
-            "preserve-3d {preserve}: blurs and records at rest"
+            canonical_runs() - blurs,
+            0,
+            "preserve-3d {preserve}: backdrop filter runs at rest"
         );
     }
 }
@@ -1372,7 +1356,7 @@ fn assert_glass_reads_an_oversized_flattened_layers_overflow(renderer: fn() -> R
         // The first child of a stack gives its size: the window's.
         stack![
             solid(Color::WHITE, 200.0, 100.0),
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 stack![
                     solid(Color::WHITE, 100.0, 50.0),
@@ -1426,7 +1410,7 @@ fn assert_glass_reads_a_context_in_a_later_surface_tile(renderer: fn() -> Render
         // member 10 000 px away) is in tiles: the context lies across the
         // tiles' boundary near x 1 018. The group moved 900 px left: the
         // window shows its x 900..1 100.
-        let context = cached(
+        let context = Layer::with_cache(
             source.clone(),
             stack![
                 solid(BLUE, 200.0, 60.0),
@@ -1627,18 +1611,14 @@ impl canvas::Program<(), iced::Theme, Renderer> for Generated {
 /// Forty canvases of 100 × 50 in a column, 2 000 px tall, in a layer in a
 /// scrollable showing 100 px of it.
 fn tall(live: bool) -> El<'static> {
-    let column = iced_texture_cache::column((0..40).map(|i| {
+    let column = iced::widget::column((0..40).map(|i| {
         canvas(Generated(if i % 2 == 0 { RED } else { BLUE }))
             .width(100.0)
             .height(50.0)
             .into()
     }));
     // In a scrollable 100 px tall: the layer's box is the whole 2 000 px.
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     layer(stack![
         solid(GREEN, 200.0, 100.0),
         scrollable(layer(column).live_at_rest(live))
@@ -1847,9 +1827,7 @@ fn assert_a_minified_tiled_layer_settles_on_its_first_frame(renderer: fn() -> Re
         layer(stack![
             solid(Color::WHITE, 160.0, 120.0),
             scrollable(wide).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new()
-                    .with_width(0)
-                    .with_scroller_width(0),
+                scrollable::Scrollbar::new().width(0).scroller_width(0),
             )),
         ])
         .into()

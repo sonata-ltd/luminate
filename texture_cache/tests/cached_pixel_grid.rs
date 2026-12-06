@@ -26,7 +26,7 @@ use iced_core::renderer::{Headless, Quad};
 use iced_core::{Color, Element, Font, Padding, Pixels, Rectangle, Size, mouse, renderer, window};
 use iced_core::{Event, Renderer as _, clipboard};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::{FilterQuality, PixelSnap, Renderer, TextureCache, cached};
+use iced_texture_cache::{FilterQuality, Layer, PixelSnap, Renderer, TextureCache};
 
 const CANVAS: Size = Size::new(200.0, 200.0);
 const WIDTH: usize = 200;
@@ -104,15 +104,15 @@ impl Harness {
         let padding = self
             .motion
             .to(key!(), FAST, Padding::ZERO.top(top).left(10.0));
-        let square = iced_texture_cache::container(iced::widget::Space::new())
+        let square = iced::widget::container(iced::widget::Space::new())
             .width(SIDE)
             .height(SIDE)
-            .style(|_: &iced::Theme| iced_texture_cache::container::Style {
+            .style(|_: &iced::Theme| iced::widget::container::Style {
                 background: Some(Color::BLACK.into()),
-                ..iced_texture_cache::container::Style::default()
+                ..iced::widget::container::Style::default()
             });
         let layer: Element<'_, (), iced::Theme, Renderer> = sized(
-            cached(self.cache.clone(), square)
+            Layer::with_cache(self.cache.clone(), square)
                 .pixel_snap(self.snap)
                 .filter_quality(FILTER),
         )

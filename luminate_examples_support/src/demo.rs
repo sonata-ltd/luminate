@@ -419,7 +419,7 @@ use iced::{Length, Vector};
 #[cfg(feature = "texture")]
 use iced_animate::curves::FADE;
 #[cfg(feature = "texture")]
-use iced_texture_cache::{TextureCache, cached};
+use iced_texture_cache::{TextureCache, layer};
 
 /// Animated translation of a cached texture.
 #[cfg(feature = "texture")]
@@ -450,7 +450,7 @@ where
         "Translate",
         "Animated texture layer",
         row![
-            cached(cache.clone(), square(IDLE)).translate(offset),
+            layer(square(IDLE)).cache(cache.clone()).translate(offset),
             Space::new().width(Length::Fill),
         ]
         .into(),
@@ -480,7 +480,8 @@ where
     cell(
         "Scale",
         "Animated texture layer",
-        cached(cache.clone(), square(IDLE))
+        layer(square(IDLE))
+            .cache(cache.clone())
             .scale(factor)
             // Recording at 2x keeps the enlarged texture from going soft.
             .supersample(2.0)
@@ -511,7 +512,10 @@ where
     cell(
         "Opacity",
         "Animated texture layer",
-        cached(cache.clone(), square(IDLE)).opacity(alpha).into(),
+        layer(square(IDLE))
+            .cache(cache.clone())
+            .opacity(alpha)
+            .into(),
         style,
     )
 }

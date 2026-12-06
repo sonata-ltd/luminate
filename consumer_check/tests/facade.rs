@@ -1,9 +1,9 @@
-//! Trees built from `iced_luminate::widget` (through the renamed `lum`
-//! dependency) under a layer: told the content is trusted, the layer finds
-//! its members with culled passes, and the picture and the messages are the
-//! full traversal's; not told, or holding a stock iced container, it
-//! traverses in full. The discovery counters are the drawing thread's, so
-//! each test counts its own.
+//! Trees built from `iced_luminate::widget` or directly from `iced::widget`
+//! (through the renamed `lum` dependency) under a layer: told the content is
+//! trusted, the layer finds its members with culled passes, and the picture
+//! and the messages are the full traversal's; not told, it traverses in full.
+//! The discovery counters are the drawing thread's, so each test counts its
+//! own.
 #![cfg(feature = "tiny-skia")]
 
 mod digest;
@@ -38,9 +38,9 @@ fn solid<'a>(colour: Color) -> Element<'a, Message> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Content {
-    /// Luminate's reporting column.
-    Reporting,
-    /// iced's own column: a container that does not report.
+    /// Through `iced_luminate::widget::column`.
+    Facade,
+    /// Directly through `iced::widget::column`.
     Stock,
 }
 
@@ -59,7 +59,7 @@ fn scene<'a>(content: Content, trusted: bool) -> Element<'a, Message> {
         })
     }));
     let content: Element<'a, Message> = match content {
-        Content::Reporting => column(rows).into(),
+        Content::Facade => column(rows).into(),
         Content::Stock => lum::iced::widget::column(rows).into(),
     };
     scrollable(layer(content).live_at_rest(true).culled_discovery(trusted))
@@ -124,7 +124,7 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
 /// Not told: no culled pass. The reference for the two tests below.
 fn full() -> (Vec<Vec<u8>>, Vec<Message>) {
     cull_members(true);
-    let (full, full_messages, untrusted) = run(Content::Reporting, false);
+    let (full, full_messages, untrusted) = run(Content::Facade, false);
     assert_eq!(untrusted.culled_passes, 0, "not trusted: {untrusted:?}");
     assert_eq!(full_messages, [Message::Pressed]);
     (full, full_messages)
@@ -138,7 +138,7 @@ fn facade_trees_traverse_in_full_when_not_trusted() {
 #[test]
 fn facade_trees_cull_when_trusted() {
     let (full, full_messages) = full();
-    let (culled, messages, trusted) = run(Content::Reporting, true);
+    let (culled, messages, trusted) = run(Content::Facade, true);
     assert!(
         trusted.culled_passes >= 1,
         "trusted, built from the namespace: {trusted:?}"
@@ -151,14 +151,14 @@ fn facade_trees_cull_when_trusted() {
 }
 
 #[test]
-fn facade_trees_with_a_stock_container_fall_back() {
+fn facade_trees_with_a_stock_container_cull_when_trusted() {
     let (full, full_messages) = full();
-    let (stock, stock_messages, unknown) = run(Content::Stock, true);
-    assert_eq!(
-        unknown.culled_passes, 0,
-        "a stock column is unknown: {unknown:?}"
+    let (stock, stock_messages, trusted) = run(Content::Stock, true);
+    assert!(
+        trusted.culled_passes >= 1,
+        "a stock column culls natively: {trusted:?}"
     );
-    assert!(unknown.unknown >= 1, "{unknown:?}");
+    assert_eq!((trusted.fallbacks, trusted.unknown), (0, 0), "{trusted:?}");
     assert_eq!(stock_messages, full_messages);
     for (frame, (a, b)) in stock.iter().zip(&full).enumerate() {
         assert_eq!(differing(a, b), 0, "stock column, frame {frame}");

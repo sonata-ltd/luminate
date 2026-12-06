@@ -1,5 +1,5 @@
-//! Exact lowering of proved zero-coverage Readers, preserving any visible P.
-use crate::runs::{GlassBackdrop, Run, RunElement, RunOp};
+//! Lowering of zero-coverage Readers, preserving any visible P.
+use crate::glass_graph::{GlassBackdrop, Run, RunElement, RunOp};
 
 fn zero_area(plane: &crate::ContextPlane) -> bool {
     let empty = |rect: iced_core::Rectangle| {
@@ -93,10 +93,8 @@ fn maybe_outside_clip(
     })
 }
 
-/// A separating axis proves no coverage; no failed geometry preparation is
-/// interpreted as absence. Products and cancellation use the exact f32 inputs.
+/// Returns true when an affine plane is strictly outside its clip polygon.
 fn outside_affine_clip(plane: &crate::ContextPlane) -> bool {
-    use crate::coverage::q32;
     if plane.sample_only
         || plane.warp.is_some()
         || plane.piece.is_some()
@@ -128,41 +126,7 @@ fn outside_affine_clip(plane: &crate::ContextPlane) -> bool {
     if !maybe_outside_clip(shape, &matrix, clip) {
         return false;
     }
-    let Some(clip) = clip
-        .points()
-        .iter()
-        .map(|point| Some((q32(point.x)?, q32(point.y)?)))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    if clip.len() < 3 {
-        return false;
-    }
-    let [Some(x0), Some(y0), Some(x1), Some(y1)] = [
-        shape.x,
-        shape.y,
-        shape.x + shape.width,
-        shape.y + shape.height,
-    ]
-    .map(q32) else {
-        return false;
-    };
-    let axes = [0, 1].map(|axis| {
-        (
-            q32(matrix[axis]).unwrap(),
-            q32(matrix[axis + 4]).unwrap(),
-            q32(matrix[axis + 12]).unwrap(),
-        )
-    });
-    let projected = [(&x0, &y0), (&x1, &y0), (&x1, &y1), (&x0, &y1)].map(|(x, y)| {
-        let coordinate = |axis: usize| {
-            let (a, b, c) = &axes[axis];
-            a * x + b * y + c
-        };
-        (coordinate(0), coordinate(1))
-    });
-    crate::coverage::geometry::convex_overlap(&projected, &clip) == Some(false)
+    crate::context::plane_device_bbox(plane, iced_animate::transform::Affine::IDENTITY).is_none()
 }
 
 fn invisible_named(pieces: &[RunElement]) -> bool {
@@ -299,7 +263,7 @@ mod tests {
         let mut plane = crate::ContextPlane::new(cache.clone(), bounds, bounds, map.into());
         plane.clip = crate::clip::ClipPolygon::rect(clip);
         plane.op = RunOp::Replace { opacity: 1.0 };
-        plane.glass = Some(crate::runs::GlassPlane {
+        plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: cache.id(),
             root: root.id(),
             authored_scope: None,
@@ -318,7 +282,6 @@ mod tests {
                 sample_owned: None,
                 sample_read: None,
                 snapshot: None,
-                snapshot_areas: Vec::new(),
                 source_clip: None,
                 destination_clip: None,
                 epoch: 1,
@@ -373,14 +336,6 @@ mod tests {
         lower(&mut empty);
         assert!(empty.elements.is_empty());
         let mut run = named_run();
-        let map = run.elements[0].plane.transform.to_array();
-        let y = crate::coverage::q32(map[1]).unwrap() * crate::coverage::q32(20.0).unwrap()
-            + crate::coverage::q32(map[5]).unwrap() * crate::coverage::q32(20.0).unwrap()
-            + crate::coverage::q32(map[13]).unwrap();
-        assert_eq!(
-            y,
-            crate::coverage::Q::from_integer(211_106_232_532_992_i64.into())
-        );
         assert!(outside_affine_clip(&run.elements[0].plane));
         let visible = crate::ContextPlane::new(
             crate::TextureCache::new(),
@@ -408,25 +363,6 @@ mod tests {
                 .map(|element| (element.plane.cache.id(), element.block))
                 .collect::<Vec<_>>(),
             vec![(visible_id, 1), (visible_id, 2)]
-        );
-    }
-
-    #[test]
-    fn large_cancellation_still_requires_the_exact_separation_proof() {
-        let mut run = named_run();
-        let plane = &mut run.elements[0].plane;
-        plane.bounds = Rectangle::new(Point::new(1.0, 20.0), Size::new(1.0, 40.0));
-        plane.content = plane.bounds;
-        plane.transform = Affine::new(1e30, 0.0, 0.0, 1.0, -1e30, 0.0).into();
-        assert!(maybe_outside_clip(
-            plane.shape(),
-            &plane.transform.to_array(),
-            plane.clip.as_ref().unwrap()
-        ));
-        assert!(!outside_affine_clip(plane));
-        assert!(
-            !crate::context::exact_elements(std::slice::from_ref(plane), Affine::IDENTITY)
-                .is_empty()
         );
     }
 

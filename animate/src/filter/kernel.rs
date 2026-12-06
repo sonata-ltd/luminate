@@ -356,7 +356,7 @@ impl Axis {
     /// taps, one more when the shift has a fraction. An upper bound, equal
     /// wherever no end weight is exactly zero (from σ about 0.03 on;
     /// `the_exact_work_is_known_before_the_taps_are_made` checks it around
-    /// [`MAX_EXACT_WORK`](super::chain::MAX_EXACT_WORK)).
+    /// the exact work ceiling).
     #[must_use]
     pub fn exact_work(sigma: f64, shift: f64) -> u128 {
         let sigma = if sigma > 0.0 && sigma.is_finite() {
@@ -377,17 +377,24 @@ impl Axis {
         self.sigma
     }
 
+    /// The axis offset in texels (a drop shadow's shift; `0.0` for a blur).
+    #[must_use]
+    pub fn shift(&self) -> f64 {
+        self.shift
+    }
+
     /// Whether, over a mirrored box `n` texels long (mirror edges extend
     /// it periodically, period `2n`), the blur is its box mean within the
     /// level's tolerance: the periodic blur's deviation from the mean is at
     /// most `Σ_{k≥1} e^{−2π²σ²k²/(2n)²} ≤ q/(1 − q)`, `q = e^{−π²σ²/(2n²)}`
     /// (each Fourier mode of the period attenuated by the Gaussian's
-    /// transfer, the tent's being at most 1), and this takes the mean only
-    /// where that is within a quarter of the level's 2D bound. Both
-    /// backends decide by this, so they take the same path.
+    /// transfer, the tent's and any finite shift's transfer having modulus
+    /// at most 1 while leaving the constant mean unchanged), and this takes
+    /// the mean only where that is within a quarter of the level's 2D
+    /// bound. Both backends decide by this, so they take the same path.
     #[must_use]
     pub fn mirrored_mean(&self, n: u64) -> bool {
-        if n == 0 || self.shift != 0.0 {
+        if n == 0 || self.sigma <= 0.0 {
             return false;
         }
         let n = n as f64;
@@ -403,7 +410,7 @@ impl Axis {
     /// plus one for the `f64` evaluation.
     #[must_use]
     pub fn mirrored_mean_limit(&self) -> Option<u64> {
-        if self.shift != 0.0 || self.sigma <= 0.0 {
+        if self.sigma <= 0.0 {
             return None;
         }
         let b = self.accuracy.bound();

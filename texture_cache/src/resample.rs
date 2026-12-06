@@ -19,27 +19,6 @@ use iced_core::{Point, Rectangle, Size};
 
 use crate::filter::FilterQuality;
 
-thread_local! {
-    /// D71/D77 phase 2: whether the software composite's coverage is the
-    /// EXACT pixel area (`coverage`'s certified core, one quantisation of
-    /// the exact value) instead of the centre ramps. Enabled by default;
-    /// `testing::exact_coverage` retains explicit legacy comparisons.
-    static EXACT_COVERAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
-/// Turns the exact software coverage on or off on this thread.
-pub(crate) fn set_exact_coverage(on: bool) {
-    EXACT_COVERAGE.with(|e| e.set(on));
-}
-
-fn exact_coverage() -> bool {
-    EXACT_COVERAGE.with(std::cell::Cell::get)
-}
-
-pub(crate) fn exact_coverage_enabled() -> bool {
-    exact_coverage()
-}
-
 /// The reconstruction kernel a resample runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kernel {
@@ -472,31 +451,6 @@ impl Resample {
     /// `image::Handle`.
     #[allow(clippy::too_many_lines)] // the raster loop, read top to bottom
     pub(crate) fn run(&self, texels: Texels<'_>, origin: (i32, i32), size: Size<u32>) -> Vec<u8> {
-        self.run_with(texels, origin, size, None)
-    }
-
-    /// [`Self::run`] with D44 R2-F native-storage footprint samples for a
-    /// version-owned snapshot. Level-zero pixels retain the existing
-    /// reconstruction kernel; every minifying pixel uses the prepared
-    /// sparse mip windows.
-    pub(crate) fn run_snapshot(
-        &self,
-        texels: Texels<'_>,
-        origin: (i32, i32),
-        size: Size<u32>,
-        prepared: &crate::snapshot_mip::Prepared,
-    ) -> Vec<u8> {
-        self.run_with(texels, origin, size, Some(prepared))
-    }
-
-    #[allow(clippy::too_many_lines)] // the raster loop, read top to bottom
-    fn run_with(
-        &self,
-        texels: Texels<'_>,
-        origin: (i32, i32),
-        size: Size<u32>,
-        snapshot: Option<&crate::snapshot_mip::Prepared>,
-    ) -> Vec<u8> {
         let mut out = vec![0u8; size.width as usize * size.height as usize * 4];
         // Every texel is addressed in the layer's grid, then moved by the
         // texture's whole-texel offset in it: a tile and the layer in one
@@ -517,37 +471,19 @@ impl Resample {
 
         // Where each pixel reads: the read object, the same one, built the
         // same way and evaluated by the same sequence as the GPU's
-        // `read_point` (D44 R2). Without one (a singular or non-finite map)
+        // `read_point`. Without one (a singular or non-finite map)
         // the projection's own arithmetic below, as the GPU then reads.
         let read = crate::read::ReadMap::new(self.to_device, layer, (layer_w, layer_h));
-        let sample = |pixel: (i64, i64), at: (f32, f32), grid: Option<(f32, f32)>| {
-            let mut visible_fraction = 1.0;
-            if let Some(snapshot) = snapshot {
-                let read = read.as_ref()?;
-                if let crate::snapshot_mip::ReadSample::Area(colour) =
-                    snapshot.sample_read(*read, pixel)?
-                {
-                    return Some(colour);
-                }
-                let footprint = read.area_footprint(pixel)?;
-                visible_fraction = footprint.visible_fraction;
-            }
-            Some(
-                texels
-                    .sample_in(
-                        self.kernel,
-                        at.0,
-                        at.1,
-                        (offset_x as i64, offset_y as i64),
-                        grid,
-                    )
-                    .map(|channel| channel * visible_fraction),
-            )
+        let sample = |_pixel: (i64, i64), at: (f32, f32), grid: Option<(f32, f32)>| {
+            Some(texels.sample_in(
+                self.kernel,
+                at.0,
+                at.1,
+                (offset_x as i64, offset_y as i64),
+                grid,
+            ))
         };
 
-        // D71: the exact footprint, when the switch is on and the composite
-        // is a plain (optionally rounded, clipped) quad.
-        let exact = self.exact_footprint();
         // An affine map takes the arithmetic it always has; only a map
         // under perspective divides and measures its ramps per pixel.
         let affine = self.to_local.to_affine();
@@ -557,37 +493,6 @@ impl Resample {
                     origin.0 as f32 + column as f32 + 0.5,
                     origin.1 as f32 + row as f32 + 0.5,
                 );
-                if let Some(fp) = &exact {
-                    let (px, py) = (
-                        origin
-                            .0
-                            .saturating_add(i32::try_from(column).unwrap_or(i32::MAX)),
-                        origin
-                            .1
-                            .saturating_add(i32::try_from(row).unwrap_or(i32::MAX)),
-                    );
-                    let class = fp.classify(px, py);
-                    if class == crate::coverage::geometry::Class::Outside {
-                        continue;
-                    }
-                    let Some(at) = read
-                        .as_ref()
-                        .and_then(|read| read.eval((i64::from(px), i64::from(py))))
-                    else {
-                        continue;
-                    };
-                    let Some(colour) =
-                        sample((i64::from(px), i64::from(py)), at, Some((layer_w, layer_h)))
-                    else {
-                        continue;
-                    };
-                    // One rounding for every pixel, interior or edge (D78).
-                    let at = (row as usize * size.width as usize + column as usize) * 4;
-                    if let Some(bytes) = exact_texel(fp, colour, px, py) {
-                        write_premultiplied_rgba(&mut out[at..at + 4], bytes);
-                    }
-                    continue;
-                }
                 let (local, edge, jacobian) = if let Some(affine) = affine {
                     (affine.map_point(device), self.edge, affine)
                 } else {
@@ -606,12 +511,22 @@ impl Resample {
                 {
                     continue;
                 }
+                let corner = self.corner_coverage(local, jacobian);
                 let shape = match &self.cut {
-                    Some(cut) => cut.coverage(local, edge),
-                    None => self.edge_coverage(local, edge),
+                    Some(cut) => cut.coverage(local, edge) * corner,
+                    // A rounded-corner mask contained in `self.edges` already
+                    // ramps all four straight edges as well as the corners;
+                    // multiplying `edge_coverage` on top would square the
+                    // straight-edge coverage whenever there is no bleed padding.
+                    None if self
+                        .corners
+                        .is_some_and(|corners| rect_contains(self.edges, corners.shape)) =>
+                    {
+                        corner
+                    }
+                    None => self.edge_coverage(local, edge) * corner,
                 };
                 let coverage = shape
-                    * self.corner_coverage(local, jacobian)
                     * self.pane.map_or(1.0, |pane| pane.coverage(device))
                     * crate::clip::ClipPolygon::coverage(self.clip.as_slice(), device);
                 if coverage <= 0.0 {
@@ -651,34 +566,6 @@ impl Resample {
         out
     }
 
-    /// The exact footprint of a plain quad (its edges, its own corners when
-    /// they cut the same rectangle, its clip), with the switch on; `None`
-    /// otherwise (tiles, cuts, panes keep the ramps this round).
-    fn exact_footprint(&self) -> Option<crate::coverage::geometry::Footprint> {
-        if !exact_coverage()
-            || self.owned.is_some()
-            || self.cut.is_some()
-            || self.pane.is_some()
-            || self.window.is_some()
-        {
-            return None;
-        }
-        let e = self.edges;
-        let radii = match self.corners {
-            None => [[0.0; 2]; 4],
-            Some(c) if c.shape == e => c.radii.map(|r| [r, r]),
-            Some(_) => return None,
-        };
-        crate::coverage::geometry::footprint_mapped(
-            self.to_device.0,
-            [e.x, e.y, e.width, e.height],
-            radii,
-            self.clip.as_slice(),
-        )
-        .ok()
-        .flatten()
-    }
-
     /// The quad's own coverage: one inside, a ramp one device pixel wide
     /// across each edge, zero past it.
     fn edge_coverage(&self, local: Point, edge: (f32, f32)) -> f32 {
@@ -704,87 +591,20 @@ impl Resample {
     }
 }
 
+/// Whether `outer` contains every point of `inner`.
+fn rect_contains(outer: Rectangle, inner: Rectangle) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
 /// Whether the device pixel centred on `device` shows a point in front of
 /// the cut: `to_local`'s `w` there is positive and at most `limit` (none when
 /// `limit` is `0`). The shader's `within_cut`; keep the two in step.
 fn within_cut(to_local: Homography, device: Point, limit: f32) -> bool {
     let w = to_local.w_at(device);
     w > 0.0 && (limit <= 0.0 || w <= limit)
-}
-
-/// D71: a pixel's stored premultiplied RGBA bytes, decided exactly: the
-/// sample (premultiplied BGRA, `0..=255` units, held to a premultiplied
-/// colour) times the pixel's exact covered area, over transparent, rounded
-/// ONCE in encoded space (D99's `⌊255·V + ½⌋`, colour at most alpha). The
-/// certified `f64` tier decides almost every pixel; the exact evaluator
-/// the rest.
-fn exact_texel(
-    fp: &crate::coverage::geometry::Footprint,
-    premultiplied_bgra: [f32; 4],
-    px: i32,
-    py: i32,
-) -> Option<[u8; 4]> {
-    use crate::coverage::Q;
-    use crate::coverage::fast::F;
-    use crate::coverage::run::{ElementOp, RunElement, Space, evaluate_pixel, evaluate_pixel_fast};
-    let [b, g, r, a] = premultiplied_bgra;
-    let held = a.clamp(0.0, 255.0);
-    let element = [RunElement {
-        footprint: fp,
-        block: 0,
-        op: ElementOp::Over,
-    }];
-    if held.is_finite() && [r, g, b].iter().all(|c| c.is_finite()) {
-        let unit = |v: f32| F::ratio(f64::from(v.clamp(0.0, held)), 255.0);
-        let sample = [unit(r), unit(g), unit(b), F::ratio(f64::from(held), 255.0)];
-        // A whole pixel over transparent stores the sample itself.
-        if fp.classify(px, py) == crate::coverage::geometry::Class::Inside
-            && let Some(bytes) = crate::coverage::fast::decide(Space::Encoded, &sample)
-        {
-            return Some(bytes);
-        }
-        if let Some(bytes) =
-            evaluate_pixel_fast(&element, &[sample], &[F::ZERO; 4], Space::Encoded, px, py)
-        {
-            return Some(bytes);
-        }
-    }
-    let unit =
-        |v: f32| Some(crate::coverage::q32(v.clamp(0.0, held))? / Q::from_integer(255.into()));
-    let sample = [
-        unit(r)?,
-        unit(g)?,
-        unit(b)?,
-        crate::coverage::q32(held)? / Q::from_integer(255.into()),
-    ];
-    let zero: [Q; 4] = std::array::from_fn(|_| Q::from_integer(0.into()));
-    // F-R11 (finish pass RUNSON): an undecided pixel is recorded (logged,
-    // counted: `testing::undecided_pixels`) and stops this infallible
-    // renderer boundary explicitly. No midpoint, enclosure endpoint or
-    // transparent substitute is an exact result.
-    Some(
-        match evaluate_pixel(
-            &element,
-            std::slice::from_ref(&sample),
-            &zero,
-            Space::Encoded,
-            px,
-            py,
-        ) {
-            Ok(decided) => decided.byte,
-            Err(error) => crate::coverage::undecided(error),
-        },
-    )
-}
-
-/// Writes premultiplied RGBA bytes as the straight-alpha RGBA an
-/// `image::Handle` takes (exact round trip for `c ≤ a`).
-fn write_premultiplied_rgba(out: &mut [u8], [r, g, b, a]: [u8; 4]) {
-    if a == 0 {
-        return;
-    }
-    let straight = |c: u8| ((f32::from(c) * 255.0 / f32::from(a)).round()).min(255.0) as u8;
-    out.copy_from_slice(&[straight(r), straight(g), straight(b), a]);
 }
 
 /// Writes a premultiplied BGRA sample, scaled by `coverage`, as the
@@ -1025,42 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn a_minified_snapshot_uses_the_exact_box_not_the_d43_point_kernel() {
-        // One red texel followed by three black ones. A 4:1 destination
-        // footprint averages to red 64; the reader's ordinary nearest
-        // centre lands on the third (black) texel.
-        let native_bgra = [
-            0, 0, 255, 255, // red
-            0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
-        ];
-        let transport_rgba = [
-            255, 0, 0, 255, // red
-            0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
-        ];
-        let resample = Resample {
-            w_limit: 0.0,
-            to_local: Affine::with_scale(4.0, 1.0).into(),
-            to_device: crate::read::Map64::scale(0.25, 1.0),
-            kernel: Kernel::Nearest,
-            edge: (0.25, 1.0),
-            corners: None,
-            pane: None,
-            clip: crate::clip::Planes::default(),
-            owned: None,
-            edges: Rectangle::new(Point::ORIGIN, Size::new(4.0, 1.0)),
-            window: None,
-            cut: None,
-        };
-        let texels = texels(&native_bgra, 4, 1);
-        let point = resample.run(texels, (0, 0), Size::new(1, 1));
-        let prepared =
-            crate::snapshot_mip::Prepared::test_window(Size::new(4, 1), 0, transport_rgba.to_vec());
-        let footprint = resample.run_snapshot(texels, (0, 0), Size::new(1, 1), &prepared);
-        assert_eq!(point, [0, 0, 0, 255]);
-        assert_eq!(footprint, [64, 0, 0, 255]);
-    }
-
-    #[test]
     fn a_rotated_edge_is_a_ramp_not_a_step() {
         // An opaque 20×20 texture turned by 30 degrees about its centre, at
         // 1:1: its edge pixels are partly covered.
@@ -1091,195 +875,6 @@ mod tests {
         // The centre is fully covered and a far corner of the raster empty.
         assert_eq!(alpha(&raster, 30, 15, 15), 255);
         assert_eq!(alpha(&raster, 30, 0, 0), 0);
-    }
-
-    /// D71 phase 2: with the exact switch on, every pixel of a turned opaque
-    /// quad stores the independent reference's byte (exact area, one
-    /// rounding), and the ramps' bytes differ somewhere (fail-first: the
-    /// same test with the switch off fails the equality).
-    #[test]
-    #[cfg(workspace_reference_tests)]
-    fn exact_coverage_stores_the_reference_bytes() {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                set_exact_coverage(self.0);
-            }
-        }
-        let _restore = Restore(exact_coverage_enabled());
-        let bytes = opaque(20, 20);
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
-        // A turned, scaled map whose entries are exact in f32.
-        let map = Affine::new(0.75, 0.5, -0.5, 0.75, 8.25, 1.5);
-        let to_local = map.inverse().expect("invertible");
-        let to_device = crate::read::Map64::from_affine(map);
-        let resample = Resample {
-            w_limit: 0.0,
-            to_local: to_local.into(),
-            to_device,
-            kernel: Kernel::Bilinear,
-            edge: edge_scale(to_local),
-            corners: None,
-            pane: None,
-            clip: crate::clip::Planes::default(),
-            owned: None,
-            edges: bounds,
-            window: None,
-            cut: None,
-        };
-        // Exact coverage is now the production default. Select the legacy
-        // ramps explicitly so this remains an independent negative control.
-        set_exact_coverage(false);
-        let ramps = resample.run(texels(&bytes, 20, 20), (-5, -5), Size::new(30, 30));
-        set_exact_coverage(true);
-        let raster = resample.run(texels(&bytes, 20, 20), (-5, -5), Size::new(30, 30));
-        // The reference, from the same declared map (column-major, z = 0).
-        let mat = [
-            0.75, 0.5, 0.0, 0.0, -0.5, 0.75, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 8.25, 1.5, 0.0, 1.0,
-        ];
-        let mut differ = 0;
-        let mut compared = 0;
-        for py in -5..25 {
-            for px in -5..25 {
-                let at = ((py + 5) * 30 + (px + 5)) as usize * 4;
-                if raster[at + 3] != ramps[at + 3] {
-                    differ += 1;
-                }
-                {
-                    let plane = coverage_reference::Plane::new(mat, [0.0, 0.0, 20.0, 20.0]);
-                    let run = coverage_reference::Run {
-                        scale: 1.0,
-                        elements: vec![coverage_reference::Element {
-                            plane,
-                            sample: [1.0, 1.0, 1.0, 1.0],
-                            op: coverage_reference::Op::Over,
-                        }],
-                        destination: [0.0; 4],
-                    };
-                    if let coverage_reference::Decision::Byte(want) = coverage_reference::pixel(
-                        &run,
-                        coverage_reference::Space::Encoded,
-                        px,
-                        py,
-                        0,
-                    )
-                    .unwrap()
-                    {
-                        assert_eq!(raster[at + 3], want[3], "({px}, {py})");
-                        compared += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(compared, 900);
-        assert!(differ > 0, "the exact area changes some edge bytes");
-    }
-
-    /// F-R11 (finish pass RUNSON): a pixel the exact evaluator refuses is
-    /// recorded (`testing::undecided_pixels`) and explicitly fails this
-    /// infallible renderer boundary. It returns no midpoint approximation,
-    /// enclosure endpoint or transparent substitute.
-    #[test]
-    fn an_undecided_pixel_is_recorded_and_returns_no_approximation() {
-        use crate::coverage::geometry::{PlaneInput, footprint};
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::coverage::run::FORCE_UNDECIDED.with(|forced| forced.set(false));
-            }
-        }
-        let identity = iced_animate::transform::Matrix3d::IDENTITY.to_array();
-        let fp = footprint(&PlaneInput::plain(identity, [0.5, 0.0, 10.0, 10.0]), 1.0)
-            .unwrap()
-            .unwrap();
-        let before = crate::testing::undecided_pixels();
-        crate::coverage::run::FORCE_UNDECIDED.with(|f| f.set(true));
-        let _reset = Reset;
-        let result = std::panic::catch_unwind(|| exact_texel(&fp, [0.0, 0.0, 255.0, 255.0], 0, 0));
-        assert!(
-            result.is_err(),
-            "an undecided pixel returned approximate bytes"
-        );
-        assert_eq!(crate::testing::undecided_pixels(), before + 1);
-    }
-
-    /// Review round FLAT: under exact coverage an INTERIOR pixel stores the
-    /// same one rounding as an edge pixel (D78's uniform final rounding):
-    /// `⌊255·V + ½⌋`, colour at most alpha. A bilinear sample of
-    /// `(c, a) = (0.5, 1.25)` (premultiplied, byte units) stores alpha 1 and
-    /// colour 1; the straight-alpha conversion stored colour 0 (straight
-    /// `round(0.5·255/1.25) = 102`, premultiplied back at alpha 1: 0).
-    #[test]
-    fn exact_coverage_rounds_interior_pixels_once_as_edges() {
-        // Columns: texel 0 (0, 0, 0, 1), texel 1 (2, 2, 2, 2), premultiplied
-        // BGRA, two equal rows; drawn at 2x, pixel (1, 1) (touching no
-        // edge: an interior pixel) reads texel x 0.75: weights ¾, ¼.
-        let bytes = [0u8, 0, 0, 1, 2, 2, 2, 2, 0, 0, 0, 1, 2, 2, 2, 2];
-        let to_local = Affine::with_scale(0.5, 0.5);
-        let resample = Resample {
-            w_limit: 0.0,
-            to_local: to_local.into(),
-            to_device: device_of(to_local.into()),
-            kernel: Kernel::Bilinear,
-            edge: edge_scale(to_local),
-            corners: None,
-            pane: None,
-            clip: crate::clip::Planes::default(),
-            owned: None,
-            edges: Rectangle::new(Point::ORIGIN, Size::new(2.0, 2.0)),
-            window: None,
-            cut: None,
-        };
-        set_exact_coverage(true);
-        let raster = resample.run(texels(&bytes, 2, 2), (0, 0), Size::new(4, 4));
-        set_exact_coverage(false);
-        // Straight RGBA of premultiplied (1, 1, 1, 1).
-        assert_eq!(&raster[20..24], &[255, 255, 255, 1]);
-    }
-
-    /// Timing (review round FLAT, `--ignored --nocapture`, release): one
-    /// turned, rounded 600×400 composite resampled with the ramps and with
-    /// the exact coverage (certified f64 tier, exact fallback).
-    #[test]
-    #[ignore = "timing"]
-    fn time_exact_coverage_against_the_ramps() {
-        let (w, h) = (600_u32, 400_u32);
-        let bytes: Vec<u8> = (0..w * h)
-            .flat_map(|i| {
-                let v = (i % 251) as u8;
-                [v / 2, v / 3, v, 255]
-            })
-            .collect();
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(w as f32, h as f32));
-        let map = Affine::new(0.992_5, 0.121_8, -0.121_8, 0.992_5, 60.25, 10.5);
-        let to_local = map.inverse().expect("invertible");
-        let resample = Resample {
-            w_limit: 0.0,
-            to_local: to_local.into(),
-            to_device: crate::read::Map64::from_affine(map),
-            kernel: Kernel::CatmullRom,
-            edge: edge_scale(to_local),
-            corners: Some(Corners {
-                shape: bounds,
-                radii: [24.0; 4],
-            }),
-            pane: None,
-            clip: crate::clip::Planes::default(),
-            owned: None,
-            edges: bounds,
-            window: None,
-            cut: None,
-        };
-        let size = Size::new(720, 560);
-        for exact in [false, true, false, true] {
-            set_exact_coverage(exact);
-            let start = std::time::Instant::now();
-            let out = resample.run(texels(&bytes, w, h), (0, 0), size);
-            let ms = start.elapsed().as_secs_f64() * 1e3;
-            set_exact_coverage(false);
-            let drawn = out.chunks(4).filter(|p| p[3] > 0).count();
-            println!("exact {exact}: {ms:.1} ms, {drawn} pixels drawn");
-        }
     }
 
     #[test]

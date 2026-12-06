@@ -156,7 +156,7 @@ fn glass(moving: bool) -> Frame<'static> {
     use iced::{Event, Length, Theme, mouse, window};
     use iced_animate::widget::shape;
     use iced_test::runtime::user_interface::{self, UserInterface};
-    use iced_texture_cache::{cached, frosted, stack};
+    use iced_texture_cache::{Layer, frosted, stack};
 
     let mut source = TextureCache::new();
     let mut cache = Some(user_interface::Cache::default());
@@ -182,9 +182,9 @@ fn glass(moving: bool) -> Frame<'static> {
                     .into()
             })
             .collect();
-        let content = iced_texture_cache::Row::with_children(bands);
+        let content = iced::widget::Row::with_children(bands);
         let element: iced_texture_cache::Element<'_, ()> = stack![
-            cached(source.clone(), content),
+            Layer::with_cache(source.clone(), content),
             frosted(source.clone())
                 .radius(12.0)
                 .width(600.0)

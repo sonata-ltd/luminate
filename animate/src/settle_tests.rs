@@ -1,6 +1,16 @@
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::*;
+
+/// Serialises tests in this module so process-wide `settle::message()` calls
+/// in one test cannot mark another concurrent test's settle-only frame as
+/// having work.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A window's frame clock.
 struct Clock(Instant);
@@ -59,6 +69,7 @@ fn moved() -> Event {
 
 #[test]
 fn the_first_frame_is_ordinary_and_its_ask_honoured_once() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     assert!(frame(&window, &mut clock, true), "the first frame's ask");
@@ -74,6 +85,7 @@ fn the_first_frame_is_ordinary_and_its_ask_honoured_once() {
 
 #[test]
 fn any_event_between_frames_is_work() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     assert!(frame(&window, &mut clock, true));
@@ -87,6 +99,7 @@ fn any_event_between_frames_is_work() {
 
 #[test]
 fn asks_coalesce_into_one_request() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     let event = clock.redraw();
@@ -98,6 +111,7 @@ fn asks_coalesce_into_one_request() {
 
 #[test]
 fn a_request_of_the_last_pass_makes_the_next_frame_ordinary() {
+    let _serial = serial();
     // Q4: iced keeps the request of the last update pass of a frame only.
     let mut clock = Clock::new();
     let window = Window::new(None);
@@ -125,6 +139,7 @@ fn a_request_of_the_last_pass_makes_the_next_frame_ordinary() {
 
 #[test]
 fn a_frame_reaching_a_timed_request_is_ordinary() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     // A timed request (a caret blink) two frames ahead, with an ask.
@@ -144,6 +159,7 @@ fn a_frame_reaching_a_timed_request_is_ordinary() {
 
 #[test]
 fn a_view_built_anew_between_frames_is_work_inside_a_frame_not() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     assert!(frame(&window, &mut clock, true));
@@ -168,6 +184,7 @@ fn a_view_built_anew_between_frames_is_work_inside_a_frame_not() {
 
 #[test]
 fn a_message_between_frames_is_work_one_of_the_frame_itself_not() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let (a, b) = (Window::new(None), Window::new(None));
     assert!(frame(&a, &mut clock, true));
@@ -189,6 +206,7 @@ fn a_message_between_frames_is_work_one_of_the_frame_itself_not() {
 
 #[test]
 fn settling_alone_never_sustains_frames() {
+    let _serial = serial();
     // Asks every frame, with any cycle of passes and layouts: one
     // settling frame, then nothing.
     for period in [1_usize, 2, 3] {
@@ -218,6 +236,7 @@ fn settling_alone_never_sustains_frames() {
 
 #[test]
 fn identical_frame_instants_in_two_windows_are_independent() {
+    let _serial = serial();
     let now = Instant::now();
     let (a, b) = (Window::new(None), Window::new(None));
     let mut clocks = (Clock(now), Clock(now));
@@ -232,6 +251,7 @@ fn identical_frame_instants_in_two_windows_are_independent() {
 
 #[test]
 fn a_root_given_another_windows_id_starts_afresh() {
+    let _serial = serial();
     let (first, second) = (window::Id::unique(), window::Id::unique());
     let mut clock = Clock::new();
     let window = Window::new(Some(first));
@@ -254,6 +274,7 @@ fn a_root_given_another_windows_id_starts_afresh() {
 
 #[test]
 fn a_frame_never_drawn_leaves_the_next_ordinary() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     assert!(frame(&window, &mut clock, true));
@@ -265,6 +286,7 @@ fn a_frame_never_drawn_leaves_the_next_ordinary() {
 
 #[test]
 fn a_root_inside_a_root_passes_through() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let (outer, inner) = (Window::new(None), Window::new(None));
     let event = clock.redraw();
@@ -286,6 +308,7 @@ fn a_root_inside_a_root_passes_through() {
 
 #[test]
 fn outside_every_root_nothing_is_asked_and_it_is_counted() {
+    let _serial = serial();
     let before = unserved_asks();
     assert!(!ask(Reason::Moved));
     assert!(!ask(Reason::Layer));
@@ -299,6 +322,7 @@ fn outside_every_root_nothing_is_asked_and_it_is_counted() {
 
 #[test]
 fn roots_side_by_side_for_one_window_are_diagnosed() {
+    let _serial = serial();
     let id = window::Id::unique();
     let before = duplicate_roots();
     let mut clock = Clock::new();
@@ -328,6 +352,7 @@ fn roots_side_by_side_for_one_window_are_diagnosed() {
 
 #[test]
 fn a_root_made_anew_starts_fresh_and_its_old_state_retires() {
+    let _serial = serial();
     let id = window::Id::unique();
     let before = duplicate_roots();
     let mut clock = Clock::new();
@@ -350,6 +375,7 @@ fn a_root_made_anew_starts_fresh_and_its_old_state_retires() {
 
 #[test]
 fn a_capture_collects_its_asks_apart() {
+    let _serial = serial();
     let mut clock = Clock::new();
     let window = Window::new(None);
     let event = clock.redraw();
@@ -366,6 +392,128 @@ fn a_capture_collects_its_asks_apart() {
         );
     });
     assert_eq!(request, RedrawRequest::Wait, "not passed on");
+}
+
+#[test]
+fn repeated_redraw_with_same_instant_after_draw_settles_once() {
+    let _serial = serial();
+    let now = Instant::now();
+    let same = Event::Window(window::Event::RedrawRequested(now));
+    let window = Window::new(None);
+    // First frame at `now`: ordinary, ask honoured.
+    assert_eq!(pass(&window, &same, true, |_| {}), RedrawRequest::NextFrame);
+    window.draw(|| {});
+    // Next frame arrives with the exact same `Instant` (coarse clock / fast
+    // simulator): must start a fresh settle-only frame rather than looping.
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::Wait,
+        "same Instant after draw starts a settle-only frame"
+    );
+    window.draw(|| {});
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::Wait,
+        "repeated same-Instant frames stay settle-only"
+    );
+    window.draw(|| {});
+    // Work between same-Instant frames still makes the next frame ordinary.
+    let _ = pass(&window, &moved(), false, |_| {});
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::NextFrame,
+        "work makes the next same-Instant frame ordinary"
+    );
+    window.draw(|| {});
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::Wait,
+        "and settles once"
+    );
+}
+
+#[test]
+fn multipass_redraw_with_same_instant_before_draw_shares_frame() {
+    let _serial = serial();
+    let now = Instant::now();
+    let same = Event::Window(window::Event::RedrawRequested(now));
+    let window = Window::new(None);
+    // Multiple update passes before `draw()` share the same ordinary frame.
+    assert_eq!(pass(&window, &same, true, |_| {}), RedrawRequest::NextFrame);
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::NextFrame,
+        "second pass before draw stays in the same ordinary frame"
+    );
+    window.draw(|| {});
+    // After `draw()`, the next `RedrawRequested(now)` begins a settle-only frame
+    // whose multiple passes before `draw()` also share that frame.
+    assert_eq!(
+        pass(&window, &same, true, request),
+        RedrawRequest::NextFrame,
+        "widget's own request in first pass"
+    );
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::Wait,
+        "second pass before draw stays in the same settle-only frame and clears pass 1's request"
+    );
+    window.draw(|| {});
+    assert_eq!(
+        pass(&window, &same, true, |_| {}),
+        RedrawRequest::Wait,
+        "earlier pass's request was overwritten, so next frame is settle-only"
+    );
+}
+
+#[test]
+fn rebuilt_none_retires_previous_window_id() {
+    let _serial = serial();
+    let id = window::Id::unique();
+    let before = duplicate_roots();
+    let mut clock = Clock::new();
+    let first = Window::new(Some(id));
+    // Claim `id`.
+    assert!(frame(&first, &mut clock, true));
+    // Switching from keyed `Some(id)` to unkeyed `None` must retire `id`
+    // and clear `first.id`.
+    drop(first.rebuilt(None));
+    assert_eq!(first.id.get(), None, "id cleared on switch to unkeyed");
+    // Another root claiming `id` is not a duplicate.
+    let second = Window::new(Some(id));
+    assert!(frame(&second, &mut clock, true));
+    assert_eq!(
+        duplicate_roots(),
+        before,
+        "retired id does not trigger duplicate root"
+    );
+    // Updating `first` again does not re-claim `id`, and it starts afresh.
+    assert!(
+        frame(&first, &mut clock, true),
+        "unkeyed root starts afresh with an ordinary frame"
+    );
+    assert!(!frame(&first, &mut clock, true), "then settles once");
+    assert_eq!(
+        duplicate_roots(),
+        before,
+        "unkeyed root never re-claims retired id"
+    );
+}
+
+#[test]
+fn message_from_another_thread_is_observed_by_ui_thread() {
+    let _serial = serial();
+    let mut clock = Clock::new();
+    let window = Window::new(None);
+    assert!(frame(&window, &mut clock, true));
+    std::thread::spawn(message)
+        .join()
+        .expect("worker thread should succeed");
+    assert!(
+        frame(&window, &mut clock, true),
+        "message processed on another thread is work for the UI thread's next frame"
+    );
+    assert!(!frame(&window, &mut clock, true), "then settles once");
 }
 
 // `iced_core` implements `Renderer for ()` only in debug builds.
@@ -441,6 +589,7 @@ mod overlays {
 
     #[test]
     fn an_overlays_asks_and_requests_reach_the_root() {
+        let _serial = serial();
         let mut clock = Clock::new();
         let window = Window::new(None);
         assert!(frame(&window, &mut clock, true));
@@ -473,6 +622,7 @@ mod overlays {
 
     #[test]
     fn an_overlay_capturing_the_frame_serves_its_asks() {
+        let _serial = serial();
         // A captured event reaches no root: the overlay's relay serves it.
         let mut clock = Clock::new();
         let window = Window::new(None);
@@ -487,5 +637,108 @@ mod overlays {
         assert!(captured);
         assert_eq!(request, RedrawRequest::NextFrame);
         assert!(!frame(&window, &mut clock, true), "then settle-only");
+    }
+
+    #[test]
+    fn overlay_state_is_cleared_when_finish_is_not_reached() {
+        let _serial = serial();
+        let mut clock = Clock::new();
+        let window = Window::new(None);
+        assert!(frame(&window, &mut clock, true));
+
+        // 1. Overlay handles a redraw event without capturing and without
+        //    subsequently reaching `Window::finish`, then `draw()` runs.
+        let stale = clock.redraw();
+        let _ = overlay_pass(
+            &window,
+            &stale,
+            Probe {
+                asking: true,
+                requesting: true,
+                capturing: false,
+            },
+        );
+        window.draw(|| {});
+        // Even if the next frame has the same instant and is ordinary (due to
+        // work), stale overlay `asked` / `next` must NOT leak into it.
+        let _ = pass(&window, &moved(), false, |_| {});
+        assert_eq!(
+            pass(&window, &stale, false, |_| {}),
+            RedrawRequest::Wait,
+            "draw cleared stale overlay ask"
+        );
+        window.draw(|| {});
+        assert!(
+            !frame(&window, &mut clock, true),
+            "draw cleared stale overlay NextFrame request"
+        );
+
+        // 2. Overlay handles a redraw event without reaching `finish` OR
+        //    `draw()`, then a different frame's `RedrawRequested` arrives.
+        let abandoned = clock.redraw();
+        let _ = overlay_pass(
+            &window,
+            &abandoned,
+            Probe {
+                asking: true,
+                requesting: true,
+                capturing: false,
+            },
+        );
+        let _ = pass(&window, &moved(), false, |_| {});
+        let next = clock.redraw();
+        assert_eq!(
+            pass(&window, &next, false, |_| {}),
+            RedrawRequest::Wait,
+            "stale overlay state from an earlier frame is discarded"
+        );
+        window.draw(|| {});
+        assert!(
+            !frame(&window, &mut clock, true),
+            "stale overlay request from an earlier frame did not leak"
+        );
+
+        // 3. Overlay handles a non-redraw event without reaching `finish`,
+        //    then `RedrawRequested` arrives without `draw()` in between.
+        let _ = overlay_pass(
+            &window,
+            &moved(),
+            Probe {
+                asking: true,
+                requesting: true,
+                capturing: false,
+            },
+        );
+        let next = clock.redraw();
+        assert_eq!(
+            pass(&window, &next, false, |_| {}),
+            RedrawRequest::Wait,
+            "stale non-redraw overlay state does not leak into RedrawRequested"
+        );
+        window.draw(|| {});
+
+        // 4. Overlay handles a redraw event without reaching `finish` or
+        //    `draw()`, then the view is rebuilt before the same-instant redraw.
+        let same = clock.redraw();
+        let _ = overlay_pass(
+            &window,
+            &same,
+            Probe {
+                asking: true,
+                requesting: true,
+                capturing: false,
+            },
+        );
+        drop(window.rebuilt(None));
+        assert_eq!(
+            pass(&window, &same, false, |_| {}),
+            RedrawRequest::Wait,
+            "rebuilt cleared stale overlay ask"
+        );
+        window.draw(|| {});
+        assert!(
+            !frame(&window, &mut clock, true),
+            "rebuilt cleared stale overlay request"
+        );
     }
 }

@@ -511,59 +511,6 @@ pub(crate) fn check(
     (count, first)
 }
 
-/// [`check`] against the composition runs' contract (D77/D93, D83; finish
-/// pass RUNSON): each pixel's coverage is the EXACT area of the composite's
-/// rounded footprint — its box `shape` with corner `radius`, under `h` (the
-/// map to device pixels, rounded once to `f32` as declared) — from the
-/// independent `coverage_reference`; its colour is the one centre sample
-/// (`Composite::sample_at`).
-#[cfg(workspace_reference_tests)]
-pub(crate) fn check_exact_area(
-    shot: &[u8],
-    width: u32,
-    space: Space,
-    composite: &Composite,
-    h: H,
-    shape: [f32; 4],
-    radius: f32,
-) -> (usize, Vec<String>) {
-    let mut matrix = [0.0_f32; 16];
-    for (index, entry) in [
-        (0, 0),
-        (1, 3),
-        (3, 6),
-        (4, 1),
-        (5, 4),
-        (7, 7),
-        (12, 2),
-        (13, 5),
-        (15, 8),
-    ] {
-        #[allow(clippy::cast_possible_truncation)] // declared in `f32`
-        let value = h[entry] as f32;
-        matrix[index] = value;
-    }
-    matrix[10] = 1.0;
-    let mut plane = coverage_reference::Plane::new(matrix, shape);
-    plane.radii = [[radius, radius]; 4];
-    check(
-        shot,
-        width,
-        space,
-        |x, y| {
-            let (lo, hi) =
-                coverage_reference::coverage(&plane, 1.0, x.cast_signed(), y.cast_signed(), 10)
-                    .expect("the reference evaluates the plane");
-            let area = (lo + hi) / coverage_reference::Q::from_integer(2.into());
-            let area = num_traits::ToPrimitive::to_f64(&area).unwrap_or(0.0);
-            (area > 0.0)
-                .then(|| composite.sample_at(space, x, y).map(|c| (c, area)))
-                .flatten()
-        },
-        6,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

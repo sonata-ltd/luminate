@@ -165,6 +165,7 @@ impl Grids {
 
     /// Snapshot tiles held by the grids of the rasters this store drew:
     /// diagnostics.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn live_tiles(&self) -> usize {
         self.0
             .lock()
@@ -470,6 +471,42 @@ impl Grid {
         for y in rect[1]..rect[3] {
             for x in rect[0]..rect[2] {
                 out.extend(self.texel(&mut cursor, x, y).map(half_bits));
+            }
+        }
+        out
+    }
+
+    /// Samples `shown` (`[x0, y0, x1, y1)` device pixels) into a
+    /// `tex_w × tex_h` half-float buffer via [`Self::sample_device`], used
+    /// when a shrunk snapshot's grid rect exceeds the GPU's texture limit.
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+    pub(crate) fn half_bits_sampled(
+        &self,
+        shown: [i32; 4],
+        origin: [f64; 2],
+        scale: f32,
+        box_size: Size,
+        tex_w: u32,
+        tex_h: u32,
+    ) -> Vec<u16> {
+        let shown_w = f64::from((shown[2] - shown[0]).max(1));
+        let shown_h = f64::from((shown[3] - shown[1]).max(1));
+        let sx = shown_w / f64::from(tex_w);
+        let sy = shown_h / f64::from(tex_h);
+        let mut out = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        let mut cursor = TileCursor::default();
+        for y in 0..tex_h {
+            let py = f64::from(shown[1]) + (f64::from(y) + 0.5) * sy;
+            for x in 0..tex_w {
+                let px = f64::from(shown[0]) + (f64::from(x) + 0.5) * sx;
+                let c = self.sample_device(
+                    &mut cursor,
+                    [px as f32, py as f32],
+                    origin,
+                    scale,
+                    box_size,
+                );
+                out.extend(c.map(half_bits));
             }
         }
         out

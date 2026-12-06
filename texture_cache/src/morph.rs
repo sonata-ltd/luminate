@@ -28,7 +28,7 @@ use crate::geometry::SCALE_EPS;
 /// identity is what hands the layer back to a plain composite.
 const AT_REST: f32 = 1e-4;
 
-/// The way a [`Cached::morph`](crate::Cached::morph) carries its content:
+/// The way a [`Layer::morph`](crate::Layer::morph) carries its content:
 /// the rectangle the content is shown in, and its corner radius, at each
 /// progress.
 ///
@@ -199,6 +199,22 @@ impl MorphFrame {
             self.crop.x + (point.x - self.frame.x) / self.scale,
             self.crop.y + (point.y - self.frame.y) / self.scale,
         ))
+    }
+
+    /// Unconstrained inverse morph mapping for an active drag capture that
+    /// started inside `frame` and moved past the crop boundary. Returns `None`
+    /// only when the morph frame has collapsed (`is_empty`).
+    #[must_use]
+    pub(crate) fn source_point_unconstrained(self, point: Point) -> Option<Point> {
+        if self.is_empty() {
+            return None;
+        }
+
+        let mapped = Point::new(
+            self.crop.x + (point.x - self.frame.x) / self.scale,
+            self.crop.y + (point.y - self.frame.y) / self.scale,
+        );
+        (mapped.x.is_finite() && mapped.y.is_finite()).then_some(mapped)
     }
 }
 

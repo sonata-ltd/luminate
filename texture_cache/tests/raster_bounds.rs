@@ -192,11 +192,7 @@ fn columns_glass(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8> {
             bounds,
             Transform::IDENTITY,
             1.0,
-            Frost {
-                radius: 1.0,
-                corners: 0.0.into(),
-                filter: iced_animate::filter::FilterList::none(),
-            },
+            Frost::new(1.0),
         );
     })
 }
@@ -234,11 +230,7 @@ fn placed_glass(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8> {
             bounds,
             Transform::IDENTITY,
             1.0,
-            Frost {
-                radius: 1.0,
-                corners: 0.0.into(),
-                filter: iced_animate::filter::FilterList::none(),
-            },
+            Frost::new(1.0),
         );
     })
 }
@@ -283,7 +275,11 @@ fn columns_gradient(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8>
         .stop_at(Color::from_rgb(1.0, 0.0, 0.0), LineOffset::amount(0.0))
         .stop_at(Color::from_rgb(0.0, 0.0, 1.0), LineOffset::amount(1.0))
         .with_repeating(true);
-    let resolved = std::sync::Arc::new(stripes.resolve(bounds.size()).expect("valid"));
+    let resolved = std::sync::Arc::new(
+        stripes
+            .resolve_for(bounds.size(), renderer.gradient_encoding())
+            .expect("valid"),
+    );
     let paint = iced_texture_cache::GradientPaint::new(resolved, bounds).with_dither(false);
     let cache = iced_texture_cache::GradientCache::default();
     frame_at(renderer, scale, mode, |r| r.draw_gradient(&paint, &cache))
@@ -349,20 +345,11 @@ fn a_raster_with_no_target_is_an_error() {
     an_unbounded_raster_is_an_error(headless_tiny_skia);
 }
 
-/// Keep the original whole-raster allocation contract explicit.
-struct CompositionRuns(bool);
+struct CompositionRuns;
 
 impl CompositionRuns {
-    fn select(enabled: bool) -> Self {
-        let previous = iced_texture_cache::testing::composition_runs_enabled();
-        iced_texture_cache::testing::composition_runs(enabled);
-        Self(previous)
-    }
-}
-
-impl Drop for CompositionRuns {
-    fn drop(&mut self) {
-        iced_texture_cache::testing::composition_runs(self.0);
+    fn select(_enabled: bool) -> Self {
+        Self
     }
 }
 
@@ -398,8 +385,8 @@ fn raster_past_the_software_limit(runs: bool) -> (Vec<u8>, u64) {
     )
 }
 
-/// Round 7's legacy whole-raster path still refuses a texture wider than
-/// its allocation limit and leaves the original white target untouched.
+/// The software whole-raster path refuses a texture wider than its allocation
+/// limit and leaves the original white target untouched.
 #[test]
 fn a_raster_past_the_software_limit_is_an_error() {
     let (pixels, errors) = raster_past_the_software_limit(false);
@@ -412,19 +399,6 @@ fn a_raster_past_the_software_limit_is_an_error() {
             .iter()
             .all(|p| *p == [255, 255, 255, 255])
     );
-}
-
-/// The canonical run streams bounded native windows over this same target.
-/// Every target pixel lies strictly inside the unchanged authored rectangle;
-/// every source texel is opaque red, so reconstruction is exactly opaque red.
-#[test]
-fn a_canonical_raster_past_the_software_limit_draws_the_complete_target() {
-    let (pixels, errors) = raster_past_the_software_limit(true);
-    assert_eq!(errors, 0);
-    assert_eq!(pixels.len(), 16_385 * 4);
-    for (x, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-        assert_eq!(*pixel, [255, 0, 0, 255], "target pixel {x}");
-    }
 }
 
 #[cfg(feature = "wgpu")]

@@ -1,4 +1,4 @@
-//! 2D transforms on composites: `Cached::transform` driven by
+//! 2D transforms on composites: `Layer::transform` driven by
 //! `Motion::transition`.
 //!
 //! Each card is recorded upright once and resampled under its transform on
@@ -14,12 +14,12 @@
 use std::time::Instant;
 
 use iced::widget::text;
+use iced::widget::{button, column, container, row};
 use iced::{Alignment, Color, Degrees, Length, Subscription};
 use iced_texture_cache::iced_animate::curves::SMOOTH;
 use iced_texture_cache::iced_animate::{Anim, Motion, key};
 use iced_texture_cache::transform::{Offset, TransformList, TransformOrigin, TransformPose};
-use iced_texture_cache::{Element, FilterQuality, TextureCache, cached};
-use iced_texture_cache::{button, column, container, row};
+use iced_texture_cache::{Element, FilterQuality, Layer, TextureCache};
 use luminate_examples_support::{Autoplay, CellStyle, MUTED, cell};
 
 const STYLE: CellStyle = CellStyle {
@@ -90,7 +90,7 @@ impl App {
     fn transforms(&self) -> [Anim<TransformPose>; 6] {
         let m = &self.motion;
 
-        let rotate = m.transform(
+        let rotate = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -98,7 +98,7 @@ impl App {
                 TransformList::new().rotate(Degrees(360.0 + 25.0)),
             ),
         );
-        let skew = m.transform(
+        let skew = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -106,7 +106,7 @@ impl App {
                 TransformList::new().skew_x(Degrees(-20.0)),
             ),
         );
-        let mirror = m.transform(
+        let mirror = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -116,7 +116,7 @@ impl App {
         );
         // The two lists share no function: the blend is a matrix one, and
         // the full turn of the target is lost, as CSS specifies.
-        let mismatched = m.transform(
+        let mismatched = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -124,7 +124,7 @@ impl App {
                 TransformList::new().rotate(Degrees(360.0 + 25.0)),
             ),
         );
-        let pressable = m.transform(
+        let pressable = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -135,7 +135,7 @@ impl App {
 
         // 3D: a card flipped about its vertical axis under perspective,
         // its near edge growing and its far edge shrinking as it turns.
-        let flip = m.transform(
+        let flip = m.to(
             key!(),
             SMOOTH,
             self.pick(
@@ -159,7 +159,7 @@ impl App {
                 cell(
                     "rotate (matched)",
                     "transition(rotate(0) → rotate(385deg))",
-                    cached(self.caches[0].clone(), card("rotate"))
+                    Layer::with_cache(self.caches[0].clone(), card("rotate"))
                         .filter_quality(FilterQuality::CatmullRom)
                         .transform(rotate)
                         .into(),
@@ -168,7 +168,7 @@ impl App {
                 cell(
                     "rotate (mismatched)",
                     "transition(translate(0) → rotate(385deg))\n// matrix blend: the turn is lost",
-                    cached(self.caches[1].clone(), card("matrix"))
+                    Layer::with_cache(self.caches[1].clone(), card("matrix"))
                         .transform(mismatched)
                         .into(),
                     STYLE,
@@ -179,7 +179,7 @@ impl App {
                 cell(
                     "skewX",
                     "transition(skewX(0) → skewX(-20deg))",
-                    cached(self.caches[2].clone(), card("skew"))
+                    Layer::with_cache(self.caches[2].clone(), card("skew"))
                         .transform(skew)
                         .border_radius(10.0)
                         .into(),
@@ -188,7 +188,7 @@ impl App {
                 cell(
                     "mirror about the left edge",
                     "transition(scale(1, 1) → scale(-1, 1))\n.transform_origin(0 50%)",
-                    cached(self.caches[3].clone(), card("mirror"))
+                    Layer::with_cache(self.caches[3].clone(), card("mirror"))
                         .transform(mirror)
                         .transform_origin(TransformOrigin::new(
                             Offset::ZERO,
@@ -203,7 +203,7 @@ impl App {
                 cell(
                     "hit-testing",
                     "// pressed where it is drawn",
-                    cached(
+                    Layer::with_cache(
                         self.caches[4].clone(),
                         button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
                     )
@@ -214,7 +214,7 @@ impl App {
                 cell(
                     "3D: perspective",
                     "transition(perspective(500px) rotateY(0)\n  → perspective(500px) rotateY(-55deg))",
-                    cached(
+                    Layer::with_cache(
                         self.caches[5].clone(),
                         button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
                     )

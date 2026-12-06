@@ -23,9 +23,9 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::canvas;
+use iced::widget::scrollable;
 use iced::{Color, Degrees, Event, Point, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::scrollable;
 use iced_texture_cache::testing::force_tiles;
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{FilterQuality, Renderer, layer};
@@ -303,11 +303,7 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Dark {
 /// `Dark` at `AT` in a 2 000 × 60 layer, placed by `map` (which takes the
 /// content's corner to where it shows) and read with `filter`.
 fn dark_scene(map: TransformList, filter: FilterQuality) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(
         layer(canvas(Dark(AT)).width(2000.0).height(60.0))
             .filter_quality(filter)

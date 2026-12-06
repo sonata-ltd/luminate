@@ -35,31 +35,51 @@ impl Quaternion {
         Self::new(q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32)
     }
 
-    /// Spherical interpolation exactly as CSS Transforms 2 §13.1.2 writes
-    /// it: along the great arc from `self` to `to` as given, *without*
-    /// flipping `to` when the two are more than a quarter turn apart in
-    /// quaternion space. CSS transitions interpolate rotations this way, so
-    /// a matrix blend may turn the long way round; see
-    /// [`slerp_shortest`](Self::slerp_shortest) for the other choice.
+    /// Spherical interpolation along the shortest arc from `self` to `to`:
+    /// `to` is negated first when `dot(self, to) < 0` so `q` and `−q` blend
+    /// as the same rotation and never turn more than half a turn.
     ///
     /// Both ends are taken as rotations: normalised first, so a quaternion
     /// rounded off unit length — or one and its negation — blend as the
     /// rotations they are. Evaluated in a numerically stable form of the
-    /// same formula, so the arc stays the one the specification defines
-    /// however close the two are to each other or to opposite, and the
-    /// result varies continuously with them; only exactly parallel or
-    /// opposite ends (the specification's `|dot| = 1`) return `self`, as
-    /// the specification does. `t` outside `0..=1` extrapolates along the arc.
+    /// slerp formula, so the result varies continuously across coincidence
+    /// and antipodes; coincident or opposite ends return `self`. `t` outside
+    /// `0..=1` extrapolates along the arc.
+    ///
+    /// See [`slerp_raw`](Self::slerp_raw) for the unflipped great arc without
+    /// shortest-arc negation.
     #[must_use]
     pub fn slerp(self, to: Self, t: f32) -> Self {
-        // Rotations, not vectors: a quaternion rounded off unit length is
-        // still its rotation, so both are normalised first.
+        let (Some(a), Some(mut b)) = (unit(self.wide()), unit(to.wide())) else {
+            return self;
+        };
+        if dot(a, b) < 0.0 {
+            b = b.map(|v| -v);
+        }
+        Self::slerp_unit(a, b, t).unwrap_or(self)
+    }
+
+    /// Spherical interpolation along the raw great arc from `self` to `to`
+    /// as given, *without* flipping `to` when `dot(self, to) < 0` (the
+    /// literal CSS Transforms 2 §13.1.2 formula).
+    ///
+    /// Between two nearly opposite quaternions this sweeps the long way
+    /// round; prefer [`slerp`](Self::slerp) for rotation blending so
+    /// rounding noise near a half turn cannot trigger a spurious full spin.
+    /// Exactly parallel or opposite ends return `self`. `t` outside `0..=1`
+    /// extrapolates along the arc.
+    #[must_use]
+    pub fn slerp_raw(self, to: Self, t: f32) -> Self {
         let (Some(a), Some(b)) = (unit(self.wide()), unit(to.wide())) else {
             return self;
         };
-        // `a·(cos tθ − p·w) + b·w` with `w = sin tθ / sin θ`, as §13.1.2
-        // writes it, is `a·cos tθ + v·sin tθ` where `v` is the unit vector
-        // of `b` orthogonal to `a`. That component is taken as
+        Self::slerp_unit(a, b, t).unwrap_or(self)
+    }
+
+    fn slerp_unit(a: [f64; 4], b: [f64; 4], t: f32) -> Option<Self> {
+        // `a·(cos tθ − p·w) + b·w` with `w = sin tθ / sin θ` is
+        // `a·cos tθ + v·sin tθ` where `v` is the unit vector of `b`
+        // orthogonal to `a`. That component is taken as
         // `Σⱼ aⱼ (aⱼ bᵢ − aᵢ bⱼ)` — `b − (a·b)·a` for a unit `a` — whose
         // terms cancel exactly when `b` is `a` or `−a`, and which otherwise
         // is the true orthogonal part however small: no cut-off decides
@@ -69,32 +89,16 @@ impl Quaternion {
         let perpendicular: [f64; 4] =
             std::array::from_fn(|i| (0..4).map(|j| a[j] * (a[j] * b[i] - a[i] * b[j])).sum());
         let length = dot(perpendicular, perpendicular).sqrt();
-        // The specification's own special case, `|product| = 1`: exactly
-        // parallel or opposite quaternions have no arc between them.
+        // Exactly parallel or opposite quaternions have no arc between them.
         if length == 0.0 || !length.is_finite() {
-            return self;
+            return None;
         }
         let theta = length.atan2(product);
         let angle = f64::from(t) * theta;
         let (sin, cos) = angle.sin_cos();
-        Self::from_wide([0, 1, 2, 3].map(|i| a[i] * cos + perpendicular[i] / length * sin))
-    }
-
-    /// Spherical interpolation along the *shorter* arc: `to` is negated
-    /// first when the two are more than a quarter turn apart in quaternion
-    /// space, so the rotation never turns more than half a turn.
-    ///
-    /// The choice for callers who want the short path. CSS does not take it
-    /// — its interpolation of transforms ([`slerp`](Self::slerp),
-    /// [`Decomposed3d::interpolate`]) keeps the specified arc, which between
-    /// two nearly equal half turns can be a whole turn the long way round.
-    #[must_use]
-    pub fn slerp_shortest(self, to: Self, t: f32) -> Self {
-        if dot(self.wide(), to.wide()) < 0.0 {
-            self.slerp(Self::new(-to.x, -to.y, -to.z, -to.w), t)
-        } else {
-            self.slerp(to, t)
-        }
+        Some(Self::from_wide(
+            [0, 1, 2, 3].map(|i| a[i] * cos + perpendicular[i] / length * sin),
+        ))
     }
 }
 
@@ -290,11 +294,13 @@ impl Decomposed3d {
                 (at(1, 0) - at(0, 1)) * k,
             ]
         };
-        // The specification's quaternion has `w ≥ 0` (a square root), and
-        // the slerp that follows depends on the sign: keep it. At `w = 0` —
+        // The specification's quaternion has `w ≥ 0` (a square root); keeping
+        // that canonical sign gives a deterministic decomposition. At `w = 0` —
         // a half turn, where either sign is the same rotation — the first
         // non-zero component is made positive, which is what the
         // specification gives for a half turn about a positive axis.
+        // `Quaternion::slerp` takes the shortest arc, so 1-ULP sign flips
+        // across `w = 0` stay steady instead of sweeping a full turn.
         let flip = if q[3] == 0.0 {
             q.iter().find(|v| **v != 0.0).is_some_and(|v| *v < 0.0)
         } else {
@@ -332,8 +338,8 @@ impl Decomposed3d {
 
     /// The blend `t` of the way from `self` to `to` (CSS Transforms 2
     /// §13.1.2): translation, scale, skew and perspective linearly, the
-    /// rotation by [`Quaternion::slerp`], CSS's own slerp. `t` outside
-    /// `0..=1` extrapolates.
+    /// rotation by shortest-arc [`Quaternion::slerp`]. `t` outside `0..=1`
+    /// extrapolates.
     #[must_use]
     pub fn interpolate(self, to: Self, t: f32) -> Self {
         // In `f64`, saturated: see `track::lerp`.
@@ -557,30 +563,42 @@ mod tests {
         }
     }
 
-    /// Review finding 7: two distinct, nearly opposite quaternions still
-    /// define CSS's arc between them, and the slerp must follow it, without
-    /// switching to the other arc near the antipode.
+    /// Two distinct, nearly opposite quaternions: `slerp_raw` follows the
+    /// raw long arc without switching near the antipode, while shortest-arc
+    /// `slerp` stays close to `a`.
     #[test]
-    fn a_nearly_antipodal_slerp_keeps_its_arc() {
+    fn a_nearly_antipodal_slerp_takes_shortest_arc_while_raw_keeps_its_arc() {
         let a = Quaternion::IDENTITY;
         // Deltas whose `w` still differs from −1 in `f32`: a distinct,
         // nearly opposite quaternion, with a defined arc.
         for delta in [1e-2_f32, 1e-3, 3e-4] {
             let b = Quaternion::new(delta, 0.0, 0.0, -(1.0 - delta * delta).sqrt());
-            let half = a.slerp(b, 0.5);
-            // The long arc's midpoint is a quarter of the way round the
+            let raw_half = a.slerp_raw(b, 0.5);
+            // The raw long arc's midpoint is a quarter of the way round the
             // quaternion sphere: (±1, 0, 0, ~0).
-            assert!(half.x.abs() > 0.99, "δ = {delta}: {half:?}");
-            let length =
-                (half.x * half.x + half.y * half.y + half.z * half.z + half.w * half.w).sqrt();
+            assert!(raw_half.x.abs() > 0.99, "δ = {delta}: {raw_half:?}");
+            let length = (raw_half.x * raw_half.x
+                + raw_half.y * raw_half.y
+                + raw_half.z * raw_half.z
+                + raw_half.w * raw_half.w)
+                .sqrt();
             assert!((length - 1.0).abs() < 1e-5);
+
+            // Shortest-arc `slerp` flips `b` so the midpoint stays near `a`.
+            let short_half = a.slerp(b, 0.5);
+            assert!(short_half.w > 0.999, "δ = {delta}: {short_half:?}");
+            assert!(short_half.x.abs() < delta, "δ = {delta}: {short_half:?}");
         }
-        // Opposite rotations (the specification's `dot = −1`) have no arc:
-        // the first comes back, as the specification returns it. So does an
-        // opposite one rounded off unit length.
+        // Opposite rotations (`dot = −1`) have no arc: `self` comes back,
+        // even when rounded off unit length.
         assert_eq!(a.slerp(Quaternion::new(0.0, 0.0, 0.0, -1.0), 0.5), a);
         assert_eq!(
             a.slerp(Quaternion::new(0.0, 0.0, 0.0, -1.000_000_1), 0.5),
+            a
+        );
+        assert_eq!(a.slerp_raw(Quaternion::new(0.0, 0.0, 0.0, -1.0), 0.5), a);
+        assert_eq!(
+            a.slerp_raw(Quaternion::new(0.0, 0.0, 0.0, -1.000_000_1), 0.5),
             a
         );
     }
@@ -594,27 +612,25 @@ mod tests {
         let q = Quaternion::new(s, s, 0.0, 0.0);
         let minus = Quaternion::new(-s, -s, 0.0, 0.0);
         for t in [0.25, 0.5, 0.75] {
-            let r = q.slerp(minus, t);
-            let length = (r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w).sqrt();
-            assert!((length - 1.0).abs() < 1e-5, "t = {t}: {r:?}");
-            let dot = r.x * q.x + r.y * q.y + r.z * q.z + r.w * q.w;
-            assert!(
-                dot.abs() > 0.999_99,
-                "t = {t}: {r:?} is not the rotation of {q:?}"
-            );
+            for r in [q.slerp(minus, t), q.slerp_raw(minus, t)] {
+                let length = (r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w).sqrt();
+                assert!((length - 1.0).abs() < 1e-5, "t = {t}: {r:?}");
+                let dot = r.x * q.x + r.y * q.y + r.z * q.z + r.w * q.w;
+                assert!(
+                    dot.abs() > 0.999_99,
+                    "t = {t}: {r:?} is not the rotation of {q:?}"
+                );
+            }
         }
     }
 
-    /// Review 2's reproduction, as specified behaviour: one half turn built
-    /// exactly and built by `rotate3d`, which `f32` rounding makes a turn of
-    /// π + 8.7e-8 rad. CSS represents the two (§13.1.1, `w ≥ 0`) by
-    /// quaternions just short of opposite, and its slerp (§13.1.2, no
-    /// shortest-arc flip) takes the long arc between them: the blend sweeps
-    /// a whole turn about the axis, through the identity at the midpoint.
-    /// [`Quaternion::slerp_shortest`] is the short path, for callers who want
-    /// it.
+    /// Two visually identical 180° rotations differing by 1-ULP rounding noise
+    /// (one built exactly, one by `with_rotation` which `f32` rounding makes
+    /// π + 8.7e-8 rad) decompose with opposite quaternion signs when
+    /// canonicalised to `w ≥ 0` (`dot ≈ −1`). Shortest-arc slerp keeps the
+    /// blend steady at 180° throughout instead of sweeping a 360° spin.
     #[test]
-    fn nearly_equal_half_turns_take_the_specified_long_arc() {
+    fn nearly_equal_half_turns_stay_steady_along_the_shortest_arc() {
         let s = std::f32::consts::FRAC_1_SQRT_2;
         let axis = [1.0, 1.0, 0.0];
         let exact = {
@@ -640,22 +656,19 @@ mod tests {
             unit(quaternion(from.quaternion)),
             unit(quaternion(to.quaternion)),
         );
-        // Just short of opposite: the arc between them is almost a half
-        // circle of quaternions, a whole turn of rotation.
-        let theta = dot(a, b).clamp(-1.0, 1.0).acos();
-        assert!(theta > std::f64::consts::PI - 1e-6, "{theta}");
-        // The ends are the matrices themselves.
-        assert!(close(from.interpolate(to, 0.0).recompose(), exact, 1e-5));
-        assert!(close(from.interpolate(to, 1.0).recompose(), built, 1e-5));
-        for t in [0.25_f32, 0.5, 0.75] {
-            let blend = from.interpolate(to, t);
-            // Along the arc, at the angle `t` of the way: the long arc.
-            let q = unit(quaternion(blend.quaternion));
-            let expected = (f64::from(t) * theta).cos();
-            assert!((dot(q, a) - expected).abs() < 1e-5, "t = {t}: {q:?}");
+        // The two decompositions have opposite signs (`dot ≈ −1`).
+        assert!(dot(a, b) < -1.0 + 1e-6, "dot = {}", dot(a, b));
+        // Throughout the blend, the rotation stays at the 180° half turn (no
+        // 360° spin).
+        for t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let blend = from.interpolate(to, t).recompose();
+            assert!(
+                close(blend, exact, 1e-4),
+                "t = {t}: drifted away from 180°: {blend:?}"
+            );
         }
-        // Halfway, the blend is a half turn away from both ends: the two
-        // nearly equal half turns are joined by a whole turn.
+        // Halfway, the relative rotation `R_startᵀ · R_half` is the identity
+        // (trace = +3), not a 180° excursion (trace = −1).
         let half = from.interpolate(to, 0.5).recompose().to_array();
         let start = exact.to_array();
         let relative_trace: f32 = (0..3)
@@ -665,29 +678,29 @@ mod tests {
                     .sum::<f32>()
             })
             .sum();
-        assert!((relative_trace + 1.0).abs() < 1e-4, "{relative_trace}");
-        // The short path between the same two quaternions stays put.
-        let short = from.quaternion.slerp_shortest(to.quaternion, 0.5);
-        let dot =
-            short.x * from.quaternion.x + short.y * from.quaternion.y + short.w * from.quaternion.w;
-        assert!(dot.abs() > 0.999_99, "{short:?}");
+        assert!((relative_trace - 3.0).abs() < 1e-4, "{relative_trace}");
+        // `slerp_raw` still follows the unflipped long arc when explicitly
+        // requested.
+        let raw = from.quaternion.slerp_raw(to.quaternion, 0.5);
+        let raw_dot =
+            raw.x * from.quaternion.x + raw.y * from.quaternion.y + raw.w * from.quaternion.w;
+        assert!(raw_dot.abs() < 1e-4, "{raw:?}");
     }
 
-    /// Review 3, finding 1: no cut-off. Distinct, representable directions
-    /// keep their arc however close to opposite, and the midpoint varies
-    /// continuously as the end sweeps towards the antipode — the only
-    /// discontinuity left is the specification's own, at exactly opposite
-    /// ends.
+    /// `slerp_raw` keeps its arc continuously up to the exact antipode, and
+    /// shortest-arc `slerp` is continuous across both coincidence and the
+    /// antipode.
     #[test]
-    fn slerp_is_continuous_up_to_the_exact_antipode() {
+    fn slerp_is_continuous_up_to_and_across_the_antipode() {
         let a = Quaternion::new(1.0, 0.0, 0.0, 0.0);
-        let near = a.slerp(Quaternion::new(-1.0, 4e-7, 0.0, 0.0), 0.5);
-        let nearer = a.slerp(Quaternion::new(-1.0, 5e-7, 0.0, 0.0), 0.5);
+        let near = a.slerp_raw(Quaternion::new(-1.0, 4e-7, 0.0, 0.0), 0.5);
+        let nearer = a.slerp_raw(Quaternion::new(-1.0, 5e-7, 0.0, 0.0), 0.5);
         for q in [near, nearer] {
             assert!(q.y > 0.999 && q.x.abs() < 1e-3, "{q:?}");
         }
         // Sweep the end towards the antipode, from both sides and along
-        // several directions: the midpoint stays put along each approach.
+        // several directions: `slerp_raw`'s midpoint stays put along each
+        // approach, and `slerp`'s midpoint converges smoothly to `a`.
         for direction in [
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, -1.0, 0.0],
@@ -702,9 +715,7 @@ mod tests {
                     delta * direction[2],
                     delta * direction[3],
                 );
-                let mid = a.slerp(end, 0.5);
-                // Continuous: the midpoint moves no faster than the end
-                // does, and so settles as the end nears the antipode.
+                let mid = a.slerp_raw(end, 0.5);
                 if let Some((p, previous_delta)) = previous {
                     let p: Quaternion = p;
                     let step = (mid.x - p.x).abs()
@@ -717,13 +728,28 @@ mod tests {
                     );
                 }
                 previous = Some((mid, delta));
+
+                let short = a.slerp(end, 0.5);
+                assert!(
+                    (short.x - 1.0).abs() < delta + 1e-5,
+                    "δ = {delta}: {short:?}"
+                );
             }
         }
-        // And through a sweep across coincidence.
+        // And through a sweep across coincidence and across the antipode.
         let mut previous: Option<Quaternion> = None;
         for k in -20_i32..=20 {
             let delta = k as f32 * 1e-6;
             let mid = a.slerp(Quaternion::new(1.0, delta, 0.0, 0.0), 0.5);
+            if let Some(p) = previous {
+                assert!((mid.y - p.y).abs() < 1e-6 && (mid.x - p.x).abs() < 1e-6);
+            }
+            previous = Some(mid);
+        }
+        let mut previous: Option<Quaternion> = None;
+        for k in -20_i32..=20 {
+            let delta = k as f32 * 1e-6;
+            let mid = a.slerp(Quaternion::new(-1.0, delta, 0.0, 0.0), 0.5);
             if let Some(p) = previous {
                 assert!((mid.y - p.y).abs() < 1e-6 && (mid.x - p.x).abs() < 1e-6);
             }
@@ -780,20 +806,20 @@ mod tests {
         );
     }
 
-    /// CSS's slerp does not flip a quaternion more than a quarter turn away:
-    /// it keeps the arc it is given.
+    /// `slerp` flips a quaternion with `dot < 0` to take the shortest arc;
+    /// `slerp_raw` keeps the arc as given.
     #[test]
-    fn css_slerp_keeps_the_given_arc_and_shortest_flips() {
+    fn slerp_takes_shortest_arc_and_slerp_raw_keeps_given_arc() {
         let a = Quaternion::IDENTITY;
-        // A half turn about z, written with a negative scalar part: the same
-        // rotation as (0, 0, -1, 0)… but the arc to it from the identity is
-        // the long one through w < 0.
+        // Written with a negative scalar part: the same rotation as
+        // (0, 0, -0.6, 0.8), so the raw arc from the identity goes the long
+        // way through w < 0 while `slerp` flips it.
         let b = Quaternion::new(0.0, 0.0, 0.6, -0.8);
-        let css = a.slerp(b, 0.5);
-        let shortest = a.slerp_shortest(b, 0.5);
-        assert!(css.w < shortest.w);
+        let shortest = a.slerp(b, 0.5);
+        let raw = a.slerp_raw(b, 0.5);
+        assert!(raw.w < shortest.w);
         // Both stay unit length.
-        for q in [css, shortest] {
+        for q in [raw, shortest] {
             let length = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
             assert!((length - 1.0).abs() < 1e-5);
         }

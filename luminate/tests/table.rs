@@ -494,3 +494,39 @@ fn a_touch_drag_scrolls_a_selectable_table_and_a_tap_selects() {
     assert_eq!(messages.len(), 1, "only the tap selects: {messages:?}");
     assert!(matches!(messages[0], Msg::Select(_)));
 }
+
+#[test]
+fn non_positive_and_non_finite_row_heights_do_not_overflow_keyboard_paging() {
+    let rows = rows(20);
+    for height in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let view = table([column(text("Name"), |row: &Row| text(&row.name))], &rows)
+            .on_select(|row| Msg::Select(row.id))
+            .row_height(height)
+            .height(200);
+        let mut ui = sim(view.into());
+        let _ = ui.simulate([frame()]);
+
+        // Focus the table by clicking inside it, then exercise PageDown/PageUp/arrows.
+        ui.point_at(Point::new(100.0, 40.0));
+        let _ = ui.simulate(iced_test::simulator::click());
+        for key in [
+            Named::ArrowDown,
+            Named::PageDown,
+            Named::PageDown,
+            Named::PageUp,
+            Named::ArrowUp,
+            Named::End,
+            Named::PageDown,
+            Named::Home,
+            Named::PageUp,
+            Named::Enter,
+        ] {
+            let _ = ui.tap_key(Key::Named(key));
+        }
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(
+            messages.contains(&Msg::Select(0)),
+            "row_height={height:?}: expected Enter on row 0 after Home/PageUp, got {messages:?}"
+        );
+    }
+}

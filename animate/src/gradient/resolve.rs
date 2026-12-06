@@ -5,21 +5,22 @@ use std::sync::Arc;
 
 use iced_core::Size;
 
-use super::color::{self, Decoder, InSpace, Invalid};
 use super::field::Field;
 use super::{
     CircleSize, Corner, Direction, EllipseSize, Ending, Extent, Gradient, Item, MAX_ITEMS, Shape,
     Side,
 };
+use crate::color::{self, Decoder, InSpace, Invalid};
 
 /// How the destination stores colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Encoding {
     /// Gamma-encoded sRGB, premultiplied after encoding: iced's
-    /// `web-colors`, the default on both backends.
-    #[default]
+    /// `web-colors` (used by stock `iced_tiny_skia`).
     Srgb,
-    /// Linear-light sRGB, premultiplied: a gamma-correcting target.
+    /// Linear-light sRGB, premultiplied: a gamma-correcting target (the
+    /// default, used by `wgpu`).
+    #[default]
     Linear,
 }
 
@@ -33,31 +34,31 @@ pub enum Encoding {
 /// of `(u − start)·g`. Sums over runs of whole segments come from the
 /// [`Resolved`]'s moment tree (built by `resolve::moment_tree`), not from prefix sums.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Segment {
+pub(crate) struct Segment {
     /// Where it starts on the line.
-    pub start: f32,
+    pub(crate) start: f32,
     /// Where it ends.
-    pub end: f32,
+    pub(crate) end: f32,
     /// Where the colour's parameter starts: the stop pair's start. A
     /// segment is a stop pair's interval or a piece of it (cut where the
     /// decoded colour needs it, see `filter::split`); every piece keeps its
     /// pair's parameter, so the colour is the pair's wherever it is cut.
-    pub origin: f32,
+    pub(crate) origin: f32,
     /// `1 / length` of the stop pair, `0` for a hard stop (zero length).
-    pub inv_len: f32,
+    pub(crate) inv_len: f32,
     /// The hint's exponent `ln 0.5 / ln H`: `1` is linear, `0` the limit
     /// at `H = 0`, `+∞` the limit at `H = 1`.
-    pub hint: f32,
+    pub(crate) hint: f32,
     /// The colour at the start.
-    pub c0: [f32; 4],
+    pub(crate) c0: [f32; 4],
     /// The colour at the end.
-    pub c1: [f32; 4],
+    pub(crate) c1: [f32; 4],
     /// `∫ g` over the segment.
-    pub m0: [f32; 4],
+    pub(crate) m0: [f32; 4],
     /// `∫ (u − start) g` over the segment.
-    pub m1: [f32; 4],
+    pub(crate) m1: [f32; 4],
     /// Whether its colour is the same throughout.
-    pub constant: bool,
+    pub(crate) constant: bool,
 }
 
 /// One repetition of a repeating gradient.
@@ -107,6 +108,8 @@ pub struct Resolved {
     /// The positions every `f32` one here is narrowed from, in `f64`: what
     /// [`measured_from`](Self::measured_from) measures afresh.
     pub(crate) exact: Arc<Exact>,
+    /// Lazy CPU-baked linear-sRGB piecewise-linear ramp for GPU rendering.
+    pub(crate) baked: super::bake::BakedCache,
 }
 
 /// A resolved gradient's positions on its line in `f64`, measured from
@@ -118,13 +121,13 @@ pub struct Resolved {
 /// however far the line's other stops are.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Exact {
-    /// Per segment: its start, its end and its stop pair's start (the
-    /// colour's parameter origin).
-    pub(crate) positions: Vec<[f64; 3]>,
+    /// Per segment: its start, its end, its stop pair's start (the
+    /// colour's parameter origin), and the stop pair's full length.
+    pub(crate) positions: Vec<[f64; 4]>,
     /// Direction used to place linear stops before narrowing the local field.
-    direction: [f64; 2],
+    pub(crate) direction: [f64; 2],
     /// Original radial axis ratio, before narrowing.
-    radial_ratio: f64,
+    pub(crate) radial_ratio: f64,
     /// A radial centre or linear line's start (CSS's `0%`) in box coordinates, `f64`.
     pub(crate) start: [f64; 2],
     /// A repeating gradient's first stop and period, `f64`.
@@ -155,7 +158,7 @@ impl Exact {
         let segments = template
             .iter()
             .zip(&self.positions)
-            .map(|(segment, [start, end, origin])| Segment {
+            .map(|(segment, [start, end, origin, _])| Segment {
                 start: at(*start),
                 end: at(*end),
                 origin: at(*origin),
@@ -195,9 +198,18 @@ impl Resolved {
     }
 
     /// The segments, in order along the line.
+    #[cfg(test)]
     #[must_use]
-    pub fn segments(&self) -> &[Segment] {
+    pub(crate) fn segments(&self) -> &[Segment] {
         &self.segments
+    }
+
+    /// CPU-baked premultiplied linear-sRGB piecewise-linear ramp for GPU rendering,
+    /// cached lazily on first call.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn baked_ramp(&self) -> &Arc<super::bake::BakedRamp> {
+        self.baked.get_or_init(|| super::bake::bake(self))
     }
 
     /// Whether the gradient box is empty, so nothing is painted (CSS
@@ -224,7 +236,7 @@ impl Resolved {
     /// line, measured from the line's start (CSS's `0%`, the corner a
     /// linear gradient's line starts at): add it to a `t` of this
     /// gradient ([`Field::t`], [`sample`](Self::sample), a
-    /// [`Segment`]'s positions) for the position CSS gives it (to whole
+    /// segment's positions) for the position CSS gives it (to whole
     /// periods, for a repeating gradient measured from a point other than
     /// its first stop: see [`measured_from`](Self::measured_from)). For a
     /// linear gradient as resolved, its first stop's position (to the
@@ -331,6 +343,16 @@ impl Resolved {
         })
     }
 
+    /// The storage encoding this gradient was resolved for.
+    #[must_use]
+    pub fn encoding(&self) -> Encoding {
+        if self.decoder.encode {
+            Encoding::Srgb
+        } else {
+            Encoding::Linear
+        }
+    }
+
     /// The period of a repeating gradient, in line units.
     #[must_use]
     pub fn period(&self) -> Option<f32> {
@@ -343,20 +365,23 @@ impl Resolved {
         if let Some(solid) = self.solid {
             return solid;
         }
-        let t = match self.period {
-            Some(period) => period.first + (t - period.first).rem_euclid(period.length),
-            None => t,
-        };
         let segments = &self.segments;
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
             return self.before;
+        };
+        let t = match self.period {
+            Some(period) => {
+                let t = period.first + (t - period.first).rem_euclid(period.length);
+                if t >= last.end { period.first } else { t }
+            }
+            None => t,
         };
         if t < first.start {
             return self.before;
         }
         if t >= last.end {
             // Right-continuous at the last stop; a repeating gradient never
-            // gets here (its `t` is below `first + length`).
+            // gets here (its `t` is wrapped below `last.end` above).
             return self.after;
         }
         let k = super::filter::find(segments, t);
@@ -549,6 +574,7 @@ pub(crate) fn resolve(
             direction: [0.0; 2],
             period: None,
         }),
+        baked: super::bake::BakedCache::default(),
     };
     if size.width <= 0.0 || size.height <= 0.0 {
         return Ok(empty);
@@ -588,15 +614,9 @@ pub(crate) fn resolve(
             let centre = position(&shape.center, size)?;
             let (rx, ry, circle) = radii(&shape.ending, centre, size)?;
             line_start = centre;
-            radial_ratio = if circle {
-                1.0
-            } else if ry > 0.0 {
-                rx / ry
-            } else {
-                0.0
-            };
             let c = [centre[0] as f32, centre[1] as f32];
             if circle {
+                radial_ratio = 1.0;
                 // A zero radius renders as a vanishingly small circle:
                 // percentages resolve to 0, lengths still make rings.
                 (
@@ -607,18 +627,26 @@ pub(crate) fn resolve(
                     rx,
                 )
             } else if rx == 0.0 {
+                radial_ratio = 0.0;
                 (Field::ZeroWidth { centre: c[0] }, 0.0)
             } else if ry == 0.0 {
+                radial_ratio = 0.0;
                 zero_height = true;
                 (Field::Solid, rx)
             } else {
-                (
-                    Field::Radial {
-                        centre: c,
-                        ratio: (rx / ry) as f32,
-                    },
-                    rx,
-                )
+                let ratio64 = rx / ry;
+                let ratio = ratio64 as f32;
+                if !ratio.is_finite() {
+                    radial_ratio = 0.0;
+                    zero_height = true;
+                    (Field::Solid, rx)
+                } else if ratio == 0.0 || !ratio.recip().is_finite() {
+                    radial_ratio = 0.0;
+                    (Field::ZeroWidth { centre: c[0] }, rx)
+                } else {
+                    radial_ratio = ratio64;
+                    (Field::Radial { centre: c, ratio }, rx)
+                }
             }
         }
         Shape::Conic { from, center } => {
@@ -627,10 +655,12 @@ pub(crate) fn resolve(
             }
             let centre = position(center, size)?;
             line_start = centre;
+            let from = from.0.rem_euclid(360.0);
+            let from = if from >= 360.0 { 0.0 } else { from };
             (
                 Field::Conic {
                     centre: [centre[0] as f32, centre[1] as f32],
-                    from: from.0.rem_euclid(360.0),
+                    from,
                 },
                 360.0,
             )
@@ -718,7 +748,7 @@ pub(crate) fn resolve(
             } else {
                 mid + f64::from(piece.end)
             };
-            positions.push([start, end, a.at]);
+            positions.push([start, end, a.at, length]);
             template.push(piece);
         }
     }
@@ -728,7 +758,7 @@ pub(crate) fn resolve(
     };
     let before = own(&stops[0]);
     let after = own(stops.last().expect("a stop"));
-    let starts: Vec<f64> = positions.iter().map(|[start, _, _]| *start).collect();
+    let starts: Vec<f64> = positions.iter().map(|[start, _, _, _]| *start).collect();
     let (moments, (whole0, whole1)) = moment_tree(&starts, &integrals);
 
     // Repetition: the period, in `f64`, when `f32` holds it (measured from
@@ -782,11 +812,12 @@ pub(crate) fn resolve(
         empty: false,
         finite: true,
         exact: Arc::new(exact),
+        baked: super::bake::BakedCache::default(),
     };
     if zero_height && resolved.solid.is_none() {
         if resolved.period.is_some() {
             resolved.solid = Some(average(&resolved));
-        } else if !gradient.repeating() {
+        } else {
             resolved.solid = Some(after);
         }
     }
@@ -893,10 +924,14 @@ fn position(position: &super::Position, size: Size) -> Result<[f64; 2], Invalid>
     if !position.x.is_finite() || !position.y.is_finite() {
         return Err(Invalid::NotFinite);
     }
-    Ok([
+    let pos = [
         position.x.resolve_wide(f64::from(size.width)),
         position.y.resolve_wide(f64::from(size.height)),
-    ])
+    ];
+    if !pos.iter().all(|&v| v.is_finite() && (v as f32).is_finite()) {
+        return Err(Invalid::NotFinite);
+    }
+    Ok(pos)
 }
 
 /// The average colour over one period of a repeating gradient: the
@@ -1023,120 +1058,4 @@ fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Ve
         }
     }
     (stops, hints)
-}
-
-/// A resolved gradient laid out for a GPU shader: the header and the
-/// segments as `vec4<f32>`s, in the order `iced_texture_cache`'s
-/// `gradient.wgsl` reads them (it mirrors this crate's arithmetic).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Packed {
-    /// [`HEADER_LEN`] vectors: geometry, decoder, period and integrals.
-    pub header: [[f32; 4]; HEADER_LEN],
-    /// [`SEGMENT_LEN`] vectors per segment.
-    pub segments: Vec<[f32; 4]>,
-    /// The moment tree (see [`Resolved`]'s `moments`): two vectors per
-    /// node, `Σ m0` then `Σ (m1 + (start − first)·m0)`, node 0 first; as
-    /// many nodes as twice the header's tree size (`header[7].w`). The
-    /// shader reads it right after the segments.
-    pub moments: Vec<[f32; 4]>,
-}
-
-/// Vectors in a [`Packed`] header.
-pub const HEADER_LEN: usize = 16;
-/// Vectors per segment in [`Packed::segments`].
-pub const SEGMENT_LEN: usize = 6;
-
-impl Resolved {
-    /// The gradient as the GPU shader reads it.
-    #[must_use]
-    pub fn packed(&self) -> Packed {
-        let mut header = [[0.0_f32; 4]; HEADER_LEN];
-        let (h0, h1) = match self.field {
-            // The origin (`h0.yz`) is the CPU's: the shader is handed
-            // points relative to it.
-            Field::Linear { origin, direction } => (
-                [0.0, origin[0], origin[1], 0.0],
-                [direction[0], direction[1], 0.0, 0.0],
-            ),
-            Field::Radial { centre, ratio } => ([1.0, centre[0], centre[1], ratio], [0.0; 4]),
-            Field::RadialWindow {
-                origin,
-                normal,
-                inverse_radius,
-                ratio,
-            } => (
-                [5.0, origin[0], origin[1], ratio],
-                [normal[0], normal[1], inverse_radius, 0.0],
-            ),
-            Field::ZeroWidth { centre } => ([2.0, centre, 0.0, 0.0], [0.0; 4]),
-            Field::Solid => ([3.0, 0.0, 0.0, 0.0], [0.0; 4]),
-            Field::Conic { centre, from } => ([4.0, centre[0], centre[1], from], [0.0; 4]),
-        };
-        header[0] = h0;
-        header[1] = h1;
-        let d = &self.decoder;
-        let flag = |b: bool| if b { 1.0 } else { 0.0 };
-        header[2] = [
-            d.kind as u32 as f32,
-            flag(d.encode),
-            flag(d.passthrough),
-            0.0,
-        ];
-        for row in 0..3 {
-            header[3 + row] = [
-                d.matrix[row * 3],
-                d.matrix[row * 3 + 1],
-                d.matrix[row * 3 + 2],
-                0.0,
-            ];
-        }
-        let (has_period, first, length) = match self.period {
-            Some(p) => (1.0, p.first, p.length),
-            None => (0.0, 0.0, 0.0),
-        };
-        header[6] = [self.segments.len() as f32, has_period, first, length];
-        header[7] = [
-            flag(self.solid.is_some()),
-            flag(self.empty),
-            flag(self.finite),
-            (self.moments.len() / 2) as f32,
-        ];
-        header[8] = self.solid.unwrap_or([0.0; 4]);
-        header[9] = self.before;
-        header[10] = self.after;
-        header[11] = self.total0;
-        // D89: where the colour jumps (`jump.rs`), computed here once so
-        // the shader finds jumps without decoding a colour: a repeating
-        // line's wrap, the conic seam, the line's end (its last colour
-        // against the pad after it); each segment's start in its own
-        // vector 5's `y`.
-        header[12] = [
-            self.wrap_jump(),
-            self.seam_jump(),
-            self.end_jump_size(),
-            0.0,
-        ];
-        header[13] = self.period1;
-        header[14] = self.turn0;
-        header[15] = self.turn1;
-        let mut segments = Vec::with_capacity(self.segments.len() * SEGMENT_LEN);
-        for s in self.segments.iter() {
-            // The shader takes a negative exponent for the limit at H = 1
-            // (WGSL implementations need not support infinities).
-            let hint = if s.hint == f32::INFINITY {
-                -1.0
-            } else {
-                s.hint
-            };
-            segments.push([s.start, s.end, s.inv_len, hint]);
-            segments.extend([s.c0, s.c1, s.m0, s.m1]);
-            segments.push([s.origin, self.jump_size_at(s.start), 0.0, 0.0]);
-        }
-        let moments = self.moments.iter().flatten().copied().collect();
-        Packed {
-            header,
-            segments,
-            moments,
-        }
-    }
 }

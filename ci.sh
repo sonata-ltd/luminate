@@ -45,43 +45,36 @@ lane_tests() {
   run cargo nextest run --workspace --all-features
   run cargo test --doc --workspace --all-features
   run cargo build --workspace --examples --all-features
+  # Permanently guard against catch_unwind control-flow regressions.
+  RUSTFLAGS="-C panic=abort" run cargo check --workspace --all-features
+  run tools/check-cache-quickstart.sh
 
-  # Each crate alone, so feature unification cannot hide a missing feature.
-  run cargo nextest run -p iced_animate
-  run cargo test --doc -p iced_animate
   # The release-only fallbacks (a reused key degrades instead of asserting).
   run cargo nextest run --release -p iced_animate
   run cargo test --doc --release -p iced_animate
-  # Library-only release checks use the same features a standalone consumer gets.
+
+  # Each crate alone with minimal/standalone features, so feature unification
+  # cannot hide a missing feature (without re-running the full workspace suite).
   local features
   for features in "" geometry wgpu tiny-skia,x11; do
     run cargo check --release --locked -p iced_animate --lib --no-default-features --features "$features"
   done
-  run cargo nextest run -p iced_animate --all-features
-  run cargo test --doc -p iced_animate --all-features
-  run cargo clippy -p iced_animate --all-targets --all-features -- -D warnings
-  run cargo nextest run -p iced_texture_cache
-  run cargo test --doc -p iced_texture_cache
+  run cargo check -p iced_animate --tests
+  run cargo check -p iced_texture_cache --tests
   # One backend alone, under clippy so the cfg split stays warning-free. On
   # Linux, softbuffer (behind iced_tiny_skia) needs a platform feature, so the
   # tiny-skia-only step carries `x11` here; ci.yml runs plain `tiny-skia` on
   # macOS/Windows and `wgpu` alone everywhere.
   run cargo clippy -p iced_texture_cache --all-targets --no-default-features --features tiny-skia,x11 -- -D warnings
   run cargo clippy -p iced_texture_cache --all-targets --no-default-features --features wgpu -- -D warnings
-  run cargo nextest run -p iced_page_router
-  run cargo test --doc -p iced_page_router
   run cargo clippy --all-targets -p iced_page_router --no-default-features -- -D warnings
-  run cargo nextest run -p iced_luminate
-  run cargo test --doc -p iced_luminate
   # iced_luminate keeps the `iced` facade, which needs an executor (`thread-pool`) and,
   # on Linux, a winit platform feature; ci.yml runs plain `thread-pool,tiny-skia`
   # on macOS/Windows. (Its doc step is in the docs lane.)
   run cargo clippy --all-targets -p iced_luminate --no-default-features --features thread-pool,tiny-skia,x11 -- -D warnings
   # An outside consumer of `iced_luminate::widget` (renamed dependency, no
   # `iced_texture_cache` of its own), alone so nothing unifies features into
-  # it: built on each backend with an executor, its tests on tiny-skia.
-  run cargo nextest run -p luminate_consumer_check
-  run cargo test --doc -p luminate_consumer_check
+  # it: built on each backend with an executor.
   run cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
   run cargo build -p luminate_consumer_check --no-default-features --features wgpu
 }

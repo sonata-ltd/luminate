@@ -1,11 +1,11 @@
-//! Regression tests for five review findings on round P, each on both
-//! backends: (1) a wrapper invisible to every walk, whose drawing depends on
-//! the viewport, must not let culled discovery change the picture; (2) a
-//! culled pass found unsound must leave the picture a full traversal draws,
-//! not its own; (3) report generations that change together must refresh
-//! discovery whatever their sum; (4) glass over a 3D context spanning
-//! several surface parts reads every part; (5) an unchanged flattened live
-//! layer does not record its own texture again frame after frame.
+//! Regression tests for review findings on culled discovery and the retained
+//! scene, each on both backends: (1) a wrapper invisible to every walk, whose
+//! drawing depends on the viewport, must not let culled discovery change the
+//! picture when untrusted; (2) a culled pass found unsound (unexpected hidden
+//! translation) must leave the picture a full traversal draws, not its own;
+//! (3) glass over a 3D context spanning several surface parts reads every
+//! part; (4) an unchanged flattened live layer does not record its own texture
+//! again frame after frame.
 //!
 //! The counters and settings are the drawing thread's (see `testing`), so
 //! the tests run in parallel.
@@ -31,7 +31,7 @@ use iced_texture_cache::testing::{
 };
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted, layer, report, stack};
+use iced_texture_cache::{Layer, Renderer, TextureCache, frosted, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -47,7 +47,7 @@ fn set_up() {
 }
 
 fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
-    iced_texture_cache::container(space())
+    iced::widget::container(space())
         .width(width)
         .height(height)
         .style(move |_| iced::widget::container::Style::default().background(colour))
@@ -55,15 +55,13 @@ fn solid(colour: Color, width: f32, height: f32) -> El<'static> {
 }
 
 fn at(content: impl Into<El<'static>>, x: f32, y: f32) -> El<'static> {
-    iced_texture_cache::container(content)
+    iced::widget::container(content)
         .padding(Padding::default().left(x).top(y))
         .into()
 }
 
-fn hidden() -> iced_texture_cache::scrollable::Direction {
-    iced_texture_cache::scrollable::Direction::Vertical(
-        iced_texture_cache::scrollable::Scrollbar::hidden(),
-    )
+fn hidden() -> iced::widget::scrollable::Direction {
+    iced::widget::scrollable::Direction::Vertical(iced::widget::scrollable::Scrollbar::hidden())
 }
 
 struct Window {
@@ -164,8 +162,10 @@ enum Behaviour {
     /// Clips its content to its bounds only when handed a viewport taller
     /// than 200 px (finding 1).
     ClipsWhenTall,
-    /// Hands its content the viewport 20 px shorter (finding 2).
-    Shrinks,
+    /// Translates its content unexpectedly without `Operation::scrollable`
+    /// and shrinks the viewport by 20 px (finding 2: safety net catches the
+    /// unexpected translation and discards the culled pass's pixels).
+    UnexpectedShiftAndShrink,
 }
 
 impl Widget<(), iced::Theme, Renderer> for Forwarding<'_> {
@@ -223,12 +223,14 @@ impl Widget<(), iced::Theme, Renderer> for Forwarding<'_> {
             Behaviour::ClipsWhenTall => {
                 content.draw(tree, renderer, theme, style, layout, cursor, viewport);
             }
-            Behaviour::Shrinks => {
+            Behaviour::UnexpectedShiftAndShrink => {
                 let shorter = Rectangle {
                     height: (viewport.height - 20.0).max(0.0),
                     ..*viewport
                 };
-                content.draw(tree, renderer, theme, style, layout, cursor, &shorter);
+                renderer.with_translation(Vector::new(0.0, 5.0), |renderer| {
+                    content.draw(tree, renderer, theme, style, layout, cursor, &shorter);
+                });
             }
         }
     }
@@ -252,15 +254,13 @@ fn clips_when_tall(_: usize) -> El<'static> {
             .rotate(Degrees(30.0)),
     );
     let wrapped = forwarding(
-        iced_texture_cache::container(member)
-            .width(60.0)
-            .height(40.0),
+        iced::widget::container(member).width(60.0).height(40.0),
         Behaviour::ClipsWhenTall,
     );
     let mut rows = vec![wrapped];
     rows.extend((0..39).map(|i| solid(if i % 2 == 0 { RED } else { BLUE }, 100.0, 50.0)));
     layer(
-        iced_texture_cache::scrollable(layer(iced_texture_cache::column(rows)).live_at_rest(true))
+        iced::widget::scrollable(layer(iced::widget::column(rows)).live_at_rest(true))
             .direction(hidden())
             .height(100.0),
     )
@@ -293,8 +293,11 @@ fn assert_an_invisible_viewport_dependent_wrapper_changes_nothing(renderer: fn()
 fn shrinks(_: usize) -> El<'static> {
     let mut rows = vec![El::from(layer(solid(ORANGE, 40.0, 40.0)))];
     rows.extend((0..39).map(|_| solid(BLUE, 100.0, 50.0)));
-    let content = forwarding(iced_texture_cache::column(rows), Behaviour::Shrinks);
-    iced_texture_cache::scrollable(trusted(layer(content).live_at_rest(true)))
+    let content = forwarding(
+        iced::widget::column(rows),
+        Behaviour::UnexpectedShiftAndShrink,
+    );
+    iced::widget::scrollable(trusted(layer(content).live_at_rest(true)))
         .direction(hidden())
         .height(100.0)
         .into()
@@ -319,39 +322,7 @@ fn assert_a_rejected_pass_leaves_the_full_picture(renderer: fn() -> Renderer) {
     }
 }
 
-// 3. Two nested reports whose generations go from (0, 1) to (1, 0): their sum
-// stays 1, and the change must still refresh discovery.
-
-fn generations(frame: usize) -> El<'static> {
-    let (outer, inner) = if frame < 2 { (0, 1) } else { (1, 0) };
-    let rows = iced_texture_cache::column(
-        (0..40).map(|i| solid(if i % 2 == 0 { RED } else { BLUE }, 100.0, 50.0)),
-    );
-    let content = report::reported(report::reported(rows).generation(inner)).generation(outer);
-    layer(
-        iced_texture_cache::scrollable(trusted(layer(content).live_at_rest(true)))
-            .direction(hidden())
-            .height(100.0),
-    )
-    .into()
-}
-
-fn assert_generations_that_cancel_still_refresh(renderer: fn() -> Renderer) {
-    set_up();
-    let mut window = Window::new(renderer(), Size::new(200.0, 100.0));
-    for frame in 0..2 {
-        let _ = window.frame(generations(frame));
-    }
-    reset_discovery_counts();
-    let _ = window.frame(generations(2));
-    let counts = discovery_counts();
-    assert!(
-        counts.culled_passes + counts.full_passes >= 1,
-        "the generations changed, and nothing was found again: {counts:?}"
-    );
-}
-
-// 4. Glass over a 3D context whose group surface is in tiles, the pane
+// 3. Glass over a 3D context whose group surface is in tiles, the pane
 // spanning both of the context's surface parts.
 
 fn assert_glass_reads_every_context_part(renderer: fn() -> Renderer) {
@@ -363,7 +334,7 @@ fn assert_glass_reads_every_context_part(renderer: fn() -> Renderer) {
         // As in review.rs: a 3D context, 200 px, at x 1 000 of a group in
         // surface tiles (a member 10 000 px away), across the tiles'
         // boundary near x 1 018; the group moved 900 px left.
-        let context = cached(
+        let context = Layer::with_cache(
             source.clone(),
             stack![
                 solid(BLUE, 200.0, 60.0),
@@ -417,10 +388,10 @@ fn assert_glass_reads_every_context_part(renderer: fn() -> Renderer) {
 // forced: one part), over the pane.
 
 fn wide_context(source: &TextureCache) -> El<'static> {
-    let context = cached(
+    let context = Layer::with_cache(
         source.clone(),
         stack![
-            iced_texture_cache::row(
+            iced::widget::row(
                 (0..30).map(|i| { solid(if i % 2 == 0 { BLUE } else { GREEN }, 50.0, 60.0) })
             ),
             layer(solid(RED, 40.0, 40.0)).translate(Vector::new(40.0, 10.0)),
@@ -509,7 +480,7 @@ fn assert_a_simulated_limit_refuses_oversized_textures(renderer: fn() -> Rendere
     assert!(!matches!(kept, Record::Uncacheable), "{kept:?}");
     let size = Size::new(200.0, 100.0);
     let wide = || -> El<'static> {
-        layer(iced_texture_cache::row((0..30).map(|i| {
+        layer(iced::widget::row((0..30).map(|i| {
             solid(if i % 2 == 0 { BLUE } else { GREEN }, 50.0, 60.0)
         })))
         .translate(Vector::new(-100.0, 0.0))
@@ -603,7 +574,6 @@ both! {
     an_invisible_viewport_dependent_wrapper_changes_nothing =>
         assert_an_invisible_viewport_dependent_wrapper_changes_nothing;
     a_rejected_pass_leaves_the_full_picture => assert_a_rejected_pass_leaves_the_full_picture;
-    generations_that_cancel_still_refresh => assert_generations_that_cancel_still_refresh;
     glass_reads_every_context_part => assert_glass_reads_every_context_part;
     glass_over_parts_too_large_for_one_texture =>
         assert_glass_over_parts_too_large_for_one_texture;

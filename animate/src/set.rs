@@ -34,8 +34,13 @@
 //!
 //! `s` is the generated twin of `ItemStyle` with every field wrapped in
 //! [`Anim`], ready to hand to widgets that read their values in `layout`
-//! and `draw`. The macro derives `Debug, Clone, Copy, PartialEq` on the
-//! source struct; do not add those derives yourself.
+//! and `draw`. The macro derives `Debug, Clone, PartialEq` on the source
+//! struct; do not add those derives yourself. Any [`Target`](crate::Target)
+//! type — scalars, iced primitives, [`TransformList`](crate::transform::TransformList),
+//! [`Gradient`](crate::gradient::Gradient), [`FilterList`](crate::filter::FilterList),
+//! [`LengthPercentage`](crate::values::LengthPercentage), and
+//! [`TransformOrigin`](crate::transform::TransformOrigin) — can be a field
+//! in a motion set.
 //!
 //! [`Anim`]: crate::Anim
 
@@ -47,7 +52,7 @@ use crate::{Curve, Motion, MotionKey};
 /// it by hand.
 ///
 /// [`motion_set!`]: crate::motion_set
-pub trait MotionSet: Copy + 'static {
+pub trait MotionSet: Clone + 'static {
     /// The same struct with every field wrapped in [`Anim`].
     ///
     /// [`Anim`]: crate::Anim
@@ -58,7 +63,7 @@ pub trait MotionSet: Copy + 'static {
     /// Each field derives its own key from `key` via [`MotionKey::salted`],
     /// so the fields stay independent tracks while sharing one identity.
     /// Called by [`Motion::to_set`]; prefer that.
-    fn bind(self, motion: &Motion, key: MotionKey, curve: Curve) -> Self::Animated;
+    fn bind(self, motion: &Motion, key: MotionKey, curve: &Curve) -> Self::Animated;
 }
 
 /// Declares a property set, its animated twin, and the wiring between them.
@@ -81,11 +86,13 @@ pub trait MotionSet: Copy + 'static {
 /// }
 /// ```
 ///
-/// The macro adds `#[derive(Debug, Clone, Copy, PartialEq)]` to the source
-/// struct; the twin derives `Debug, Clone` and implements `Default`, so
-/// **every field type must implement `Default`** (all of iced's animatable
-/// types do). Field attributes, including doc comments, are forwarded to
-/// the twin's fields, so a `pub` set documents its twin too.
+/// The macro adds `#[derive(Debug, Clone, PartialEq)]` to the source struct;
+/// the twin derives `Debug, Clone` and implements `Default`, with each field
+/// typed as `Anim<<FieldTy as Target>::Output>`, so **every field's
+/// `Anim<<FieldTy as Target>::Output>` must implement `Default`** (all
+/// built-in [`Target`](crate::Target) types do). Field attributes, including
+/// doc comments, are forwarded to the twin's fields, so a `pub` set
+/// documents its twin too.
 ///
 /// [`Anim`]: crate::Anim
 #[macro_export]
@@ -100,7 +107,7 @@ macro_rules! motion_set {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq)]
+        #[derive(Debug, Clone, PartialEq)]
         $vis struct $name {
             $(
                 $(#[$field_meta])*
@@ -116,7 +123,7 @@ macro_rules! motion_set {
         $vis struct $animated {
             $(
                 $(#[$field_meta])*
-                pub $field: $crate::Anim<$ty>,
+                pub $field: $crate::Anim<<$ty as $crate::Target>::Output>,
             )*
         }
 
@@ -135,7 +142,7 @@ macro_rules! motion_set {
                 self,
                 motion: &$crate::Motion,
                 key: $crate::MotionKey,
-                curve: $crate::Curve,
+                curve: &$crate::Curve,
             ) -> Self::Animated {
                 $animated {
                     $(
@@ -250,5 +257,82 @@ mod tests {
         );
 
         assert_eq!(m.track_count(), 4);
+    }
+
+    crate::motion_set! {
+        struct MixedStyle -> AnimatedMixedStyle {
+            opacity: f32,
+            transform: crate::transform::TransformList,
+            filter: crate::filter::FilterList,
+            background: crate::gradient::Gradient,
+            offset: crate::values::LengthPercentage,
+            origin: crate::transform::TransformOrigin,
+        }
+    }
+
+    #[test]
+    fn motion_set_supports_mixed_target_types() {
+        use crate::filter::FilterList;
+        use crate::gradient::{Gradient, Side};
+        use crate::transform::{TransformList, TransformOrigin};
+        use crate::values::LengthPercentage;
+        use iced::{Color, Degrees, Size};
+
+        // Twin implements Default even for non-Copy structured Target outputs.
+        let default_twin = AnimatedMixedStyle::default();
+        assert_eq!(default_twin.opacity.get(), 0.0);
+        assert!(default_twin.filter.get().is_identity());
+
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let key = key!();
+        let curve = crate::Curve::ease(
+            iced::animation::Easing::Linear,
+            std::time::Duration::from_millis(100),
+        );
+
+        let start = MixedStyle {
+            opacity: 0.0,
+            transform: TransformList::new().rotate(Degrees(0.0)),
+            filter: FilterList::none().blur(0.0),
+            background: Gradient::linear(Side::Right)
+                .stop(Color::BLACK)
+                .stop(Color::WHITE),
+            offset: LengthPercentage::px(0.0),
+            origin: TransformOrigin::CENTER,
+        };
+        let end = MixedStyle {
+            opacity: 1.0,
+            transform: TransformList::new().rotate(Degrees(90.0)),
+            filter: FilterList::none().blur(10.0),
+            background: Gradient::linear(Side::Right)
+                .stop(Color::from_rgb(1.0, 0.0, 0.0))
+                .stop(Color::from_rgb(0.0, 0.0, 1.0)),
+            offset: LengthPercentage::px(40.0),
+            origin: TransformOrigin::TOP_LEFT,
+        };
+
+        let _ = m.to_set(key, &curve, start);
+        let animated = m.to_set(key, &curve, end.clone());
+
+        let _ = clock.run(1);
+        let _ = clock.run(3);
+        assert!(animated.opacity.get() > 0.0 && animated.opacity.get() < 1.0);
+        assert!(animated.transform.is_animating());
+        assert!(animated.filter.is_animating());
+        assert!(animated.background.is_animating());
+        assert!(animated.offset.is_animating());
+        assert!(animated.origin.is_animating());
+
+        let _ = clock.run_until_settled();
+        assert_eq!(animated.opacity.get(), 1.0);
+        assert_eq!(
+            animated.transform.get().resolve(Size::UNIT),
+            crate::transform::TransformPose::from(end.transform.clone()).resolve(Size::UNIT)
+        );
+        assert_eq!(animated.filter.get(), end.filter);
+        assert_eq!(animated.background.get().as_single(), Some(&end.background));
+        assert_eq!(animated.offset.get(), end.offset);
+        assert_eq!(animated.origin.get(), end.origin);
     }
 }

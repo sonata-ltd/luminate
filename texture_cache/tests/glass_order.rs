@@ -42,16 +42,15 @@ use std::time::Duration;
 use iced::advanced::Renderer as _;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
-use iced::widget::space as gap;
+use iced::widget::{container, row, space as gap};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::{Backdrop, BackdropEdge};
-use iced_texture_cache::testing::{force_grid_reads, headless_tiny_skia, unrouted_glass};
+use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{
-    FilterQuality, FrameTarget, Renderer, TextureCache, TextureRenderer as _, cached, container,
-    layer, row,
+    FilterQuality, FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _, layer,
 };
 
 use space::{Space, stored};
@@ -108,14 +107,14 @@ fn scene(source: &TextureCache, (a, b): ([u8; 3], [u8; 3]), quality: FilterQuali
         shape().width(HALF.0).height(HALF.1).fill(rgb(a)),
         shape().width(HALF.0).height(HALF.1).fill(rgb(b)),
     ];
-    let source_layer = cached(source.clone(), halves)
+    let source_layer = Layer::with_cache(source.clone(), halves)
         .opacity(FAINT)
         .transform(iced_texture_cache::transform::TransformList::new().translate(PHASE, 0.0))
         .transform_origin(iced_texture_cache::transform::TransformOrigin::TOP_LEFT)
         .filter_quality(FilterQuality::Bilinear);
     let reader = layer(gap().width(2.0 * HALF.0).height(HALF.1))
         .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-        .backdrop(Backdrop::of(source.clone()).with_edge(BackdropEdge::Surrounding))
+        .backdrop(Backdrop::of(source.clone()).edge(BackdropEdge::Surrounding))
         .filter_quality(quality);
     iced::widget::Stack::with_children([at(AT.0, AT.1, source_layer), at(AT.0, AT.1, reader)])
         .into()
@@ -269,86 +268,41 @@ fn check(picture: &[u8], space: Space, pair: ([u8; 3], [u8; 3]), what: &str) -> 
     failures
 }
 
-/// The pane read as the crate reads it by default (`unrouted` false: D91's
-/// interim routing reads it in its grid wherever glass's order differs) or
-/// as glass even there (`unrouted`: `testing::unrouted_glass`, the
-/// defective order D56 must fix), and forced into its grid: both against
-/// the model, and against each other.
-fn assert_both_paths_hold_the_model(
-    renderer: fn() -> Renderer,
-    quality: FilterQuality,
-    unrouted: bool,
-) {
+/// The pane read through the unified canonical glass pipeline against the model.
+fn assert_canonical_order_holds(renderer: fn() -> Renderer, quality: FilterQuality) {
     let space = Space::of(&renderer());
     let mut failures = Vec::new();
     for pair in PAIRS {
-        unrouted_glass(unrouted);
         let glass = shot(renderer, pair, quality);
-        unrouted_glass(false);
-        force_grid_reads(true);
-        let grid = shot(renderer, pair, quality);
-        force_grid_reads(false);
         let width = (WINDOW.0 * SCALE).round() as usize;
-        for (name, picture) in [("glass", &glass), ("grid", &grid)] {
-            let row: Vec<_> = (60..=70)
-                .map(|x| format!("{x}:{:?}", &picture[(45 * width + x) * 4..][..3]))
-                .collect();
-            println!("D84 {pair:?} {quality:?} {name}, row 45: {}", row.join(" "));
-        }
+        let row: Vec<_> = (60..=70)
+            .map(|x| format!("{x}:{:?}", &glass[(45 * width + x) * 4..][..3]))
+            .collect();
+        println!("D84 {pair:?} {quality:?} glass, row 45: {}", row.join(" "));
         failures.extend(check(&glass, space, pair, &format!("{pair:?} glass")));
-        failures.extend(check(&grid, space, pair, &format!("{pair:?} grid")));
-        // Where the model leaves the straddling column open (tiny-skia),
-        // the two paths still agree byte for byte.
-        let differ = ROWS
-            .flat_map(|y| COLUMNS.map(move |x| (y * width + x) * 4))
-            .filter(|&i| glass[i..i + 4] != grid[i..i + 4])
-            .count();
-        if differ > 0 {
-            failures.push(format!(
-                "{pair:?}: glass and the grid differ at {differ} pixels"
-            ));
-        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn a_bilinear_reader_holds_the_canonical_order() {
-    assert_both_paths_hold_the_model(headless_tiny_skia, FilterQuality::Bilinear, false);
+    assert_canonical_order_holds(headless_tiny_skia, FilterQuality::Bilinear);
 }
 
-/// D91: glass itself, the interim routing off. Green on tiny-skia (both
-/// orders work on encoded values); RED on wgpu until D56's canonical glass
-/// (known-issues "D84").
-#[test]
-fn unrouted_glass_holds_the_canonical_order() {
-    assert_both_paths_hold_the_model(headless_tiny_skia, FilterQuality::Bilinear, true);
-}
-
-/// The interim routing's cost (D91): frame time of the scene read as
-/// routed (in the grid) and as unrouted glass, with the source unchanged
-/// and re-recorded every frame. Prints only.
+/// Frame time of the scene through the unified glass pipeline, with the source
+/// unchanged and re-recorded every frame. Prints only.
 fn measure_routing(renderer: fn() -> Renderer, label: &str) {
     const FRAMES: usize = 63;
     let pair = PAIRS[0];
     for change in [false, true] {
-        for unrouted in [false, true, false, true] {
-            unrouted_glass(unrouted);
-            let (_, time) = frames(renderer, pair, FilterQuality::Bilinear, FRAMES, change);
-            unrouted_glass(false);
-            println!(
-                "D91 {label}: {} source, {}: {:.3} ms per frame ({} frames, screenshot \
-                 read back each)",
-                if change { "changing" } else { "still" },
-                if unrouted {
-                    "unrouted glass"
-                } else {
-                    "routed (grid)"
-                },
-                time.as_secs_f64() * 1e3 / (FRAMES - 3) as f64,
-                FRAMES - 3
-            );
-        }
+        let (_, time) = frames(renderer, pair, FilterQuality::Bilinear, FRAMES, change);
+        println!(
+            "D91 {label}: {} source: {:.3} ms per frame ({} frames, screenshot \
+             read back each)",
+            if change { "changing" } else { "still" },
+            time.as_secs_f64() * 1e3 / (FRAMES - 3) as f64,
+            FRAMES - 3
+        );
     }
 }
 
@@ -378,14 +332,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_a_bilinear_reader_holds_the_canonical_order() {
-        assert_both_paths_hold_the_model(headless_wgpu, FilterQuality::Bilinear, false);
-    }
-
-    /// RED until D56 (D84: glass filters before it resamples).
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn gpu_unrouted_glass_holds_the_canonical_order() {
-        assert_both_paths_hold_the_model(headless_wgpu, FilterQuality::Bilinear, true);
+        assert_canonical_order_holds(headless_wgpu, FilterQuality::Bilinear);
     }
 
     #[test]

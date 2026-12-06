@@ -3,6 +3,7 @@ name = "gradient_reference"
 description = "An independent f64 reference for CSS gradients, for luminate's tests only"
 version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

@@ -2,20 +2,14 @@
 //! thread that draws, so that tests running in parallel — each on its own
 //! thread — never see each other's.
 //!
-//! A layer's state (`node::Node`) is `Rc`-bound, so an interface is drawn
-//! on the thread that owns it, and everything a frame does is decided
-//! there: the settings are read there, and the work is counted there.
-//! What happens later and possibly elsewhere is tied to the drawing thread
-//! by what it carries: a GPU primitive carries the settings it was drawn
-//! under and that thread's [`Gpu`] counters, because `iced_wgpu` builds a
-//! pipeline with nothing but the device and reaches it only through
-//! primitives; an area hash's map callback carries the counters too.
-//!
-//! The crate's other diagnostics follow the same rule
-//! (`ancestors::take_received`, `discovery`'s counters).
+//! When neither `test` nor the `internal-testing` feature is enabled,
+//! [`settings`] and [`gpu_settings`] compile to zero-cost `const` defaults,
+//! no thread-local state is allocated, and all diagnostic counters compile away.
 
 use std::cell::Cell;
+#[cfg(any(test, feature = "internal-testing"))]
 use std::sync::Arc;
+#[cfg(any(test, feature = "internal-testing"))]
 use std::sync::atomic::AtomicU64;
 
 /// What the test hooks set: see the functions of `testing`.
@@ -32,10 +26,6 @@ pub(crate) struct Settings {
     pub(crate) transfer_texture_size: Option<u32>,
     /// `testing::cull_members`.
     pub(crate) cull_members: bool,
-    /// `testing::glass_uncached`.
-    pub(crate) glass_uncached: bool,
-    /// `testing::force_glass_level`.
-    pub(crate) glass_level: Option<f32>,
     /// `testing::log_received_regions`.
     pub(crate) log_received_regions: bool,
     /// `testing::feedback_never_same`.
@@ -50,16 +40,6 @@ pub(crate) struct Settings {
     /// Test-only graph storage windows used to exercise multipart retained
     /// pictures independently of the physical/simulated allocation cap.
     pub(crate) glass_tiles: Option<u32>,
-    /// `testing::force_grid_reads`.
-    pub(crate) grid_reads: bool,
-    /// D56: glass takes its canonical branch (`node::draw_canonical_glass`)
-    /// even where the store's derivative is canonical already:
-    /// `testing::canonical_glass_everywhere`.
-    pub(crate) canonical_glass_everywhere: bool,
-    /// Glass over a tiled layer read in cells of the layer's grid, as for a
-    /// layer with a CSS filter, never cut to the pane in the canonical
-    /// order: `testing::glass_in_cells`.
-    pub(crate) glass_in_cells: bool,
     /// The GPU pipelines' settings.
     pub(crate) gpu: GpuSettings,
 }
@@ -72,41 +52,42 @@ pub(crate) enum SnapshotTiling {
     #[default]
     Auto,
     /// One texture when it fits, else the largest parts that fit.
+    #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
     Whole,
     /// Tiles of `side` texels; `reuse`: copy-on-write (only damaged tiles
     /// taken again), else every tile taken at every boundary that takes the
     /// source (the full copy in the same tiles).
+    #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
     Tiles { side: u32, reuse: bool },
+}
+
+impl Settings {
+    pub(crate) const DEFAULT: Self = Self {
+        legacy_frame_format: false,
+        force_tiles: false,
+        max_texture_size: None,
+        transfer_texture_size: None,
+        cull_members: true,
+        log_received_regions: false,
+        feedback_never_same: false,
+        snapshot_tiling: SnapshotTiling::Auto,
+        reverse_snapshot_windows: false,
+        surface_tiles: None,
+        glass_tiles: None,
+        gpu: GpuSettings::DEFAULT,
+    };
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            legacy_frame_format: false,
-            force_tiles: false,
-            max_texture_size: None,
-            transfer_texture_size: None,
-            cull_members: true,
-            glass_uncached: false,
-            glass_level: None,
-            log_received_regions: false,
-            feedback_never_same: false,
-            snapshot_tiling: SnapshotTiling::Auto,
-            reverse_snapshot_windows: false,
-            surface_tiles: None,
-            glass_tiles: None,
-            grid_reads: false,
-            canonical_glass_everywhere: false,
-            glass_in_cells: false,
-            gpu: GpuSettings::default(),
-        }
+        Self::DEFAULT
     }
 }
 
 /// What the test hooks set for the GPU pipelines: carried by every
 /// primitive, so a pipeline follows the settings its primitives were drawn
 /// under (rebuilding what it chose when it was built when they change).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GpuSettings {
     /// `testing::force_clip_texture`.
     pub(crate) clip_texture: bool,
@@ -118,23 +99,10 @@ pub(crate) struct GpuSettings {
     pub(crate) gradient_texture: bool,
     /// `testing::simulate_gradient_store_limit`.
     pub(crate) gradient_store_limit: Option<u64>,
-    /// `testing::simulate_gradient_fallback_tile`.
-    pub(crate) gradient_fallback_tile: Option<u32>,
     /// `testing::simulate_gradient_snapshot_side`.
     pub(crate) gradient_snapshot_side: Option<u32>,
-    /// `testing::override_gradient_shader`.
-    pub(crate) gradient_shader: Option<&'static str>,
-    /// `testing::build_gradient_pipelines_in_background`.
-    pub(crate) gradient_background: bool,
     /// `testing::fixed_function_blend`.
     pub(crate) fixed_function_blend: bool,
-    /// `testing::context_atlas_budget` (`0`: the default budget).
-    pub(crate) context_atlas_budget: u64,
-    /// `testing::mark_undecided_context_pixels` (finish pass GPUK).
-    pub(crate) mark_undecided: bool,
-    /// `testing::force_context_cpu_decisions`: every context/group pixel is
-    /// sent through the exact correction path after the shader candidate.
-    pub(crate) force_context_cpu: bool,
     /// `testing::identity_copies(false)` (D72).
     pub(crate) identity_copy_off: bool,
     /// `testing::force_uncopyable_surface` (D70).
@@ -147,98 +115,150 @@ pub(crate) struct GpuSettings {
     pub(crate) source_bytes_off: bool,
 }
 
+impl GpuSettings {
+    pub(crate) const DEFAULT: Self = Self {
+        clip_texture: false,
+        clip_plane_limit: None,
+        clip_mask_tile: None,
+        gradient_texture: false,
+        gradient_store_limit: None,
+        gradient_snapshot_side: None,
+        fixed_function_blend: false,
+        identity_copy_off: false,
+        uncopyable_surface: false,
+        timestamps: false,
+        source_bytes_off: false,
+    };
+}
+
+impl Default for GpuSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Zero-sized counter placeholder used when `internal-testing` is disabled.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[derive(Debug, Default)]
+pub(crate) struct Counter;
+
+/// Counter storage type: `AtomicU64` under testing, zero-sized in production.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) type Counter = AtomicU64;
+
 /// Counters of what happens after the drawing, wherever it happens: in the
 /// GPU pipelines and in area hashes' map callbacks. Shared (an `Arc`) by
-/// the thread that drew and by what it handed over.
+/// the thread that drew and by what it handed over when testing is enabled;
+/// zero-sized in production builds.
 #[derive(Debug, Default)]
 pub(crate) struct Gpu {
     /// Clip polygons alive that this thread made (`clip::ClipPolygon`).
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) live_clips: std::sync::atomic::AtomicI64,
     /// Areas found changed when drawn again: at once on the CPU, when the
     /// GPU's reading arrives on wgpu.
-    pub(crate) area_changes: AtomicU64,
+    pub(crate) area_changes: Counter,
     /// Clip coverage-mask tiles rasterised.
     #[cfg(feature = "wgpu")]
-    pub(crate) clip_masks_made: AtomicU64,
-    /// Finish pass GPUK: pixels of 3D contexts and composition runs whose
-    /// bytes the GPU's enclosure did not decide (each also logged as an
-    /// error), counted when the GPU's report arrives.
-    #[cfg(feature = "wgpu")]
-    pub(crate) context_undecided: AtomicU64,
+    pub(crate) clip_masks_made: Counter,
     /// Clip storage pages past each pipeline's first.
     #[cfg(feature = "wgpu")]
-    pub(crate) clip_pages: AtomicU64,
+    pub(crate) clip_pages: Counter,
     /// Clip storages allocated (created or grown).
     #[cfg(feature = "wgpu")]
-    pub(crate) clip_storage_allocations: AtomicU64,
+    pub(crate) clip_storage_allocations: Counter,
     /// Gradient segment stores allocated (created or grown) as buffers.
     #[cfg(feature = "wgpu")]
-    pub(crate) gradient_buffer_stores: AtomicU64,
+    pub(crate) gradient_buffer_stores: Counter,
     /// Gradient segment stores allocated (created or grown) as textures.
     #[cfg(feature = "wgpu")]
-    pub(crate) gradient_texture_stores: AtomicU64,
-    /// Gradient draws given to the CPU's raster because their geometry is
-    /// past the shader's `f32` range.
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_range_fallbacks: AtomicU64,
-    /// Gradient pipelines built in the background (decision 4).
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_background_builds: AtomicU64,
-    /// Gradient draws drawn from the CPU's raster while their pipeline was
-    /// built in the background.
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_pipeline_waits: AtomicU64,
-    /// The gradient shader variants drawn with.
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_variants:
-        std::sync::Mutex<std::collections::BTreeSet<crate::gradient::gpu::Variant>>,
-    /// Device pixels the CPU's gradient raster computed: the software
-    /// path's strips and the `wgpu` pipeline's CPU fallback.
-    pub(crate) gradient_raster_pixels: AtomicU64,
-    /// Device pixels a `wgpu` gradient draw's CPU share computed (its
-    /// listed pixels, `gradient/edges.rs`), and the shares computed.
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_edge_pixels: AtomicU64,
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_edge_sets: AtomicU64,
-    /// Each gradient pipeline built (at once or in the background): its
-    /// variant and how long the driver took (`create_shader_module` and
-    /// `create_render_pipeline`).
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_builds:
-        std::sync::Mutex<Vec<(crate::gradient::gpu::Variant, std::time::Duration)>>,
+    pub(crate) gradient_texture_stores: Counter,
+    /// Device pixels the CPU's gradient raster computed (the software path's
+    /// strips).
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    pub(crate) gradient_raster_pixels: Counter,
     /// Rasters drawn with no target to bound them (a renderer neither
     /// reset nor begun, and not recording): reported as errors, never
     /// drawn.
-    pub(crate) unbounded_rasters: AtomicU64,
+    pub(crate) unbounded_rasters: Counter,
     /// Frames ended for a target they were not drawn for: see
     /// `FrameError::TargetMismatch` and `FrameError::ScaleMismatch`.
-    pub(crate) frame_mismatches: AtomicU64,
+    pub(crate) frame_mismatches: Counter,
+}
+
+/// Handle to [`Gpu`] counters carried by GPU primitives and callbacks:
+/// an `Arc<Gpu>` under testing, and a zero-sized `Copy` handle in production.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) type GpuCounters = Arc<Gpu>;
+
+/// Zero-sized handle to [`Gpu`] counters in production builds.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GpuCounters;
+
+#[cfg(not(any(test, feature = "internal-testing")))]
+static NOOP_GPU: Gpu = Gpu {
+    area_changes: Counter,
+    #[cfg(feature = "wgpu")]
+    clip_masks_made: Counter,
+    #[cfg(feature = "wgpu")]
+    clip_pages: Counter,
+    #[cfg(feature = "wgpu")]
+    clip_storage_allocations: Counter,
+    #[cfg(feature = "wgpu")]
+    gradient_buffer_stores: Counter,
+    #[cfg(feature = "wgpu")]
+    gradient_texture_stores: Counter,
+    gradient_raster_pixels: Counter,
+    unbounded_rasters: Counter,
+    frame_mismatches: Counter,
+};
+
+#[cfg(not(any(test, feature = "internal-testing")))]
+impl std::ops::Deref for GpuCounters {
+    type Target = Gpu;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &NOOP_GPU
+    }
 }
 
 /// Adds one to `counter`.
-pub(crate) fn count(counter: &AtomicU64) {
+#[inline]
+pub(crate) fn count(counter: &Counter) {
     count_by(counter, 1);
 }
 
 /// Adds `by` to `counter`.
-pub(crate) fn count_by(counter: &AtomicU64, by: u64) {
+#[cfg(any(test, feature = "internal-testing"))]
+#[inline]
+pub(crate) fn count_by(counter: &Counter, by: u64) {
     let _ = counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// No-op in production builds.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+pub(crate) fn count_by(_counter: &Counter, _by: u64) {}
+
 /// Reads `counter`.
-pub(crate) fn read(counter: &AtomicU64) -> u64 {
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn read(counter: &Counter) -> u64 {
     counter.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The settings and counters of one thread.
 #[derive(Debug)]
+#[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
 pub(crate) struct Local {
     /// Stock GPU engines actually constructed on this thread.
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_engine_builds: Cell<u64>,
+    #[cfg(any(test, feature = "internal-testing"))]
     settings: Cell<Settings>,
     /// This thread's counters of what happens after the drawing.
+    #[cfg(any(test, feature = "internal-testing"))]
     gpu: Arc<Gpu>,
     /// Content drawn into tiles and full-resolution areas.
     pub(crate) content_draws: Cell<u64>,
@@ -261,24 +281,13 @@ pub(crate) struct Local {
     /// The textures the reduction pyramids of this thread's layers hold
     /// now.
     pub(crate) pyramid_textures: Cell<u64>,
-    /// Glass inputs recorded over tiled layers.
-    pub(crate) glass_records: Cell<u64>,
-    /// Texels of the glass inputs recorded over tiled layers.
-    pub(crate) glass_texels: Cell<u64>,
-    /// The last glass draw over a tiled layer: its cell side, footprint
-    /// and gutter (texels) and the number of cells it read.
-    pub(crate) glass_plan: Cell<(f32, f32, f32, usize)>,
-    /// The texture of the last reduced backdrop drawn (`draw_backdrop`).
-    pub(crate) backdrop_reduction: Cell<Option<crate::TextureCacheId>>,
     /// The last filtered picture drawn minified (`filtered_mip`): where it
     /// lies (layout units) and its texels per unit, the reduced texture and
     /// the halvings between them.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) filtered_reduction: Cell<Option<crate::testing::FilteredReduction>>,
     /// Layer filters run into a layer's filtered texture (`filter_picture`).
     pub(crate) filter_runs: Cell<u64>,
-    /// Backdrop filters run into a pane's filtered backdrop
-    /// (`prepare_backdrop`, D103).
-    pub(crate) backdrop_filter_runs: Cell<u64>,
     /// Completed canonical GPU F evaluations, including root and named sources.
     /// Excludes prepared/shared reuse and post-C filters.
     pub(crate) canonical_gpu_backdrop_filter_runs: Cell<u64>,
@@ -349,10 +358,6 @@ pub(crate) struct Local {
     /// Retained member subtrees actually traversed while snapshot parts are
     /// recorded. D24 compares this with the full member×part product.
     pub(crate) snapshot_member_draws: Cell<u64>,
-    /// F-R11 (finish pass RUNSON): pixels the exact evaluator could not
-    /// decide (D111's explicit errors), each stored by its recorded
-    /// stand-in (`coverage::undecided`), never left transparent.
-    pub(crate) undecided_pixels: Cell<u64>,
     /// Clips allocated to be carried (`clip.rs`).
     pub(crate) clip_allocations: Cell<u64>,
     /// Software rasters refused by the software texture limit
@@ -364,15 +369,17 @@ pub(crate) struct Local {
     pub(crate) widest_primitive: Cell<f32>,
     /// D107: the composites drawn onto a frame (not into a recording) while
     /// `testing::log_composites` is on; `None` while it is off.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) composite_log: std::cell::RefCell<Option<Vec<crate::testing::LoggedComposite>>>,
 }
 
+#[cfg(any(test, feature = "internal-testing"))]
 impl Local {
     fn new() -> Self {
         Self {
             #[cfg(feature = "wgpu")]
             gpu_engine_builds: Cell::new(0),
-            settings: Cell::new(Settings::default()),
+            settings: Cell::new(Settings::DEFAULT),
             gpu: Arc::default(),
             content_draws: Cell::new(0),
             area_draws: Cell::new(0),
@@ -384,13 +391,8 @@ impl Local {
             group_surface_records: Cell::new(0),
             pyramid_bytes: Cell::new(0),
             pyramid_textures: Cell::new(0),
-            glass_records: Cell::new(0),
-            glass_texels: Cell::new(0),
-            glass_plan: Cell::new((0.0, 0.0, 0.0, 0)),
-            backdrop_reduction: Cell::new(None),
             filtered_reduction: Cell::new(None),
             filter_runs: Cell::new(0),
-            backdrop_filter_runs: Cell::new(0),
             canonical_gpu_backdrop_filter_runs: Cell::new(0),
             named_gpu_backdrop_builds: Cell::new(0),
             named_gpu_filter_runs: Cell::new(0),
@@ -423,7 +425,6 @@ impl Local {
             transport_imports: Cell::new(0),
             transport_exports: Cell::new(0),
             snapshot_member_draws: Cell::new(0),
-            undecided_pixels: Cell::new(0),
             clip_allocations: Cell::new(0),
             oversized_rasters: Cell::new(0),
             #[cfg(feature = "wgpu")]
@@ -433,23 +434,49 @@ impl Local {
     }
 }
 
+#[cfg(any(test, feature = "internal-testing"))]
 thread_local! {
     static LOCAL: Local = Local::new();
 }
 
 /// Runs `f` on this thread's settings and counters.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn local<T>(f: impl FnOnce(&Local) -> T) -> T {
     LOCAL.with(f)
 }
 
 /// The settings in force on this thread.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn settings() -> Settings {
     LOCAL
         .try_with(|local| local.settings.get())
         .unwrap_or_default()
 }
 
+/// Zero-cost constant default settings in production builds (no TLS read).
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+pub(crate) const fn settings() -> Settings {
+    Settings::DEFAULT
+}
+
+/// The GPU pipeline settings in force on this thread.
+#[cfg(any(test, feature = "internal-testing"))]
+#[allow(dead_code)]
+pub(crate) fn gpu_settings() -> GpuSettings {
+    settings().gpu
+}
+
+/// Zero-cost constant default GPU settings in production builds (no TLS read).
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+#[allow(dead_code)]
+pub(crate) const fn gpu_settings() -> GpuSettings {
+    GpuSettings::DEFAULT
+}
+
 /// Changes the settings in force on this thread.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn configure(f: impl FnOnce(&mut Settings)) {
     LOCAL.with(|local| {
         let mut settings = local.settings.get();
@@ -460,15 +487,39 @@ pub(crate) fn configure(f: impl FnOnce(&mut Settings)) {
 
 /// This thread's counters of what happens after the drawing, to hand over
 /// with it.
-pub(crate) fn gpu() -> Arc<Gpu> {
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn gpu() -> GpuCounters {
     // While the thread's locals are torn down, counters nobody reads.
     LOCAL
         .try_with(|local| Arc::clone(&local.gpu))
         .unwrap_or_default()
 }
 
+/// Zero-cost counter handle in production builds (no TLS read or allocation).
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+pub(crate) const fn gpu() -> GpuCounters {
+    GpuCounters
+}
+
+/// Adopts `next` into `slot` when they differ.
+#[cfg(any(test, feature = "internal-testing"))]
+#[cfg(feature = "wgpu")]
+pub(crate) fn adopt_gpu(slot: &mut GpuCounters, next: &GpuCounters) {
+    if !Arc::ptr_eq(slot, next) {
+        *slot = Arc::clone(next);
+    }
+}
+
+/// No-op in production builds.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[cfg(feature = "wgpu")]
+#[inline]
+pub(crate) fn adopt_gpu(_slot: &mut GpuCounters, _next: &GpuCounters) {}
+
 /// Adds `by` to one of this thread's counters (wrapping, as the atomics
 /// they replace did).
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn add(counter: impl FnOnce(&Local) -> &Cell<u64>, by: u64) {
     // `try_with`: a layer dropped while the thread's locals are torn down
     // (one held by another thread local) counts nothing.
@@ -478,7 +529,13 @@ pub(crate) fn add(counter: impl FnOnce(&Local) -> &Cell<u64>, by: u64) {
     });
 }
 
+/// No-op in production builds.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+pub(crate) fn add(_counter: impl FnOnce(&Local) -> &Cell<u64>, _by: u64) {}
+
 /// Subtracts `by` from one of this thread's counters (wrapping).
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn sub(counter: impl FnOnce(&Local) -> &Cell<u64>, by: u64) {
     let _ = LOCAL.try_with(|local| {
         let cell = counter(local);
@@ -486,7 +543,13 @@ pub(crate) fn sub(counter: impl FnOnce(&Local) -> &Cell<u64>, by: u64) {
     });
 }
 
+/// No-op in production builds.
+#[cfg(not(any(test, feature = "internal-testing")))]
+#[inline]
+pub(crate) fn sub(_counter: impl FnOnce(&Local) -> &Cell<u64>, _by: u64) {}
+
 /// Reads one of this thread's counters.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn get<T: Copy>(counter: impl FnOnce(&Local) -> &Cell<T>) -> T {
     LOCAL.with(|local| counter(local).get())
 }

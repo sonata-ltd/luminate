@@ -10,9 +10,10 @@ pub use iced_core::animation::Easing;
 use crate::repeat::Repeat;
 use crate::slots::{AtomicSlots, Slots};
 use crate::spring::{Spring, SpringParams, saturate};
+use crate::timing::TimingFunction;
 
 /// How a track gets from its current value to its target.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CurveKind {
     /// Physical spring. Carries velocity, so retargeting mid-flight continues
@@ -21,18 +22,18 @@ pub enum CurveKind {
     /// Fixed-duration easing curve. Restarts from the current value on
     /// retarget, which reads as a cut rather than a redirection.
     ///
-    /// The value is `from + (to − from)·e`, `e` the easing's value at the
-    /// run's progress, formed in `f64` and saturated at `±f32::MAX` (so an
-    /// easing that overshoots, even to an infinity, stops at `f32`'s
-    /// edge). Where the easing returns `NaN` (or the blend is otherwise
-    /// not a number, as `0·∞` is for equal ends), the track **holds the
-    /// value currently shown** — the value the run started from on its
-    /// first frame, else the last one published — until the easing is a
-    /// number again; the run still ends exactly on its target at its end.
-    /// See [`Curve::ease`].
+    /// The value is `from + (to − from)·e`, `e` the timing function's value
+    /// at the run's progress, formed in `f64` and saturated at `±f32::MAX`
+    /// (so an easing that overshoots, even to an infinity, stops at `f32`'s
+    /// edge). Where the timing function returns `NaN` (or the blend is
+    /// otherwise not a number, as `0·∞` is for equal ends), the track
+    /// **holds the value currently shown** — the value the run started from
+    /// on its first frame, else the last one published — until the timing
+    /// function is a number again; the run still ends exactly on its target
+    /// at its end. See [`Curve::ease`] and [`Curve::timing`].
     Ease {
-        /// The easing function.
-        easing: Easing,
+        /// The timing function.
+        timing: TimingFunction,
         /// How long a full transition takes.
         duration: Duration,
     },
@@ -42,7 +43,7 @@ pub enum CurveKind {
 ///
 /// Curves are meant to be declared once as constants and shared, see
 /// [`crate::curves`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Curve {
     kind: CurveKind,
     delay: Duration,
@@ -70,8 +71,15 @@ impl Curve {
     /// target, whatever the easing returns at its end.
     #[must_use]
     pub const fn ease(easing: Easing, duration: Duration) -> Self {
+        Self::timing(TimingFunction::from_easing(easing), duration)
+    }
+
+    /// A fixed-duration curve driven by a crate-owned [`TimingFunction`],
+    /// with no delay.
+    #[must_use]
+    pub const fn timing(timing: TimingFunction, duration: Duration) -> Self {
         Self {
-            kind: CurveKind::Ease { easing, duration },
+            kind: CurveKind::Ease { timing, duration },
             delay: Duration::ZERO,
             repeat: Repeat::ONCE,
         }
@@ -93,13 +101,13 @@ impl Curve {
 
     /// The interpolation this curve runs.
     #[must_use]
-    pub const fn kind(self) -> CurveKind {
-        self.kind
+    pub const fn kind(&self) -> &CurveKind {
+        &self.kind
     }
 
     /// How long the curve waits before it starts moving.
     #[must_use]
-    pub const fn delay(self) -> Duration {
+    pub const fn delay(&self) -> Duration {
         self.delay
     }
 
@@ -113,7 +121,7 @@ impl Curve {
     /// How this curve repeats: [`Repeat::ONCE`] unless
     /// [`repeat`](Self::repeat) said otherwise.
     #[must_use]
-    pub const fn repetition(self) -> Repeat {
+    pub const fn repetition(&self) -> Repeat {
         self.repeat
     }
 
@@ -207,7 +215,7 @@ enum Solver {
         springs: Box<[Spring]>,
     },
     Ease {
-        easing: Easing,
+        timing: TimingFunction,
         duration: Duration,
         from: Slots,
         elapsed: f32,
@@ -216,15 +224,15 @@ enum Solver {
 }
 
 impl Solver {
-    fn new(curve: Curve, start: &[f32]) -> Self {
-        match curve.kind {
+    fn new(curve: &Curve, start: &[f32]) -> Self {
+        match &curve.kind {
             CurveKind::Spring(params) => Solver::Spring {
-                params,
-                springs: start.iter().map(|s| Spring::new(params, *s)).collect(),
+                params: *params,
+                springs: start.iter().map(|s| Spring::new(*params, *s)).collect(),
             },
-            CurveKind::Ease { easing, duration } => Solver::Ease {
-                easing,
-                duration,
+            CurveKind::Ease { timing, duration } => Solver::Ease {
+                timing: timing.clone(),
+                duration: *duration,
                 from: Slots::from_slice(start),
                 elapsed: 0.0,
                 reversed: false,
@@ -232,7 +240,7 @@ impl Solver {
         }
     }
 
-    fn same_family(&self, kind: CurveKind) -> bool {
+    fn same_family(&self, kind: &CurveKind) -> bool {
         matches!(
             (self, kind),
             (Solver::Spring { .. }, CurveKind::Spring(_))
@@ -244,9 +252,9 @@ impl Solver {
         match self {
             Solver::Spring { params, .. } => CurveKind::Spring(*params),
             Solver::Ease {
-                easing, duration, ..
+                timing, duration, ..
             } => CurveKind::Ease {
-                easing: *easing,
+                timing: timing.clone(),
                 duration: *duration,
             },
         }
@@ -346,7 +354,7 @@ fn solve(state: &mut State, dt: f32, current: &[f32]) -> (Slots, bool, f32) {
             (next, all_settled, 0.0)
         }
         Solver::Ease {
-            easing,
+            timing,
             duration,
             from,
             elapsed,
@@ -356,16 +364,19 @@ fn solve(state: &mut State, dt: f32, current: &[f32]) -> (Slots, bool, f32) {
 
             let total = duration.as_secs_f32().max(f32::EPSILON);
             let progress = (*elapsed / total).clamp(0.0, 1.0);
-            // Backwards is reversed time, as CSS `alternate` is: an ease-out
-            // on the way out is an ease-in on the way back.
-            let eased = if *reversed {
-                1.0 - easing.value(1.0 - progress)
+            // Backwards is reversed time (Web Animations §4.8.4 & §4.9.1):
+            // directed progress is `1 − progress` with the CSS `before` flag
+            // set, so `steps()` reverses cleanly as well as continuous curves.
+            if *reversed {
+                let eased = timing.value(1.0 - progress, true);
+                for (i, value) in next.iter_mut().enumerate() {
+                    *value = lerp(goals[i], from[i], eased);
+                }
             } else {
-                easing.value(progress)
-            };
-
-            for (i, value) in next.iter_mut().enumerate() {
-                *value = lerp(from[i], goals[i], eased);
+                let eased = timing.value(progress, false);
+                for (i, value) in next.iter_mut().enumerate() {
+                    *value = lerp(from[i], goals[i], eased);
+                }
             }
             // An easing that returns `NaN` holds the value shown, as a
             // non-finite target does (round 7, decision 1: intended, see
@@ -460,14 +471,14 @@ fn skip_whole_cycles(state: &mut State, leftover: f32) -> f32 {
 
 /// What one [`Track::tick`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Step {
-    /// The track was already at rest; nothing was published.
-    Settled,
-    /// The track is alive (in its lead-in delay, or moving by less than one
-    /// `f32` step) but published no new value.
-    Holding,
-    /// A new value was published, including the final value at the target.
-    Moved,
+pub(crate) struct Step {
+    /// The track is still moving (or holding a delay) and wants another frame.
+    pub(crate) animating: bool,
+    /// A new value was published this frame, including the final value at the
+    /// target.
+    pub(crate) changed: bool,
+    /// The track transitioned from moving to settled on this tick.
+    pub(crate) settled: bool,
 }
 
 /// One animated property.
@@ -488,12 +499,11 @@ pub(crate) struct Track {
     /// value, so a reader that sees a run sees that value, or a later one.
     run: AtomicU64,
     /// What the track means: `None` for a plain value, or the type of the
-    /// ends a [`Motion::transition`] or [`Motion::transform`] blends through
+    /// ends a [`Motion::transition`] or transform target blends through
     /// it, its progress. A key is only ever declared again with the same
     /// meaning; see `engine::reuse_mismatch`.
     ///
     /// [`Motion::transition`]: crate::Motion::transition
-    /// [`Motion::transform`]: crate::Motion::transform
     ends: Option<std::any::TypeId>,
     /// The target of [`state`](Self::state), mirrored into atomics so that a
     /// widget can read it in `layout` as cheaply as it reads the value.
@@ -535,7 +545,7 @@ impl Track {
     ///
     /// A non-finite `initial` rests at `0.0` for that component.
     pub(crate) fn new(
-        curve: Curve,
+        curve: &Curve,
         initial: &[f32],
         ends: Option<std::any::TypeId>,
         build: u64,
@@ -730,7 +740,7 @@ impl Track {
 
     /// Applies a new curve toward the original declaration, even when the
     /// previous curve was set to finish back at its origin.
-    pub(crate) fn recurve(&self, curve: Curve) {
+    pub(crate) fn recurve(&self, curve: &Curve) {
         let declared = self
             .state
             .lock()
@@ -746,14 +756,14 @@ impl Track {
     /// call from `view()` on every rebuild. A change of spring tuning retunes
     /// the springs in place; only a change of *family* (spring ↔ ease)
     /// rebuilds the solver from the current value.
-    pub(crate) fn retarget(&self, curve: Curve, target: &[f32]) {
+    pub(crate) fn retarget(&self, curve: &Curve, target: &[f32]) {
         self.retarget_with(curve, target, |_| {});
     }
 
     /// As `retarget`, publishing a changed cycle's rest under the solver lock.
     pub(crate) fn retarget_with(
         &self,
-        curve: Curve,
+        curve: &Curve,
         target: &[f32],
         publish_rest: impl FnOnce(&[f32]),
     ) {
@@ -780,28 +790,29 @@ impl Track {
             return;
         }
 
-        if !state.solver.same_family(curve.kind) {
+        if !state.solver.same_family(&curve.kind) {
             state.solver = Solver::new(curve, &current);
         }
 
         state.delay = curve.delay;
-        state.target = target.clone();
         state.delay_left = curve.delay.as_secs_f32();
 
         let rest = self.begin_cycle(&mut state, curve.repeat, current.clone(), target);
 
+        let run_reversed = state.repeat.is_reversed(1);
+        let (run_from, run_to) = if run_reversed {
+            (state.declared.clone(), state.origin.clone())
+        } else {
+            (state.origin.clone(), state.declared.clone())
+        };
+        state.target = run_to.clone();
+
         // Taken out of `state` first, which keeps the solver borrow below
         // exclusive.
         let goals = state.target.clone();
+        let at_goal = same(&state.origin, &state.declared);
 
-        // An ease asked to go where it already is has nothing to interpolate:
-        // holding for the full delay and duration would only cost frames.
-        let already_there = matches!(curve.kind, CurveKind::Ease { .. }) && same(&goals, &current);
-        if already_there {
-            state.delay_left = 0.0;
-        }
-
-        match &mut state.solver {
+        let already_there = match &mut state.solver {
             Solver::Spring { params, springs } => {
                 if let CurveKind::Spring(new_params) = curve.kind
                     && *params != new_params
@@ -812,30 +823,59 @@ impl Track {
                     }
                 }
 
-                for (spring, goal) in springs.iter_mut().zip(goals.iter()) {
-                    spring.set_target(*goal);
+                if run_reversed {
+                    for (i, spring) in springs.iter_mut().enumerate() {
+                        *spring = Spring::new(*params, run_from[i]);
+                        spring.set_target(goals[i]);
+                    }
+                } else {
+                    for (spring, goal) in springs.iter_mut().zip(goals.iter()) {
+                        spring.set_target(*goal);
+                    }
                 }
+
+                // A spring already at rest on its target has nothing left to
+                // solve: changing its preset or delay must not wake it or burn
+                // delay frames. A moving spring passing through `goals` still
+                // carries velocity, so `is_settled` stays `false` and it keeps
+                // its momentum.
+                let settled = at_goal && springs.iter().all(Spring::is_settled);
+                if settled {
+                    for spring in springs.iter_mut() {
+                        spring.snap();
+                    }
+                }
+                settled
             }
             Solver::Ease {
-                easing,
+                timing,
                 duration,
                 from,
                 elapsed,
                 reversed,
             } => {
                 if let CurveKind::Ease {
-                    easing: new_easing,
+                    timing: new_timing,
                     duration: new_duration,
-                } = curve.kind
+                } = &curve.kind
                 {
-                    *easing = new_easing;
-                    *duration = new_duration;
+                    *timing = new_timing.clone();
+                    *duration = *new_duration;
                 }
 
-                *from = current;
+                *from = run_from;
                 *elapsed = 0.0;
-                *reversed = false;
+                *reversed = run_reversed;
+
+                // An ease asked to go where it already is has nothing to
+                // interpolate: holding for the full delay and duration would
+                // only cost frames.
+                at_goal
             }
+        };
+
+        if already_there {
+            state.delay_left = 0.0;
         }
 
         publish_rest(&rest);
@@ -864,7 +904,7 @@ impl Track {
     /// Puts the track at `position` moving at `velocity` (a spring's; an
     /// ease restarts from `position`), headed for `target` under `curve`:
     /// how a structured value rebases a leaf (R4.10).
-    pub(crate) fn reseat(&self, curve: Curve, position: &[f32], velocity: &[f32], target: &[f32]) {
+    pub(crate) fn reseat(&self, curve: &Curve, position: &[f32], velocity: &[f32], target: &[f32]) {
         debug_assert!(position.len() == self.components && target.len() == self.components);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let start = Slots::from_slice(position);
@@ -926,7 +966,7 @@ impl Track {
     /// animation or a one-shot sequence is seeded.
     ///
     /// [`retarget`]: Self::retarget
-    pub(crate) fn restart(&self, curve: Curve, from: &[f32], target: &[f32]) {
+    pub(crate) fn restart(&self, curve: &Curve, from: &[f32], target: &[f32]) {
         self.restart_with(curve, from, target, |_, _, _| {});
     }
 
@@ -944,7 +984,7 @@ impl Track {
     /// knows when they are newer.
     pub(crate) fn restart_with(
         &self,
-        curve: Curve,
+        curve: &Curve,
         from: &[f32],
         target: &[f32],
         before: impl FnOnce(&[f32], u64, &[f32]),
@@ -972,23 +1012,33 @@ impl Track {
         before(&self.value(), run, &rest);
 
         state.delay = curve.delay;
-        state.target = goal.clone();
         state.delay_left = curve.delay.as_secs_f32();
-        state.solver = Solver::new(curve, &start);
 
         // Mirrored for `Anim::target`, as `retarget` does; without it an
         // entrance reports its starting pose as its target.
         self.begin_cycle(&mut state, curve.repeat, start.clone(), goal);
 
-        let goals = state.target.clone();
+        let run_reversed = state.repeat.is_reversed(1);
+        let (run_from, run_to) = if run_reversed {
+            (state.declared.clone(), state.origin.clone())
+        } else {
+            (state.origin.clone(), state.declared.clone())
+        };
+        state.target = run_to.clone();
+        state.solver = Solver::new(curve, &run_from);
 
-        if let Solver::Spring { springs, .. } = &mut state.solver {
-            for (spring, goal) in springs.iter_mut().zip(goals.iter()) {
-                spring.set_target(*goal);
+        match &mut state.solver {
+            Solver::Spring { springs, .. } => {
+                for (spring, goal) in springs.iter_mut().zip(run_to.iter()) {
+                    spring.set_target(*goal);
+                }
+            }
+            Solver::Ease { reversed, .. } => {
+                *reversed = run_reversed;
             }
         }
 
-        self.publish(&start);
+        self.publish(&run_from);
         self.run.store(run, Ordering::Release);
         self.settled.store(false, Ordering::Release);
     }
@@ -998,7 +1048,11 @@ impl Track {
         // `Acquire` pairs with the `Release` stores of `settled`, so a track
         // seen as moving here is seen with the retarget that started it.
         if self.settled.load(Ordering::Acquire) {
-            return Step::Settled;
+            return Step {
+                animating: false,
+                changed: false,
+                settled: false,
+            };
         }
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1009,7 +1063,11 @@ impl Track {
             state.delay_left -= dt;
 
             if state.delay_left > 0.0 {
-                return Step::Holding;
+                return Step {
+                    animating: true,
+                    changed: false,
+                    settled: false,
+                };
             }
 
             // Spend only the remainder of this frame on the curve itself.
@@ -1071,12 +1129,10 @@ impl Track {
 
         let changed = !same(&before, &self.value());
 
-        if changed {
-            Step::Moved
-        } else if settled {
-            Step::Settled
-        } else {
-            Step::Holding
+        Step {
+            animating: !settled,
+            changed,
+            settled,
         }
     }
 }
@@ -1164,8 +1220,8 @@ mod tests {
                     (0.0, f32::MAX),
                 ] {
                     let curve = Curve::ease(easing, Duration::from_millis(100)).repeat(repeat);
-                    let track = Track::new(curve, &[from], None, 0);
-                    track.retarget(curve, &[to]);
+                    let track = Track::new(&curve, &[from], None, 0);
+                    track.retarget(&curve, &[to]);
                     let mut frames = 0;
                     while !track.is_settled() {
                         let _ = track.tick(0.016);
@@ -1197,16 +1253,16 @@ mod tests {
             if p < 1.0 { 2.0 * p } else { 1.0 }
         }
         let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
-        let track = Track::new(curve, &[-f32::MAX], None, 0);
-        track.retarget(curve, &[f32::MAX]);
+        let track = Track::new(&curve, &[-f32::MAX], None, 0);
+        track.retarget(&curve, &[f32::MAX]);
         let _ = track.tick(0.025);
         // A quarter of the way across: −f32::MAX + ¼·2·f32::MAX.
         let want = -0.5 * f32::MAX;
         assert!((track.value()[0] - want).abs() <= 1e-6 * want.abs());
 
         let curve = Curve::ease(Easing::Custom(twice), Duration::from_millis(100));
-        let track = Track::new(curve, &[-f32::MAX], None, 0);
-        track.retarget(curve, &[f32::MAX]);
+        let track = Track::new(&curve, &[-f32::MAX], None, 0);
+        track.retarget(&curve, &[f32::MAX]);
         let _ = track.tick(0.08);
         assert_eq!(track.value()[0], f32::MAX);
     }
@@ -1222,8 +1278,8 @@ mod tests {
         ));
         let ease = Curve::ease(Easing::Linear, Duration::from_millis(200));
         for curve in [spring, ease] {
-            let track = Track::new(curve, &[-f32::MAX], None, 0);
-            track.retarget(curve, &[f32::MAX]);
+            let track = Track::new(&curve, &[-f32::MAX], None, 0);
+            track.retarget(&curve, &[f32::MAX]);
             let _ = track.tick(0.016);
             let before = track.value()[0];
             assert!(before < -0.5 * f32::MAX, "{curve:?}: {before}");
@@ -1234,7 +1290,7 @@ mod tests {
             assert!(target[0].is_finite(), "{curve:?}: target {}", target[0]);
             let shifted = track.value()[0];
             assert_eq!(shifted, before + delta, "{curve:?}");
-            track.retarget(curve, &[0.0]);
+            track.retarget(&curve, &[0.0]);
             let mut frames = 0;
             while !track.is_settled() {
                 let _ = track.tick(0.016);
@@ -1278,8 +1334,8 @@ mod tests {
         // In the middle: linear to 0.25, the value shown there held over
         // [0.3, 0.6) (0.375 and 0.5), linear again from 0.625.
         let curve = Curve::ease(Easing::Custom(nan_window), duration);
-        let track = Track::new(curve, &[0.0, 10.0], None, 0);
-        track.retarget(curve, &[100.0, -10.0]);
+        let track = Track::new(&curve, &[0.0, 10.0], None, 0);
+        track.retarget(&curve, &[100.0, -10.0]);
         let mut shown = track.value();
         for frame in 1..=8 {
             let _ = track.tick(dt);
@@ -1303,8 +1359,8 @@ mod tests {
         // end, where it lands on the target.
         for easing in [nan_until_the_end, always_nan] {
             let curve = Curve::ease(Easing::Custom(easing), duration);
-            let track = Track::new(curve, &[3.0], None, 0);
-            track.retarget(curve, &[7.0]);
+            let track = Track::new(&curve, &[3.0], None, 0);
+            track.retarget(&curve, &[7.0]);
             for frame in 1..8 {
                 let _ = track.tick(dt);
                 assert_eq!(track.value()[0], 3.0, "frame {frame}");
@@ -1318,13 +1374,13 @@ mod tests {
         // A retarget mid-flight: the new run starts from the value shown,
         // and holds it.
         let linear = Curve::ease(Easing::Linear, duration);
-        let track = Track::new(linear, &[0.0], None, 0);
-        track.retarget(linear, &[100.0]);
+        let track = Track::new(&linear, &[0.0], None, 0);
+        track.retarget(&linear, &[100.0]);
         let _ = track.tick(0.375);
         let midway = track.value()[0];
         assert_eq!(midway, 37.5);
         let nan = Curve::ease(Easing::Custom(nan_until_the_end), duration);
-        track.retarget(nan, &[-100.0]);
+        track.retarget(&nan, &[-100.0]);
         for frame in 1..8 {
             let _ = track.tick(dt);
             assert_eq!(track.value()[0], midway, "frame {frame}");
@@ -1335,8 +1391,8 @@ mod tests {
         // Reversed: an alternating repeat's way back holds too.
         let curve =
             Curve::ease(Easing::Custom(nan_window), duration).repeat(Repeat::times(2).alternate());
-        let track = Track::new(curve, &[0.0], None, 0);
-        track.retarget(curve, &[100.0]);
+        let track = Track::new(&curve, &[0.0], None, 0);
+        track.retarget(&curve, &[100.0]);
         for _ in 0..8 {
             let _ = track.tick(dt);
         }
@@ -1372,5 +1428,74 @@ mod tests {
         let mut clean = [0.5; 4];
         assert!(!sanitise(&mut clean, &current));
         assert_eq!(clean, [0.5; 4]);
+    }
+
+    #[test]
+    fn settling_tick_reports_changed_without_animating() {
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(50));
+        let track = Track::new(&curve, &[0.0], None, 0);
+        track.retarget(&curve, &[100.0]);
+
+        let mid = track.tick(0.025);
+        assert!(mid.animating);
+        assert!(mid.changed);
+        assert!(!mid.settled);
+
+        let final_step = track.tick(0.025);
+        assert!(!final_step.animating, "track settled on this tick");
+        assert!(final_step.changed, "final value was published on this tick");
+        assert!(final_step.settled, "track transitioned to settled");
+        assert_eq!(track.value()[0], 100.0);
+
+        let idle = track.tick(0.016);
+        assert!(!idle.animating);
+        assert!(!idle.changed);
+        assert!(!idle.settled);
+    }
+
+    #[test]
+    fn steps_reversal_in_track_uses_css_before_flag() {
+        use crate::timing::{StepPosition, TimingFunction};
+
+        // `steps(2, jump-end)` over 1s, alternating twice between 0 and 100.
+        // Forward run: [0, 0.5) -> 0, [0.5, 1.0) -> 50, at 1.0 -> 100.
+        // Reversed run (directed progress `1 - p`, `before = true`):
+        //   p = 0.25 -> directed 0.75 -> 50
+        //   p = 0.50 -> directed 0.50 with before=true -> 0 (not 50!)
+        //   p = 0.75 -> directed 0.25 -> 0
+        //   p = 1.00 -> settles at 0
+        let curve = Curve::timing(
+            TimingFunction::Steps {
+                count: 2,
+                position: StepPosition::JumpEnd,
+            },
+            Duration::from_secs(1),
+        )
+        .repeat(Repeat::times(2).alternate());
+        let track = Track::new(&curve, &[0.0], None, 0);
+        track.retarget(&curve, &[100.0]);
+
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 0.0, "forward p=0.25");
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 50.0, "forward p=0.50");
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 50.0, "forward p=0.75");
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 100.0, "forward p=1.00 (end of run 1)");
+
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 50.0, "reversed p=0.25 (directed 0.75)");
+        let _ = track.tick(0.25);
+        assert_eq!(
+            track.value()[0],
+            0.0,
+            "reversed p=0.50 (directed 0.50, before=true steps down to 0)"
+        );
+        let _ = track.tick(0.25);
+        assert_eq!(track.value()[0], 0.0, "reversed p=0.75 (directed 0.25)");
+        let _ = track.tick(0.25);
+        assert!(track.is_settled());
+        assert_eq!(track.value()[0], 0.0);
     }
 }

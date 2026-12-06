@@ -50,6 +50,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer;
 use iced::time::Instant;
+use iced::widget::container;
 use iced::widget::space;
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
@@ -60,8 +61,7 @@ use iced_texture_cache::testing::{
     SnapshotTiling, feedback_never_same, force_tiles, headless_tiny_skia,
 };
 use iced_texture_cache::{
-    FilterQuality, FrameTarget, Renderer, TextureCache, TextureRenderer as _, cached, container,
-    layer, stack,
+    FilterQuality, FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _, layer, stack,
 };
 
 use blending::Space;
@@ -114,7 +114,7 @@ fn at(x: f32, y: f32, content: impl Into<El<'static>>) -> El<'static> {
 fn pane(reads: &TextureCache, width: f32, height: f32) -> El<'static> {
     layer(block(width, height, colour(BLUE, BLUE_ALPHA)))
         .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
-        .backdrop(Backdrop::of(reads.clone()).with_edge(BackdropEdge::Mirror))
+        .backdrop(Backdrop::of(reads.clone()).edge(BackdropEdge::Mirror))
         .filter_quality(FilterQuality::Bilinear)
         .into()
 }
@@ -129,7 +129,7 @@ fn source(cache: &TextureCache, reads: &TextureCache, shape: &Shape) -> El<'stat
     if let Some([x, y, pw, ph]) = shape.pane {
         children.push(at(x, y, pane(reads, pw, ph)));
     }
-    cached(cache.clone(), stack(children))
+    Layer::with_cache(cache.clone(), stack(children))
         .filter_quality(FilterQuality::Bilinear)
         .into()
 }
@@ -514,7 +514,6 @@ fn settle(window: &mut Window, src: &TextureCache, shape: &Shape) -> (Vec<u8>, u
     let mut asked = vec![window.asked];
     let filters_before = (
         iced_texture_cache::testing::filter_runs(),
-        iced_texture_cache::testing::backdrop_filter_runs(),
         iced_texture_cache::testing::canonical_software_backdrop_filter_runs(),
     );
     for extra in 0..4 {
@@ -523,14 +522,13 @@ fn settle(window: &mut Window, src: &TextureCache, shape: &Shape) -> (Vec<u8>, u
         assert_eq!(again, last, "settled, frame {extra} after: changed");
     }
     eprintln!(
-        "feedback stable extra frames: filter_runs={} backdrop_filter_runs={} canonical_software_F={} asked={asked:?}",
+        "feedback stable extra frames: filter_runs={} canonical_software_F={} asked={asked:?}",
         iced_texture_cache::testing::filter_runs() - filters_before.0,
-        iced_texture_cache::testing::backdrop_filter_runs() - filters_before.1,
-        iced_texture_cache::testing::canonical_software_backdrop_filter_runs() - filters_before.2,
+        iced_texture_cache::testing::canonical_software_backdrop_filter_runs() - filters_before.1,
     );
     assert_eq!(
         iced_texture_cache::testing::canonical_software_backdrop_filter_runs(),
-        filters_before.2,
+        filters_before.1,
         "unchanged settled feedback must retain its canonical software F across unrelated redraws"
     );
     assert!(
@@ -586,7 +584,6 @@ fn feedback_through_tiles_and_resizes() {
 }
 
 struct RestoreOversizedFeedback {
-    composition_runs: bool,
     surface_tiles: Option<u32>,
     max_texture_size: Option<u32>,
     snapshot_tiling: SnapshotTiling,
@@ -595,7 +592,6 @@ struct RestoreOversizedFeedback {
 impl RestoreOversizedFeedback {
     fn new() -> Self {
         Self {
-            composition_runs: iced_texture_cache::testing::composition_runs_enabled(),
             surface_tiles: iced_texture_cache::testing::force_surface_tiles_setting(),
             max_texture_size: iced_texture_cache::testing::simulated_max_texture_size(),
             snapshot_tiling: iced_texture_cache::testing::snapshot_tiling_setting(),
@@ -605,7 +601,6 @@ impl RestoreOversizedFeedback {
 
 impl Drop for RestoreOversizedFeedback {
     fn drop(&mut self) {
-        iced_texture_cache::testing::composition_runs(self.composition_runs);
         iced_texture_cache::testing::force_surface_tiles(self.surface_tiles);
         iced_texture_cache::testing::simulate_max_texture_size(self.max_texture_size);
         iced_texture_cache::testing::snapshot_tiling(self.snapshot_tiling);
@@ -906,7 +901,6 @@ fn oversized_feedback_variants() -> [FeedbackStorage; 4] {
 /// but remain one logical previous-frame recurrence.
 fn assert_oversized_feedback_source_and_pane(renderer: fn() -> Renderer) {
     let _restore = RestoreOversizedFeedback::new();
-    iced_texture_cache::testing::composition_runs(true);
 
     let first = Shape {
         window: (184.0, 58.0),

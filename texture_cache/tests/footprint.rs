@@ -23,6 +23,7 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::canvas;
+use iced::widget::{container, scrollable};
 use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
@@ -31,8 +32,7 @@ use iced_texture_cache::testing::{
     take_received_regions,
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{Renderer, TextureCache, cached};
-use iced_texture_cache::{container, scrollable};
+use iced_texture_cache::{Layer, Renderer, TextureCache};
 
 /// Tests here whose GPU renderer is expected to use more than the file's
 /// default video memory (`headless_wgpu`): none.
@@ -133,12 +133,12 @@ impl Caches {
 }
 
 fn scene(case: Case, caches: &Caches, colour: Color) -> El<'static> {
-    let m = cached(
+    let m = Layer::with_cache(
         caches.m.clone(),
         canvas(Patch(case.patch, colour)).width(400.0).height(400.0),
     )
     .translate(case.m_offset);
-    let a = cached(
+    let a = Layer::with_cache(
         caches.a.clone(),
         stack![
             canvas(Stripes)
@@ -151,18 +151,14 @@ fn scene(case: Case, caches: &Caches, colour: Color) -> El<'static> {
     .transform((case.transform)())
     .transform_origin(TransformOrigin::TOP_LEFT);
     // (iced's `Stack` takes its size from its first child: `A` alone.)
-    let p = cached(caches.p.clone(), a);
+    let p = Layer::with_cache(caches.p.clone(), a);
     let p = match case.perspective {
         Some(distance) => p
             .perspective(distance)
             .perspective_origin(TransformOrigin::TOP_LEFT),
         None => p,
     };
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     container(scrollable(p).direction(scrollable::Direction::Both {
         vertical: hidden(),
         horizontal: hidden(),

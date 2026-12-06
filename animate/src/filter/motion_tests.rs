@@ -3,6 +3,7 @@
 //! discrete switches, exact removal, clamping, colours.
 #![allow(clippy::many_single_char_names)] // motion m, key k, lists a, b, progress p
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +12,9 @@ use iced_core::{Color, Degrees, Vector};
 use super::motion::{Animated, FilterAnimation};
 use super::tests::Rng;
 use super::{DropShadow, Filter, FilterList};
-use crate::gradient::{HueMethod, Interpolation, PolarSpace, StopAnimation};
+use crate::color::{HueMethod, Interpolation, PolarSpace};
 use crate::spring::SpringParams;
-use crate::structured::Shared;
+use crate::structured::{ColorAnimation, Shared};
 use crate::testing::FrameClock;
 use crate::transform::Interpolate;
 use crate::values::Length;
@@ -42,25 +43,25 @@ fn list<const N: usize>(filters: [Filter; N]) -> FilterList {
 fn animate(
     m: &Motion,
     k: MotionKey,
-    curve: Curve,
+    curve: impl Borrow<Curve>,
     target: &FilterList,
 ) -> (Anim<FilterList>, Arc<Shared<Animated>>) {
-    animate_with(m, k, curve, target, FilterAnimation::default())
+    animate_with(m, k, curve, target, &FilterAnimation::default())
 }
 
 fn animate_with(
     m: &Motion,
     k: MotionKey,
-    curve: Curve,
+    curve: impl Borrow<Curve>,
     target: &FilterList,
-    options: FilterAnimation,
+    options: &FilterAnimation,
 ) -> (Anim<FilterList>, Arc<Shared<Animated>>) {
     m.structured(
         k,
-        curve,
+        curve.borrow(),
         Animated {
             list: target.clone(),
-            options,
+            options: options.clone(),
         },
     )
 }
@@ -161,15 +162,15 @@ fn corresponding_retargets_keep_velocity() {
     let mut clock = FrameClock::new(&m);
     let k = key!();
     let curve = spring(0.0, 400);
-    let (_, shared) = animate(&m, k, curve, &list([Filter::Brightness(0.0)]));
-    let _ = animate(&m, k, curve, &list([Filter::Brightness(1.0)]));
+    let (_, shared) = animate(&m, k, &curve, &list([Filter::Brightness(0.0)]));
+    let _ = animate(&m, k, &curve, &list([Filter::Brightness(1.0)]));
     let _ = clock.run(5);
     let before = shared.leaf(0);
     assert!(before.1 > 0.0, "{before:?}");
     let _ = animate(
         &m,
         k,
-        curve,
+        &curve,
         &list([Filter::Brightness(2.0), Filter::Invert(1.0)]),
     );
     let after = shared.leaf(0);
@@ -187,29 +188,29 @@ fn identities_left_behind_are_removed_exactly() {
     let (_, shared) = animate(
         &m,
         k,
-        curve,
+        &curve,
         &list([
             blur(4.0),
             Filter::Grayscale(1.0),
             shadow(4.0, 4.0, 2.0, Color::BLACK),
         ]),
     );
-    let (handle, _) = animate(&m, k, curve, &list([blur(2.0)]));
+    let (handle, _) = animate(&m, k, &curve, &list([blur(2.0)]));
     let _ = clock.run(3);
     assert_eq!(handle.get().filters().len(), 3);
     let _ = clock.run_until_settled();
-    let _ = animate(&m, k, curve, &list([blur(2.0)]));
+    let _ = animate(&m, k, &curve, &list([blur(2.0)]));
     assert_eq!(handle.get(), list([blur(2.0)]));
     assert_eq!(shared.leaf_count(), 1);
-    let (handle, _) = animate(&m, k, curve, &FilterList::none());
+    let (handle, _) = animate(&m, k, &curve, &FilterList::none());
     let _ = clock.run_until_settled();
-    let _ = animate(&m, k, curve, &FilterList::none());
+    let _ = animate(&m, k, &curve, &FilterList::none());
     assert!(handle.get().is_none(), "{:?}", handle.get());
     assert_eq!(shared.leaf_count(), 0);
     // A target that keeps an explicit identity keeps it.
-    let (handle, _) = animate(&m, k, curve, &list([Filter::Grayscale(0.0)]));
+    let (handle, _) = animate(&m, k, &curve, &list([Filter::Grayscale(0.0)]));
     let _ = clock.run_until_settled();
-    let _ = animate(&m, k, curve, &list([Filter::Grayscale(0.0)]));
+    let _ = animate(&m, k, &curve, &list([Filter::Grayscale(0.0)]));
     assert_eq!(handle.get(), list([Filter::Grayscale(0.0)]));
 }
 
@@ -221,11 +222,11 @@ fn shortening_a_filter_list_exposes_the_declared_target() {
     let curve = linear(300);
     let _ = motion.to(
         key,
-        curve,
+        &curve,
         list([Filter::Brightness(2.0), Filter::Contrast(2.0)]),
     );
     let target = list([Filter::Brightness(1.5)]);
-    let handle = motion.to(key, curve, target.clone());
+    let handle = motion.to(key, &curve, target.clone());
     assert_eq!(handle.target(), target);
     let _ = clock.run(3);
     let sample = handle.get();
@@ -275,8 +276,8 @@ fn mismatched_lists_switch_once_under_a_bouncy_spring() {
     let curve = spring(0.6, 500);
     let a = list([blur(4.0), Filter::Invert(1.0)]);
     let b = list([Filter::Invert(0.0)]);
-    let _ = m.to(k, curve, a.clone());
-    let handle = m.to(k, curve, b.clone());
+    let _ = m.to(k, &curve, a.clone());
+    let handle = m.to(k, &curve, b.clone());
     let mut changes = 0;
     let mut last = handle.get();
     for _ in 0..200 {
@@ -336,8 +337,8 @@ fn overshooting_leaves_read_clamped() {
     let mut clock = FrameClock::new(&m);
     let k = key!();
     let curve = spring(0.7, 400);
-    let (handle, shared) = animate(&m, k, curve, &list([Filter::Opacity(1.0)]));
-    let _ = animate(&m, k, curve, &list([Filter::Opacity(0.0)]));
+    let (handle, shared) = animate(&m, k, &curve, &list([Filter::Opacity(1.0)]));
+    let _ = animate(&m, k, &curve, &list([Filter::Opacity(0.0)]));
     let mut overshot = false;
     for _ in 0..120 {
         let _ = clock.run(1);
@@ -404,7 +405,7 @@ fn shadow_colours_in_a_polar_space_rest_exactly() {
     let mut clock = FrameClock::new(&m);
     let k = key!();
     let options = FilterAnimation {
-        shadow_colors: StopAnimation::In(Interpolation::Polar(
+        shadow_colors: ColorAnimation::In(Interpolation::Polar(
             PolarSpace::Oklch,
             HueMethod::Shorter,
         )),
@@ -412,8 +413,8 @@ fn shadow_colours_in_a_polar_space_rest_exactly() {
     };
     let from = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.0, 0.0))]);
     let to = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.0, 0.0, 1.0))]);
-    let _ = animate_with(&m, k, linear(500), &from, options);
-    let (handle, _) = animate_with(&m, k, linear(500), &to, options);
+    let _ = animate_with(&m, k, linear(500), &from, &options);
+    let (handle, _) = animate_with(&m, k, linear(500), &to, &options);
     let _ = clock.run(15);
     let Filter::DropShadow(mid) = handle.get().filters()[0] else {
         panic!()
@@ -426,7 +427,7 @@ fn shadow_colours_in_a_polar_space_rest_exactly() {
     // Through Oklch red → blue passes magenta, not grey.
     assert!(c.r > 0.3 && c.b > 0.3, "{c:?}");
     let _ = clock.run_until_settled();
-    let _ = animate_with(&m, k, linear(500), &to, options);
+    let _ = animate_with(&m, k, linear(500), &to, &options);
     assert_eq!(handle.get(), to);
 }
 
@@ -455,16 +456,16 @@ fn random_retargets_never_grow_the_state() {
         }))
     };
     let mut target = pick(&mut rng);
-    let (handle, shared) = animate(&m, k, curve, &target);
+    let (handle, shared) = animate(&m, k, &curve, &target);
     let mut most = 0;
     for _ in 0..200 {
         target = pick(&mut rng);
-        let _ = animate(&m, k, curve, &target);
+        let _ = animate(&m, k, &curve, &target);
         let _ = clock.run(rng.below(12) as usize);
         most = most.max(shared.leaf_count());
     }
     let _ = clock.run_until_settled();
-    let _ = animate(&m, k, curve, &target);
+    let _ = animate(&m, k, &curve, &target);
     let leaves: usize = target
         .filters()
         .iter()
@@ -508,15 +509,15 @@ fn brightness_and_its_target_follow_the_scalar_through_alternate_retargets() {
     let mut clock = FrameClock::new(&m);
     let (k, scalar_key) = (key!(), key!());
     let once = linear(100);
-    let alternate = once.repeat(crate::Repeat::times(2).alternate());
+    let alternate = once.clone().repeat(crate::Repeat::times(2).alternate());
     let brightness = |v| list([Filter::Brightness(v)]);
-    let handle = m.to(k, alternate, brightness(1.0));
-    let scalar = m.to(scalar_key, alternate, 1.0);
+    let handle = m.to(k, &alternate, brightness(1.0));
+    let scalar = m.to(scalar_key, &alternate, 1.0);
     for (curve, goal, frames) in [
-        (alternate, 2.0, 15),
-        (alternate, 3.0, 4),
-        (alternate, 4.0, 15),
-        (once, 4.0, 10),
+        (&alternate, 2.0, 15),
+        (&alternate, 3.0, 4),
+        (&alternate, 4.0, 15),
+        (&once, 4.0, 10),
     ] {
         let _ = m.to(k, curve, brightness(goal));
         let _ = m.to(scalar_key, curve, goal);
@@ -532,9 +533,15 @@ fn brightness_and_its_target_follow_the_scalar_through_alternate_retargets() {
 
 #[test]
 fn authored_filter_endpoints_survive_padding_and_alternation() {
+    type Declare = fn(&Motion, MotionKey, &Curve, FilterList) -> Anim<FilterList>;
+
     let once = linear(100);
-    let alternate = once.repeat(crate::Repeat::times(2).alternate());
+    let alternate = once.clone().repeat(crate::Repeat::times(2).alternate());
     let transparent_red = list([shadow(0.0, 0.0, 0.0, Color::from_rgba(1.0, 0.0, 0.0, 0.0))]);
+    let declarers: [Declare; 2] = [
+        |m, k, c, t| m.to(k, c, t),
+        |m, k, c, t| m.transition(k, c, t),
+    ];
     for (from, to) in [
         (FilterList::none(), transparent_red.clone()),
         (transparent_red, FilterList::none()),
@@ -544,12 +551,12 @@ fn authored_filter_endpoints_survive_padding_and_alternation() {
         (list([blur(2.0)]), list([blur(4.0), Filter::Invert(0.0)])),
         (list([blur(2.0), Filter::Invert(0.0)]), list([blur(4.0)])),
     ] {
-        for declare in [Motion::to::<FilterList>, Motion::transition::<FilterList>] {
+        for declare in declarers {
             let motion = Motion::new();
             let mut clock = FrameClock::new(&motion);
             let key = MotionKey::unique();
-            let _ = declare(&motion, key, alternate, from.clone());
-            let handle = declare(&motion, key, alternate, to.clone());
+            let _ = declare(&motion, key, &alternate, from.clone());
+            let handle = declare(&motion, key, &alternate, to.clone());
             assert_eq!(handle.get(), from);
             assert_eq!(handle.target(), from);
             let _ = clock.run(3);
@@ -560,7 +567,7 @@ fn authored_filter_endpoints_survive_padding_and_alternation() {
             let _ = clock.run_until_settled();
             assert_eq!(handle.get(), from);
             assert!(!handle.is_animating());
-            let _ = declare(&motion, key, once, to.clone());
+            let _ = declare(&motion, key, &once, to.clone());
             assert_eq!(handle.target(), to);
             let _ = clock.run_until_settled();
             assert_eq!(handle.get(), to);
@@ -586,29 +593,44 @@ fn padded_filter_interpolation_preserves_endpoints_and_extrapolates() {
 
 #[test]
 fn interrupted_filter_length_changes_use_the_visible_list_as_origin() {
+    type Declare = fn(&Motion, MotionKey, &Curve, FilterList) -> Anim<FilterList>;
+
     let once = linear(100);
-    let alternate = once.repeat(crate::Repeat::times(2).alternate());
-    for declare in [Motion::to::<FilterList>, Motion::transition::<FilterList>] {
+    let alternate = once.clone().repeat(crate::Repeat::times(2).alternate());
+    let declarers: [Declare; 2] = [
+        |m, k, c, t| m.to(k, c, t),
+        |m, k, c, t| m.transition(k, c, t),
+    ];
+    for declare in declarers {
         let motion = Motion::new();
         let mut clock = FrameClock::new(&motion);
         let key = MotionKey::unique();
-        let _ = declare(&motion, key, once, FilterList::none());
-        let handle = declare(&motion, key, once, list([Filter::Invert(1.0)]));
+        let _ = declare(&motion, key, &once, FilterList::none());
+        let handle = declare(&motion, key, &once, list([Filter::Invert(1.0)]));
         let _ = clock.run(3);
         let interrupted = handle.get();
-        let _ = declare(&motion, key, alternate, FilterList::none());
+        let _ = declare(&motion, key, &alternate, FilterList::none());
         assert_eq!(handle.target(), interrupted);
         let _ = clock.run_until_settled();
         assert_eq!(handle.get(), interrupted);
 
-        let _ = declare(&motion, key, once, FilterList::none());
+        let _ = declare(&motion, key, &once, FilterList::none());
         let _ = clock.run_until_settled();
-        let _ = declare(&motion, key, alternate, list([Filter::Invert(1.0)]));
+        let _ = declare(&motion, key, &alternate, list([Filter::Invert(1.0)]));
         let _ = clock.run_until_settled();
-        let _ = declare(&motion, key, once, list([Filter::Sepia(1.0)]));
+        let _ = declare(&motion, key, &once, list([Filter::Sepia(1.0)]));
         let _ = clock.run(2);
         assert!(
             matches!(handle.get().filters(), [Filter::Sepia(value)] if *value > 0.0 && *value < 0.5)
         );
     }
+}
+
+#[test]
+fn filter_motion_has_zero_dependency_on_gradient() {
+    let source = include_str!("motion.rs");
+    assert!(
+        !source.contains("crate::gradient") && !source.contains("super::super::gradient"),
+        "filter/motion.rs must not import from crate::gradient"
+    );
 }

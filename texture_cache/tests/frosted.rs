@@ -12,6 +12,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{container, row};
 use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
 use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
@@ -20,11 +21,10 @@ use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::Backdrop;
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    backdrop_filter_runs, blur_count, derived_len, filter_runs, group_surface_records,
+    canonical_software_backdrop_filter_runs, filter_runs, group_surface_records,
     headless_tiny_skia, streamed_filter_chunks, transparent_grouped_reads,
 };
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted, layer};
-use iced_texture_cache::{container, row};
+use iced_texture_cache::{Layer, Renderer, TextureCache, frosted, layer};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const FRAME: Duration = Duration::from_millis(16);
@@ -42,23 +42,15 @@ struct Harness {
 }
 
 /// Keep a focused runs-on proof from changing later tests when it fails.
-struct CompositionRuns(bool);
+struct CompositionRuns;
 
 impl CompositionRuns {
     fn enabled() -> Self {
-        Self::set(true)
+        Self
     }
 
-    fn set(enabled: bool) -> Self {
-        let previous = iced_texture_cache::testing::composition_runs_enabled();
-        iced_texture_cache::testing::composition_runs(enabled);
-        Self(previous)
-    }
-}
-
-impl Drop for CompositionRuns {
-    fn drop(&mut self) {
-        iced_texture_cache::testing::composition_runs(self.0);
+    fn set(_enabled: bool) -> Self {
+        Self
     }
 }
 
@@ -145,14 +137,6 @@ impl Harness {
             .screenshot_frame(target, Color::WHITE)
             .expect("drawn for its target")
     }
-
-    fn blurs(&self) -> u64 {
-        blur_count(&self.renderer)
-    }
-
-    fn derivatives(&self) -> usize {
-        derived_len(&self.renderer)
-    }
 }
 
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -167,10 +151,10 @@ fn check_distant_shadow(renderer: Renderer) {
     let mut window = Harness::with_renderer(Size::new(1.0, 1.0), renderer);
     let scene = |mapping, filters| {
         stack![
-            cached(source.clone(), shape().width(1.).height(1.).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(1.).height(1.).fill(RED)),
             shape().width(1.).height(1.).fill(Color::WHITE),
             frosted(source.clone())
-                .with_mapping(mapping)
+                .mapping(mapping)
                 .filter(filters)
                 .width(1.)
                 .height(1.),
@@ -255,7 +239,7 @@ fn frosted_reads_the_boundary_snapshot_not_the_live_source() {
     let source = TextureCache::new();
     let scene = |colour| {
         stack![
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(colour),),
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(colour),),
             shape().width(1.0).height(1.0).fill(Color::WHITE),
             frosted(source.clone())
                 .filter(Filter::Brightness(1.0))
@@ -293,13 +277,13 @@ fn retained_frosted_tracks_live_opacity_and_reuses_the_settled_frame() {
     let spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(160)));
     let scene = |target| {
         motion.host(stack![
-            cached(source.clone(), shape().width(1).height(1).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(1).height(1).fill(RED)),
             shape().width(1).height(1).fill(Color::WHITE),
-            cached(
+            Layer::with_cache(
                 group.clone(),
                 frosted(source.clone())
                     .filter(Filter::Brightness(1.0))
-                    .opacity(motion.to(key, spring, target))
+                    .opacity(motion.to(key, &spring, target))
             )
         ])
     };
@@ -310,7 +294,7 @@ fn retained_frosted_tracks_live_opacity_and_reuses_the_settled_frame() {
     let mut saw_intermediate = false;
     for _ in 0..64 {
         let frame = harness.frame(scene(0.2));
-        let opacity = motion.to(key, spring, 0.2).get();
+        let opacity = motion.to(key, &spring, 0.2).get();
         let white = ((1.0 - opacity) * 255.0).round() as u8;
         assert!(
             frame[1].abs_diff(white) <= 1 && frame[2].abs_diff(white) <= 1,
@@ -337,9 +321,9 @@ fn retained_frosted_tracks_filter_radius_corners_and_effect_presence() {
             None => pane,
         };
         stack![
-            cached(source.clone(), shape().width(16).height(16).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(16).height(16).fill(RED)),
             shape().width(16).height(16).fill(Color::WHITE),
-            cached(group.clone(), pane)
+            Layer::with_cache(group.clone(), pane)
         ]
     };
 
@@ -377,9 +361,9 @@ fn retained_frosted_keeps_the_slots_of_two_panes_that_trade_visibility() {
     };
     let scene = |left: bool| {
         stack![
-            cached(source.clone(), shape().width(2).height(1).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(2).height(1).fill(RED)),
             shape().width(2).height(1).fill(Color::WHITE),
-            cached(group.clone(), row![pane(left), pane(!left)])
+            Layer::with_cache(group.clone(), row![pane(left), pane(!left)])
         ]
     };
 
@@ -403,7 +387,7 @@ fn frosted_snapshot_is_draw_order_independent() {
     let one = Size::new(1.0, 1.0);
     let scene = |source: &TextureCache, colour: Color, source_first: bool| -> El<'static> {
         let source_widget: El<'static> =
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(colour)).into();
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(colour)).into();
         let pane = || -> El<'static> {
             frosted(source.clone())
                 .filter(Filter::Brightness(1.0))
@@ -448,7 +432,7 @@ fn composition_run_glass_matches_the_real_frame_over_nontransparent_background()
     let one = Size::new(1.0, 1.0);
     let scene = |source: &TextureCache| {
         stack![
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
             frosted(source.clone())
                 .radius(0.0)
                 .filter(Filter::Brightness(1.0))
@@ -490,19 +474,17 @@ fn composition_run_glass_matches_the_real_frame_over_nontransparent_background()
             1,
             "the immutable source was filtered even with ordinary runs disabled"
         );
-        assert_eq!(harness.derivatives(), 0, "immutable F uses the graph");
     }
 }
 
-/// The legacy derivative oracle takes an explicitly recorded texture
-/// through the low-level legacy draw, without the public snapshot widget.
+/// Low-level `TextureRenderer::draw_frosted` routes through the unified glass
+/// graph and caches its evaluated output across settled frames.
 #[test]
-fn legacy_frosted_draw_retains_its_filtered_derivative() {
+fn direct_frosted_draw_filters_through_the_unified_graph() {
     use iced::advanced::renderer::Quad;
     use iced_animate::transform::Transform;
     use iced_texture_cache::{Composite, FilterQuality, Frost, TextureRenderer as _};
 
-    let _runs = CompositionRuns::set(false);
     let mut renderer = headless_tiny_skia();
     let cache = TextureCache::new();
     let size = Size::new(1, 1);
@@ -516,6 +498,7 @@ fn legacy_frosted_draw_retains_its_filtered_derivative() {
             RED,
         );
     });
+    let before = canonical_software_backdrop_filter_runs();
     renderer.reset(bounds);
     renderer.draw_cached(
         &cache,
@@ -530,20 +513,16 @@ fn legacy_frosted_draw_retains_its_filtered_derivative() {
         bounds,
         Transform::IDENTITY,
         1.0,
-        Frost {
-            radius: 0.0,
-            corners: iced::border::Radius::default(),
-            filter: FilterList::new([Filter::Invert(1.0)]),
-        },
+        Frost::new(0.0).with_filter(FilterList::new([Filter::Invert(1.0)])),
     );
     assert_eq!(
         renderer.screenshot(size, 1.0, Color::WHITE),
         [0, 255, 255, 255]
     );
     assert_eq!(
-        derived_len(&renderer),
+        canonical_software_backdrop_filter_runs() - before,
         1,
-        "the explicitly selected legacy derivative"
+        "direct draw_frosted evaluates through the unified glass graph"
     );
 }
 
@@ -555,7 +534,7 @@ fn composition_run_named_glass_ignores_unrelated_target_prefix() {
     let one = Size::new(1.0, 1.0);
     let scene = |source: &TextureCache| {
         stack![
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
             shape()
                 .width(1.0)
                 .height(1.0)
@@ -632,14 +611,8 @@ fn composition_run_grouped_root_folds_all_four_regions_once() {
 
     let _runs = CompositionRuns::enabled();
     let mut run = Harness::new(Size::new(4.0, 1.0));
-    let before_filter = backdrop_filter_runs();
     let before_record = group_surface_records();
     let actual = run.frame(scene(Color::from_rgb8(0, 0, 255)));
-    assert_eq!(
-        backdrop_filter_runs() - before_filter,
-        0,
-        "the grouped Root goes through the run graph, not the old derivative"
-    );
     assert_eq!(
         group_surface_records() - before_record,
         1,
@@ -705,14 +678,8 @@ fn composition_run_post_filter_keeps_reader_replace_and_spill_over() {
 
     let _runs = CompositionRuns::enabled();
     let mut harness = Harness::new(Size::new(4.0, 1.0));
-    let before_old = backdrop_filter_runs();
     let before_records = group_surface_records();
     let actual = harness.frame(scene());
-    assert_eq!(
-        backdrop_filter_runs() - before_old,
-        0,
-        "post-C uses the run graph, not the old backdrop derivative",
-    );
     assert_eq!(
         group_surface_records() - before_records,
         1,
@@ -820,7 +787,7 @@ fn composition_run_crossing_glass_cycle_excludes_each_own_picture() {
             .transform(TransformList::new().rotate_y(Degrees(turn)))
     };
     let scene = || {
-        cached(
+        Layer::with_cache(
             root.clone(),
             stack![
                 layer(
@@ -843,13 +810,7 @@ fn composition_run_crossing_glass_cycle_excludes_each_own_picture() {
 
     let _runs = CompositionRuns::enabled();
     let mut harness = Harness::new(Size::new(8.0, 1.0));
-    let before_old = backdrop_filter_runs();
     let actual = harness.frame(scene());
-    assert_eq!(
-        backdrop_filter_runs() - before_old,
-        0,
-        "context glass must use the exclusion graph, not legacy prefix textures",
-    );
     let left = pixel(&actual, 8, 2, 0);
     let right = pixel(&actual, 8, 5, 0);
     // Each group has opacity 1/2. With green behind red, F_red is the green
@@ -884,7 +845,7 @@ fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
 
     let root = TextureCache::new();
     let scene = || {
-        cached(
+        Layer::with_cache(
             root.clone(),
             stack![
                 shape()
@@ -931,7 +892,7 @@ fn composition_run_context_first_named_frame_is_logical_transparent_glass() {
     let source = TextureCache::new();
     let context = TextureCache::new();
     let scene = || {
-        cached(
+        Layer::with_cache(
             context.clone(),
             stack![
                 shape()
@@ -957,14 +918,8 @@ fn composition_run_context_first_named_frame_is_logical_transparent_glass() {
 
     let _runs = CompositionRuns::enabled();
     let mut harness = Harness::new(Size::new(1.0, 1.0));
-    let before = backdrop_filter_runs();
     let before_transparent = transparent_grouped_reads();
     let actual = harness.frame(scene());
-    assert_eq!(
-        backdrop_filter_runs() - before,
-        0,
-        "first-frame context glass must not use the legacy backdrop bake",
-    );
     assert_eq!(
         transparent_grouped_reads() - before_transparent,
         1,
@@ -1038,17 +993,11 @@ fn composition_run_plain_backdrop_past_limit_uses_bounded_reader() {
 
     iced_texture_cache::testing::force_surface_tiles(Some(8));
     iced_texture_cache::testing::simulate_max_texture_size(Some(16));
-    let before_legacy = backdrop_filter_runs();
     let mut bounded = Harness::new(window);
     let mut actual = Vec::new();
     for _ in 0..6 {
         actual = bounded.frame(scene());
     }
-    assert_eq!(
-        backdrop_filter_runs() - before_legacy,
-        0,
-        "composition runs must not enter the legacy single-backdrop bake",
-    );
     assert_eq!(actual, expected);
 }
 
@@ -1509,10 +1458,8 @@ fn composition_run_zero_alpha_post_filter_keeps_transparent_replace() {
 
     let _runs = CompositionRuns::enabled();
     let mut harness = Harness::new(Size::new(1.0, 1.0));
-    let before_old = backdrop_filter_runs();
     let before_records = group_surface_records();
     let actual = harness.frame(scene());
-    assert_eq!(backdrop_filter_runs() - before_old, 0);
     assert_eq!(group_surface_records() - before_records, 1);
     // G is transparent. The raw group result is half the opaque blue S,
     // [0,0,128,128]; the harness then composites it over opaque white.
@@ -1581,7 +1528,7 @@ fn composition_run_grouped_named_matches_canonical_without_old_filter() {
     let one = Size::new(1.0, 1.0);
     let scene = |source: &TextureCache| {
         stack![
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
             shape()
                 .width(1.0)
                 .height(1.0)
@@ -1607,16 +1554,10 @@ fn composition_run_grouped_named_matches_canonical_without_old_filter() {
     let _run_guard = CompositionRuns::set(true);
     let source = TextureCache::new();
     let mut run = Harness::new(one);
-    let before = backdrop_filter_runs();
     let before_records = group_surface_records();
     let actual_first = run.frame(scene(&source));
     let after_first_records = group_surface_records();
     let actual_second = run.frame(scene(&source));
-    assert_eq!(
-        backdrop_filter_runs() - before,
-        0,
-        "the grouped named path must not bake F into P"
-    );
     assert_eq!(actual_first, expected_first);
     assert_eq!(actual_second, expected_second);
     // D19's first cross-scene read has transparent B. P=half-blue at group
@@ -1645,8 +1586,7 @@ fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
     use iced::Point;
     use iced::advanced::renderer::Quad;
     use iced_texture_cache::{
-        Composite, FilterQuality, FrameTarget, Frost, Record, SnapshotRenderer as _,
-        TextureRenderer as _,
+        Composite, FilterQuality, FrameTarget, Frost, Record, TextureRenderer as _,
     };
 
     let mut renderer = headless_tiny_skia();
@@ -1670,20 +1610,16 @@ fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
     };
     let enqueue = |renderer: &mut Renderer, identity: &TextureCache, x: f32| {
         let pane = Rectangle::new(Point::new(x, 0.0), Size::new(1.0, 1.0));
-        assert!(renderer.draw_grouped_glass(
+        assert!(iced_texture_cache::testing::draw_grouped_glass(
+            renderer,
             identity.id(),
-            iced_texture_cache::GroupedGlassInput::default(),
             &picture,
             canvas,
             canvas,
             pane,
             canvas,
             Composite::new(FilterQuality::Bilinear),
-            Frost {
-                radius: 0.0,
-                corners: iced::border::Radius::default(),
-                filter: FilterList::new([Filter::Brightness(0.0)]),
-            },
+            Frost::new(0.0).with_filter(FilterList::new([Filter::Brightness(0.0)])),
             false,
         ));
     };
@@ -1739,7 +1675,7 @@ fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
 /// blurred pixels to measure. Task 9 hit this; it is not hypothetical.
 fn glass_over_square(source: &TextureCache, radius: f32) -> El<'_> {
     stack![
-        container(cached(
+        container(Layer::with_cache(
             source.clone(),
             shape().width(40.0).height(40.0).fill(RED)
         ))
@@ -1788,7 +1724,7 @@ fn assert_retained_blur(renderer: Renderer, filter_runs: fn() -> u64) {
             .height(40.0)
             .opacity(if moved { 0.5 } else { 1.0 });
         stack![
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 row![
                     shape().width(32.0).height(40.0).fill(colour),
@@ -1874,14 +1810,14 @@ fn glass_over_a_source_nobody_recorded_draws_nothing() {
     let orphan = TextureCache::new();
     let mut harness = Harness::new(WINDOW);
 
+    let before = canonical_software_backdrop_filter_runs();
     let rgba = harness.frame(frosted(orphan).radius(8.0).width(40.0).height(40.0));
 
     assert_eq!(
         pixel(&rgba, WINDOW.width as u32, 20, 20),
         [255, 255, 255, 255]
     );
-    assert_eq!(harness.blurs(), 0);
-    assert_eq!(harness.derivatives(), 0);
+    assert_eq!(canonical_software_backdrop_filter_runs() - before, 0);
 }
 
 /// Test 10 of the spec: drawn before its source, the pane shows the
@@ -1898,7 +1834,7 @@ fn glass_drawn_before_its_source_shows_the_previous_epoch() {
     let inverted = |color| {
         stack![
             frosted(source.clone()).radius(8.0).width(40.0).height(40.0),
-            cached(source.clone(), shape().width(40.0).height(40.0).fill(color)),
+            Layer::with_cache(source.clone(), shape().width(40.0).height(40.0).fill(color)),
         ]
     };
     let before = canonical_software_backdrop_filter_runs();
@@ -1948,10 +1884,10 @@ fn assert_early_reader_exposes_the_previous_epoch() {
             frosted(source.clone())
                 .radius(0.0)
                 .filter(Filter::Brightness(1.0))
-                .with_mapping(Mapping::new(Homography::IDENTITY).expect("valid pane identity"))
+                .mapping(Mapping::new(Homography::IDENTITY).expect("valid pane identity"))
                 .width(1.0)
                 .height(1.0),
-            cached(source.clone(), shape().width(1.0).height(1.0).fill(color)),
+            Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(color)),
         ]
     };
     let before = canonical_software_backdrop_filter_runs();
@@ -2020,7 +1956,7 @@ fn glass_finds_a_source_nested_in_a_translated_cache() {
         // Sized so the stack, which takes its first child's size, gives the
         // pane the whole strip; the translate moves only the picture.
         let base = container(
-            cached(outer.clone(), cached(source.clone(), split))
+            Layer::with_cache(outer.clone(), Layer::with_cache(source.clone(), split))
                 .translate(iced::Vector::new(60.0, 0.0)),
         )
         .width(200.0)
@@ -2054,14 +1990,14 @@ fn glass_reads_a_layers_members_too() {
     let (source, member) = (TextureCache::new(), TextureCache::new());
     let view = || -> El<'_> {
         stack![
-            cached(
+            Layer::with_cache(
                 source.clone(),
                 row![
                     shape()
                         .width(40.0)
                         .height(40.0)
                         .fill(Color::from_rgb(0.0, 0.0, 1.0)),
-                    cached(member.clone(), shape().width(40.0).height(40.0).fill(RED)),
+                    Layer::with_cache(member.clone(), shape().width(40.0).height(40.0).fill(RED)),
                 ],
             ),
             // An opaque white sheet between the source and the glass: only

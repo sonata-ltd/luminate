@@ -1,7 +1,7 @@
 //! Where a point of the gradient box falls on the gradient line: the
 //! parameter `t` of each shape, and its gradient.
 
-use super::color::atan2_degrees;
+use crate::color::atan2_degrees;
 
 /// A resolved gradient's geometry, in the gradient box's own coordinates
 /// (logical pixels from its top-left corner): the map from a point to its
@@ -25,14 +25,13 @@ use super::color::atan2_degrees;
 /// the corner it starts at, `0%`) but that less the origin's: as
 /// resolved, the first stop is at `t = 0` (to the rounding of the origin
 /// to `f32`), a point before it has a negative `t`. Every `t` of a [`Resolved`]
-/// gradient — [`Resolved::sample`], [`Segment`] positions, the period's
+/// gradient — [`Resolved::sample`], segment positions, the period's
 /// start — is measured alike; [`Resolved::origin_t`] is the difference.
 ///
 /// [`Resolved`]: super::Resolved
 /// [measured from]: super::Resolved::measured_from
 /// [`Resolved::sample`]: super::Resolved::sample
 /// [`Resolved::origin_t`]: super::Resolved::origin_t
-/// [`Segment`]: super::Segment
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Field {
     /// A linear gradient: `t = (p − origin) · direction`.
@@ -137,7 +136,8 @@ impl Field {
             Self::Solid => 0.0,
             Self::Conic { from, .. } => {
                 let angle = atan2_degrees(rel[0], -rel[1]);
-                (angle - from).rem_euclid(360.0)
+                let t = (angle - from).rem_euclid(360.0);
+                if t >= 360.0 { 0.0 } else { t }
             }
         }
     }
@@ -179,7 +179,7 @@ impl Field {
                 if r2 == 0.0 {
                     [0.0, 0.0]
                 } else {
-                    let k = super::color::DEGREES / r2;
+                    let k = crate::color::DEGREES / r2;
                     [-dy * k, dx * k]
                 }
             }

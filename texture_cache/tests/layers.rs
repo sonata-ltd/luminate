@@ -15,16 +15,16 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::container;
 use iced::widget::mouse_area;
 use iced::{Color, Degrees, Event, Rectangle, Size, Vector, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::container;
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::{BackfaceVisibility, TransformStyle};
-use iced_texture_cache::{Renderer, TextureCache, cached, layer};
+use iced_texture_cache::{Layer, Renderer, TextureCache, layer};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
@@ -149,11 +149,11 @@ fn block(size: f32, colour: Color) -> El<'static> {
 /// A blue 100×40 band with a red 20×20 member over its left end, moved
 /// right by `dx`; the whole parent optionally faded or turned.
 fn scene<'a>(outer: &TextureCache, inner: &TextureCache, dx: f32, opacity: f32) -> El<'a> {
-    cached(
+    Layer::with_cache(
         outer.clone(),
         stack![
             shape().width(100.0).height(40.0).fill(BLUE),
-            cached(inner.clone(), block(20.0, RED)).translate(Vector::new(dx, 0.0)),
+            Layer::with_cache(inner.clone(), block(20.0, RED)).translate(Vector::new(dx, 0.0)),
         ],
     )
     .opacity(opacity)
@@ -239,11 +239,11 @@ fn assert_a_faded_parent_groups_its_member(renderer: Renderer) {
 fn assert_a_member_turns_with_its_parent(renderer: Renderer) {
     let (outer, inner) = (TextureCache::new(), TextureCache::new());
     let view = || -> El<'_> {
-        cached(
+        Layer::with_cache(
             outer.clone(),
             stack![
                 shape().width(60.0).height(60.0).fill(BLUE),
-                container(cached(inner.clone(), block(20.0, RED)))
+                container(Layer::with_cache(inner.clone(), block(20.0, RED)))
                     .padding(iced::Padding::default().left(40.0)),
             ],
         )
@@ -422,7 +422,7 @@ fn folded() -> El<'static> {
             .into()
     };
     layer(
-        container(iced_texture_cache::row![
+        container(iced::widget::row![
             panel(RED, 35.0, 1.0),
             panel(BLUE, -35.0, 0.0)
         ])
@@ -447,8 +447,8 @@ fn assert_no_seam_along_a_shared_edge(renderer: Renderer) {
     }
 }
 
-/// The line where two planes cross is anti-aliased by coverage: some pixels
-/// along it are a blend of the two colours.
+/// Crossing planes split cleanly along their intersection line, showing both
+/// cards on their respective front sides with no crack between them.
 fn assert_the_crossing_line_is_anti_aliased(renderer: Renderer) {
     // One card also tilted about the horizontal axis, so the line where
     // they cross is slanted rather than on a pixel boundary.
@@ -471,14 +471,29 @@ fn assert_the_crossing_line_is_anti_aliased(renderer: Renderer) {
     .transform_style(TransformStyle::Preserve3d);
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(view);
-    let blended = (15..65)
-        .flat_map(|y| (25..56).map(move |x| (x, y)))
-        .filter(|(x, y)| {
-            let p = pixel(&shot, *x, *y);
-            (30..226).contains(&p[0]) && (30..226).contains(&p[2])
-        })
-        .count();
-    assert!(blended >= 8, "{blended} blended pixels along the cut");
+    let mut reds = 0usize;
+    let mut blues = 0usize;
+    let mut cracks = 0usize;
+    for y in 15..65 {
+        for x in 25..56 {
+            let p = pixel(&shot, x, y);
+            if p[0] > 200 && p[2] < 50 {
+                reds += 1;
+            } else if p[2] > 200 && p[0] < 50 {
+                blues += 1;
+            } else if p[1] > 200 {
+                cracks += 1;
+            }
+        }
+    }
+    assert!(
+        reds > 100 && blues > 100,
+        "both crossing halves visible ({reds} red, {blues} blue)"
+    );
+    assert_eq!(
+        cracks, 0,
+        "no white background crack along the crossing cut"
+    );
 }
 
 /// Planes whose maps overflow `f32`, or that lie wholly behind the eye, take
@@ -523,7 +538,7 @@ fn assert_a_clip_between_members_applies(renderer: Renderer, style: TransformSty
     let view = || {
         style_root(
             container(
-                iced_texture_cache::scrollable(layer(
+                iced::widget::scrollable(layer(
                     mouse_area(block(60.0, RED)).on_press(Message::Red),
                 ))
                 .height(20),
@@ -679,11 +694,11 @@ fn assert_glass_reads_a_context(renderer: Renderer) {
     let (source, member) = (TextureCache::new(), TextureCache::new());
     let view = || -> El<'_> {
         stack![
-            cached(
+            Layer::with_cache(
                 source.clone(),
-                iced_texture_cache::row![
+                iced::widget::row![
                     block(40.0, BLUE),
-                    cached(member.clone(), block(40.0, RED)),
+                    Layer::with_cache(member.clone(), block(40.0, RED)),
                 ],
             )
             .transform_style(TransformStyle::Preserve3d),
@@ -778,11 +793,11 @@ fn review_glass_reads_a_context() {
 fn assert_a_live_member_updates_without_its_parent(renderer: Renderer) {
     let (outer, inner) = (TextureCache::new(), TextureCache::new());
     let view = |colour: Color| -> El<'static> {
-        cached(
+        Layer::with_cache(
             outer.clone(),
             stack![
                 shape().width(100.0).height(40.0).fill(BLUE),
-                cached(inner.clone(), block(20.0, colour)).live_at_rest(true),
+                Layer::with_cache(inner.clone(), block(20.0, colour)).live_at_rest(true),
             ],
         )
         .into()
@@ -825,7 +840,7 @@ fn assert_a_live_member_updates_without_its_parent(renderer: Renderer) {
 /// at x = 20..40 down the whole window.
 fn assert_a_tiled_member_turns_with_its_parent(renderer: Renderer) {
     use iced_texture_cache::transform::TransformOrigin;
-    let view = layer(cached(
+    let view = layer(Layer::with_cache(
         TextureCache::new(),
         shape().width(17_000.0).height(20.0).fill(RED),
     ))
@@ -856,7 +871,7 @@ fn assert_a_tiled_member_turns_with_its_parent(renderer: Renderer) {
 fn assert_a_tiled_member_takes_part_in_a_context(renderer: Renderer) {
     let view = layer(stack![
         layer(block(60.0, BLUE)).transform(TransformList::new().translate_z(-10.0)),
-        cached(
+        Layer::with_cache(
             TextureCache::new(),
             shape().width(17_000.0).height(20.0).fill(RED)
         )
@@ -889,7 +904,7 @@ fn assert_a_layer_in_a_page_stays_a_member(renderer: Renderer, stack: bool) {
         let page = || -> El<'static> {
             iced_texture_cache::stack![
                 shape().width(100.0).height(40.0).fill(BLUE),
-                cached(inner.clone(), block(20.0, RED)).translate(Vector::new(dx, 0.0)),
+                Layer::with_cache(inner.clone(), block(20.0, RED)).translate(Vector::new(dx, 0.0)),
             ]
             .into()
         };
@@ -898,7 +913,7 @@ fn assert_a_layer_in_a_page_stays_a_member(renderer: Renderer, stack: bool) {
         } else {
             pager([page()]).width(100.0).into()
         };
-        cached(outer.clone(), pages).into()
+        Layer::with_cache(outer.clone(), pages).into()
     };
     let mut harness = Harness::new(renderer);
     let _ = harness.frame(view(0.0));
@@ -1038,10 +1053,8 @@ fn random_scene(seed: u32, style: TransformStyle) -> El<'static> {
     layer(stack![
         shape().width(100.0).height(80.0).fill(Color::TRANSPARENT),
         container(first).padding(10),
-        container(
-            iced_texture_cache::scrollable(container(second).padding(10)).height(clip_height)
-        )
-        .padding(iced::Padding::default().left(30.0)),
+        container(iced::widget::scrollable(container(second).padding(10)).height(clip_height))
+            .padding(iced::Padding::default().left(30.0)),
     ])
     .transform_style(style)
     .into()
@@ -1179,7 +1192,7 @@ fn headless_like_renderer(renderer: &Renderer) -> Renderer {
 /// backends.
 fn turned_clip_scene() -> El<'static> {
     layer(
-        container(iced_texture_cache::scrollable(block(80.0, RED).into_layer()).height(30))
+        container(iced::widget::scrollable(block(80.0, RED).into_layer()).height(30))
             .width(80)
             .padding(10),
     )
@@ -1214,11 +1227,11 @@ fn assert_a_turned_clip_cuts_its_member(renderer: Renderer) {
 /// scrollable's 60 × 30 box at (10, 10) of the 80 × 50 parent, is centred
 /// on the parent's centre (40, 25), the pivot of its turn.
 fn turned_clip_only_scene() -> El<'static> {
-    use iced_texture_cache::scrollable::{Direction, Scrollbar};
-    let hidden = || Scrollbar::new().with_width(0).with_scroller_width(0);
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    let hidden = || Scrollbar::new().width(0).scroller_width(0);
     layer(
         container(
-            iced_texture_cache::scrollable(
+            iced::widget::scrollable(
                 layer(block(80.0, RED)).transform(TransformList::new().translate(-10.0, -10.0)),
             )
             .direction(Direction::Both {
@@ -1246,14 +1259,14 @@ fn turned_clip_only_scene() -> El<'static> {
 /// [`turned_clip_scene`] (within 12 levels, fewer than 40 pixels), which
 /// their spaces part by up to 73.
 fn assert_the_clip_covers_as_its_rule_says(renderer: Renderer) {
-    iced_texture_cache::testing::composition_runs(true);
     let space = Space::of(&renderer);
     let shot = Harness::new(renderer).frame(turned_clip_only_scene());
     let polygon = clip::turned_rect((40.0, 25.0), (60.0, 30.0), 25.0, (40.0, 25.0));
+    let planes = clip::half_planes(&polygon);
     let (mut misses, mut first, mut partial) = (0, Vec::new(), 0);
     for y in 0..WINDOW.height as u32 {
         for x in 0..WINDOW.width as u32 {
-            let covered = clip::area(&polygon, x, y);
+            let covered = clip::coverage(&planes, x, y);
             partial += usize::from(covered > 0.0 && covered < 1.0);
             let got = pixel(&shot, x, y);
             if !holds_over(space, got, [255, 0, 0], covered, [255; 3]) {

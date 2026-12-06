@@ -1,5 +1,6 @@
 //! An independent backend consuming the paints produced by `GradientLayer`.
-use iced_animate::gradient::{Encoding, Gradient, GradientMix, LineOffset, Side, paint::Storage};
+use iced_animate::dither::Storage;
+use iced_animate::gradient::{Encoding, Gradient, GradientMix, LineOffset, Side};
 use iced_core::{
     Background, Color, Element, Layout, Point, Rectangle, Size, Transformation, image, layout,
     mouse, renderer, widget::Tree,

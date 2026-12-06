@@ -14,10 +14,10 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::container;
 use iced::widget::{canvas, text_editor};
 use iced::{Color, Degrees, Event, Length, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::container;
 use iced_texture_cache::testing::{headless_tiny_skia, texture_count};
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
@@ -120,13 +120,13 @@ fn stripes(width: f32) -> El<'static> {
 /// `content` in a scrollable along `direction`, so that it keeps its size
 /// whatever the window's.
 fn unbounded(content: El<'_>, horizontal: bool) -> El<'_> {
-    use iced_texture_cache::scrollable::{Direction, Scrollbar};
+    use iced::widget::scrollable::{Direction, Scrollbar};
     let direction = if horizontal {
-        Direction::Horizontal(Scrollbar::new().with_width(0).with_scroller_width(0))
+        Direction::Horizontal(Scrollbar::new().width(0).scroller_width(0))
     } else {
-        Direction::Vertical(Scrollbar::new().with_width(0).with_scroller_width(0))
+        Direction::Vertical(Scrollbar::new().width(0).scroller_width(0))
     };
-    iced_texture_cache::scrollable(content)
+    iced::widget::scrollable(content)
         .direction(direction)
         .into()
 }

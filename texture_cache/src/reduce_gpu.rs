@@ -1,7 +1,7 @@
 //! `reduce.rs` on wgpu: halving passes of `shader/reduce.wgsl`, submitted
 //! in their own command encoder, like the blur chain.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use iced_core::Size;
 use wgpu::util::DeviceExt as _;
@@ -19,6 +19,45 @@ struct Params {
     pad: [u32; 3],
 }
 
+const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
+
+/// Pooled dynamic uniform buffer so multi-level halving passes reuse one
+/// allocation instead of creating a uniform buffer per level.
+struct UniformPool {
+    buffer: wgpu::Buffer,
+    stride: u32,
+    capacity: u32,
+}
+
+impl UniformPool {
+    fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
+        let stride = (PARAMS_SIZE as u32).div_ceil(align) * align;
+        let buffer = Self::allocate(device, stride, capacity);
+        Self {
+            buffer,
+            stride,
+            capacity,
+        }
+    }
+
+    fn allocate(device: &wgpu::Device, stride: u32, capacity: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_texture_cache reduce params pool"),
+            size: u64::from(stride) * u64::from(capacity.max(1)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn ensure(&mut self, device: &wgpu::Device, steps: u32) {
+        if steps > self.capacity {
+            self.capacity = steps.next_power_of_two().max(16);
+            self.buffer = Self::allocate(device, self.stride, self.capacity);
+        }
+    }
+}
+
 /// The pipeline, its layout and the linear table, built once per store.
 pub(crate) struct ReducePipeline {
     pipeline: wgpu::RenderPipeline,
@@ -27,6 +66,8 @@ pub(crate) struct ReducePipeline {
     format: wgpu::TextureFormat,
     /// Bound when a pass is not gated.
     ungated: wgpu::Buffer,
+    /// Reusable dynamic uniform buffer for batched mip-level halving.
+    uniforms: Mutex<UniformPool>,
 }
 
 impl std::fmt::Debug for ReducePipeline {
@@ -71,8 +112,8 @@ impl ReducePipeline {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(PARAMS_SIZE),
                     },
                     count: None,
                 },
@@ -133,12 +174,14 @@ impl ReducePipeline {
             usage: wgpu::BufferUsages::STORAGE,
         });
         let ungated = crate::hash_gpu::HashPipeline::slot(device);
+        let uniforms = Mutex::new(UniformPool::new(device, 16));
         Self {
             pipeline,
             layout,
             table,
             format,
             ungated,
+            uniforms,
         }
     }
 
@@ -187,6 +230,34 @@ impl ReducePipeline {
         offset: (i32, i32),
         gate: Option<&wgpu::Buffer>,
     ) -> crate::stored_view::StoredView {
+        self.run_stored_clipped(
+            device,
+            queue,
+            source,
+            source_size,
+            levels,
+            target,
+            target_size,
+            offset,
+            gate,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_stored_clipped(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &crate::stored_view::StoredView,
+        source_size: Size<u32>,
+        levels: u32,
+        target: Option<crate::stored_view::StoredView>,
+        target_size: Size<u32>,
+        offset: (i32, i32),
+        gate: Option<&wgpu::Buffer>,
+        clip_rect: Option<[u32; 4]>,
+    ) -> crate::stored_view::StoredView {
         let fresh = target.is_none();
         let target = target.unwrap_or_else(|| self.stored_texture(device, target_size));
         let (read, encoded) = source.read().into_parts();
@@ -202,6 +273,7 @@ impl ReducePipeline {
             target_size,
             offset,
             gate,
+            clip_rect,
         );
         target
     }
@@ -239,6 +311,7 @@ impl ReducePipeline {
             target_size,
             offset,
             gate,
+            None,
         )
     }
 
@@ -259,16 +332,24 @@ impl ReducePipeline {
         target_size: Size<u32>,
         offset: (i32, i32),
         gate: Option<&wgpu::Buffer>,
+        clip_rect: Option<[u32; 4]>,
     ) -> Arc<wgpu::TextureView> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iced_texture_cache reduce"),
         });
-        // The part of `target` an output of `size` at `offset` covers.
+        // The part of `target` an output of `size` at `offset` covers,
+        // intersected with optional `clip_rect` (`[x, y, width, height]`).
         let clip = |size: Size<u32>| {
-            let x0 = offset.0.max(0);
-            let y0 = offset.1.max(0);
-            let x1 = (offset.0 + size.width as i32).min(target_size.width as i32);
-            let y1 = (offset.1 + size.height as i32).min(target_size.height as i32);
+            let mut x0 = offset.0.max(0);
+            let mut y0 = offset.1.max(0);
+            let mut x1 = (offset.0 + size.width as i32).min(target_size.width as i32);
+            let mut y1 = (offset.1 + size.height as i32).min(target_size.height as i32);
+            if let Some([cx, cy, cw, ch]) = clip_rect {
+                x0 = x0.max(cx as i32);
+                y0 = y0.max(cy as i32);
+                x1 = x1.min((cx.saturating_add(cw)) as i32);
+                y1 = y1.min((cy.saturating_add(ch)) as i32);
+            }
             (x1 > x0 && y1 > y0).then(|| (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
         };
         if levels == 0 {
@@ -301,6 +382,11 @@ impl ReducePipeline {
             queue.submit(Some(encoder.finish()));
             return target;
         }
+        let mut pool = self.uniforms.lock().unwrap_or_else(PoisonError::into_inner);
+        pool.ensure(device, levels);
+        let stride = pool.stride;
+        let mut uniform_bytes = vec![0u8; stride as usize * levels as usize];
+        let mut steps = Vec::with_capacity(levels as usize);
         let mut current = source.clone();
         let mut size = source_size;
         for step in 0..levels {
@@ -331,13 +417,9 @@ impl ReducePipeline {
                 gated: u32::from(gate.is_some()),
                 pad: [0; 3],
             };
-            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iced_texture_cache reduce params"),
-                size: std::mem::size_of::<Params>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+            let start = step as usize * stride as usize;
+            uniform_bytes[start..start + PARAMS_SIZE as usize]
+                .copy_from_slice(bytemuck::bytes_of(&params));
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iced_texture_cache reduce bind group"),
                 layout: &self.layout,
@@ -352,7 +434,11 @@ impl ReducePipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: uniform.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &pool.buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(PARAMS_SIZE),
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -360,15 +446,24 @@ impl ReducePipeline {
                     },
                 ],
             });
-            {
+            steps.push((view, bind_group, region, clear, step * stride));
+            if let Some(read) = read {
+                current = read;
+            }
+            size = next;
+        }
+        if !steps.is_empty() {
+            let written = steps.len() * stride as usize;
+            queue.write_buffer(&pool.buffer, 0, &uniform_bytes[..written]);
+            for (view, bind_group, region, clear, dynamic_offset) in &steps {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("iced_texture_cache reduce pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: if clear {
+                            load: if *clear {
                                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
                             } else {
                                 wgpu::LoadOp::Load
@@ -381,7 +476,7 @@ impl ReducePipeline {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[*dynamic_offset]);
                 pass.set_viewport(
                     region.0 as f32,
                     region.1 as f32,
@@ -393,12 +488,9 @@ impl ReducePipeline {
                 pass.set_scissor_rect(region.0, region.1, region.2, region.3);
                 pass.draw(0..3, 0..1);
             }
-            if let Some(read) = read {
-                current = read;
-            }
-            size = next;
+            queue.submit(Some(encoder.finish()));
         }
-        queue.submit(Some(encoder.finish()));
+        drop(pool);
         target
     }
 }

@@ -15,11 +15,11 @@
 use std::time::Instant;
 
 use iced::widget::text;
+use iced::widget::{button, column, container, row};
 use iced::{Alignment, Color, Length, Subscription, Vector};
 use iced_texture_cache::iced_animate::curves::SMOOTH;
 use iced_texture_cache::iced_animate::{Motion, key};
-use iced_texture_cache::{Element, TextureCache, cached};
-use iced_texture_cache::{button, column, container, row};
+use iced_texture_cache::{Element, TextureCache, layer};
 use luminate_examples_support::{Autoplay, CellStyle, MUTED, RebuildCounter, cell, demo};
 
 /// Fixed-width stages so the cells line up in two columns.
@@ -153,12 +153,10 @@ impl App {
         cell(
             "auto-invalidate",
             "// re-records only when the\n// content reacts (hover, click)\ncached(cache, button)\n    .translate(offset)",
-            cached(
-                self.caches.button.clone(),
-                button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
-            )
-            .translate(offset)
-            .into(),
+            layer(button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked))
+                .cache(self.caches.button.clone())
+                .translate(offset)
+                .into(),
             STYLE,
         )
     }
@@ -169,18 +167,20 @@ impl App {
         cell(
             "nested",
             "// inner re-record forces the\n// outer to re-record\ncached(outer,\n    cached(inner, button))",
-            cached(
-                self.caches.outer.clone(),
-                container(cached(
-                    self.caches.inner.clone(),
-                    button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
-                ))
+            layer(
+                container(
+                    layer(
+                        button(text(format!("clicked {}", self.clicks))).on_press(Message::Clicked),
+                    )
+                    .cache(self.caches.inner.clone()),
+                )
                 .padding(6)
                 .style(|_| container::Style {
                     background: Some(iced::Background::Color(Color::from_rgb(0.88, 0.90, 0.94))),
                     ..Default::default()
                 }),
             )
+            .cache(self.caches.outer.clone())
             .into(),
             STYLE,
         )

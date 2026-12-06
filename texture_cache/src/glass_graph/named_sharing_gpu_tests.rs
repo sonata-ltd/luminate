@@ -33,7 +33,7 @@ fn store() -> Arc<WgpuCacheStore> {
 
 struct Fixture {
     source: crate::TextureCache,
-    sampling: crate::snapshot_mip::Sampling,
+    sampling: crate::snapshot::Sampling,
     frozen: FrozenSources,
     prefix: RootPrefix,
     identity: crate::TextureCache,
@@ -65,7 +65,7 @@ impl Fixture {
             },
         );
         assert!(store.store_glass_view(&source, view.clone(), dimensions));
-        let sampling = crate::snapshot_mip::Sampling::filtered(
+        let sampling = crate::snapshot::Sampling::filtered(
             dimensions,
             vec![(source.clone(), (0, 0), dimensions)],
         )
@@ -97,9 +97,9 @@ impl Fixture {
             offset.1 as f32,
         )));
         let mut plane = crate::ContextPlane::new(self.source.clone(), bounds, bounds, translation);
-        plane.support = Some(crate::runs::FLAT_SUPPORT);
+        plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
         plane.op = RunOp::Replace { opacity: 1.0 };
-        plane.glass = Some(crate::runs::GlassPlane {
+        plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: self.identity.id(),
             root: root.id(),
             authored_scope: None,
@@ -118,7 +118,6 @@ impl Fixture {
                 sample_owned: None,
                 sample_read: None,
                 snapshot: Some(self.sampling.clone()),
-                snapshot_areas: Vec::new(),
                 source_clip: None,
                 destination_clip: None,
                 epoch: 1,
@@ -142,7 +141,7 @@ impl Fixture {
         });
         Run {
             root,
-            elements: vec![crate::runs::RunElement { plane, block: 0 }],
+            elements: vec![crate::glass_graph::RunElement { plane, block: 0 }],
             clip: Rectangle::new(
                 Point::new(offset.0 as f32, offset.1 as f32),
                 Size::new(16., 16.),
@@ -440,7 +439,7 @@ fn named_f_store_isolation_owner_replacement_and_retirement() {
 
     let mut successor = fixture.run((0, 0));
     named_mut(&mut successor).snapshot = Some(
-        crate::snapshot_mip::Sampling::filtered(
+        crate::snapshot::Sampling::filtered(
             Size::new(16, 16),
             vec![(fixture.source.clone(), (0, 0), Size::new(16, 16))],
         )
@@ -536,12 +535,12 @@ fn named_f_reuse_recomputes_p_dependent_post_filter_g() {
     let bounds = Rectangle::with_size(Size::new(16., 16.));
     let mut run = fixture.run((0, 0));
     let mut own = crate::ContextPlane::new(picture.clone(), bounds, bounds, Matrix3d::IDENTITY);
-    own.support = Some(crate::runs::FLAT_SUPPORT);
+    own.support = Some(crate::glass_graph::FLAT_SUPPORT);
     let glass = run.elements[0].plane.glass.as_mut().unwrap();
     let css = FilterList::new([Filter::Invert(1.)]);
     glass.picture = Some(picture.clone());
     glass.picture_version = 1;
-    glass.post_filter = Some(Arc::new(crate::runs::GroupFilter {
+    glass.post_filter = Some(Arc::new(crate::glass_graph::GroupFilter {
         filter: css.clone(),
         source_bounds: bounds,
         output_bounds: bounds,
@@ -550,7 +549,7 @@ fn named_f_reuse_recomputes_p_dependent_post_filter_g() {
         local_reader: (*glass.reader).clone(),
         local_pictures: vec![own.clone()],
         output_planes: vec![own.clone()],
-        parts: vec![crate::runs::GroupFilterPart {
+        parts: vec![crate::glass_graph::GroupFilterPart {
             job: crate::effect::FilterJob::new(
                 Arc::new(css.plan(1.)),
                 (0, 0),
@@ -745,7 +744,7 @@ fn named_f_new_source_content_misses_without_mutating_held_f() {
         .frozen
         .views
         .insert(fixture.source.id(), (solid(&store, 0), Size::new(16, 16)));
-    fixture.sampling = crate::snapshot_mip::Sampling::filtered(
+    fixture.sampling = crate::snapshot::Sampling::filtered(
         Size::new(16, 16),
         vec![(fixture.source.clone(), (0, 0), Size::new(16, 16))],
     )
@@ -826,7 +825,7 @@ fn pane_named_source_follows_reader_through_pending_run_scope_changes() {
         );
         for leave_scope in [false, true] {
             let authored = fixture.run((0, 0));
-            let mut pending = crate::runs::PendingRun::default();
+            let mut pending = crate::glass_graph::PendingRun::default();
             pending.push(authored.elements[0].clone(), authored.clip, scope);
             let target = if leave_scope { Affine::IDENTITY } else { scope };
             let carried = pending
@@ -902,7 +901,7 @@ fn target_named_source_stays_fixed_when_reader_returns_to_root() {
         let mut authored = fixture.run((0, 0));
         named_mut(&mut authored).space = crate::node::NamedSourceSpace::Target;
         named_mut(&mut authored).source_clip = Some(Rectangle::with_size(Size::new(1., 1.)));
-        let mut pending = crate::runs::PendingRun::default();
+        let mut pending = crate::glass_graph::PendingRun::default();
         pending.push(authored.elements[0].clone(), authored.clip, scope);
         let carried = pending
             .take(Affine::IDENTITY, authored.root)

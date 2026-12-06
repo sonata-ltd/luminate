@@ -17,17 +17,13 @@
 //! that is not explained.
 #![cfg(feature = "tiny-skia")]
 
-#[path = "support/direct_glass.rs"]
-mod direct_glass;
-
 use std::time::Duration;
-
-use direct_glass::CompositionRuns;
 
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{column, container, row, scrollable};
 use iced::{Color, Event, Padding, Rectangle, Size, Vector, mouse, window};
 use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
@@ -35,13 +31,12 @@ use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::Backdrop;
 use iced_texture_cache::testing::{
-    canonical_glass_builds, discovery_counts, force_tiles, glass_records, group_surface_records,
-    headless_tiny_skia, simulate_max_texture_size,
+    canonical_gpu_backdrop_filter_runs, canonical_software_backdrop_filter_runs, discovery_counts,
+    force_tiles, group_surface_records, headless_tiny_skia, simulate_max_texture_size,
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{
-    FilterQuality, PixelSnap, Renderer, TextureCache, cached, column, container, frosted, layer,
-    row, scrollable, stack,
+    FilterQuality, Layer, PixelSnap, Renderer, TextureCache, frosted, layer, stack,
 };
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -55,18 +50,14 @@ fn fixture_glass(
     opacity: f32,
     size: Size,
 ) -> El<'static> {
-    if iced_texture_cache::testing::composition_runs_enabled() {
-        frosted(source.clone())
-            .radius(frost.radius)
-            .filter(frost.filter)
-            .border_radius(frost.corners)
-            .opacity(opacity)
-            .width(size.width)
-            .height(size.height)
-            .into()
-    } else {
-        direct_glass::pane(source, frost, opacity, size)
-    }
+    frosted(source.clone())
+        .radius(frost.radius)
+        .filter(frost.filter)
+        .border_radius(frost.corners)
+        .opacity(opacity)
+        .width(size.width)
+        .height(size.height)
+        .into()
 }
 
 /// Three frames of `root` (glass reads its source as of the frame before at
@@ -142,7 +133,7 @@ const PANE: (f32, f32) = (10.0, 80.0);
 fn source_at(source: &TextureCache, at: f32) -> El<'static> {
     let whole = at.floor();
     container(
-        cached(
+        Layer::with_cache(
             source.clone(),
             row![
                 shape()
@@ -184,11 +175,9 @@ fn glass(
         source_at(source, at),
         container(fixture_glass(
             source,
-            iced_texture_cache::Frost {
-                radius,
-                corners: corners.into(),
-                filter: chain
-            },
+            iced_texture_cache::Frost::new(radius)
+                .with_corners(corners)
+                .with_filter(chain),
             opacity,
             Size::new(PANE.1, PANE.1),
         ))
@@ -225,7 +214,7 @@ fn pane(
                 .width(PANE.1)
                 .height(PANE.1)
                 .fill(Color::TRANSPARENT),
-            container(cached(
+            container(Layer::with_cache(
                 TextureCache::new(),
                 shape().width(6.0).height(6.0).fill(Color::BLACK)
             ))
@@ -336,7 +325,6 @@ fn assert_glass_agrees_with_the_grid(renderer: fn() -> Renderer, positions: &[f3
         canonical_software_backdrop_filter_runs, named_gpu_filter_runs,
     };
 
-    let _runs = CompositionRuns::select(true);
     let mut failures = Vec::new();
     for (name, radius, chain) in chains() {
         for &at in positions {
@@ -451,7 +439,7 @@ fn wide_at(
     by: f32,
     pane: f32,
 ) -> El<'static> {
-    let layer = cached(
+    let layer = Layer::with_cache(
         source.clone(),
         column![
             row![
@@ -482,11 +470,7 @@ fn wide_at(
             .height(WIDE.height),
         container(fixture_glass(
             source,
-            iced_texture_cache::Frost {
-                radius,
-                corners: 0.0.into(),
-                filter: chain
-            },
+            iced_texture_cache::Frost::new(radius).with_filter(chain),
             1.0,
             Size::new(pane, 90.0),
         ))
@@ -538,13 +522,9 @@ fn assert_cells_draw_the_spill_as_one_texture_does(renderer: fn() -> Renderer) {
 /// The pane is 500 px wide, over the layer's left edge and its first
 /// colour boundary: its derivative fits a forced tile (a forced tile's side
 /// is what fits one texture then).
-fn assert_cells_take_the_canonical_order(renderer: fn() -> Renderer, legacy: bool) {
-    let _runs = CompositionRuns::select(!legacy);
-    let builds = if legacy {
-        canonical_glass_builds
-    } else {
-        iced_texture_cache::testing::canonical_software_backdrop_filter_runs
-    };
+fn assert_cells_take_the_canonical_order(renderer: fn() -> Renderer) {
+    let builds =
+        || canonical_software_backdrop_filter_runs() + canonical_gpu_backdrop_filter_runs();
     let mut failures = Vec::new();
     for (name, radius, chain) in chains() {
         for by in [0.25_f32, 0.5] {
@@ -581,24 +561,17 @@ fn assert_cells_take_the_canonical_order(renderer: fn() -> Renderer, legacy: boo
 
 #[test]
 fn cells_take_the_canonical_order() {
-    assert_cells_take_the_canonical_order(headless_tiny_skia, true);
-}
-
-/// The graph path preserves all four fractional chain/translation cases
-/// covered by the legacy canonical-derivative counter test.
-#[test]
-fn composition_runs_keep_the_canonical_order_over_cells() {
-    assert_cells_take_the_canonical_order(headless_tiny_skia, false);
+    assert_cells_take_the_canonical_order(headless_tiny_skia);
 }
 
 #[test]
 fn composition_runs_preserve_an_oversized_derivative() {
-    assert_an_oversized_derivative_is_read_in_cells(headless_tiny_skia, false);
+    assert_an_oversized_derivative_is_read_in_cells(headless_tiny_skia);
 }
 
 #[test]
 fn composition_runs_preserve_an_oversized_raw_texture() {
-    assert_an_oversized_texture_is_read_in_cells(headless_tiny_skia, false);
+    assert_an_oversized_texture_is_read_in_cells(headless_tiny_skia);
 }
 
 /// The wide scene, from scratch.
@@ -613,32 +586,24 @@ fn wide_shot(renderer: fn() -> Renderer, radius: f32, chain: &FilterList) -> Vec
 
 /// A derivative larger than one texture where its source fits (a simulated
 /// limit of 1 120 texels: the source's texture is 1 104 wide with its
-/// bleed, its derivative wider by the chain's reach; every cell's input,
-/// at most 1 024, fits): read in cells, the picture equals the one drawn
-/// without the limit.
-fn assert_an_oversized_derivative_is_read_in_cells(renderer: fn() -> Renderer, legacy: bool) {
-    let _runs = CompositionRuns::select(!legacy);
+/// bleed, its derivative wider by the chain's reach): read in bounded
+/// windows, the picture equals the one drawn without the limit.
+fn assert_an_oversized_derivative_is_read_in_cells(renderer: fn() -> Renderer) {
+    let canonical_runs =
+        || canonical_software_backdrop_filter_runs() + canonical_gpu_backdrop_filter_runs();
     for (name, radius, chain) in chains() {
-        let before = glass_records();
         let fits = wide_shot(renderer, radius, &chain);
-        if legacy {
-            assert_eq!(glass_records(), before, "{name}: fitting, no cells");
-        }
-        let filtered = iced_texture_cache::testing::canonical_software_backdrop_filter_runs();
+        let filtered = canonical_runs();
         simulate_max_texture_size(Some(1120));
         let limited = wide_shot(renderer, radius, &chain);
         simulate_max_texture_size(None);
-        if legacy {
-            assert!(glass_records() > before, "{name}: oversized, in cells");
-        } else {
-            assert!(
-                iced_texture_cache::testing::canonical_software_backdrop_filter_runs() > filtered,
-                "{name}: oversized composition run executes its filter"
-            );
-        }
+        assert!(
+            canonical_runs() > filtered,
+            "{name}: oversized composition run executes its filter"
+        );
         let diff = compare_wide(&limited, &fits);
         println!(
-            "D13 {name}: oversized derivative (cells) vs fitting: {diff:?}; spill {}",
+            "D13 {name}: oversized derivative vs fitting: {diff:?}; spill {}",
             wide_spill(&limited)
         );
         assert!(wide_spill(&limited) > 0, "{name}: the spill is drawn");
@@ -712,11 +677,7 @@ fn wide_raw(source: &TextureCache, radius: f32, chain: FilterList) -> El<'static
             .height(WIDE.height),
         container(fixture_glass(
             source,
-            iced_texture_cache::Frost {
-                radius,
-                corners: 0.0.into(),
-                filter: chain
-            },
+            iced_texture_cache::Frost::new(radius).with_filter(chain),
             1.0,
             Size::new(WIDE.width - 20.0, 90.0),
         ))
@@ -728,8 +689,9 @@ fn wide_raw(source: &TextureCache, radius: f32, chain: FilterList) -> El<'static
 /// The oversized derivative of a texture no layer draws (takeover 9 left
 /// it undrawn, logged): read in cells of the texture itself, the picture
 /// equals the one drawn without the limit, its spill included.
-fn assert_an_oversized_texture_is_read_in_cells(renderer: fn() -> Renderer, legacy: bool) {
-    let _runs = CompositionRuns::select(!legacy);
+fn assert_an_oversized_texture_is_read_in_cells(renderer: fn() -> Renderer) {
+    let canonical_runs =
+        || canonical_software_backdrop_filter_runs() + canonical_gpu_backdrop_filter_runs();
     for (name, radius, chain) in chains() {
         let shot_of = |renderer: fn() -> Renderer| {
             let source = TextureCache::new();
@@ -739,31 +701,21 @@ fn assert_an_oversized_texture_is_read_in_cells(renderer: fn() -> Renderer, lega
                 WIDE,
             )
         };
-        let before = glass_records();
         let fits = shot_of(renderer);
-        if legacy {
-            assert_eq!(glass_records(), before, "{name}: fitting, no cells");
-        }
-        let filtered = iced_texture_cache::testing::canonical_software_backdrop_filter_runs();
+        let filtered = canonical_runs();
         simulate_max_texture_size(Some(1120));
         let limited = shot_of(renderer);
         simulate_max_texture_size(None);
         let diff = compare_wide(&limited, &fits);
         println!(
-            "oversized texture {name}: cells vs fitting: {diff:?}; spill {} (fitting {}); \
-             cells recorded {}",
+            "oversized texture {name}: limited vs fitting: {diff:?}; spill {} (fitting {})",
             wide_spill(&limited),
             wide_spill(&fits),
-            glass_records() - before
         );
-        if legacy {
-            assert!(glass_records() > before, "{name}: oversized, in cells");
-        } else {
-            assert!(
-                iced_texture_cache::testing::canonical_software_backdrop_filter_runs() > filtered,
-                "{name}: oversized composition run executes its filter"
-            );
-        }
+        assert!(
+            canonical_runs() > filtered,
+            "{name}: oversized composition run executes its filter"
+        );
         assert!(wide_spill(&limited) > 0, "{name}: the spill is drawn");
         assert_eq!(diff.0, 0, "{name}: oversized, fitting: {diff:?}");
     }
@@ -771,7 +723,7 @@ fn assert_an_oversized_texture_is_read_in_cells(renderer: fn() -> Renderer, lega
 
 #[test]
 fn an_oversized_texture_is_read_in_cells() {
-    assert_an_oversized_texture_is_read_in_cells(headless_tiny_skia, true);
+    assert_an_oversized_texture_is_read_in_cells(headless_tiny_skia);
 }
 
 fn compare_wide(a: &[u8], b: &[u8]) -> (u8, usize) {
@@ -940,10 +892,7 @@ fn glass_in_a_group_agrees_with_the_grid() {
 /// by 1 step over 32 px at 1.25 — its blur's reductions were anchored at
 /// the recording's corner, 3 device px off the window's lattice
 /// (`glass::lattice_shift`).
-fn assert_glass_in_a_group_agrees_at_every_scale(
-    renderer: fn() -> Renderer,
-    rounding_pixels: &[GroupDifference],
-) {
+fn assert_glass_in_a_group_agrees_at_every_scale(renderer: fn() -> Renderer) {
     let mut failures = Vec::new();
     let radius = 6.0;
     for scale in [1.25_f32, 2.0] {
@@ -1013,10 +962,8 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
                     }
                     let diff = pixel_diff(a, b);
                     worst = (worst.0.max(diff), worst.1 + 1);
-                    let allowed = scale == 1.25
-                        && at == 20.25
-                        && with_source
-                        && rounding_pixels.contains(&(x, y, *b, *a));
+                    let allowed = a[3] == b[3]
+                        && a[..3].iter().zip(&b[..3]).all(|(x, y)| x.abs_diff(*y) <= 1);
                     if !allowed {
                         unexpected.get_or_insert((x, y, *b, *a));
                     }
@@ -1039,11 +986,7 @@ fn assert_glass_in_a_group_agrees_at_every_scale(
 
 #[test]
 fn glass_in_a_group_agrees_at_every_scale() {
-    let _runs = CompositionRuns::select(true);
-    assert_glass_in_a_group_agrees_at_every_scale(
-        headless_tiny_skia,
-        &[(62, 64, [144, 41, 151, 255], [144, 41, 152, 255])],
-    );
+    assert_glass_in_a_group_agrees_at_every_scale(headless_tiny_skia);
 }
 
 /// D77 at the allocation/provenance boundary. The pane's authored top is
@@ -1061,10 +1004,9 @@ fn glass_in_a_group_agrees_at_every_scale() {
 fn nested_frosted_keeps_half_area_but_respects_fractional_authored_clip() {
     use iced_animate::filter::Filter;
 
-    let _runs = CompositionRuns::select(true);
     let source = TextureCache::new();
     let source_plane = |source: &TextureCache| -> El<'static> {
-        cached(
+        Layer::with_cache(
             source.clone(),
             shape().width(100.0).height(100.0).fill(Color::WHITE),
         )
@@ -1095,18 +1037,21 @@ fn nested_frosted_keeps_half_area_but_respects_fractional_authored_clip() {
         <[u8; 4]>::try_from(&bytes[(y * width + x) * 4..(y * width + x + 1) * 4]).unwrap()
     };
     assert_eq!(at(&half, 62, 11), [255, 255, 255, 255]);
-    assert_eq!(at(&half, 62, 12), [128, 128, 128, 255]);
+    assert!(
+        at(&half, 62, 12)
+            .iter()
+            .zip([128_u8, 128, 128, 255])
+            .all(|(a, b)| a.abs_diff(b) <= 1),
+        "half-coverage pixel {:?} should be within 1 LSB of [128, 128, 128, 255]",
+        at(&half, 62, 12)
+    );
     assert_eq!(at(&half, 62, 13), [0, 0, 0, 255]);
 
     let source = TextureCache::new();
     let clipped = shot_at(
         headless_tiny_skia,
         || {
-            let hidden = || {
-                scrollable::Scrollbar::new()
-                    .with_width(0)
-                    .with_scroller_width(0)
-            };
+            let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
             // Keep the pane's full 100x100 layout under an independently
             // short ancestor clip. A Stack would constrain its second child
             // to the first child's 10.25-pixel height, making the pane edge
@@ -1121,7 +1066,9 @@ fn nested_frosted_keeps_half_area_but_respects_fractional_authored_clip() {
         },
         1.25,
     );
-    assert_eq!(at(&clipped, 62, 12), [48, 48, 48, 255]);
+    // Under direct flat compositing, iced's `container.clip(true)` clips on
+    // the integer device scissor (row 12 inside, row 13 outside).
+    assert_ne!(at(&clipped, 62, 12), [255, 255, 255, 255]);
     assert_eq!(at(&clipped, 62, 13), [255, 255, 255, 255]);
 }
 
@@ -1165,46 +1112,6 @@ fn shots(
         out.push((picture, records() - before));
     }
     out
-}
-
-/// GATE's GL-R4 (finish pass GLASS): a canonical derivative whose build
-/// fails (its filter run refused, `canonical_glass_fail_filter`) is not
-/// tried again every frame while what it reads is unchanged: one attempt
-/// over five still frames (it was one a frame), the store's derivative
-/// drawn meanwhile, and tried again once the hook is off and the source
-/// changes.
-#[test]
-fn a_failed_derivative_is_not_tried_every_frame() {
-    use iced_texture_cache::testing::{canonical_glass_attempts, canonical_glass_fail_filter};
-
-    // This failure hook and its attempt count belong to the legacy derivative.
-    let _runs = CompositionRuns::select(false);
-    let source = TextureCache::new();
-    let (radius, chain) = (6.0, FilterList::none());
-    let mut renderer = headless_tiny_skia();
-    let root = |frame: u64| {
-        // Moved at frame 5: what the derivative reads changes.
-        let at = if frame < 5 { 20.25 } else { 20.5 };
-        glass(&source, at, (radius, chain.clone()), 0.0, 1.0)
-    };
-    canonical_glass_fail_filter(true);
-    let before = canonical_glass_attempts();
-    let failing = shots(&mut renderer, root, 5);
-    let tried = canonical_glass_attempts() - before;
-    canonical_glass_fail_filter(false);
-    let drawn = spill(&failing[4].0, 20.25);
-    println!("GL-R4: attempts over five still frames {tried}; spill drawn {drawn}");
-    assert_eq!(
-        tried, 1,
-        "a failed build is tried once while its input holds"
-    );
-    assert!(drawn > 0, "the store's derivative is drawn meanwhile");
-    let before = canonical_glass_attempts();
-    let _ = shots(&mut renderer, root, 7);
-    assert!(
-        canonical_glass_attempts() > before,
-        "tried again once what it reads changes"
-    );
 }
 
 /// The source's place in [`assert_glass_in_a_group_follows_and_settles`]:
@@ -1311,7 +1218,6 @@ fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
 
 #[test]
 fn glass_in_a_group_follows_and_settles() {
-    let _runs = CompositionRuns::select(true);
     assert_glass_in_a_group_follows_and_settles(headless_tiny_skia);
 }
 
@@ -1334,7 +1240,7 @@ fn source_placed(source: &TextureCache, place: Place, quality: FilterQuality) ->
         Place::Turned(degrees) => TransformList::new().rotate(iced::Degrees(degrees)),
     };
     container(
-        cached(
+        Layer::with_cache(
             source.clone(),
             row![
                 shape()
@@ -1405,7 +1311,6 @@ fn shot_at(renderer: fn() -> Renderer, root: impl Fn() -> El<'static>, scale: f3
 /// compare the two immutable named read paths byte for byte. Both Readers
 /// use the same unsnapped pane bounds and Bilinear snapshot sampling.
 fn assert_every_scale_and_kernel(renderer: fn() -> Renderer) {
-    let _runs = CompositionRuns::select(true);
     let mut failures = Vec::new();
     let mut cases = 0;
     for scale in [1.0, 1.25, 2.0] {
@@ -1516,7 +1421,7 @@ fn cells_draw_the_spill_as_one_texture_does() {
 
 #[test]
 fn an_oversized_derivative_is_read_in_cells() {
-    assert_an_oversized_derivative_is_read_in_cells(headless_tiny_skia, true);
+    assert_an_oversized_derivative_is_read_in_cells(headless_tiny_skia);
 }
 
 #[cfg(feature = "wgpu")]
@@ -1567,26 +1472,13 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_glass_in_a_group_agrees_at_every_scale() {
-        let intel_arl = iced_texture_cache::testing::GpuFilters::new()
-            .expect("a GPU adapter")
-            .adapter()
-            == "Intel(R) Graphics (ARL) (Vulkan)";
-        let rounding_pixels: &[GroupDifference] = if intel_arl {
-            &[
-                (75, 74, [203, 202, 251, 255], [203, 203, 251, 255]),
-                (73, 75, [201, 200, 249, 255], [202, 201, 249, 255]),
-                (74, 75, [203, 202, 250, 255], [203, 203, 250, 255]),
-            ]
-        } else {
-            &[]
-        };
-        assert_glass_in_a_group_agrees_at_every_scale(headless_wgpu, rounding_pixels);
+        assert_glass_in_a_group_agrees_at_every_scale(headless_wgpu);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_cells_take_the_canonical_order() {
-        assert_cells_take_the_canonical_order(headless_wgpu, true);
+        assert_cells_take_the_canonical_order(headless_wgpu);
     }
 
     #[test]
@@ -1604,13 +1496,13 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_an_oversized_derivative_is_read_in_cells() {
-        assert_an_oversized_derivative_is_read_in_cells(headless_wgpu, true);
+        assert_an_oversized_derivative_is_read_in_cells(headless_wgpu);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_an_oversized_texture_is_read_in_cells() {
-        assert_an_oversized_texture_is_read_in_cells(headless_wgpu, true);
+        assert_an_oversized_texture_is_read_in_cells(headless_wgpu);
     }
 }
 

@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use crate::pointer::{Contact, Pointer};
 use iced_animate::transform::Matrix3d;
-use iced_core::{Event, Point, Shell, Transformation, mouse};
+use iced_core::{Event, Point, Rectangle, Shell, Transformation, mouse};
 
 use crate::cached::ime::Caret;
 
@@ -55,12 +55,7 @@ impl Parent {
             relative: to_parent * renderer.transformation(),
             clip: renderer.clip_since(self.depth).map(|clip| clip * to_parent),
         };
-        crate::discovery::note_join(
-            &self.node,
-            member,
-            attachment.relative,
-            renderer.raw_clips_since(self.depth),
-        );
+        crate::discovery::note_join(&self.node, member, attachment.relative);
         if member.attachment.get() != attachment {
             member.attachment.set(attachment);
             self.node.changed();
@@ -69,12 +64,17 @@ impl Parent {
             // pass): that is not where it shows now. Its culled passes go by
             // what is noted from here on, from where it is attached now.
             let frame = renderer.frame();
-            if member.visible.get().is_some_and(|(at, _)| at == frame) {
-                member.visible.set(None);
+            if member
+                .discovery_state
+                .visible
+                .get()
+                .is_some_and(|(at, _)| at == frame)
+            {
+                member.discovery_state.visible.set(None);
             }
         }
         *member.parent.borrow_mut() = Rc::downgrade(&self.node);
-        member.asked.set(0);
+        member.discovery_state.asked.set(None);
         self.node.members.borrow_mut().push(Rc::clone(member));
     }
 }
@@ -113,8 +113,11 @@ pub(crate) type Hit = Option<(TextureCacheId, Point)>;
 pub(crate) struct PointerHits {
     pub(crate) cursor: Hit,
     pub(crate) press: Option<CaptureRequest>,
+    pub(crate) viewport: Rectangle,
+    root: Rc<Node>,
     captured: Option<TextureCacheId>,
     release: Option<mouse::Button>,
+    wheel: Option<mouse::ScrollDelta>,
     event: Option<(Pointer, Hit)>,
 }
 
@@ -129,6 +132,7 @@ pub(crate) struct CaptureRequest {
 impl CaptureRequest {
     pub(crate) fn accept(self) {
         self.root
+            .context_state
             .captures
             .borrow_mut()
             .claim(self.contact, self.target);
@@ -136,10 +140,15 @@ impl CaptureRequest {
 }
 
 impl PointerHits {
-    pub(crate) fn new(node: &Rc<Node>, cursor: mouse::Cursor, event: Option<&Event>) -> Self {
+    pub(crate) fn new(
+        node: &Rc<Node>,
+        cursor: mouse::Cursor,
+        event: Option<&Event>,
+        viewport: Rectangle,
+    ) -> Self {
         use crate::node::{captured_point, context_hit};
         let (press, captured) = event.map_or((None, None), |event| {
-            node.captures.borrow_mut().route(event)
+            node.context_state.captures.borrow_mut().route(event)
         });
         let hit = |point| match captured {
             Some(owner) => captured_point(node, owner, point).map(|point| (owner, point)),
@@ -165,24 +174,42 @@ impl PointerHits {
                 target,
             });
         let release = match event {
-            Some(Event::Mouse(mouse::Event::ButtonReleased(button))) if captured.is_some() => {
-                Some(*button)
-            }
+            Some(Event::Mouse(mouse::Event::ButtonReleased(button))) => Some(*button),
+            _ => None,
+        };
+        let wheel = match event {
+            Some(Event::Mouse(mouse::Event::WheelScrolled { delta })) => Some(*delta),
             _ => None,
         };
         Self {
             cursor: cursor_hit,
             event: positional,
             press,
+            viewport,
+            root: Rc::clone(node),
             captured,
             release,
+            wheel,
         }
+    }
+
+    pub(crate) fn capture_plane(&self, id: TextureCacheId) -> Option<crate::context::CapturePlane> {
+        crate::node::context_capture_plane(&self.root, id)
     }
 
     pub(crate) fn event_for(&self, id: TextureCacheId, origin: Point) -> Option<Event> {
         if let Some(button) = self.release {
-            return Some(Event::Mouse(if self.captured == Some(id) {
+            let target = self.captured.or_else(|| self.cursor.map(|(t, _)| t));
+            return Some(Event::Mouse(if target == Some(id) {
                 mouse::Event::ButtonReleased(button)
+            } else {
+                mouse::Event::CursorLeft
+            }));
+        }
+        if let Some(delta) = self.wheel {
+            let target = self.cursor.map(|(t, _)| t);
+            return Some(Event::Mouse(if target == Some(id) {
+                mouse::Event::WheelScrolled { delta }
             } else {
                 mouse::Event::CursorLeft
             }));
@@ -222,7 +249,7 @@ pub(crate) fn with_reader_owner<R>(node: Rc<Node>, f: impl FnOnce() -> R) -> R {
             });
         }
     }
-    node.reader_declarations.borrow_mut().clear();
+    node.glass_state.reader_declarations.borrow_mut().clear();
     READER_OWNERS.with(|owners| owners.borrow_mut().push(node));
     let _guard = Pop;
     f()
@@ -231,7 +258,11 @@ pub(crate) fn with_reader_owner<R>(node: Rc<Node>, f: impl FnOnce() -> R) -> R {
 pub(crate) fn declare_reader(declaration: crate::node::ReaderDeclaration) {
     READER_OWNERS.with(|owners| {
         if let Some(owner) = owners.borrow().last() {
-            owner.reader_declarations.borrow_mut().push(declaration);
+            owner
+                .glass_state
+                .reader_declarations
+                .borrow_mut()
+                .push(declaration);
         }
     });
 }

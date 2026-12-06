@@ -7,8 +7,8 @@
 //! difference is asserted and documented, not hidden.
 
 use iced_animate::gradient::{
-    ColorSpace, Component, Gradient, HueMethod, Interpolation, LineOffset, PolarSpace, Position,
-    RectangularSpace, Side, StopColor,
+    ColorSpace, Component, Encoding, Gradient, HueMethod, Interpolation, LineOffset, PolarSpace,
+    Position, RectangularSpace, Side, StopColor,
 };
 use iced_animate::values::LengthPercentage;
 use iced_core::{Color, Size};
@@ -37,7 +37,9 @@ const CHROMIUM: [(&str, [[u8; 3]; 9]); 4] = [
 ];
 
 fn row(g: &Gradient) -> Vec<[u8; 3]> {
-    let r = g.resolve(Size::new(256.0, 16.0)).unwrap();
+    let r = g
+        .resolve_for(Size::new(256.0, 16.0), Encoding::Srgb)
+        .unwrap();
     XS.iter()
         .map(|&x| {
             let c = r.pixel([x as f32 + 0.5, 8.0], [[1.0, 0.0], [0.0, 1.0]]);
@@ -85,7 +87,9 @@ fn the_conic_example_matches_browsers_not_the_drafts_numbers() {
     )
     .stop_at(hex(255, 0, 0), LineOffset::fraction(-0.5))
     .stop_at(hex(255, 255, 0), LineOffset::fraction(1.5));
-    let r = g.resolve(Size::new(256.0, 16.0)).unwrap();
+    let r = g
+        .resolve_for(Size::new(256.0, 16.0), Encoding::Srgb)
+        .unwrap();
     let at = |x: f32| {
         let c = r.pixel([x + 0.5, 1.5], [[1.0, 0.0], [0.0, 1.0]]);
         [0, 1, 2].map(|i| (c[i] * 255.0).round() as u8)

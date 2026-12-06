@@ -22,9 +22,9 @@ own under the target directory, seeded from yours, which it only reads.
 
 The package lane checks the unit and integration tests in each archive with default
 and all features. It also runs the animation doctests in both configurations.
-Tests that use the private filter, gradient, and coverage reference crates run
-from the checkout, alongside the workspace examples. Cargo removes path-only
-dev-dependencies when it generates a release manifest.
+Tests that use the private `filter_reference` and `gradient_reference` crates
+live in the unpublished `workspace_tests` crate alongside the workspace examples.
+Cargo removes path-only dev-dependencies when it generates a release manifest.
 
 ## Commits
 
@@ -61,9 +61,9 @@ See `RELEASING.md` for the publish order.
   Where no getter takes the plain name, builder setters stay unprefixed, as
   iced's are (`.padding(..)`, `.width(..)`). No `is_*` setters.
   Constructors, builders and pure getters are `#[must_use]`.
-- Widgets for applications live in `iced_luminate::widget`: a reporting
-  container is exported there under iced's name; any other iced widget is
-  re-exported by name, never by a wildcard.
+- Widgets for applications live in `iced_luminate::widget`: iced's containers
+  are re-exported by name with Luminate's default `Theme` and `Renderer`
+  (never by a wildcard), and `Stack` is `iced_texture_cache::Stack`.
 - Prose is British ("colour"), identifiers follow iced ("Color").
 
 ## GPU tests
@@ -76,10 +76,12 @@ LUMINATE_GPU_PERMITS=on cargo test --workspace --all-features -- --ignored
 
 Each participating headless `wgpu` renderer reserves one device slot and
 its estimated video memory. The `on` setting allows 48 devices sharing
-3 072 MiB. Set a positive slot count or adjust `LUMINATE_GPU_VRAM_MIB`
-for another limit (see "Headless GPU renderers in tests" in
-`texture_cache/README.md`). A test whose renderer draws large
-textures builds it inside
+3 072 MiB. Set `LUMINATE_GPU_PERMITS` (positive slot count, `on`, or `off`)
+and `LUMINATE_GPU_VRAM_MIB` (MiB limit, or `off`) to tune concurrency;
+optional `LUMINATE_GPU_DEVICE_MIB`, `LUMINATE_GPU_PERMIT_DIR`,
+`LUMINATE_GPU_PERMIT_TIMEOUT`, and `LUMINATE_GPU_PERMIT_LOG` control the
+per-device estimate, lock directory, timeout, and trace log. A test whose
+renderer draws large textures builds it inside
 `iced_texture_cache::testing::gpu_permit::with_device_mib`; a test that
 requests its own `wgpu` device holds
 `iced_texture_cache::testing::gpu_permit::acquire()` until the device has

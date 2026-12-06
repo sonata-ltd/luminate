@@ -321,28 +321,34 @@ impl<T: Animatable> Anim<T> {
         }
     }
 
-    /// Re-types a single-component handle. Both types must read and write
-    /// slot `0` only. A `Live` handle shares the track as-is, since the
-    /// track's own bits are what changes type; a `Derived` one keeps its
-    /// track too, but wraps its existing projection in `convert` rather than
-    /// sharing it unchanged.
-    pub(crate) fn retype<U: Animatable>(
-        self,
-        convert: impl Fn(T) -> U + Send + Sync + 'static,
-    ) -> Anim<U> {
+    /// Re-types a single-component handle by reinterpreting its scalar slot
+    /// (`T::write` followed by `U::read`).
+    ///
+    /// Both `T` and `U` must have `COMPONENTS == 1` and agree on the meaning of
+    /// slot `0` (such as [`Pixels`](iced_core::Pixels) and `f32`). Every handle
+    /// variant — constant, live, derived, or grouped — performs the same
+    /// slot-preserving conversion; a live handle shares the underlying track
+    /// with zero extra allocation.
+    pub(crate) fn retype<U: Animatable>(self) -> Anim<U> {
+        fn cast<T: Animatable, U: Animatable>(value: T) -> U {
+            let mut slot = [0.0];
+            value.write(&mut slot);
+            U::read(&slot)
+        }
+
         const { assert!(T::COMPONENTS == 1 && U::COMPONENTS == 1) };
 
         match self.inner {
-            Inner::Const(value) => Anim::constant(convert(value)),
+            Inner::Const(value) => Anim::constant(cast(value)),
             Inner::Live(track, _) => Anim::live(track),
             Inner::Derived(track, project) => Anim {
                 inner: Inner::Derived(
                     track,
-                    Arc::new(move |track, reading| convert(project(track, reading))),
+                    Arc::new(move |track, reading| cast(project(track, reading))),
                 ),
             },
             Inner::Group(source, project) => Anim {
-                inner: Inner::Group(source, Arc::new(move |reading| convert(project(reading)))),
+                inner: Inner::Group(source, Arc::new(move |reading| cast(project(reading)))),
             },
         }
     }
@@ -562,7 +568,7 @@ impl<T: Clone + 'static> From<&Anim<T>> for Anim<T> {
     }
 }
 
-impl<T: Animatable + Default> Default for Anim<T> {
+impl<T: Clone + Default + 'static> Default for Anim<T> {
     fn default() -> Self {
         Self::constant(T::default())
     }
@@ -571,7 +577,9 @@ impl<T: Animatable + Default> Default for Anim<T> {
 #[cfg(test)]
 mod borrowed_conversion {
     use crate::Anim;
-    use crate::transform::TransformList;
+    use crate::filter::FilterList;
+    use crate::transform::{TransformList, TransformOrigin};
+    use crate::values::LengthPercentage;
 
     /// A setter taking `impl Into<Anim<T>>` accepts a borrowed handle of any
     /// readable `T`, structured values included, as it accepts a clone.
@@ -582,6 +590,30 @@ mod borrowed_conversion {
         }
         let handle = Anim::constant(TransformList::new().scale(2.0, 1.0));
         assert_eq!(take(&handle).get(), handle.get());
+    }
+
+    #[test]
+    fn structured_values_convert_and_default_into_anim() {
+        fn take_lp(value: impl Into<Anim<LengthPercentage>>) -> Anim<LengthPercentage> {
+            value.into()
+        }
+        assert_eq!(
+            take_lp(LengthPercentage::px(10.0)).get(),
+            LengthPercentage::px(10.0)
+        );
+        assert_eq!(
+            Anim::<LengthPercentage>::from(LengthPercentage::px(10.0)).get(),
+            LengthPercentage::px(10.0)
+        );
+        assert_eq!(
+            Anim::<LengthPercentage>::default().get(),
+            LengthPercentage::ZERO
+        );
+        assert_eq!(
+            Anim::<TransformOrigin>::default().get(),
+            TransformOrigin::CENTER
+        );
+        assert_eq!(Anim::<FilterList>::default().get(), FilterList::none());
     }
 }
 
@@ -766,10 +798,10 @@ mod tests {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let k = key!();
-        let _ = m.to(k, linear, Six([0.0; 6]));
-        let _ = m.to(k, linear, Six([10.0; 6]));
+        let _ = m.to(k, &linear, Six([0.0; 6]));
+        let _ = m.to(k, &linear, Six([10.0; 6]));
         let _ = clock.run(3);
-        let value = m.to(k, linear, Six([10.0, 10.0, 10.0, 10.0, 10.0, 20.0]));
+        let value = m.to(k, &linear, Six([10.0, 10.0, 10.0, 10.0, 10.0, 20.0]));
         let _ = clock.run(1);
         let now = value.get().0;
         assert_eq!(now[0], now[4], "{now:?}");
@@ -1149,5 +1181,103 @@ mod tests {
             Some(Tier::Layout),
             "and cannot be lowered again"
         );
+    }
+
+    #[test]
+    fn retype_is_consistent_across_const_live_derived_and_group() {
+        use iced_core::Pixels;
+
+        use crate::values::LengthPercentage;
+
+        /// A 1-component `Animatable` with a non-identity slot encoding
+        /// (`slot = value * 2`), proving `Const`, `Live`, `Derived`, and
+        /// `Group` all apply the same `T::write` -> `U::read` conversion.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        struct Scaled(f32);
+
+        impl Animatable for Scaled {
+            const COMPONENTS: usize = 1;
+
+            fn write(self, out: &mut [f32]) {
+                out[0] = self.0 * 2.0;
+            }
+
+            fn read(src: &[f32]) -> Self {
+                Self(src[0] * 0.5)
+            }
+        }
+
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+
+        // 1. Non-identity slot encoding across all four `Inner` variants.
+        let c = Anim::constant(Scaled(5.0)).retype::<f32>();
+        assert_eq!(c.get(), 10.0);
+        assert_eq!(c.target(), 10.0);
+        assert!(!c.is_live());
+
+        let k_live = key!();
+        let _ = m.to(k_live, LINEAR_100, Scaled(5.0));
+        let live = m.to(k_live, LINEAR_100, Scaled(20.0)).retype::<f32>();
+        assert!(live.is_live());
+        assert_eq!(live.get(), 10.0);
+        assert_eq!(live.target(), 40.0);
+
+        let k_derived = key!();
+        let _ = m.to(k_derived, LINEAR_100, 5.0_f32);
+        let derived = m
+            .to(k_derived, LINEAR_100, 20.0_f32)
+            .map(Scaled)
+            .retype::<f32>();
+        assert!(derived.is_live());
+        assert_eq!(derived.get(), 10.0);
+        assert_eq!(derived.target(), 40.0);
+
+        let k_group = key!();
+        let _ = m.to(k_group, LINEAR_100, LengthPercentage::px(5.0));
+        let group = m
+            .to(k_group, LINEAR_100, LengthPercentage::px(20.0))
+            .map(|lp| Scaled(lp.resolve(0.0)))
+            .retype::<f32>();
+        assert!(group.is_live());
+        assert_eq!(group.get(), 10.0);
+        assert_eq!(group.target(), 40.0);
+
+        // Mid-flight, all three live variants track identically.
+        let _ = clock.run(3);
+        let mid = live.get();
+        assert!(mid > 10.0 && mid < 40.0, "{mid}");
+        assert!(
+            (derived.get() - mid).abs() < 1e-4,
+            "{mid} vs {}",
+            derived.get()
+        );
+        assert!((group.get() - mid).abs() < 1e-4, "{mid} vs {}", group.get());
+
+        let _ = clock.run_until_settled();
+        assert_eq!(live.get(), 40.0);
+        assert_eq!(derived.get(), 40.0);
+        assert_eq!(group.get(), 40.0);
+
+        // 2. Newtype cast (`Pixels` -> `f32`) across all four variants.
+        let k_px = key!();
+        let _ = m.to(k_px, LINEAR_100, Pixels(12.0));
+        let px_live = m.to(k_px, LINEAR_100, Pixels(12.0)).retype::<f32>();
+        px_live.mark_tier(Tier::Layout);
+        assert_eq!(px_live.get(), 12.0);
+        assert_eq!(px_live.tier(), Some(Tier::Layout));
+
+        let px_const = Anim::constant(Pixels(7.5)).retype::<f32>();
+        assert_eq!(px_const.get(), 7.5);
+        let px_derived = m
+            .to(key!(), LINEAR_100, 3.5_f32)
+            .map(Pixels)
+            .retype::<f32>();
+        assert_eq!(px_derived.get(), 3.5);
+        let px_group = m
+            .to(key!(), LINEAR_100, LengthPercentage::px(9.25))
+            .map(|lp| Pixels(lp.resolve(0.0)))
+            .retype::<f32>();
+        assert_eq!(px_group.get(), 9.25);
     }
 }

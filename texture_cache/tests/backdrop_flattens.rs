@@ -40,6 +40,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::container;
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::Anim;
 use iced_animate::filter::{Filter, FilterList};
@@ -49,7 +50,7 @@ use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::transform::TransformList;
-use iced_texture_cache::{FilterQuality, Renderer, container, layer, stack};
+use iced_texture_cache::{FilterQuality, Renderer, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -659,8 +660,8 @@ fn assert_alternating_filter_restores_3d(renderer: fn() -> Renderer) {
         let motion = iced_animate::Motion::new();
         let mut clock = iced_animate::testing::FrameClock::new(&motion);
         let key = iced_animate::key!();
-        let _ = motion.to(key, curve, none());
-        let handle = motion.to(key, curve, invert(0.0));
+        let _ = motion.to(key, &curve, none());
+        let handle = motion.to(key, &curve, invert(0.0));
         for (frames, expected) in [(0, GREEN), (3, MAGENTA), (20, GREEN)] {
             let _ = clock.run(frames);
             let shot = window.frame(root_scene(
@@ -690,10 +691,7 @@ fn an_authored_identity_bounds_its_childs_backdrop() {
 
 #[test]
 fn an_authored_identity_bounds_the_captured_backdrop_prefix() {
-    let previous = iced_texture_cache::testing::composition_runs_enabled();
-    iced_texture_cache::testing::composition_runs(false);
     assert_identity_bounds_child_backdrop(headless_tiny_skia);
-    iced_texture_cache::testing::composition_runs(previous);
 }
 
 #[test]

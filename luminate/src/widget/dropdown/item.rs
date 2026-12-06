@@ -5,7 +5,7 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::{Alignment, Event, Length, Rectangle, Size, Vector, touch};
 
-use super::{Catalog, Shared, Status};
+use super::{Catalog, Shared, Status, sanitize_non_negative, sanitize_padding};
 use crate::widget::tap::Tap;
 use crate::{Element, Renderer, Theme};
 
@@ -63,18 +63,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let size = limits.max();
-        let padding = self.shared.item_padding;
+        let raw = limits.max();
+        let size = Size::new(
+            sanitize_non_negative(raw.width),
+            sanitize_non_negative(raw.height),
+        );
+        let padding = sanitize_padding(self.shared.item_padding);
         let space = Size::new(
             (size.width - padding.left - self.check_space()).max(0.0),
             (size.height - padding.top - padding.bottom).max(0.0),
         );
 
-        let mut content = self.content.as_widget_mut().layout(
-            &mut tree.children[0],
-            renderer,
-            &layout::Limits::new(Size::ZERO, space),
-        );
+        let mut content = match tree.children.first_mut() {
+            Some(child) => self.content.as_widget_mut().layout(
+                child,
+                renderer,
+                &layout::Limits::new(Size::ZERO, space),
+            ),
+            None => layout::Node::new(Size::ZERO),
+        };
         content.move_to_mut((padding.left, padding.top));
         content.align_mut(Alignment::Start, Alignment::Center, space);
 
@@ -92,17 +99,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let content = layout.children().next().expect("the content of an item");
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            content,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
+        if let (Some(child), Some(content)) = (tree.children.first_mut(), layout.children().next())
+        {
+            self.content.as_widget_mut().update(
+                child, event, content, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
 
         // A drag that turns into a scroll of the menu is not a pick.
         let tap = tree.state.downcast_mut::<Tap>();
@@ -183,9 +185,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
             },
         };
 
-        if let Some(content) = layout.children().next() {
+        if let (Some(child), Some(content)) = (tree.children.first(), layout.children().next()) {
             self.content.as_widget().draw(
-                &tree.children[0],
+                child,
                 renderer,
                 theme,
                 &text_style,
@@ -219,19 +221,15 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        let content =
-            layout
-                .children()
-                .next()
-                .map_or_else(mouse::Interaction::default, |content| {
-                    self.content.as_widget().mouse_interaction(
-                        &tree.children[0],
-                        content,
-                        cursor,
-                        viewport,
-                        renderer,
-                    )
-                });
+        let content = tree
+            .children
+            .first()
+            .zip(layout.children().next())
+            .map_or_else(mouse::Interaction::default, |(child, content)| {
+                self.content
+                    .as_widget()
+                    .mouse_interaction(child, content, cursor, viewport, renderer)
+            });
 
         if content == mouse::Interaction::None && cursor.is_over(layout.bounds()) {
             mouse::Interaction::Pointer
@@ -247,13 +245,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if let Some(content) = layout.children().next() {
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                content,
-                renderer,
-                operation,
-            );
+        if let (Some(child), Some(content)) = (tree.children.first_mut(), layout.children().next())
+        {
+            self.content
+                .as_widget_mut()
+                .operate(child, content, renderer, operation);
         }
     }
 
@@ -265,14 +261,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Item<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let child = tree.children.first_mut()?;
         let content = layout.children().next()?;
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            content,
-            renderer,
-            viewport,
-            translation,
-        )
+        self.content
+            .as_widget_mut()
+            .overlay(child, content, renderer, viewport, translation)
     }
 }
 

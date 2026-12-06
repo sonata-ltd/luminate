@@ -223,7 +223,11 @@ where
             thickness.is_finite() && thickness >= 0.0,
             "outer thickness must be finite and non-negative, got {thickness}"
         );
-        self.outer_thickness = thickness;
+        self.outer_thickness = if thickness.is_finite() {
+            thickness.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -257,12 +261,9 @@ where
     }
 }
 
-/// The single child of a [`MultiBorder`] layout.
-fn content_layout(layout: Layout<'_>) -> Layout<'_> {
-    layout
-        .children()
-        .next()
-        .expect("MultiBorder layout has exactly one child")
+/// The single child of a [`MultiBorder`] layout, if present.
+fn content_layout(layout: Layout<'_>) -> Option<Layout<'_>> {
+    layout.children().next()
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -308,9 +309,10 @@ where
 
         // Outer rings take space; inner rings are drawn over the content.
         layout::padded(limits, width, height, self.outer_thickness, |limits| {
-            self.content
-                .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, limits)
+            let Some(child) = tree.children.first_mut() else {
+                return layout::Node::new(Size::ZERO);
+            };
+            self.content.as_widget_mut().layout(child, renderer, limits)
         })
     }
 
@@ -328,7 +330,10 @@ where
             return;
         }
 
-        let content_layout = content_layout(layout);
+        let (Some(child), Some(content_layout)) = (tree.children.first(), content_layout(layout))
+        else {
+            return;
+        };
         let status = self.status(tree.state.downcast_ref::<State>());
         let resolved = self.resolve(theme, status);
         let content_bounds = content_layout.bounds();
@@ -336,7 +341,7 @@ where
         draw::background_and_outer(renderer, &resolved, content_bounds);
 
         self.content.as_widget().draw(
-            &tree.children[0],
+            child,
             renderer,
             theme,
             style,
@@ -359,10 +364,14 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let content_layout = content_layout(layout);
+        let (Some(child), Some(content_layout)) =
+            (tree.children.first_mut(), content_layout(layout))
+        else {
+            return;
+        };
 
         self.content.as_widget_mut().update(
-            &mut tree.children[0],
+            child,
             event,
             content_layout,
             cursor,
@@ -385,7 +394,7 @@ where
                 | Event::Touch(_)
                 | Event::Keyboard(_)
                 | Event::Window(window::Event::RedrawRequested(_)),
-            ) => Some(detect(&tree.children[0])),
+            ) => Some(detect(child)),
             _ => None,
         };
 
@@ -430,12 +439,14 @@ where
         renderer: &Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            content_layout(layout),
-            renderer,
-            operation,
-        );
+        let (Some(child), Some(content_layout)) =
+            (tree.children.first_mut(), content_layout(layout))
+        else {
+            return;
+        };
+        self.content
+            .as_widget_mut()
+            .operate(child, content_layout, renderer, operation);
     }
 
     fn mouse_interaction(
@@ -446,9 +457,13 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        let (Some(child), Some(content_layout)) = (tree.children.first(), content_layout(layout))
+        else {
+            return mouse::Interaction::default();
+        };
         self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            content_layout(layout),
+            child,
+            content_layout,
             cursor,
             viewport,
             renderer,
@@ -463,13 +478,11 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            content_layout(layout),
-            renderer,
-            viewport,
-            translation,
-        )
+        let child = tree.children.first_mut()?;
+        let content_layout = content_layout(layout)?;
+        self.content
+            .as_widget_mut()
+            .overlay(child, content_layout, renderer, viewport, translation)
     }
 }
 
@@ -503,10 +516,10 @@ mod tests {
     use std::rc::Rc;
 
     use iced::advanced::widget::tree;
+    use iced::widget::button;
     use iced::widget::{text, text_input};
     use iced::{Point, Size};
     use iced_test::Simulator;
-    use iced_texture_cache::button;
 
     use super::*;
 

@@ -9,10 +9,10 @@ an application needs one dependency line.
 
 ```rust,no_run
 use iced_luminate::descriptor::Button;
-use iced_luminate::iced::widget::column;
 use iced_luminate::iced::{self, Task};
 use iced_luminate::theme::typography::FONT;
-use iced_luminate::{Element, Luminate, Theme};
+use iced_luminate::widget::column;
+use iced_luminate::{Element, Luminate};
 
 struct App {
     luminate: Luminate,
@@ -81,9 +81,9 @@ iced_luminate = "0.1"
 `Luminate::new()` (or `with_theme(Theme::DARK)`) holds a `Theme` and a `Motion`
 engine. It is `Clone`, so pages can keep their own copy. `host(content)`
 wraps the root of the view in the engine's clock. Nothing animates without
-it. `button`, `input`, `sidebar`, `header`, `card`, and `pager` turn descriptors
-into `Element`s; `theme()` and `motion()` expose the parts, so a page animates
-its own values against `luminate.motion()`.
+it. `button`, `input`, `sidebar`, `header`, `card`, `pager`, `progress_bar`,
+and `tabs` turn descriptors into `Element`s; `theme()` and `motion()` expose
+the parts, so a page animates its own values against `luminate.motion()`.
 
 ### Entry points and settling frames
 
@@ -102,16 +102,16 @@ does not tell an application is listed in the repository's
 
 ### Descriptors
 
-`descriptor::Button`, `Input`, `Sidebar`, `Header`, `Card` and `Pager` are plain data
-with public fields and builder methods: `Button::new("Save").hierarchy(
-ButtonHierarchy::Secondary).on_press(msg)`, `Input::new(placeholder,
-value).label("Name").error(Some("required")).on_input(msg)`,
+`descriptor::Button`, `Input`, `Sidebar`, `Header`, `Card`, `Pager`,
+`ProgressBar` and `Tabs` are plain data with public fields and builder
+methods: `Button::new("Save").hierarchy(ButtonHierarchy::Secondary).on_press(msg)`,
+`Input::new(placeholder, value).label("Name").error(Some("required")).on_input(msg)`,
 `Sidebar::new(items).axis(Axis::Vertical).collapsed(false)`,
 `Header::new(items).shadow_side(ShadowSide::Trailing)`,
 `Card::new("Title").pages(steps, current).controls(row)`,
 `Pager::new(pages).current(i)`.
 
-Button labels are centered by default. Use
+Button labels are centred by default. Use
 `Button::new("Save").width(220).align_x(iced::alignment::Horizontal::Left)`
 to align the text to the left padding. With `.icon(handle)`, the label starts
 immediately after the icon and its theme spacing.
@@ -162,29 +162,42 @@ text is at
 With `bundled-font` off, `FAMILY` still names the family and you provide the
 files.
 
-### Router
+### Router and compositing
 
 `iced_luminate::router` is `iced_page_router`; `iced_luminate::Router` is
 `Router<Luminate, Theme, Renderer>`, i.e. pages receive the `Luminate` as their
-context. `iced_luminate::texture` is `iced_texture_cache`, and `Cached`, `Pager`
-and `TextureCache` are re-exported at the root.
+context. `iced_luminate::texture` is `iced_texture_cache`, and the full
+compositing vocabulary (`Layer`, `Frosted`, `Pager`, `ContentStack`, `Stack`,
+`Publishing`, `GradientLayer`, `TextureCache`, `Backdrop`, `RootBackdrop`,
+`NamedBackdrop`, CSS filters, 2D/3D transforms, CSS gradients, and
+cross-window publication) lives under `iced_luminate::widget::compositing`
+with widget type aliases defaulting to `iced_luminate::Theme` and
+`iced_luminate::Renderer`.
 
 ### Widgets
 
 `widget::multi_border::MultiBorder` (`multi_border(..)`),
 `widget::sidebar::Sidebar` (`sidebar(..)`), `widget::header::Header`
-(`header(..)`) and `widget::error_bubble::ErrorBubble` (`error_bubble(..)`) are ordinary iced widgets with
-`Catalog`s for both `iced::Theme` and `theme::Theme`; the descriptors above are
-the usual way in. Sidebar and Header share their implementation in
-`widget::collapsible_bar`; the former has an inner trailing-edge shade, while
-the latter has an external edge-directed shadow.
+(`header(..)`), `widget::error_bubble::ErrorBubble` (`error_bubble(..)`),
+`widget::progress_bar`, `widget::table`, `widget::tabs`, `widget::dropdown`,
+`widget::animated_text`, `widget::fading_scrollable`, and `widget::virtual_list`
+are ordinary iced widgets with `Catalog`s for both `iced::Theme` and
+`theme::Theme`; the descriptors above are the usual way in. Sidebar and Header
+share their implementation in `widget::collapsible_bar`; the former has an
+inner trailing-edge shade, while the latter has an external edge-directed
+shadow.
 
-`iced_luminate::widget` is also the namespace to build views from: iced's
-widget names, with Luminate's own `column`, `row`, `grid`, `keyed::column`,
-`container`, `button`, `scrollable` and `stack` (and `column!`, `row!`,
-`stack!`), which report how they draw so that a layer around them can skip
-what is out of view; every other iced widget is re-exported by name.
-Layers and compositing live in `widget::compositing`.
+`iced_luminate::widget` is also the namespace to build views from: `column`,
+`row`, `grid`, `keyed::column`, `container`, `button`, and `scrollable` (plus
+`column!` and `row!`) are stock `iced::widget::*` types with type aliases
+defaulting to `iced_luminate::Theme` and `iced_luminate::Renderer` — every
+stock iced container works natively inside a `Layer` with
+`Layer::culled_discovery(true)`. `stack` (`Stack` and `stack!`) is
+`iced_texture_cache::Stack` (preserving overflow for nested layers),
+`progress_bar` and `table` are Luminate's widgets (stock iced versions remain
+reachable under `iced_luminate::iced::widget`), and every other iced widget is
+re-exported by name. Layers and compositing live in `widget::compositing`
+(with `Layer` and `layer` also re-exported directly in `widget`).
 
 ### Migrating from `iced::widget`
 
@@ -206,16 +219,13 @@ fn view<'a>() -> Element<'a, Message> {
 }
 ```
 
-Styles are iced's types (`widget::button::Style`, `widget::container::Catalog`,
-…), so closures and themes carry over. Differences: the scrollable's
-`Direction`, `Scrollbar`, `Anchor` and `Viewport` are Luminate's own types
-(`Scrollbar` is built with `with_width(..)`, `with_margin(..)`, … and read
-with `width()`, …; `Anchor` converts to and from iced's); `progress_bar` and
-`table` are Luminate's widgets; the containers need a renderer implementing
-`iced_texture_cache::TextureRenderer` (Luminate's `Renderer` does).
-Widgets built elsewhere through `iced::widget` keep working inside layers,
-which then draw their content in full. A layer culls only when told its
-content is trusted: `layer(content).culled_discovery(true)`.
+Styles and container types are iced's own (`widget::button::Style`,
+`widget::container::Catalog`, `widget::scrollable::Direction`, …), with type
+aliases defaulting to Luminate's `Theme` and `Renderer`, so closures and themes
+carry over directly. `stack` is `iced_texture_cache::Stack` (preserving
+overflow for nested layers), and `progress_bar` and `table` are Luminate's
+widgets. Stock `iced::widget::*` containers work natively inside layers with
+culled discovery enabled: `layer(content).culled_discovery(true)`.
 
 ## Feature flags
 
@@ -223,25 +233,19 @@ content is trusted: `layer(content).culled_discovery(true)`.
 |---|---|---|
 | `bundled-font` | yes | Embeds Inter and enables `Luminate::load_fonts()`. |
 | `wgpu`, `tiny-skia` | yes | Backends, passed to `iced` and `iced_texture_cache`. |
-| `crisp`, `thread-pool`, `linux-theme-detection`, `x11`, `wayland` | yes | iced's own defaults, passed through. |
-| `svg` | always on | The kit draws icons with `svg`. |
-| `image`, `canvas`, `hot`, `strict-assertions` | no | Passed to `iced` (and `iced_texture_cache` where it applies). |
+| `crisp`, `thread-pool`, `linux-theme-detection`, `x11`, `wayland` | yes | iced's platform, executor, and text-crispness defaults, passed through. |
+| `image` | no | Enables the `image` widget (`iced/image`, `iced_texture_cache/image`). |
+| `canvas` | no | Enables canvas geometry and SVG path support (`iced/canvas`, `iced_texture_cache/canvas`, `iced_animate/geometry`, `iced_animate/svg-path`). |
+| `tokio` | no | Enables iced's `tokio` async executor (`iced/tokio`; required by the `overview` example). |
+| `hot` | no | Hot reloading (`iced/hot`). |
+| `strict-assertions` | no | wgpu validation layers (`iced/strict-assertions`, `iced_texture_cache/strict-assertions`). |
 
-Colour is gamma-correct: there is no `web-colors` feature, and iced's
-`web-colors` (one of iced's own defaults) must stay off. wgpu blends in
-linear light and iced's `tiny_skia` in encoded sRGB, each the same for flat
-and 3D content (see `iced_texture_cache`'s README, "Colour and formats").
-`iced_luminate` never enables `web-colors`. If the application also names
-`iced` directly, that line must disable iced's defaults and re-list what it
-needs; otherwise `web-colors` comes back through feature unification and
-the build fails to compile with a message naming this fix:
+SVG support is always enabled because core kit widgets draw icons with `svg`.
 
-```toml
-[dependencies]
-iced_luminate = { version = "0.1", default-features = false, features = ["bundled-font", "svg", "wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
-# Only if `iced` is a direct dependency as well:
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
-```
+Gamma-correct linear colour is the default (`iced`'s `web-colors` is not
+enabled by `iced_luminate`). If a downstream crate enables `iced/web-colors`
+through Cargo feature unification, `iced_texture_cache` automatically adapts
+its wgpu cache format and gradient encoding to match `iced_wgpu`.
 
 ## Limitations
 
@@ -250,7 +254,6 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
   surfaces, checked for contrast but not yet designed.
 * Descriptors cover the kit's own vocabulary; anything else is a stock iced
   widget typed with `iced_luminate::Theme`.
-* Rotation is not an animation tier (the compositor blits axis-aligned).
 
 ## Related crates
 
@@ -259,8 +262,8 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
   [`iced_page_router`](https://crates.io/crates/iced_page_router) are the
   underlying crates. Each works on its own.
 
-Example: `cargo run -p iced_luminate --example overview` (no environment
-variables). It lives in the
+Example: `cargo run -p iced_luminate --example overview --features tokio` (no
+environment variables). It lives in the
 [repository](https://github.com/sonata-ltd/luminate/tree/master/luminate/examples)
 and is not part of the published crate. Changes are listed in the workspace
 [CHANGELOG](https://github.com/sonata-ltd/luminate/blob/master/CHANGELOG.md).

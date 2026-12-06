@@ -19,12 +19,13 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::space;
+use iced::widget::{container, row};
 use iced::{Color, Degrees, Event, Padding, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
-use iced_texture_cache::{FilterQuality, Layer, Renderer, container, layer, row, stack};
+use iced_texture_cache::{FilterQuality, Layer, Renderer, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 

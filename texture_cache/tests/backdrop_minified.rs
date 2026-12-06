@@ -18,17 +18,17 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{container, row};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_animate::filter::{Filter, FilterList};
 use iced_animate::values::Length;
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{
-    backdrop_filter_runs, canonical_gpu_backdrop_filter_runs,
-    canonical_software_backdrop_filter_runs, headless_tiny_skia,
+    canonical_gpu_backdrop_filter_runs, canonical_software_backdrop_filter_runs, headless_tiny_skia,
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{FilterQuality, Renderer, container, layer, row, stack};
+use iced_texture_cache::{FilterQuality, Renderer, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -37,9 +37,7 @@ const WINDOW: Size = Size::new(160.0, 120.0);
 /// The legacy and canonical evaluators are disjoint execution paths.
 /// Named GPU executions are already a subset of the canonical GPU total.
 fn actual_backdrop_filter_runs() -> u64 {
-    backdrop_filter_runs()
-        + canonical_software_backdrop_filter_runs()
-        + canonical_gpu_backdrop_filter_runs()
+    canonical_software_backdrop_filter_runs() + canonical_gpu_backdrop_filter_runs()
 }
 
 /// How the pane is made: ungrouped with no members (`Plain`), a group by

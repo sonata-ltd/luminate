@@ -503,6 +503,17 @@ pub(crate) struct CompositeGeometry {
     pub inset: f32,
 }
 
+impl CompositeGeometry {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (self.physical.width, self.physical.height).hash(hasher);
+        crate::node::hash_f32(self.texture_scale, hasher);
+        crate::node::hash_rect(self.cache_bounds, hasher);
+        crate::node::hash_rect(self.content_bounds, hasher);
+        crate::node::hash_f32(self.inset, hasher);
+    }
+}
+
 /// Sizes the texture for `bounds` padded by `bleed` logical pixels on every
 /// side (so bilinear filtering at the edges does not clip anti-aliased
 /// pixels).
@@ -695,6 +706,7 @@ pub(crate) fn snap_decision(
 ///
 /// Only sliding frames go through this: a resting page is drawn directly on
 /// the device grid, with no texture and so nothing to resample.
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn pager_page_bounds(
     filter: FilterQuality,
     mode: PixelSnap,
@@ -802,6 +814,16 @@ pub(crate) fn tile_window(bounds: Rectangle, layer: Rectangle, scale: f32) -> [f
 pub(crate) struct Cut(std::sync::Arc<[[f64; 4]]>);
 
 impl Cut {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.0.len().hash(hasher);
+        for rect in self.0.iter() {
+            for v in *rect {
+                crate::node::hash_f64(v, hasher);
+            }
+        }
+    }
+
     /// Inline capacity of the legacy GPU composite uniform, never a limit
     /// on painted geometry. Larger unions use an uncapped drawing route.
     pub(crate) const INLINE_RECTS: usize = 8;
@@ -1311,7 +1333,7 @@ mod tests {
             offset,
             factor,
             &TransformList::new(),
-            &TransformOrigin::CENTRE,
+            &TransformOrigin::CENTER,
             bounds,
         )
         .to_affine()
@@ -1385,7 +1407,7 @@ mod tests {
         for width in [40.0, 400.0] {
             let bounds = rect(0.0, 0.0, width, 10.0);
             let map =
-                effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTRE, bounds)
+                effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTER, bounds)
                     .to_affine()
                     .expect("2D");
             assert_eq!(map.translation(), Vector::new(-width / 2.0, 0.0));
@@ -1400,7 +1422,7 @@ mod tests {
         let list = TransformList::new()
             .perspective(200.0)
             .rotate_y(iced_core::Degrees(30.0));
-        let map = effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTRE, bounds);
+        let map = effective_transform(Vector::ZERO, 1.0, &list, &TransformOrigin::CENTER, bounds);
         assert_eq!(map.to_affine(), None);
         // The origin stays put; the near (left, for a positive turn) edge
         // grows and the far one shrinks.
@@ -1411,7 +1433,7 @@ mod tests {
         assert!(left.y < right.y, "{left:?} {right:?}");
 
         // An origin in depth turns the card about a point in front of it.
-        let deep = TransformOrigin::CENTRE.z(50.0);
+        let deep = TransformOrigin::CENTER.z(50.0);
         let turned = TransformList::new().rotate_y(iced_core::Degrees(90.0));
         let map = effective_transform(Vector::ZERO, 1.0, &turned, &deep, bounds).to_matrix();
         let [x, _, z, w] = map.map_point([50.0, 20.0, 0.0]);

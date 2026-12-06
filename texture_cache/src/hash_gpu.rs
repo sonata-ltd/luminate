@@ -22,11 +22,13 @@ pub(crate) struct Reading {
     pub(crate) changed: bool,
 }
 
-/// The pipelines, built once per store.
+/// The pipelines and pooled readback/uniform buffers, built once per store.
 pub(crate) struct HashPipeline {
     hash: wgpu::ComputePipeline,
     compare: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    staging_pool: Arc<Mutex<Vec<Arc<wgpu::Buffer>>>>,
 }
 
 impl std::fmt::Debug for HashPipeline {
@@ -91,10 +93,18 @@ impl HashPipeline {
                 cache: None,
             })
         };
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_texture_cache hash params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
             hash: pipeline("hash"),
             compare: pipeline("compare"),
             layout,
+            uniform,
+            staging_pool: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -128,13 +138,7 @@ impl HashPipeline {
         // `gamma`: the texture is sRGB-typed, so its loads come decoded;
         // the shader encodes them again, to hash the stored bytes.
         let params = [size.width, size.height, u32::from(srgb), 0];
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache hash params"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&uniform, 0, bytemuck::cast_slice(&params));
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&params));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_texture_cache hash bind group"),
             layout: &self.layout,
@@ -149,16 +153,23 @@ impl HashPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: uniform.as_entire_binding(),
+                    resource: self.uniform.as_entire_binding(),
                 },
             ],
         });
-        let staging = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache hash read-back"),
-            size: SLOT_SIZE,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        }));
+        let staging = self
+            .staging_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| {
+                Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iced_texture_cache hash read-back"),
+                    size: SLOT_SIZE,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }))
+            });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iced_texture_cache hash"),
         });
@@ -177,6 +188,7 @@ impl HashPipeline {
         encoder.copy_buffer_to_buffer(slot, 0, &staging, 0, SLOT_SIZE);
         let _ = queue.submit(Some(encoder.finish()));
         let mapped = Arc::clone(&staging);
+        let pool = Arc::clone(&self.staging_pool);
         // The reading arrives in a later poll, on whichever thread polls:
         // a change is counted for the thread that asked for the hash.
         let counters = crate::diagnostics::gpu();
@@ -196,6 +208,12 @@ impl HashPipeline {
                     }
                 };
                 mapped.unmap();
+                {
+                    let mut pooled = pool.lock().unwrap_or_else(PoisonError::into_inner);
+                    if pooled.len() < 32 {
+                        pooled.push(mapped);
+                    }
+                }
                 if reading.changed {
                     crate::diagnostics::count(&counters.area_changes);
                 }

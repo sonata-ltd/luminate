@@ -212,45 +212,6 @@ fn a_split_plane_draws_as_the_whole() {
 
 /// D80: drawn in bands of a few rows (the sample atlas capped), every byte
 /// is the same.
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn bands_change_no_byte() {
-    let mut renderer = headless();
-    let caches = [
-        solid(&mut renderer, [200, 40, 30]),
-        solid(&mut renderer, [20, 60, 210]),
-    ];
-    let content = Rectangle::with_size(Size::new(40.0, 40.0));
-    let planes = [
-        plane(&caches[0], content, tilted(35.0), 0.8),
-        plane(&caches[1], content, tilted(-35.0), 0.6),
-    ];
-    let whole = draw(&mut renderer, &planes);
-    iced_texture_cache::testing::context_atlas_budget(4096 * 3);
-    let before = iced_texture_cache::testing::context_sample_preparation_metrics();
-    let (segments_before, presents_before, ..) =
-        iced_texture_cache::testing::context_segment_metrics();
-    let banded = draw(&mut renderer, &planes);
-    let after = iced_texture_cache::testing::context_sample_preparation_metrics();
-    let (segments_after, presents_after, ..) =
-        iced_texture_cache::testing::context_segment_metrics();
-    iced_texture_cache::testing::context_atlas_budget(0);
-    // Each segment has a first present. Every extra present draws one more band.
-    let extra_bands = (presents_after - presents_before) - (segments_after - segments_before);
-    assert!(
-        extra_bands > 0,
-        "the atlas budget triggered spatial streaming"
-    );
-    assert_eq!(after.0 - before.0, 2, "one vertex upload per frame");
-    assert_eq!(
-        after.1 - before.1,
-        (2 + extra_bands) * 2 * 6,
-        "two quads per band"
-    );
-    assert_eq!(whole, banded, "pixels differing between one band and many");
-    assert!(whole.iter().any(|p| p[0] > 100), "something is drawn");
-}
-
 /// Planes of one supporting plane tie: painting order decides.
 #[test]
 #[ignore = "needs a GPU adapter"]
@@ -421,39 +382,4 @@ fn a_small_rounded_corner_keeps_every_vertex() {
             "inner pixel ({px}, {py})"
         );
     }
-}
-
-/// GATE C-R1: the atlas budget hook acts on its own thread only, as every
-/// other test hook does: a one-texel budget set on another thread leaves
-/// this thread's context in one band (one compose pass per frame drawn),
-/// and set on this thread, cuts it into bands. (Counts the process's exact
-/// passes: run with `--test-threads 1`.)
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn the_atlas_budget_is_the_threads_own() {
-    let mut renderer = headless();
-    let cache = solid(&mut renderer, [200, 40, 30]);
-    let content = Rectangle::with_size(Size::new(40.0, 40.0));
-    let planes = [plane(&cache, content, tilted(35.0), 1.0)];
-    let passes = |renderer: &mut Renderer| {
-        let before = iced_texture_cache::testing::blend_counts().0;
-        let _ = draw(renderer, &planes);
-        iced_texture_cache::testing::blend_counts().0 - before
-    };
-    let whole = passes(&mut renderer);
-    std::thread::spawn(|| iced_texture_cache::testing::context_atlas_budget(1))
-        .join()
-        .expect("the other thread");
-    let other = passes(&mut renderer);
-    iced_texture_cache::testing::context_atlas_budget(1);
-    let own = passes(&mut renderer);
-    iced_texture_cache::testing::context_atlas_budget(0);
-    assert_eq!(
-        other, whole,
-        "another thread's budget changed this thread's bands"
-    );
-    assert!(
-        own > whole,
-        "this thread's budget makes bands ({own} vs {whole} passes)"
-    );
 }

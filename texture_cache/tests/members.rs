@@ -18,12 +18,12 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, space};
+use iced::widget::{container, scrollable};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
-use iced_texture_cache::{Renderer, TextureCache, cached};
-use iced_texture_cache::{container, scrollable};
+use iced_texture_cache::{Layer, Renderer, TextureCache};
 
 /// Tests here whose GPU renderer is expected to use more than the file's
 /// default video memory (`headless_wgpu`): none.
@@ -135,7 +135,7 @@ const Y_AT: Point = Point::new(1200.0, 900.0);
 /// trigger runs after both in `update`.
 fn scene(caches: &Caches, colours: (Color, Color)) -> El<'static> {
     let (x, y) = (&caches.x, &caches.y);
-    let group = cached(
+    let group = Layer::with_cache(
         caches.group.clone(),
         stack![
             container(space())
@@ -146,7 +146,7 @@ fn scene(caches: &Caches, colours: (Color, Color)) -> El<'static> {
             // trigger, before both members, runs after them.
             canvas(Trigger).width(1.0).height(1.0),
             at(
-                cached(
+                Layer::with_cache(
                     x.clone(),
                     canvas(Fill(colours.0, colours.0))
                         .width(200.0)
@@ -156,7 +156,7 @@ fn scene(caches: &Caches, colours: (Color, Color)) -> El<'static> {
                 X_AT.y
             ),
             at(
-                cached(
+                Layer::with_cache(
                     y.clone(),
                     canvas(Fill(RED, colours.1)).width(200.0).height(200.0)
                 ),
@@ -166,11 +166,7 @@ fn scene(caches: &Caches, colours: (Color, Color)) -> El<'static> {
         ],
     )
     .opacity(0.5);
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(group)
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -281,14 +277,14 @@ fn assert_overflow_is_visible(renderer: fn() -> Renderer) {
     let (parent, member) = (TextureCache::new(), TextureCache::new());
     let scene = |colour: Color| -> El<'static> {
         at(
-            cached(
+            Layer::with_cache(
                 parent.clone(),
                 stack![
                     container(space())
                         .width(100.0)
                         .height(100.0)
                         .style(|_| container::Style::default().background(Color::WHITE)),
-                    cached(
+                    Layer::with_cache(
                         member.clone(),
                         canvas(Fill(colour, colour)).width(60.0).height(60.0)
                     )

@@ -1,12 +1,60 @@
 //! `<length-percentage>`: an affine `calc(px + %)`, or an expression with
 //! `min()`, `max()` and `clamp()`.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use super::{Length, Offset};
+use crate::gradient::prefix::Prefix;
 use crate::structured::{Leaf, Leaves, Reader, Structure};
 use crate::transform::Interpolate;
 use crate::{Anim, Curve, Motion, MotionKey, Target};
+
+/// Maximum nesting depth of a [`LengthPercentage`] comparison expression.
+///
+/// Deeper expressions collapse to an invalid `NaN` value
+/// ([`LengthPercentage::is_finite`] is `false`), bounding evaluation and
+/// structural traversal depth.
+pub const MAX_CALC_DEPTH: usize = 64;
+
+/// NaN-propagating minimum (CSS Values 4: any `NaN` operand yields `NaN`).
+#[inline]
+pub(crate) fn min_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+/// NaN-propagating maximum (CSS Values 4: any `NaN` operand yields `NaN`).
+#[inline]
+pub(crate) fn max_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+
+/// NaN-propagating `f32` minimum for constant folding.
+#[inline]
+fn min_nan_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.min(b)
+    }
+}
+
+/// NaN-propagating `f32` maximum for constant folding.
+#[inline]
+fn max_nan_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
 
 /// CSS `<length-percentage>`: pixels and a percentage of a reference
 /// length, possibly through `min()`, `max()` and `clamp()`.
@@ -34,113 +82,68 @@ enum Repr {
 
 /// `affine + Σ weight · node`. Never empty of terms (that is `Affine`), no
 /// zero weights, and no two equal nodes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct Calc {
     affine: Offset,
+    depth: u16,
     terms: Vec<(f32, Node)>,
 }
 
+impl PartialEq for Calc {
+    fn eq(&self, other: &Self) -> bool {
+        self.affine == other.affine && self.terms == other.terms
+    }
+}
+
+impl Drop for Calc {
+    fn drop(&mut self) {
+        if self.terms.is_empty() {
+            return;
+        }
+        let mut stack: Vec<Node> = self.terms.drain(..).map(|(_, node)| node).collect();
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Min(mut items) | Node::Max(mut items) => {
+                    if let Some(slice) = Arc::get_mut(&mut items) {
+                        for item in slice.iter_mut() {
+                            drain_calc(item, &mut stack);
+                        }
+                    }
+                }
+                Node::Clamp(mut items) => {
+                    if let Some(array) = Arc::get_mut(&mut items) {
+                        for item in array.iter_mut() {
+                            drain_calc(item, &mut stack);
+                        }
+                    }
+                }
+                Node::Prefix(mut prefix) => {
+                    if let Some(values) = Arc::get_mut(&mut prefix.values) {
+                        for mut item in values.operands.drain(..) {
+                            drain_calc(&mut item, &mut stack);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn drain_calc(item: &mut LengthPercentage, stack: &mut Vec<Node>) {
+    let taken = std::mem::replace(item, LengthPercentage::ZERO);
+    if let Repr::Calc(mut arc) = taken.0
+        && let Some(calc) = Arc::get_mut(&mut arc)
+    {
+        stack.extend(calc.terms.drain(..).map(|(_, node)| node));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
-enum Node {
+pub(crate) enum Node {
     Prefix(Prefix),
     Min(Arc<[LengthPercentage]>),
     Max(Arc<[LengthPercentage]>),
     Clamp(Arc<[LengthPercentage; 3]>),
-}
-
-/// All specified positions of one gradient in CSS fix-up order. Every
-/// prefix uses the same operands. A resolution at a new line length
-/// computes all of its maxima in one pass.
-#[derive(Debug)]
-pub(crate) struct PrefixValues {
-    pub(crate) operands: Vec<LengthPercentage>,
-    summaries: Vec<(bool, bool, bool, usize)>,
-    bound: bool,
-    resolved: Mutex<Option<PrefixCache>>,
-}
-
-type PrefixCache = ((u64, bool), Vec<f64>);
-
-impl PrefixValues {
-    pub(crate) fn bound(operands: Vec<LengthPercentage>) -> Arc<Self> {
-        Self::new(operands, true)
-    }
-
-    pub(crate) fn snapshot(operands: Vec<LengthPercentage>) -> Arc<Self> {
-        Self::new(operands, false)
-    }
-
-    fn new(operands: Vec<LengthPercentage>, bound: bool) -> Arc<Self> {
-        let mut summary = (true, false, false, 0_usize);
-        let summaries = operands
-            .iter()
-            .map(|value| {
-                let (px, pct) = value.parts();
-                summary.0 &= value.is_finite();
-                summary.1 |= px;
-                summary.2 |= pct;
-                summary.3 = summary.3.saturating_add(value.node_count());
-                summary
-            })
-            .collect();
-        Arc::new(Self {
-            operands,
-            bound,
-            summaries,
-            resolved: Mutex::new(None),
-        })
-    }
-
-    pub(crate) fn maximum(self: &Arc<Self>, index: usize) -> LengthPercentage {
-        LengthPercentage(Repr::Calc(Arc::new(Calc {
-            affine: Offset::ZERO,
-            terms: vec![(
-                1.0,
-                Node::Prefix(Prefix {
-                    values: Arc::clone(self),
-                    index,
-                }),
-            )],
-        })))
-    }
-
-    fn resolve<const WIDE: bool>(&self, index: usize, reference: f64) -> f64 {
-        let mut cache = self.resolved.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((key, values)) = &*cache
-            && *key == (reference.to_bits(), WIDE)
-        {
-            return values[index];
-        }
-        let mut largest = f64::NEG_INFINITY;
-        let values: Vec<_> = self
-            .operands
-            .iter()
-            .map(|at| {
-                largest = largest.max(at.evaluate::<WIDE>(reference));
-                largest
-            })
-            .collect();
-        let value = values[index];
-        *cache = Some(((reference.to_bits(), WIDE), values));
-        value
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Prefix {
-    values: Arc<PrefixValues>,
-    index: usize,
-}
-
-impl PartialEq for Prefix {
-    fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
-            && (Arc::ptr_eq(&self.values, &other.values)
-                || (!self.values.bound
-                    && !other.values.bound
-                    && self.values.operands[..=self.index]
-                        == other.values.operands[..=other.index]))
-    }
 }
 
 impl Node {
@@ -150,31 +153,68 @@ impl Node {
             Self::Min(items) => items
                 .iter()
                 .map(|item| item.evaluate::<WIDE>(reference))
-                .fold(f64::INFINITY, f64::min),
+                .reduce(min_nan)
+                .unwrap_or(f64::NAN),
             Self::Max(items) => items
                 .iter()
                 .map(|item| item.evaluate::<WIDE>(reference))
-                .fold(f64::NEG_INFINITY, f64::max),
+                .reduce(max_nan)
+                .unwrap_or(f64::NAN),
             // CSS: max(MIN, min(VAL, MAX)); MIN wins when they cross.
             Self::Clamp(items) => {
                 let [low, value, high] = &**items;
-                low.evaluate::<WIDE>(reference).max(
-                    value
-                        .evaluate::<WIDE>(reference)
-                        .min(high.evaluate::<WIDE>(reference)),
+                max_nan(
+                    low.evaluate::<WIDE>(reference),
+                    min_nan(
+                        value.evaluate::<WIDE>(reference),
+                        high.evaluate::<WIDE>(reference),
+                    ),
                 )
             }
         }
     }
 
-    fn children(&self) -> &[LengthPercentage] {
+    pub(crate) fn children(&self) -> &[LengthPercentage] {
         match self {
             // A published prefix animated on its own is an ordinary max.
             // Within a gradient, its operands already have shared tracks.
-            Self::Prefix(p) if !p.values.bound => &p.values.operands[..=p.index],
+            Self::Prefix(p) if !p.values.bound => p.values.operands_up_to(p.index),
             Self::Prefix(_) => &[],
             Self::Min(items) | Self::Max(items) => items,
             Self::Clamp(items) => &**items,
+        }
+    }
+
+    fn depth(&self) -> u16 {
+        let child_depth = match self {
+            Self::Prefix(p) => p.values.summary(p.index).map_or(0, |s| s.max_depth),
+            Self::Min(items) | Self::Max(items) => {
+                items.iter().map(LengthPercentage::depth).max().unwrap_or(0)
+            }
+            Self::Clamp(items) => items.iter().map(LengthPercentage::depth).max().unwrap_or(0),
+        };
+        child_depth.saturating_add(1)
+    }
+
+    /// Equality for merging linear-combination terms. Distinct live bound
+    /// gradient prefix tables remain separate even if their initial operands
+    /// coincide; all other nodes merge by value equality.
+    pub(crate) fn same_for_combine(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Prefix(a), Self::Prefix(b)) if a.values.bound || b.values.bound => {
+                a.values.bound && b.values.bound && a.same_binding(b)
+            }
+            _ => self == other,
+        }
+    }
+
+    fn operator(&self) -> Operator {
+        match self {
+            Self::Prefix(p) if !p.values.bound => Operator::Max,
+            Self::Prefix(p) => Operator::Prefix(p.clone()),
+            Self::Min(_) => Operator::Min,
+            Self::Max(_) => Operator::Max,
+            Self::Clamp(_) => Operator::Clamp,
         }
     }
 }
@@ -182,6 +222,9 @@ impl Node {
 impl LengthPercentage {
     /// Zero.
     pub const ZERO: Self = Self(Repr::Affine(Offset::ZERO));
+
+    /// Invalid expression result: resolves to `NaN` and is non-finite.
+    const NAN: Self = Self(Repr::Affine(Offset::new(f32::NAN, 0.0)));
 
     /// `px` logical pixels.
     #[must_use]
@@ -201,14 +244,16 @@ impl LengthPercentage {
         Self(Repr::Affine(offset))
     }
 
-    /// CSS `min(…)`; an empty list is invalid and resolves to `NaN`
+    /// CSS `min(…)`; an empty list or an expression exceeding
+    /// [`MAX_CALC_DEPTH`] is invalid and resolves to `NaN`
     /// ([`is_finite`](Self::is_finite) is then `false`).
     #[must_use]
     pub fn min(items: impl IntoIterator<Item = Self>) -> Self {
         Self::node(Node::Min(items.into_iter().collect()))
     }
 
-    /// CSS `max(…)`; an empty list is invalid, as for [`min`](Self::min).
+    /// CSS `max(…)`; an empty list or an expression exceeding
+    /// [`MAX_CALC_DEPTH`] is invalid, as for [`min`](Self::min).
     #[must_use]
     pub fn max(items: impl IntoIterator<Item = Self>) -> Self {
         Self::node(Node::Max(items.into_iter().collect()))
@@ -220,13 +265,101 @@ impl LengthPercentage {
         Self::node(Node::Clamp(Arc::new([low, value, high])))
     }
 
-    fn node(node: Node) -> Self {
-        // A node over affine values that all agree folds to them.
-        if node.children().is_empty() {
-            return Self::affine(Offset::new(f32::NAN, 0.0));
+    pub(crate) fn from_prefix(prefix: Prefix) -> Self {
+        let Some(summary) = prefix.values.summary(prefix.index) else {
+            return Self::NAN;
+        };
+        let depth = summary.max_depth.saturating_add(1);
+        if usize::from(depth) > MAX_CALC_DEPTH {
+            return Self::NAN;
         }
         Self(Repr::Calc(Arc::new(Calc {
             affine: Offset::ZERO,
+            depth,
+            terms: vec![(1.0, Node::Prefix(prefix))],
+        })))
+    }
+
+    pub(crate) fn from_parts(affine: Offset, terms: Vec<(f32, Node)>) -> Self {
+        if terms.is_empty() {
+            return Self::affine(affine);
+        }
+        let depth = terms
+            .iter()
+            .map(|(_, node)| node.depth())
+            .max()
+            .unwrap_or(0);
+        Self(Repr::Calc(Arc::new(Calc {
+            affine,
+            depth,
+            terms,
+        })))
+    }
+
+    fn is_affine_nan(&self) -> bool {
+        matches!(
+            self.0,
+            Repr::Affine(offset) if offset.px.is_nan() || offset.fraction.is_nan()
+        )
+    }
+
+    fn node(node: Node) -> Self {
+        let children = node.children();
+        if children.is_empty() || children.iter().any(Self::is_affine_nan) {
+            return Self::NAN;
+        }
+        // Single-argument `min(x)` / `max(x)` is `x`.
+        if matches!(node, Node::Min(_) | Node::Max(_)) && children.len() == 1 {
+            return children[0].clone();
+        }
+        // Fold comparisons whose operands are all affine with the same finite
+        // percentage fraction: `min(a + f·R, b + f·R) == min(a, b) + f·R`.
+        if let Some(first) = children[0].as_offset()
+            && first.fraction.is_finite()
+            && children[1..].iter().all(|child| {
+                child
+                    .as_offset()
+                    .is_some_and(|offset| offset.fraction == first.fraction)
+            })
+        {
+            let fraction = if first.fraction == 0.0 {
+                0.0
+            } else {
+                first.fraction
+            };
+            let px = match &node {
+                Node::Min(items) => items
+                    .iter()
+                    .filter_map(Self::as_offset)
+                    .map(|offset| offset.px)
+                    .reduce(min_nan_f32)
+                    .unwrap_or(f32::NAN),
+                Node::Max(items) => items
+                    .iter()
+                    .filter_map(Self::as_offset)
+                    .map(|offset| offset.px)
+                    .reduce(max_nan_f32)
+                    .unwrap_or(f32::NAN),
+                Node::Clamp(items) => {
+                    let [low, value, high] = &**items;
+                    match (low.as_offset(), value.as_offset(), high.as_offset()) {
+                        (Some(low), Some(value), Some(high)) => {
+                            max_nan_f32(low.px, min_nan_f32(value.px, high.px))
+                        }
+                        _ => f32::NAN,
+                    }
+                }
+                Node::Prefix(_) => f32::NAN,
+            };
+            return Self::affine(Offset::new(px, fraction));
+        }
+        let depth = node.depth();
+        if usize::from(depth) > MAX_CALC_DEPTH {
+            return Self::NAN;
+        }
+        Self(Repr::Calc(Arc::new(Calc {
+            affine: Offset::ZERO,
+            depth,
             terms: vec![(1.0, node)],
         })))
     }
@@ -243,7 +376,7 @@ impl LengthPercentage {
         self.evaluate::<true>(reference)
     }
 
-    fn evaluate<const WIDE: bool>(&self, reference: f64) -> f64 {
+    pub(crate) fn evaluate<const WIDE: bool>(&self, reference: f64) -> f64 {
         let affine = |offset: Offset| {
             if WIDE {
                 f64::from(offset.fraction).mul_add(reference, f64::from(offset.px))
@@ -277,43 +410,11 @@ impl LengthPercentage {
         }
     }
 
-    /// An affine value or one comparison of at most three affine values.
-    /// Duplicating one of these into a later stop costs constant space.
-    pub(crate) fn small_position(&self) -> bool {
-        let (_, terms) = self.split();
-        match terms {
-            [] => true,
-            [(_, node)] => {
-                let operands = node.children();
-                !operands.is_empty()
-                    && operands.len() <= 3
-                    && operands.iter().all(|at| at.as_offset().is_some())
-            }
-            _ => false,
-        }
-    }
-
-    /// An affine value equal to this expression on nonnegative reference
-    /// lengths, when its comparisons can be decided symbolically. Used only
-    /// to order gradient stops: the authored operands themselves still animate.
-    pub(crate) fn ordering_offset(&self) -> Option<Offset> {
-        if let Some(offset) = self.as_offset() {
-            return offset.is_finite().then_some(offset);
-        }
-        let (affine, terms) = self.split();
-        let [(1.0, node)] = terms else { return None };
-        if affine != Offset::ZERO {
-            return None;
-        }
-        let max = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_ge() { a } else { b });
-        let min = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_le() { a } else { b });
-        let mut operands = node.children().iter().map(Self::ordering_offset);
-        let first = operands.next()??;
-        match node {
-            Node::Prefix(_) => None,
-            Node::Min(_) => operands.try_fold(first, |a, b| min(a, b?)),
-            Node::Max(_) => operands.try_fold(first, |a, b| max(a, b?)),
-            Node::Clamp(_) => max(first, min(operands.next()??, operands.next()??)?),
+    /// Nesting depth of comparison nodes (`0` for an affine value).
+    pub(crate) fn depth(&self) -> u16 {
+        match &self.0 {
+            Repr::Affine(_) => 0,
+            Repr::Calc(calc) => calc.depth,
         }
     }
 
@@ -328,7 +429,9 @@ impl LengthPercentage {
                     && calc.terms.iter().all(|(weight, node)| {
                         weight.is_finite()
                             && match node {
-                                Node::Prefix(p) => p.values.summaries[p.index].0,
+                                Node::Prefix(p) => {
+                                    p.values.summary(p.index).is_some_and(|s| s.finite)
+                                }
                                 _ => {
                                     !node.children().is_empty()
                                         && node.children().iter().all(Self::is_finite)
@@ -351,17 +454,18 @@ impl LengthPercentage {
         self.parts().0
     }
 
-    /// (has a length, has a percentage).
-    fn parts(&self) -> (bool, bool) {
+    /// `(has a length, has a percentage)`.
+    pub(crate) fn parts(&self) -> (bool, bool) {
         match &self.0 {
             Repr::Affine(offset) => (offset.px != 0.0, offset.fraction != 0.0),
             Repr::Calc(calc) => {
                 let mut parts = (calc.affine.px != 0.0, calc.affine.fraction != 0.0);
                 for (_, node) in &calc.terms {
                     if let Node::Prefix(p) = node {
-                        let (_, px, pct, _) = p.values.summaries[p.index];
-                        parts.0 |= px;
-                        parts.1 |= pct;
+                        if let Some(summary) = p.values.summary(p.index) {
+                            parts.0 |= summary.has_px;
+                            parts.1 |= summary.has_pct;
+                        }
                         continue;
                     }
                     for child in node.children() {
@@ -386,36 +490,12 @@ impl LengthPercentage {
                 .iter()
                 .map(|(_, node)| {
                     1 + match node {
-                        Node::Prefix(p) => p.values.summaries[p.index].3,
+                        Node::Prefix(p) => p.values.summary(p.index).map_or(0, |s| s.node_count),
                         _ => node.children().iter().map(Self::node_count).sum::<usize>(),
                     }
                 })
                 .sum(),
         }
-    }
-
-    /// Replace the gradient's generated prefix operand table. Generated
-    /// prefixes remain top-level terms under interpolation and period shifts.
-    pub(crate) fn map_prefixes(
-        &self,
-        mut map: impl FnMut(&Arc<PrefixValues>) -> Option<Arc<PrefixValues>>,
-    ) -> Self {
-        let Repr::Calc(calc) = &self.0 else {
-            return self.clone();
-        };
-        let mut result = None;
-        for (i, (_, node)) in calc.terms.iter().enumerate() {
-            if let Node::Prefix(prefix) = node
-                && let Some(values) = map(&prefix.values)
-            {
-                let calc = result.get_or_insert_with(|| (**calc).clone());
-                calc.terms[i].1 = Node::Prefix(Prefix {
-                    values,
-                    index: prefix.index,
-                });
-            }
-        }
-        result.map_or_else(|| self.clone(), |calc| Self(Repr::Calc(Arc::new(calc))))
     }
 
     /// `self · factor`.
@@ -453,7 +533,7 @@ impl LengthPercentage {
         );
         let mut terms: Vec<(f64, Node)> = Vec::with_capacity(terms_a.len() + terms_b.len());
         let mut add = |weight: f64, node: &Node| {
-            if let Some(existing) = terms.iter_mut().find(|(_, n)| n == node) {
+            if let Some(existing) = terms.iter_mut().find(|(_, n)| n.same_for_combine(node)) {
                 existing.0 += weight;
             } else {
                 terms.push((weight, node.clone()));
@@ -470,14 +550,10 @@ impl LengthPercentage {
             .map(|(weight, node)| (round(weight), node))
             .filter(|(weight, _)| *weight != 0.0)
             .collect();
-        if terms.is_empty() {
-            Self::affine(affine)
-        } else {
-            Self(Repr::Calc(Arc::new(Calc { affine, terms })))
-        }
+        Self::from_parts(affine, terms)
     }
 
-    fn split(&self) -> (Offset, &[(f32, Node)]) {
+    pub(crate) fn split(&self) -> (Offset, &[(f32, Node)]) {
         match &self.0 {
             Repr::Affine(offset) => (*offset, &[]),
             Repr::Calc(calc) => (calc.affine, &calc.terms),
@@ -486,7 +562,7 @@ impl LengthPercentage {
 }
 
 /// `a·x + b·y`, formed in `f64` and rounded once to `f32`.
-fn mix(x: f32, a: f32, y: f32, b: f32) -> f32 {
+pub(crate) fn mix(x: f32, a: f32, y: f32, b: f32) -> f32 {
     round(f64::from(x) * f64::from(a) + f64::from(y) * f64::from(b))
 }
 
@@ -517,6 +593,13 @@ impl From<f32> for LengthPercentage {
     /// Logical pixels.
     fn from(px: f32) -> Self {
         Self::px(px)
+    }
+}
+
+impl From<LengthPercentage> for Anim<LengthPercentage> {
+    /// A length-percentage that never moves.
+    fn from(value: LengthPercentage) -> Self {
+        Self::constant(value)
     }
 }
 
@@ -560,34 +643,66 @@ impl Interpolate for LengthPercentage {
 /// operands, each itself such a state.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct State {
-    px: Leaf,
-    fraction: Leaf,
-    nodes: Vec<NodeState>,
+    pub(crate) px: Leaf,
+    pub(crate) fraction: Leaf,
+    pub(crate) nodes: Vec<NodeState>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.nodes);
+        while let Some(mut node) = stack.pop() {
+            for mut operand in node.operands.drain(..) {
+                stack.append(&mut operand.nodes);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct NodeState {
-    coefficient: Leaf,
-    operator: Operator,
-    operands: Vec<State>,
+pub(crate) struct NodeState {
+    pub(crate) coefficient: Leaf,
+    pub(crate) operator: Operator,
+    pub(crate) operands: Vec<State>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Operator {
+impl NodeState {
+    pub(crate) fn read_node(&self, reader: &dyn Reader) -> Node {
+        let operands = self
+            .operands
+            .iter()
+            .map(|operand| LengthPercentage::read(operand, reader));
+        match &self.operator {
+            Operator::Prefix(p) => Node::Prefix(p.clone()),
+            Operator::Min => Node::Min(operands.collect()),
+            Operator::Max => Node::Max(operands.collect()),
+            Operator::Clamp => {
+                let operands: Vec<LengthPercentage> = operands.collect();
+                let [low, value, high]: [LengthPercentage; 3] =
+                    operands.try_into().expect("clamp has three operands");
+                Node::Clamp(Arc::new([low, value, high]))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Operator {
     Prefix(Prefix),
     Min,
     Max,
     Clamp,
 }
 
-impl Node {
-    fn operator(&self) -> Operator {
-        match self {
-            Self::Prefix(p) if !p.values.bound => Operator::Max,
-            Self::Prefix(p) => Operator::Prefix(p.clone()),
-            Self::Min(_) => Operator::Min,
-            Self::Max(_) => Operator::Max,
-            Self::Clamp(_) => Operator::Clamp,
+impl PartialEq for Operator {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Prefix(a), Self::Prefix(b)) => a.same_binding(b),
+            (Self::Min, Self::Min) | (Self::Max, Self::Max) | (Self::Clamp, Self::Clamp) => true,
+            _ => false,
         }
     }
 }
@@ -602,270 +717,41 @@ impl State {
             .sum()
     }
 
-    pub(crate) fn last_prefix_operand(&self, bank: &Arc<PrefixValues>) -> Option<usize> {
-        self.nodes
-            .iter()
-            .filter_map(|node| match &node.operator {
-                Operator::Prefix(p) if Arc::ptr_eq(&p.values, bank) => Some(p.index),
-                _ => None,
-            })
-            .max()
-    }
-
     /// Every leaf it holds, into `out`.
     pub(crate) fn collect(&self, out: &mut Vec<Leaf>) {
-        out.push(self.px);
-        out.push(self.fraction);
-        for node in &self.nodes {
-            out.push(node.coefficient);
-            for operand in &node.operands {
-                operand.collect(out);
+        enum Work<'a> {
+            State(&'a State),
+            Leaf(Leaf),
+        }
+
+        let mut stack = vec![Work::State(self)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Work::Leaf(leaf) => out.push(leaf),
+                Work::State(state) => {
+                    out.push(state.px);
+                    out.push(state.fraction);
+                    for node in state.nodes.iter().rev() {
+                        for operand in node.operands.iter().rev() {
+                            stack.push(Work::State(operand));
+                        }
+                        stack.push(Work::Leaf(node.coefficient));
+                    }
+                }
             }
         }
     }
 
-    /// Gives `copy` — a resting state of `self` shifted `turns` periods
-    /// (`last − first`) on, as [`LengthPercentage::shifted`] forms it (a
-    /// stop or hint copied for a common cycle) — the motion that sum has:
-    /// every leaf, the affine ones and every `min`/`max`/`clamp` node's
-    /// coefficient and operands, moves as the sum of the corresponding
-    /// leaves' motions, formed as [`LengthPercentage`]'s arithmetic forms
-    /// the value (equal nodes merged, zero weights dropped), so the copy
-    /// shows continuity in position and velocity (R4.3).
-    ///
-    /// `false`, `copy` left at rest, when a velocity is past `f32`: the
-    /// motion is not representable.
-    #[must_use]
-    pub(crate) fn copy_motion(
-        &self,
-        copy: &Self,
-        leaves: &mut Leaves<'_>,
-        turns: f32,
-        first: &Self,
-        last: &Self,
-    ) -> bool {
-        let period = Moving::of(last, leaves).combine(1.0, &Moving::of(first, leaves), -1.0);
-        let shifted = Moving::of(self, leaves).combine(1.0, &period, turns);
-        shifted.apply(copy, leaves)
-    }
-
-    /// Gives `mid` (a resting state at the midpoint of `self` and `other`)
-    /// the midpoint's motion, leaf by leaf as [`copy_motion`](Self::copy_motion):
-    /// the midpoint is `½·self + ½·other`, as `Interpolate` forms it.
-    /// `false`, `mid` left at rest, as there.
-    #[must_use]
-    pub(crate) fn mean_motion(&self, other: &Self, mid: &Self, leaves: &mut Leaves<'_>) -> bool {
-        let a = Moving::of(self, leaves);
-        let b = Moving::of(other, leaves);
-        a.combine(0.5, &b, 0.5).apply(mid, leaves)
-    }
-
-    /// Sets the pixel leaf (at rest where it is) moving at `velocity`.
-    pub(crate) fn move_px(&self, velocity: f32, leaves: &mut Leaves<'_>) {
-        let position = leaves.value(self.px);
-        leaves.reseat(self.px, position, velocity, position);
-    }
-
-    pub(crate) fn release(self, leaves: &mut Leaves<'_>) {
+    pub(crate) fn release(mut self, leaves: &mut Leaves<'_>) {
         leaves.release(self.px);
         leaves.release(self.fraction);
-        for node in self.nodes {
+        let mut stack = std::mem::take(&mut self.nodes);
+        while let Some(mut node) = stack.pop() {
             leaves.release(node.coefficient);
-            for operand in node.operands {
-                operand.release(leaves);
-            }
-        }
-    }
-}
-
-/// A reader of the leaves' current values.
-struct Now<'a, 'b>(&'a Leaves<'b>);
-
-impl Reader for Now<'_, '_> {
-    fn at(&self, leaf: Leaf) -> f32 {
-        self.0.value(leaf)
-    }
-
-    fn at_declaration(&self, leaf: Leaf) -> bool {
-        self.0.rests_at_declaration(leaf)
-    }
-
-    fn clock(&self) -> u64 {
-        self.0.clock
-    }
-}
-
-/// A length's value with its motion, in [`LengthPercentage`]'s canonical
-/// shape: what `combine` does to values, done to `(value, velocity)` pairs,
-/// so a state made from the combined value can be given the combined
-/// motion leaf by leaf.
-#[derive(Debug, Clone)]
-struct Moving {
-    /// Pixels and fraction, each `(value, velocity)`.
-    px: (f32, f32),
-    fraction: (f32, f32),
-    terms: Vec<MovingTerm>,
-}
-
-#[derive(Debug, Clone)]
-struct MovingTerm {
-    /// The node's value (what `combine` compares).
-    node: Node,
-    /// Its weight and the weight's velocity.
-    weight: (f32, f32),
-    /// The operand states it came from, each with the weight it brought:
-    /// a merged node's operands move as their weighted mean.
-    sources: Vec<(f32, State)>,
-}
-
-impl Moving {
-    fn zero() -> Self {
-        Self {
-            px: (0.0, 0.0),
-            fraction: (0.0, 0.0),
-            terms: Vec::new(),
-        }
-    }
-
-    fn of(state: &State, leaves: &Leaves<'_>) -> Self {
-        let pair = |leaf| (leaves.value(leaf), leaves.velocity(leaf));
-        let reader = Now(leaves);
-        let terms = state
-            .nodes
-            .iter()
-            .map(|node| {
-                let value = LengthPercentage::read(
-                    &State {
-                        px: state.px,
-                        fraction: state.fraction,
-                        nodes: vec![node.clone()],
-                    },
-                    &reader,
-                );
-                let Repr::Calc(calc) = value.0 else {
-                    unreachable!("a state with a node reads as an expression")
-                };
-                MovingTerm {
-                    node: calc.terms[0].1.clone(),
-                    weight: pair(node.coefficient),
-                    sources: vec![(
-                        leaves.value(node.coefficient),
-                        State {
-                            px: state.px,
-                            fraction: state.fraction,
-                            nodes: vec![node.clone()],
-                        },
-                    )],
-                }
-            })
-            .collect();
-        Self {
-            px: pair(state.px),
-            fraction: pair(state.fraction),
-            terms,
-        }
-    }
-
-    /// `a·self + b·other`, exactly as `LengthPercentage::combine` (in
-    /// `f64`, rounded once, so the value's nodes and these match).
-    fn combine(&self, a: f32, other: &Self, b: f32) -> Self {
-        let pair = |x: (f32, f32), y: (f32, f32)| (mix(x.0, a, y.0, b), mix(x.1, a, y.1, b));
-        // Each term with its weight and the weight's velocity, summed in
-        // `f64`.
-        let mut terms: Vec<(MovingTerm, [f64; 2])> = Vec::new();
-        let mut add = |k: f32, term: &MovingTerm| {
-            let k = f64::from(k);
-            let scaled = |w: f32| (f64::from(w) * k) as f32;
-            let weight = [f64::from(term.weight.0) * k, f64::from(term.weight.1) * k];
-            let sources = term.sources.iter().map(|(w, s)| (scaled(*w), s.clone()));
-            if let Some((existing, sum)) = terms.iter_mut().find(|(t, _)| t.node == term.node) {
-                sum[0] += weight[0];
-                sum[1] += weight[1];
-                existing.sources.extend(sources);
-            } else {
-                terms.push((
-                    MovingTerm {
-                        node: term.node.clone(),
-                        weight: (0.0, 0.0),
-                        sources: sources.collect(),
-                    },
-                    weight,
-                ));
-            }
-        };
-        for term in &self.terms {
-            add(a, term);
-        }
-        for term in &other.terms {
-            add(b, term);
-        }
-        let terms = terms
-            .into_iter()
-            .map(|(mut term, sum)| {
-                term.weight = (sum[0] as f32, sum[1] as f32);
-                term
-            })
-            .filter(|term| term.weight.0 != 0.0)
-            .collect();
-        Self {
-            px: pair(self.px, other.px),
-            fraction: pair(self.fraction, other.fraction),
-            terms,
-        }
-    }
-
-    /// Reseats `state` (made at rest from this value) with this motion:
-    /// positions kept, velocities this one's. A state whose shape does not
-    /// match (it cannot, made from the same value) is left at rest.
-    ///
-    /// Every velocity is formed first; if one is past `f32` (or not a
-    /// number), nothing is reseated and `false` is returned.
-    fn apply(&self, state: &State, leaves: &mut Leaves<'_>) -> bool {
-        let mut plan = Vec::new();
-        self.plan(state, leaves, &mut plan);
-        if !plan.iter().all(|(_, velocity)| velocity.is_finite()) {
-            return false;
-        }
-        for (leaf, velocity) in plan {
-            let position = leaves.value(leaf);
-            leaves.reseat(leaf, position, velocity, position);
-        }
-        true
-    }
-
-    /// The velocity each leaf of `state` takes, into `out`.
-    fn plan(&self, state: &State, leaves: &Leaves<'_>, out: &mut Vec<(Leaf, f32)>) {
-        out.push((state.px, self.px.1));
-        out.push((state.fraction, self.fraction.1));
-        if state.nodes.len() != self.terms.len() {
-            return;
-        }
-        for (node, term) in state.nodes.iter().zip(&self.terms) {
-            out.push((node.coefficient, term.weight.1));
-            // The operands: the weighted mean of where they came from
-            // (equal values, merged; weights of one sign in practice).
-            let total: f64 = term.sources.iter().map(|(w, _)| f64::from(*w)).sum();
-            for (o, operand) in node.operands.iter().enumerate() {
-                let mut mean = Moving::zero();
-                let mut first = true;
-                for (w, source) in &term.sources {
-                    let share = if total == 0.0 {
-                        1.0 / term.sources.len() as f32
-                    } else {
-                        (f64::from(*w) / total) as f32
-                    };
-                    let Some(theirs) = source.nodes[0].operands.get(o) else {
-                        continue;
-                    };
-                    let moving = Moving::of(theirs, leaves);
-                    mean = if first {
-                        first = false;
-                        Moving::zero().combine(0.0, &moving, share)
-                    } else {
-                        mean.combine(1.0, &moving, share)
-                    };
-                }
-                mean.plan(operand, leaves, out);
+            for mut operand in node.operands.drain(..) {
+                leaves.release(operand.px);
+                leaves.release(operand.fraction);
+                stack.append(&mut operand.nodes);
             }
         }
     }
@@ -946,7 +832,7 @@ impl Structure for LengthPercentage {
         for mut node in std::mem::take(&mut state.nodes) {
             if leaves.rests_at(node.coefficient, 0.0) {
                 leaves.release(node.coefficient);
-                for operand in node.operands {
+                for operand in node.operands.drain(..) {
                     operand.release(leaves);
                 }
             } else {
@@ -968,35 +854,19 @@ impl Structure for LengthPercentage {
         let terms = state
             .nodes
             .iter()
-            .map(|node| {
-                let operands = node
-                    .operands
-                    .iter()
-                    .map(|operand| Self::read(operand, reader));
-                let node_value = match &node.operator {
-                    Operator::Prefix(p) => Node::Prefix(p.clone()),
-                    Operator::Min => Node::Min(operands.collect()),
-                    Operator::Max => Node::Max(operands.collect()),
-                    Operator::Clamp => {
-                        let operands: Vec<Self> = operands.collect();
-                        let [low, value, high]: [Self; 3] =
-                            operands.try_into().expect("clamp has three operands");
-                        Node::Clamp(Arc::new([low, value, high]))
-                    }
-                };
-                (at(node.coefficient), node_value)
-            })
+            .map(|node| (at(node.coefficient), node.read_node(reader)))
             .collect();
         // Kept as the state holds it, zero coefficients included: a read
         // is the state's value, not a canonical form.
-        Self(Repr::Calc(Arc::new(Calc { affine, terms })))
+        Self::from_parts(affine, terms)
     }
 }
 
 impl Target for LengthPercentage {
     type Output = Self;
+    type Options = ();
 
-    fn animate(self, motion: &Motion, key: MotionKey, curve: Curve) -> Anim<Self> {
+    fn animate(self, motion: &Motion, key: MotionKey, curve: &Curve, (): ()) -> Anim<Self> {
         motion.structured(key, curve, self).0
     }
 }
@@ -1004,6 +874,7 @@ impl Target for LengthPercentage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gradient::prefix::PrefixValues;
 
     fn lp(px: f32, fraction: f32) -> LengthPercentage {
         Offset::new(px, fraction).into()
@@ -1034,6 +905,164 @@ mod tests {
         assert_eq!(c.resolve(300.0), 50.0);
         assert!(m.as_offset().is_none());
         assert!(!LengthPercentage::min([]).is_finite());
+    }
+
+    #[test]
+    fn nan_propagates_through_min_max_clamp_and_prefix() {
+        let nan = LengthPercentage::px(f32::NAN);
+        let nan_pct = LengthPercentage::fraction(f32::NAN);
+        let cases = [
+            LengthPercentage::min([]),
+            LengthPercentage::max([]),
+            LengthPercentage::min([nan.clone()]),
+            LengthPercentage::max([nan.clone()]),
+            LengthPercentage::min([lp(10.0, 0.0), nan.clone()]),
+            LengthPercentage::min([nan.clone(), lp(10.0, 0.0)]),
+            LengthPercentage::min([lp(0.0, 0.5), nan.clone()]),
+            LengthPercentage::max([lp(10.0, 0.0), nan.clone()]),
+            LengthPercentage::max([lp(0.0, 0.5), nan.clone()]),
+            LengthPercentage::min([lp(10.0, 0.0), LengthPercentage::min([])]),
+            LengthPercentage::min([lp(0.0, 0.5), LengthPercentage::min([])]),
+            LengthPercentage::max([lp(10.0, 0.0), LengthPercentage::max([])]),
+            LengthPercentage::clamp(nan.clone(), lp(15.0, 0.0), lp(20.0, 0.0)),
+            LengthPercentage::clamp(lp(10.0, 0.0), nan.clone(), lp(20.0, 0.0)),
+            LengthPercentage::clamp(lp(10.0, 0.0), lp(15.0, 0.0), nan.clone()),
+            LengthPercentage::clamp(nan_pct, lp(0.0, 0.5), lp(20.0, 0.0)),
+        ];
+        for (index, value) in cases.iter().enumerate() {
+            assert!(!value.is_finite(), "case {index} must be non-finite");
+            assert!(
+                value.resolve(100.0).is_nan(),
+                "case {index} must resolve to NaN"
+            );
+            assert!(
+                value.resolve_wide(100.0).is_nan(),
+                "case {index} must resolve_wide to NaN"
+            );
+        }
+
+        // Direct Node::resolve on raw nodes (bypassing constant folding).
+        let raw_min = Node::Min(Arc::from([lp(0.0, 0.5), nan.clone()]));
+        assert!(raw_min.resolve::<false>(100.0).is_nan());
+        assert!(raw_min.resolve::<true>(100.0).is_nan());
+        let raw_empty_min = Node::Min(Arc::from([]));
+        assert!(raw_empty_min.resolve::<false>(100.0).is_nan());
+        let raw_empty_max = Node::Max(Arc::from([]));
+        assert!(raw_empty_max.resolve::<false>(100.0).is_nan());
+        let raw_clamp = Node::Clamp(Arc::new([lp(10.0, 0.0), nan.clone(), lp(0.0, 0.5)]));
+        assert!(raw_clamp.resolve::<false>(100.0).is_nan());
+
+        // PrefixValues propagates NaN and guards out-of-bounds indices.
+        let prefix = PrefixValues::snapshot(vec![lp(10.0, 0.0), nan, lp(20.0, 0.0)]);
+        assert_eq!(prefix.maximum(0).resolve(100.0), 10.0);
+        assert!(prefix.maximum(1).resolve(100.0).is_nan());
+        assert!(prefix.maximum(2).resolve(100.0).is_nan());
+        assert!(prefix.resolve::<true>(99, 100.0).is_nan());
+        assert!(prefix.maximum(99).resolve(100.0).is_nan());
+    }
+
+    #[test]
+    fn constant_folding_collapses_same_fraction_comparisons() {
+        let m = LengthPercentage::min([lp(10.0, 0.0), lp(20.0, 0.0)]);
+        assert_eq!(m, LengthPercentage::px(10.0));
+        assert_eq!(m.as_offset(), Some(Offset::with_px(10.0)));
+        assert_eq!(m.node_count(), 0);
+
+        let m = LengthPercentage::max([lp(10.0, 0.0), lp(20.0, 0.0)]);
+        assert_eq!(m, LengthPercentage::px(20.0));
+        assert_eq!(m.node_count(), 0);
+
+        let c = LengthPercentage::clamp(lp(5.0, 0.0), lp(10.0, 0.0), lp(20.0, 0.0));
+        assert_eq!(c, LengthPercentage::px(10.0));
+        assert_eq!(c.node_count(), 0);
+
+        // MIN wins when low > high.
+        let c = LengthPercentage::clamp(lp(25.0, 0.0), lp(10.0, 0.0), lp(20.0, 0.0));
+        assert_eq!(c, LengthPercentage::px(25.0));
+        assert_eq!(c.node_count(), 0);
+
+        // Identical non-zero percentage fraction also folds without allocation.
+        let m = LengthPercentage::min([lp(10.0, 0.5), lp(20.0, 0.5)]);
+        assert_eq!(m, lp(10.0, 0.5));
+        assert_eq!(m.as_offset(), Some(Offset::new(10.0, 0.5)));
+        assert_eq!(m.node_count(), 0);
+
+        let m = LengthPercentage::max([lp(10.0, 0.5), lp(20.0, 0.5)]);
+        assert_eq!(m, lp(20.0, 0.5));
+        assert_eq!(m.node_count(), 0);
+
+        let c = LengthPercentage::clamp(lp(5.0, 0.5), lp(30.0, 0.5), lp(20.0, 0.5));
+        assert_eq!(c, lp(20.0, 0.5));
+        assert_eq!(c.node_count(), 0);
+
+        // Distinct fractions cannot fold.
+        let mixed = LengthPercentage::min([lp(10.0, 0.0), lp(20.0, 0.5)]);
+        assert!(mixed.as_offset().is_none());
+        assert_eq!(mixed.node_count(), 1);
+    }
+
+    #[test]
+    fn deeply_nested_expressions_stay_bounded_and_drop_safely() {
+        // Right at MAX_CALC_DEPTH remains finite and resolves accurately.
+        let mut at_limit = lp(100.0, 0.0);
+        for i in 1..=MAX_CALC_DEPTH {
+            at_limit = LengthPercentage::min([at_limit, lp(0.0, 1.0 + i as f32 * 0.01)]);
+        }
+        assert_eq!(usize::from(at_limit.depth()), MAX_CALC_DEPTH);
+        assert!(at_limit.is_finite());
+        assert_eq!(at_limit.resolve(50.0), 50.5);
+        drop(at_limit);
+
+        // Exceeding MAX_CALC_DEPTH collapses to NaN and stays bounded.
+        let mut deep = lp(100.0, 0.0);
+        for i in 0..10_000 {
+            deep = LengthPercentage::min([deep, lp(0.0, 0.01 * ((i % 99) + 1) as f32)]);
+        }
+        assert!(usize::from(deep.depth()) <= MAX_CALC_DEPTH);
+        assert!(!deep.is_finite());
+        assert!(deep.resolve(100.0).is_nan());
+        drop(deep);
+
+        // Directly prove Calc's iterative Drop handles arbitrarily deep chains
+        // without overflowing the stack.
+        let mut raw = lp(1.0, 0.0);
+        for _ in 0..20_000 {
+            raw = LengthPercentage(Repr::Calc(Arc::new(Calc {
+                affine: Offset::ZERO,
+                depth: 1,
+                terms: vec![(1.0, Node::Min(Arc::from([raw, lp(0.0, 0.5)])))],
+            })));
+        }
+        drop(raw);
+    }
+
+    #[test]
+    fn identically_constructed_prefix_values_compare_equal() {
+        let operands = || vec![lp(10.0, 0.0), lp(0.0, 0.5), lp(20.0, 0.25)];
+        let bound_a = PrefixValues::bound(operands()).maximum(1);
+        let bound_b = PrefixValues::bound(operands()).maximum(1);
+        assert_eq!(bound_a, bound_b);
+
+        let snap_a = PrefixValues::snapshot(operands()).maximum(2);
+        let snap_b = PrefixValues::snapshot(operands()).maximum(2);
+        assert_eq!(snap_a, snap_b);
+        assert_eq!(bound_a, PrefixValues::snapshot(operands()).maximum(1));
+
+        let different = PrefixValues::bound(vec![lp(10.0, 0.0), lp(0.0, 0.6)]).maximum(1);
+        assert_ne!(bound_a, different);
+
+        let with_nan = PrefixValues::bound(vec![lp(f32::NAN, 0.0)]).maximum(0);
+        assert_ne!(with_nan, with_nan);
+    }
+
+    #[test]
+    fn anim_conversion_and_default_work_for_length_percentage() {
+        let constant = Anim::<LengthPercentage>::from(LengthPercentage::px(10.0));
+        assert_eq!(constant.get(), LengthPercentage::px(10.0));
+        assert!(!constant.is_live());
+
+        let default = Anim::<LengthPercentage>::default();
+        assert_eq!(default.get(), LengthPercentage::ZERO);
     }
 
     /// Review round 6: an expression blended with a `t` outside `[0, 1]`
@@ -1164,8 +1193,8 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let k = key!();
             let curve = spring(0.3);
-            let _ = m.to(k, curve, lp(0.0, 0.0));
-            let handle = m.to(k, curve, lp(100.0, 0.25));
+            let _ = m.to(k, &curve, lp(0.0, 0.0));
+            let handle = m.to(k, &curve, lp(100.0, 0.25));
             let _ = clock.run(8);
             let reference = 300.0;
             let h = std::time::Duration::from_micros(500);
@@ -1174,7 +1203,7 @@ mod tests {
             now += h;
             let _ = m.tick(now);
             let here = at(&handle, reference);
-            let handle = m.to(k, curve, mixed(40.0));
+            let handle = m.to(k, &curve, mixed(40.0));
             assert_eq!(
                 at(&handle, reference),
                 here,
@@ -1207,15 +1236,15 @@ mod tests {
                 } else {
                     b.clone()
                 };
-                let (_, shared) = m.structured(k, curve, target);
+                let (_, shared) = m.structured(k, &curve, target);
                 most = most.max(shared.published.load().state.node_count());
                 let _ = clock.run(1);
             }
             let union = a.node_count() + b.node_count();
             assert!(most <= union, "{most} nodes, union {union}");
-            let (handle, _) = m.structured(k, curve, b.clone());
+            let (handle, _) = m.structured(k, &curve, b.clone());
             let _ = clock.run_until_settled();
-            let (_, shared) = m.structured(k, curve, b.clone());
+            let (_, shared) = m.structured(k, &curve, b.clone());
             assert_eq!(shared.published.load().state.node_count(), b.node_count());
             for reference in [0.0, 50.0, 300.0] {
                 assert_eq!(handle.get().resolve(reference), b.resolve(reference));
@@ -1232,12 +1261,13 @@ mod tests {
             let curve = spring(0.0);
             let mut most = 0;
             for frame in 0..240 {
-                // A new structure each frame: min() of ever more operands.
+                // A new structure each frame: min() of ever more operands with
+                // distinct fractions so it does not constant-fold away.
                 let operands = 2 + frame % 5;
                 let target = LengthPercentage::min(
-                    (0..operands).map(|i| lp(i as f32 * 3.0 + frame as f32, 0.1)),
+                    (0..operands).map(|i| lp(i as f32 * 3.0 + frame as f32, 0.1 * (i + 1) as f32)),
                 );
-                let (_, shared) = m.structured(k, curve, target);
+                let (_, shared) = m.structured(k, &curve, target);
                 most = most.max(shared.published.load().state.node_count());
                 let _ = clock.run(1);
             }
@@ -1258,9 +1288,9 @@ mod tests {
             let k = key!();
             let start = LengthPercentage::max([lp(10.0, 0.0), lp(0.0, 0.2)]) + lp(1.0, 0.1);
             let goal = LengthPercentage::max([lp(60.0, 0.0), lp(-5.0, 0.6)]) + lp(-3.0, 0.4);
-            let _ = m.to(k, curve, start);
+            let _ = m.to(k, &curve, start);
             let _ = clock.run(1);
-            let handle = m.to(k, curve, goal);
+            let handle = m.to(k, &curve, goal);
             let mut leaves = [
                 (1.0, -3.0),
                 (0.1, 0.4),
@@ -1307,22 +1337,23 @@ mod tests {
             let mut clock = FrameClock::new(&m);
             let k = key!();
             let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
-            // a: 0 → 100 px, b: 50 px → 50 px; min(a, b) follows a, then b.
+            // At reference 100 px: a moves 0 → 100 px, b stays 50% (50 px);
+            // min(a, b) follows a, then holds at b.
             let _ = m.to(
                 k,
-                curve,
-                LengthPercentage::min([lp(0.0, 0.0), lp(50.0, 0.0)]),
+                &curve,
+                LengthPercentage::min([lp(0.0, 0.0), lp(0.0, 0.5)]),
             );
             let _ = clock.run(1);
             let handle = m.to(
                 k,
-                curve,
-                LengthPercentage::min([lp(100.0, 0.0), lp(50.0, 0.0)]),
+                &curve,
+                LengthPercentage::min([lp(100.0, 0.0), lp(0.0, 0.5)]),
             );
             let mut values = Vec::new();
             for _ in 0..62 {
                 let _ = clock.run(1);
-                values.push(handle.get().resolve(0.0));
+                values.push(handle.get().resolve(100.0));
             }
             let steps: Vec<f32> = values.windows(2).map(|w| w[1] - w[0]).collect();
             let largest_jump = values
@@ -1346,19 +1377,19 @@ mod tests {
             let (ks, kl) = (key!(), key!());
             let slow = Curve::ease(crate::Easing::Linear, Duration::from_secs(10));
             let fast = Curve::ease(crate::Easing::Linear, Duration::from_millis(1));
-            let _ = m.to(ks, slow, 0.0_f32);
-            let _ = m.to(kl, slow, lp(0.0, 0.0));
+            let _ = m.to(ks, &slow, 0.0_f32);
+            let _ = m.to(kl, &slow, lp(0.0, 0.0));
             let _ = clock.run(1);
-            let scalar = m.to(ks, slow, 100.0_f32);
-            let length = m.to(kl, slow, lp(100.0, 0.0));
+            let scalar = m.to(ks, &slow, 100.0_f32);
+            let length = m.to(kl, &slow, lp(100.0, 0.0));
             let _ = clock.run(3);
             let scalar = {
                 let _ = scalar;
-                m.to(ks, fast, 100.0_f32)
+                m.to(ks, &fast, 100.0_f32)
             };
             let length = {
                 let _ = length;
-                m.to(kl, fast, lp(100.0, 0.0))
+                m.to(kl, &fast, lp(100.0, 0.0))
             };
             let _ = clock.run(3);
             assert_eq!(scalar.get(), 100.0);

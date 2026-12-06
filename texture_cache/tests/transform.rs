@@ -19,13 +19,13 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::text;
+use iced::widget::{button, column, container, row};
 use iced::{Color, Degrees, Event, Point, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{headless_tiny_skia, resample_count};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{FilterQuality, Renderer, TextureCache, cached};
-use iced_texture_cache::{button, column, container, row};
+use iced_texture_cache::{FilterQuality, Layer, Renderer, TextureCache};
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
@@ -152,7 +152,10 @@ fn stack_pointer_clip_follows_the_painted_overflow() {
         let cache = TextureCache::new();
         let view = || {
             iced_texture_cache::Stack::new()
-                .push(cached(cache.clone(), clip_button()).translate(iced::Vector::new(50.0, 0.0)))
+                .push(
+                    Layer::with_cache(cache.clone(), clip_button())
+                        .translate(iced::Vector::new(50.0, 0.0)),
+                )
                 .width(30)
                 .height(30)
                 .clip(clip)
@@ -309,8 +312,8 @@ fn dragging_a_transformed_text_selection_uses_each_event_position() {
                     .size(14)
                     .width(80);
                 let content = container(input).width(80).height(80);
-                let layer = cached(inner.clone(), content).transform(transform.clone());
-                cached(outer.clone(), layer)
+                let layer = Layer::with_cache(inner.clone(), content).transform(transform.clone());
+                Layer::with_cache(outer.clone(), layer)
                     .translate(iced::Vector::new(5.0, 0.0))
                     .transform_style(style)
             };
@@ -358,9 +361,10 @@ fn captured_selection_continues_outside_its_plane() {
                         .on_input(Message::Edited)
                         .size(14)
                         .width(50);
-                    let plane = cached(inner.clone(), container(input).width(50).height(30))
-                        .transform(transform.clone());
-                    cached(outer.clone(), plane).transform_style(style)
+                    let plane =
+                        Layer::with_cache(inner.clone(), container(input).width(50).height(30))
+                            .transform(transform.clone());
+                    Layer::with_cache(outer.clone(), plane).transform_style(style)
                 };
                 let value = drag_selection(&mut harness, view, point(22.0), point(85.0), touch);
                 assert_eq!(value, "ab", "{transform:?}, {style:?}, touch={touch}");
@@ -512,8 +516,8 @@ mod pointer_capture {
             let planes = caches
                 .iter()
                 .zip(logs)
-                .map(|(cache, log)| cached(cache.clone(), El::new(Listen(log))).into());
-            cached(outer.clone(), row(planes))
+                .map(|(cache, log)| Layer::with_cache(cache.clone(), El::new(Listen(log))).into());
+            Layer::with_cache(outer.clone(), row(planes))
                 .transform_style(Preserve3d)
                 .into()
         }
@@ -605,123 +609,6 @@ mod pointer_capture {
         );
         assert_eq!(*logs[0].borrow(), [press, movement.clone(), release]);
         assert_eq!(*logs[1].borrow(), [movement]);
-    }
-}
-
-#[test]
-fn dragging_a_reported_text_selection_uses_each_event_position() {
-    use iced_texture_cache::report::reported;
-
-    let mut upright = None;
-    for shift in [0.0, 40.0] {
-        for touch in [false, true] {
-            let mut harness = Harness::new(headless_tiny_skia());
-            let view = || {
-                let input = iced::widget::text_input("", "abcdefghijk")
-                    .on_input(Message::Edited)
-                    .size(14)
-                    .width(80);
-                reported(reported(input).translate(iced::Vector::new(shift / 2.0, 0.0)))
-                    .clip(true)
-                    .translate(iced::Vector::new(shift / 2.0, 0.0))
-            };
-            let value = drag_selection(
-                &mut harness,
-                view,
-                Point::new(8.0 + shift, 12.0),
-                Point::new(30.0 + shift, 12.0),
-                touch,
-            );
-            assert!(!value.is_empty() && value.len() < "abcdefghijk".len());
-            assert_eq!(
-                &value,
-                upright.get_or_insert_with(|| value.clone()),
-                "shift={shift}, touch={touch}"
-            );
-        }
-    }
-}
-
-#[test]
-fn reported_input_caret_moves_with_its_ancestors() {
-    use iced::Vector;
-    use iced_core::input_method::{self, InputMethod, Purpose};
-    use iced_texture_cache::report::reported;
-
-    let caret = |outer: Vector, inner: Vector| {
-        let mut renderer = headless_tiny_skia();
-        let input = iced::widget::text_input("", "abc")
-            .secure(true)
-            .size(14)
-            .width(50)
-            .on_input(Message::Edited);
-        let owner = reported(reported(input).translate(inner)).translate(outer);
-        // This reporter updates after the focused input on the same shell.
-        let sibling = reported(iced::widget::Space::new()).translate(Vector::new(40.0, 0.0));
-        let mut ui: UserInterface<'_, Message, iced::Theme, Renderer> = UserInterface::build(
-            column![owner, sibling],
-            WINDOW,
-            user_interface::Cache::default(),
-            &mut renderer,
-        );
-        let (state, _) = ui.update(
-            &[
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                Event::InputMethod(input_method::Event::Preedit("abc".into(), Some(1..2))),
-                Event::Window(window::Event::RedrawRequested(Instant::now())),
-            ],
-            mouse::Cursor::Available(Point::new(5.0, 10.0) + inner + outer),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut Vec::new(),
-        );
-        let user_interface::State::Updated {
-            input_method:
-                InputMethod::Enabled {
-                    cursor,
-                    purpose,
-                    preedit: Some(preedit),
-                },
-            ..
-        } = state
-        else {
-            panic!("expected a focused input with an active preedit, got {state:?}");
-        };
-        assert_eq!(purpose, Purpose::Secure);
-        assert_eq!(preedit.content, "abc");
-        assert_eq!(preedit.selection, Some(1..2));
-        assert_eq!(preedit.text_size, Some(iced::Pixels(14.0)));
-        cursor
-    };
-    let base = caret(Vector::ZERO, Vector::ZERO);
-    assert_eq!(base.x, 5.0);
-    let outer = Vector::new(15.5, -1.0);
-    let inner = Vector::new(9.5, 3.0);
-    assert_eq!(caret(outer, inner), base + inner + outer);
-}
-
-#[test]
-fn reported_clips_the_viewport_before_translating_it_to_the_child() {
-    use iced_texture_cache::report::reported;
-
-    for (clip, shift, visible) in [
-        (false, 40.0, true),
-        (true, 40.0, false),
-        (true, 5.0, true),
-        (false, 120.0, false),
-    ] {
-        let sensor = iced::widget::sensor(iced::widget::Space::new().width(20).height(20))
-            .on_show(|_| Message::Pressed);
-        let view = reported(reported(sensor).translate(iced::Vector::new(shift / 2.0, 0.0)))
-            .clip(clip)
-            .translate(iced::Vector::new(shift / 2.0, 0.0));
-        let mut harness = Harness::new(headless_tiny_skia());
-        let (_, messages) = harness.run(view, mouse::Cursor::Unavailable, &[]);
-        assert_eq!(
-            messages.contains(&Message::Pressed),
-            visible,
-            "clip={clip}, shift={shift}"
-        );
     }
 }
 
@@ -818,7 +705,8 @@ fn assert_a_quarter_turn_stands_the_bar_up(renderer: Renderer) {
     let cache = TextureCache::new();
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(at_20(
-        cached(cache, bar(40.0, 10.0, RED)).transform(TransformList::new().rotate(Degrees(90.0))),
+        Layer::with_cache(cache, bar(40.0, 10.0, RED))
+            .transform(TransformList::new().rotate(Degrees(90.0))),
     ));
 
     for (x, y) in [(40, 8), (40, 25), (40, 42), (37, 30), (43, 30)] {
@@ -844,7 +732,8 @@ fn assert_a_skew_slides_the_rows(renderer: Renderer) {
     let cache = TextureCache::new();
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(at_20(
-        cached(cache, bar(40.0, 20.0, RED)).transform(TransformList::new().skew_x(Degrees(45.0))),
+        Layer::with_cache(cache, bar(40.0, 20.0, RED))
+            .transform(TransformList::new().skew_x(Degrees(45.0))),
     ));
 
     // Row y = 21.5 is 8.5 above the centre (30): it spans 11.5..51.5.
@@ -860,7 +749,7 @@ fn assert_a_negative_scale_mirrors(renderer: Renderer) {
     let cache = TextureCache::new();
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(at_20(
-        cached(cache, halves(40.0)).transform(TransformList::new().scale(-1.0, 1.0)),
+        Layer::with_cache(cache, halves(40.0)).transform(TransformList::new().scale(-1.0, 1.0)),
     ));
 
     assert!(is_blue(pixel(&shot, 25, 40)), "{:?}", pixel(&shot, 25, 40));
@@ -881,7 +770,7 @@ fn partly_covered(shot: &[u8]) -> usize {
 
 fn turned_square(filter: FilterQuality) -> El<'static> {
     at_20(
-        cached(TextureCache::new(), bar(40.0, 40.0, RED))
+        Layer::with_cache(TextureCache::new(), bar(40.0, 40.0, RED))
             .filter_quality(filter)
             .transform(TransformList::new().rotate(Degrees(30.0))),
     )
@@ -920,14 +809,14 @@ fn assert_nested_transforms_compose(renderer: Renderer) {
     let mut harness = Harness::new(renderer);
     let quarter = || TransformList::new().rotate(Degrees(90.0));
     let nested = harness.frame(at_20(
-        cached(
+        Layer::with_cache(
             TextureCache::new(),
-            cached(TextureCache::new(), halves(40.0)).transform(quarter()),
+            Layer::with_cache(TextureCache::new(), halves(40.0)).transform(quarter()),
         )
         .transform(quarter()),
     ));
     let single = harness.frame(at_20(
-        cached(TextureCache::new(), halves(40.0))
+        Layer::with_cache(TextureCache::new(), halves(40.0))
             .transform(TransformList::new().rotate(Degrees(180.0))),
     ));
 
@@ -950,7 +839,7 @@ fn assert_the_pointer_follows_the_turned_picture(renderer: Renderer) {
     let cache = TextureCache::new();
     let view = || {
         at_20(
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 button(text(""))
                     .width(60.0)
@@ -979,7 +868,7 @@ fn assert_the_pointer_follows_the_turned_picture(renderer: Renderer) {
 fn assert_the_origin_is_the_pivot(renderer: Renderer) {
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(at_20(
-        cached(TextureCache::new(), bar(40.0, 10.0, RED))
+        Layer::with_cache(TextureCache::new(), bar(40.0, 10.0, RED))
             .transform(TransformList::new().rotate(Degrees(90.0)))
             .transform_origin(TransformOrigin::TOP_LEFT),
     ));
@@ -1001,7 +890,6 @@ fn assert_the_origin_is_the_pivot(renderer: Renderer) {
 /// way.
 fn assert_sub_pixel_composites_match_the_reference(renderer: fn() -> Renderer) {
     use blending::resample::{Composite, Kernel, Texture, around, invert, rotate, then, translate};
-    iced_texture_cache::testing::composition_runs(true);
     let mut texture = Texture::new(44, 44);
     texture.fill(2, 2, 22, 42, [255, 0, 0]);
     texture.fill(22, 2, 42, 42, [0, 0, 255]);
@@ -1026,7 +914,7 @@ fn assert_sub_pixel_composites_match_the_reference(renderer: fn() -> Renderer) {
             let renderer = renderer();
             let space = blending::Space::of(&renderer);
             let shot = Harness::new(renderer).frame(at_20(
-                cached(TextureCache::new(), halves(40.0))
+                Layer::with_cache(TextureCache::new(), halves(40.0))
                     .filter_quality(filter)
                     .border_radius(8.0)
                     .transform(list.clone()),
@@ -1038,18 +926,12 @@ fn assert_sub_pixel_composites_match_the_reference(renderer: fn() -> Renderer) {
                 kernel,
                 corners: Some(([20.0, 20.0, 40.0, 40.0], [8.0; 4])),
             };
-            // Finish pass RUNSON (D77/D93, runs on): exact area of the
-            // rounded box under the map (`coverage_reference`) × D83's one
-            // centre sample; the model was the centre ramps (`at`), which
-            // left a pixel the turned box touches by a sliver white.
-            let (bad, first) = blending::resample::check_exact_area(
+            let (bad, first) = blending::resample::check(
                 &shot,
                 WINDOW.width as u32,
                 space,
-                &composite,
-                around(map, 40.0, 40.0),
-                [20.0, 20.0, 40.0, 40.0],
-                8.0,
+                |x, y| composite.at(space, x, y),
+                6,
             );
             if bad > 0 {
                 failures.push(format!(
@@ -1110,7 +992,7 @@ fn a_resting_turned_layer_is_resampled_once() {
     let cache = TextureCache::new();
     let view = || {
         at_20(
-            cached(cache.clone(), bar(40.0, 10.0, RED))
+            Layer::with_cache(cache.clone(), bar(40.0, 10.0, RED))
                 .transform(TransformList::new().rotate(Degrees(20.0))),
         )
     };
@@ -1128,7 +1010,7 @@ fn a_collapsed_transform_draws_nothing_and_hits_nothing() {
     let cache = TextureCache::new();
     let view = || {
         at_20(
-            cached(
+            Layer::with_cache(
                 cache.clone(),
                 column![
                     button(text(""))
@@ -1236,10 +1118,10 @@ fn focused_ime(
             .secure(true)
             .on_input(Message::Edited)
             .width(50);
-        let inside = cached(inner_cache.clone(), input)
+        let inside = Layer::with_cache(inner_cache.clone(), input)
             .transform(inner)
             .backface_visibility(iced_texture_cache::transform::scene::BackfaceVisibility::Hidden);
-        cached(outer_cache.clone(), inside).transform(outer)
+        Layer::with_cache(outer_cache.clone(), inside).transform(outer)
     };
     harness.frame(view(TransformList::new(), TransformList::new()));
     let mouse = mouse::Cursor::Available(Point::new(5.0, 10.0));
@@ -1391,10 +1273,10 @@ fn a_native_menu_follows_its_transformed_layer_and_selects_at_its_drawn_position
                 iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
                     .padding(2)
                     .width(34);
-            let child = cached(owner.clone(), pick)
+            let child = Layer::with_cache(owner.clone(), pick)
                 .transform(inner)
                 .transform_origin(TransformOrigin::TOP_LEFT);
-            cached(parent.clone(), child)
+            Layer::with_cache(parent.clone(), child)
                 .transform(outer)
                 .transform_origin(TransformOrigin::TOP_LEFT)
                 .transform_style(TransformStyle::Preserve3d)
@@ -1438,7 +1320,7 @@ fn an_open_native_menu_disappears_and_stops_receiving_input_with_its_owner() {
         let mut h = Harness::new(headless_tiny_skia());
         let owner = TextureCache::new();
         let view = |transform, opacity| {
-            cached(
+            Layer::with_cache(
                 owner.clone(),
                 iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
                     .width(60),
@@ -1478,11 +1360,8 @@ fn a_clipped_member_drops_its_open_native_menu() {
     let view = |x| {
         let pick = iced::widget::pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
             .width(34);
-        let child = cached(owner.clone(), pick).translate(iced::Vector::new(x, 0.0));
-        cached(
-            parent.clone(),
-            iced_texture_cache::report::reported(child).clip(true),
-        )
+        let child = Layer::with_cache(owner.clone(), pick).translate(iced::Vector::new(x, 0.0));
+        Layer::with_cache(parent.clone(), iced_texture_cache::stack![child].clip(true))
     };
     h.frame(view(0.0));
     let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
@@ -1528,10 +1407,10 @@ fn a_native_menu_projects_the_pick_lists_offset_inside_ordinary_containers() {
                     .padding(2)
                     .width(20);
             let row = iced::widget::row![iced::widget::space().width(30), pick];
-            let child = cached(owner.clone(), iced::widget::container(row))
+            let child = Layer::with_cache(owner.clone(), iced::widget::container(row))
                 .transform(inner)
                 .transform_origin(TransformOrigin::TOP_LEFT);
-            cached(parent.clone(), child)
+            Layer::with_cache(parent.clone(), child)
                 .transform(outer)
                 .transform_origin(TransformOrigin::TOP_LEFT)
                 .transform_style(TransformStyle::Preserve3d)
@@ -1578,7 +1457,7 @@ fn a_scrolled_native_menu_projects_its_visible_owner_and_leaves_with_it() {
             .anchor_right()
             .width(width)
             .height(30);
-        cached(owner.clone(), scroll)
+        Layer::with_cache(owner.clone(), scroll)
             .transform(TransformList::new().scale(scale, 1.0))
             .transform_origin(TransformOrigin::TOP_LEFT)
     };
@@ -1598,7 +1477,7 @@ fn a_scrolled_native_menu_projects_its_visible_owner_and_leaves_with_it() {
     };
     assert_eq!(menu(&h.frame(view(50, 2.0))), (40..60).collect::<Vec<_>>());
     // Only the trailing spacer remains in the scroll viewport.
-    assert_eq!(menu(&h.frame(view(8, 2.0))), []);
+    assert_eq!(menu(&h.frame(view(8, 2.0))), [] as [u32; 0]);
     let point = Point::new(45.0, 35.0);
     let (_, selected) = h.run(
         view(8, 2.0),
@@ -1620,7 +1499,7 @@ fn a_native_menu_chooses_its_side_after_projecting_the_owner() {
             .padding(2)
             .width(30);
         let column = iced::widget::column![iced::widget::space().height(20), pick];
-        cached(owner.clone(), column)
+        Layer::with_cache(owner.clone(), column)
             .transform(TransformList::new().scale(1.0, scale))
             .transform_origin(TransformOrigin::TOP_LEFT)
     };
@@ -1634,4 +1513,557 @@ fn a_native_menu_chooses_its_side_after_projecting_the_owner() {
     // At y=20 iced opens below. The projected y=60 leaves room above.
     assert!(is_white(pixel(&h.frame(view(1.0)), 4, 16)));
     assert!(!is_white(pixel(&h.frame(view(3.0)), 4, 16)));
+}
+
+#[test]
+fn preserve_3d_nested_under_flat_transformed_layer_hit_tests_without_double_inverse() {
+    use iced::Vector;
+    use iced_texture_cache::transform::scene::TransformStyle::Preserve3d;
+
+    struct ResetSurfaceTiles;
+    impl Drop for ResetSurfaceTiles {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_surface_tiles(None);
+        }
+    }
+
+    // 1. Flat translated parent around a Preserve3d context.
+    // Button is 20x20 at (0, 0). Parent translates by (35, 25), so visual box is [35..55, 25..45].
+    let parent = TextureCache::new();
+    let ctx = TextureCache::new();
+    let child = TextureCache::new();
+    let view_translated = || -> El<'static> {
+        let btn = Layer::with_cache(
+            child.clone(),
+            button(bar(20.0, 20.0, RED))
+                .padding(0)
+                .on_press(Message::Pressed),
+        );
+        let context = Layer::with_cache(ctx.clone(), btn).transform_style(Preserve3d);
+        Layer::with_cache(parent.clone(), context)
+            .translate(Vector::new(35.0, 25.0))
+            .into()
+    };
+    let mut h = Harness::new(headless_tiny_skia());
+    let shot = h.frame(view_translated());
+    assert!(
+        is_red(pixel(&shot, 45, 35)),
+        "visual button must be at (45, 35)"
+    );
+    assert_eq!(
+        h.click(view_translated, Point::new(45.0, 35.0)),
+        vec![Message::Pressed],
+        "clicking visual pixel inside translated flat parent -> Preserve3d must hit"
+    );
+    assert_eq!(
+        h.click(view_translated, Point::new(10.0, 10.0)),
+        vec![],
+        "untransformed layout position must not hit"
+    );
+
+    // 2. Flat scaled & rotated parent around a Preserve3d context.
+    // 20x20 button at (20, 20) (centre (30, 30)), parent rotates 90 deg about (30, 30) and
+    // translates by (20, 10) -> visual box is [40..60, 30..50].
+    let parent2 = TextureCache::new();
+    let ctx2 = TextureCache::new();
+    let child2 = TextureCache::new();
+    let view_rot_scale = || -> El<'static> {
+        let btn = Layer::with_cache(
+            child2.clone(),
+            button(bar(20.0, 20.0, RED))
+                .padding(0)
+                .on_press(Message::Pressed),
+        );
+        let context =
+            Layer::with_cache(ctx2.clone(), container(btn).padding(20)).transform_style(Preserve3d);
+        Layer::with_cache(parent2.clone(), context)
+            .translate(Vector::new(20.0, 10.0))
+            .transform(TransformList::new().scale(1.5, 1.5).rotate(Degrees(90.0)))
+            .into()
+    };
+    let mut h2 = Harness::new(headless_tiny_skia());
+    let shot2 = h2.frame(view_rot_scale());
+    // Find a red pixel on screen and confirm clicking it hits.
+    let red_px = (0..WINDOW.height as u32)
+        .flat_map(|y| (0..WINDOW.width as u32).map(move |x| (x, y)))
+        .find(|&(x, y)| is_red(pixel(&shot2, x, y)))
+        .expect("scaled+rotated 3D button must be visible");
+    assert_eq!(
+        h2.click(
+            view_rot_scale,
+            Point::new(red_px.0 as f32 + 0.5, red_px.1 as f32 + 0.5),
+        ),
+        vec![Message::Pressed],
+        "clicking drawn red pixel under scaled+rotated flat parent -> Preserve3d must hit"
+    );
+
+    // 3. Preserve3d inside a surface-tiled grouped layer: button sits beyond tile 0 (x=60, y=40).
+    iced_texture_cache::testing::force_surface_tiles(Some(32));
+    let _reset = ResetSurfaceTiles;
+    let grp = TextureCache::new();
+    let ctx3 = TextureCache::new();
+    let child3 = TextureCache::new();
+    let view_tiled = || -> El<'static> {
+        let btn = Layer::with_cache(
+            child3.clone(),
+            button(bar(20.0, 20.0, RED))
+                .padding(0)
+                .on_press(Message::Pressed),
+        );
+        let positioned = container(btn).padding(iced::Padding {
+            top: 40.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 60.0,
+        });
+        let context = Layer::with_cache(ctx3.clone(), positioned).transform_style(Preserve3d);
+        Layer::with_cache(grp.clone(), context).opacity(0.9).into()
+    };
+    let mut h3 = Harness::new(headless_tiny_skia());
+    let _ = h3.frame(view_tiled());
+    assert_eq!(
+        h3.click(view_tiled, Point::new(70.0, 50.0)),
+        vec![Message::Pressed],
+        "clicking a 3D context button in a later surface tile must hit"
+    );
+}
+
+#[test]
+fn translated_and_scaled_layer_passes_local_viewport_to_children() {
+    use iced::Vector;
+    use iced::widget::scrollable;
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    use iced_texture_cache::Stack;
+
+    // 1. Translated Layer: inside a horizontal Scrollable (viewport [0..100]),
+    // `wide_row` is laid out at 150px wide so `clipped` sits at layout x = 120..150
+    // (completely outside the 100px viewport!). Translating the Layer by (-110, 10)
+    // places it visually at x = 10..40, y = 10..40. Without inverse-projecting
+    // `viewport`, the inner clipping Stack intersects [120..150] with [0..100] ->
+    // empty and rejects every click and hover!
+    let cache = TextureCache::new();
+    let view_translated = || -> El<'static> {
+        let btn = button(bar(30.0, 30.0, RED))
+            .padding(0)
+            .on_press(Message::Pressed);
+        let clipped = Stack::new().push(btn).clip(true);
+        let wide_row = row![bar(120.0, 30.0, Color::WHITE), clipped];
+        let layer = Layer::with_cache(cache.clone(), wide_row).translate(Vector::new(-110.0, 10.0));
+        scrollable(layer)
+            .direction(Direction::Horizontal(Scrollbar::hidden()))
+            .width(100)
+            .height(80)
+            .into()
+    };
+    let mut h = Harness::new(headless_tiny_skia());
+    let shot = h.frame(view_translated());
+    assert!(
+        is_red(pixel(&shot, 25, 25)),
+        "translated button must draw at (25, 25), got {:?}",
+        pixel(&shot, 25, 25)
+    );
+    let _ = h.run(
+        view_translated(),
+        mouse::Cursor::Available(Point::new(25.0, 25.0)),
+        &[Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(25.0, 25.0),
+        })],
+    );
+    assert_eq!(
+        h.interaction,
+        mouse::Interaction::Pointer,
+        "mouse_interaction must receive local-space viewport under translation"
+    );
+    assert_eq!(
+        h.click(view_translated, Point::new(25.0, 25.0)),
+        vec![Message::Pressed],
+        "update must receive local-space viewport under translation"
+    );
+
+    // 2. Scaled Layer: layout x = 120..160 (outside 100px window viewport), scaled by 0.5 about
+    // TOP_LEFT -> visual x = 60..80, y = 0..20!
+    let cache2 = TextureCache::new();
+    let view_scaled = || -> El<'static> {
+        let btn = button(bar(40.0, 40.0, RED))
+            .padding(0)
+            .on_press(Message::Pressed);
+        let clipped = Stack::new().push(btn).clip(true);
+        let wide_row = row![bar(120.0, 40.0, Color::WHITE), clipped];
+        let layer = Layer::with_cache(cache2.clone(), wide_row)
+            .transform(TransformList::new().scale(0.5, 0.5))
+            .transform_origin(TransformOrigin::TOP_LEFT);
+        scrollable(layer)
+            .direction(Direction::Horizontal(Scrollbar::hidden()))
+            .width(100)
+            .height(80)
+            .into()
+    };
+    let mut h2 = Harness::new(headless_tiny_skia());
+    let shot2 = h2.frame(view_scaled());
+    assert!(
+        is_red(pixel(&shot2, 70, 10)),
+        "scaled button must draw at (70, 10), got {:?}",
+        pixel(&shot2, 70, 10)
+    );
+    let _ = h2.run(
+        view_scaled(),
+        mouse::Cursor::Available(Point::new(70.0, 10.0)),
+        &[Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(70.0, 10.0),
+        })],
+    );
+    assert_eq!(
+        h2.interaction,
+        mouse::Interaction::Pointer,
+        "mouse_interaction must receive local-space viewport under scale"
+    );
+    assert_eq!(
+        h2.click(view_scaled, Point::new(70.0, 10.0)),
+        vec![Message::Pressed],
+        "update must receive local-space viewport under scale"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn flat_morphed_and_perspective_layers_maintain_drag_capture_across_crop_and_horizon() {
+    use iced_core::{Clipboard, Layout, Length, Shell, Widget, layout, widget::Tree};
+    use iced_texture_cache::Morph;
+    use std::cell::RefCell;
+
+    struct DragLog<'a>(&'a RefCell<Vec<Event>>);
+    impl Widget<Message, iced::Theme, Renderer> for DragLog<'_> {
+        fn size(&self) -> Size<Length> {
+            Size::new(60.into(), 60.into())
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(60.0, 60.0))
+        }
+        fn update(
+            &mut self,
+            _: &mut Tree,
+            event: &Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            _: &Rectangle,
+        ) {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    if cursor.is_over(layout.bounds()) =>
+                {
+                    shell.capture_event();
+                    self.0.borrow_mut().push(event.clone());
+                }
+                Event::Mouse(
+                    mouse::Event::CursorMoved { .. }
+                    | mouse::Event::ButtonReleased(_)
+                    | mouse::Event::CursorLeft,
+                ) => {
+                    self.0.borrow_mut().push(event.clone());
+                }
+                _ => {}
+            }
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &iced::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    // (a) Morphed flat Layer: press inside morph frame [10..40, 10..40], drag far outside crop.
+    let log = RefCell::new(Vec::new());
+    let cache = TextureCache::new();
+    let morph = Morph {
+        target: Rectangle::new(Point::new(10.0, 10.0), Size::new(30.0, 30.0)),
+        radius: 0.0,
+        target_radius: 0.0,
+    };
+    let view = || -> El<'_> {
+        Layer::with_cache(cache.clone(), El::new(DragLog(&log)))
+            .morph(0.0, morph)
+            .into()
+    };
+    let mut h = Harness::new(headless_tiny_skia());
+    let _ = h.frame(view());
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let outside_pos = Point::new(85.0, 70.0);
+    let drag_out = Event::Mouse(mouse::Event::CursorMoved {
+        position: outside_pos,
+    });
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let _ = h.run(
+        view(),
+        mouse::Cursor::Available(Point::new(25.0, 25.0)),
+        std::slice::from_ref(&press),
+    );
+    log.borrow_mut().clear();
+    let _ = h.run(
+        view(),
+        mouse::Cursor::Available(outside_pos),
+        &[drag_out.clone(), release.clone()],
+    );
+    let events = log.borrow().clone();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Mouse(mouse::Event::CursorMoved { .. }))),
+        "dragging outside morph crop must keep delivering CursorMoved: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Mouse(mouse::Event::CursorLeft))),
+        "dragging outside morph crop must never fabricate CursorLeft: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+        )),
+        "release outside morph crop must still reach capturing widget: {events:?}"
+    );
+
+    // (b) Perspective flat Layer: drag past the horizon (`w <= 0`) must not fabricate CursorLeft.
+    let log_p = RefCell::new(Vec::new());
+    let cache_p = TextureCache::new();
+    let tilt = TransformList::new()
+        .perspective(40.0)
+        .rotate_y(Degrees(65.0));
+    let view_p = || -> El<'_> {
+        Layer::with_cache(cache_p.clone(), El::new(DragLog(&log_p)))
+            .transform(tilt.clone())
+            .into()
+    };
+    let mut hp = Harness::new(headless_tiny_skia());
+    let _ = hp.frame(view_p());
+    let _ = hp.run(
+        view_p(),
+        mouse::Cursor::Available(Point::new(30.0, 30.0)),
+        std::slice::from_ref(&press),
+    );
+    log_p.borrow_mut().clear();
+    // Point far past the perspective horizon on the right.
+    let past_horizon = Point::new(500.0, 30.0);
+    let _ = hp.run(
+        view_p(),
+        mouse::Cursor::Available(past_horizon),
+        &[
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: past_horizon,
+            }),
+            release,
+        ],
+    );
+    let events_p = log_p.borrow().clone();
+    assert!(
+        events_p
+            .iter()
+            .any(|e| matches!(e, Event::Mouse(mouse::Event::CursorMoved { .. }))),
+        "dragging past perspective horizon must keep delivering CursorMoved: {events_p:?}"
+    );
+    assert!(
+        !events_p
+            .iter()
+            .any(|e| matches!(e, Event::Mouse(mouse::Event::CursorLeft))),
+        "dragging past perspective horizon must not fabricate CursorLeft: {events_p:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn context_gates_wheel_scrolled_and_button_released_to_hit_plane_and_blurs_occluded_input() {
+    use iced::keyboard::{self, Key};
+    use iced_core::{Clipboard, Layout, Length, Shell, Widget, layout, widget::Tree};
+    use iced_texture_cache::Stack;
+    use iced_texture_cache::transform::scene::TransformStyle::Preserve3d;
+    use std::cell::RefCell;
+
+    struct EventLog<'a>(&'a RefCell<Vec<Event>>);
+    impl Widget<Message, iced::Theme, Renderer> for EventLog<'_> {
+        fn size(&self) -> Size<Length> {
+            Size::new(50.into(), 50.into())
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(50.0, 50.0))
+        }
+        fn update(
+            &mut self,
+            _: &mut Tree,
+            event: &Event,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            _: &mut Shell<'_, Message>,
+            _: &Rectangle,
+        ) {
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::WheelScrolled { .. } | mouse::Event::ButtonReleased(_))
+            ) {
+                self.0.borrow_mut().push(event.clone());
+            }
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &iced::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    let back_log = RefCell::new(Vec::new());
+    let front_log = RefCell::new(Vec::new());
+    let outer = TextureCache::new();
+    let back_cache = TextureCache::new();
+    let front_cache = TextureCache::new();
+    let view = || -> El<'_> {
+        let back = Layer::with_cache(back_cache.clone(), El::new(EventLog(&back_log)))
+            .transform(TransformList::new().translate_z(-20.0));
+        let front = Layer::with_cache(front_cache.clone(), El::new(EventLog(&front_log)))
+            .transform(TransformList::new().translate_z(20.0));
+        Layer::with_cache(outer.clone(), Stack::new().push(back).push(front))
+            .transform_style(Preserve3d)
+            .into()
+    };
+    let mut h = Harness::new(headless_tiny_skia());
+    let _ = h.frame(view());
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let _ = h.run(
+        view(),
+        mouse::Cursor::Available(Point::new(25.0, 25.0)),
+        &[wheel.clone(), release.clone()],
+    );
+    assert_eq!(*front_log.borrow(), vec![wheel, release]);
+    assert!(
+        back_log.borrow().is_empty(),
+        "occluded back plane must NOT receive WheelScrolled or ButtonReleased: {:?}",
+        back_log.borrow()
+    );
+
+    // Click-outside-to-blur still works on a TextInput inside a sibling plane in a 3D context.
+    let outer2 = TextureCache::new();
+    let left_cache = TextureCache::new();
+    let right_cache = TextureCache::new();
+    let view_blur = || -> El<'static> {
+        let input = iced::widget::text_input("", "abc")
+            .on_input(Message::Edited)
+            .size(14)
+            .width(40);
+        let left = Layer::with_cache(left_cache.clone(), input);
+        let right = Layer::with_cache(
+            right_cache.clone(),
+            button(bar(40.0, 30.0, RED))
+                .padding(0)
+                .on_press(Message::Pressed),
+        );
+        Layer::with_cache(outer2.clone(), row![left, right])
+            .transform_style(Preserve3d)
+            .into()
+    };
+    let mut hb = Harness::new(headless_tiny_skia());
+    let _ = hb.frame(view_blur());
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let type_x = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Character("x".into()),
+        modified_key: Key::Character("x".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: Some("x".into()),
+        repeat: false,
+    });
+    // Focus TextInput on left plane.
+    let _ = hb.run(
+        view_blur(),
+        mouse::Cursor::Available(Point::new(10.0, 10.0)),
+        std::slice::from_ref(&press),
+    );
+    // Click right plane -> blurs left TextInput.
+    let _ = hb.run(
+        view_blur(),
+        mouse::Cursor::Available(Point::new(60.0, 10.0)),
+        std::slice::from_ref(&press),
+    );
+    let (_, edits) = hb.run(
+        view_blur(),
+        mouse::Cursor::Available(Point::new(60.0, 10.0)),
+        std::slice::from_ref(&type_x),
+    );
+    assert!(
+        edits.is_empty(),
+        "clicking sibling 3D plane must blur TextInput: {edits:?}"
+    );
+}
+
+#[test]
+fn clip_contacts_blurs_focused_text_input_on_outside_click() {
+    use iced::keyboard::{self, Key};
+    use iced_texture_cache::{ContentStack, Pager, Stack};
+
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let type_z = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Character("z".into()),
+        modified_key: Key::Character("z".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyZ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: Some("z".into()),
+        repeat: false,
+    });
+
+    for kind in 0..3 {
+        let view = || -> El<'static> {
+            let input = iced::widget::text_input("", "hi")
+                .on_input(Message::Edited)
+                .size(14)
+                .width(40);
+            match kind {
+                0 => Stack::new().push(input).width(40).clip(true).into(),
+                1 => Pager::new([input]).width(40).into(),
+                _ => ContentStack::new([input]).width(40).into(),
+            }
+        };
+        let mut h = Harness::new(headless_tiny_skia());
+        let _ = h.frame(view());
+        // Focus inside [0..40].
+        let _ = h.run(
+            view(),
+            mouse::Cursor::Available(Point::new(10.0, 10.0)),
+            std::slice::from_ref(&press),
+        );
+        // Click outside clip at x = 80 -> must blur TextInput.
+        let _ = h.run(
+            view(),
+            mouse::Cursor::Available(Point::new(80.0, 10.0)),
+            std::slice::from_ref(&press),
+        );
+        let (_, edits) = h.run(
+            view(),
+            mouse::Cursor::Available(Point::new(80.0, 10.0)),
+            std::slice::from_ref(&type_z),
+        );
+        assert!(
+            edits.is_empty(),
+            "outside click on container kind={kind} must blur TextInput, got {edits:?}"
+        );
+    }
 }

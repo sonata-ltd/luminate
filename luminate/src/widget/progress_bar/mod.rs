@@ -150,7 +150,7 @@ impl<'a, Theme: Catalog> ProgressBar<'a, Theme> {
         state.retarget(
             fraction(&self.range, self.value),
             motion,
-            self.smoothing_curve,
+            &self.smoothing_curve,
         );
     }
 
@@ -204,7 +204,7 @@ impl State {
         }
     }
 
-    fn retarget(&mut self, target: f32, motion: Option<&Motion>, curve: Curve) {
+    fn retarget(&mut self, target: f32, motion: Option<&Motion>, curve: &Curve) {
         if let Some(motion) = motion {
             if !self.smoothing {
                 // A fresh track starts at the received value, including when
@@ -417,25 +417,25 @@ mod tests {
         let motion = Motion::new();
         let mut clock = FrameClock::new(&motion);
         let mut state = State::new();
-        state.retarget(0.3, Some(&motion), curves::QUICK);
+        state.retarget(0.3, Some(&motion), &curves::QUICK);
         assert_eq!(state.progress.get(), 0.3);
         let _ = clock.run(1);
-        state.retarget(0.6, Some(&motion), curves::QUICK);
+        state.retarget(0.6, Some(&motion), &curves::QUICK);
         assert_eq!(state.progress.get(), 0.3);
         let _ = clock.run(4);
         let halfway = state.progress.get();
         assert!(halfway > 0.3 && halfway < 0.6, "{halfway}");
 
         // An unchanged rebuild must not restart the spring.
-        state.retarget(0.6, Some(&motion), curves::QUICK);
+        state.retarget(0.6, Some(&motion), &curves::QUICK);
         assert_eq!(state.progress.get(), halfway);
         // An update before settling starts from the currently painted value.
-        state.retarget(0.9, Some(&motion), curves::QUICK);
+        state.retarget(0.9, Some(&motion), &curves::QUICK);
         assert_eq!(state.progress.get(), halfway);
         let _ = clock.run(30);
         assert!((state.progress.get() - 0.9).abs() < 0.001);
 
-        state.retarget(0.1, Some(&motion), curves::QUICK);
+        state.retarget(0.1, Some(&motion), &curves::QUICK);
         let _ = clock.run(4);
         assert!(state.progress.get() > 0.1 && state.progress.get() < 0.9);
         let _ = clock.run_until_settled();
@@ -451,18 +451,18 @@ mod tests {
             std::time::Duration::from_secs(1),
         );
         let mut state = State::new();
-        state.retarget(0.3, Some(&motion), curve);
+        state.retarget(0.3, Some(&motion), &curve);
         let _ = clock.run(1);
-        state.retarget(0.6, Some(&motion), curve);
+        state.retarget(0.6, Some(&motion), &curve);
         let _ = clock.run(16);
         assert!((state.progress.get() - 0.375).abs() < 0.01);
 
-        state.retarget(0.8, None, curve);
+        state.retarget(0.8, None, &curve);
         assert_eq!(state.progress.get(), 0.8);
         // Enabling again must not revive the previous track at its old value.
-        state.retarget(0.8, Some(&motion), curve);
+        state.retarget(0.8, Some(&motion), &curve);
         assert_eq!(state.progress.get(), 0.8);
-        state.retarget(0.0, Some(&motion), curve);
+        state.retarget(0.0, Some(&motion), &curve);
         let _ = clock.run_until_settled();
         assert_eq!(state.progress.get(), 0.0);
     }

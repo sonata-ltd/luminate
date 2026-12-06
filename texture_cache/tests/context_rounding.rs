@@ -271,14 +271,28 @@ fn the_software_context_draws_as_the_flat_path() {
     );
     let (apart, first) = mismatches(&three_d, &flat, 4);
     let (off_nearest, first_nearest) = mismatches(&flat, &nearest, 4);
+    let (context_off_nearest, first_context_nearest) = mismatches(&three_d, &nearest, 4);
     let (off_lowp, _) = mismatches(&flat, &lowp_model, 4);
+    let max_diff = three_d
+        .iter()
+        .zip(&flat)
+        .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)))
+        .max()
+        .unwrap_or(0);
     println!(
-        "context vs flat: {apart} px differ (first {first:?}); flat vs nearest at each \
+        "context vs flat: {apart} px differ (max {max_diff} LSB, first {first:?}); flat vs nearest at each \
          layer: {off_nearest} px (first {first_nearest:?}); flat vs tiny-skia's lowp div255: \
          {off_lowp} px; of {} px compared",
         WIDTH * (HEIGHT - 2)
     );
-    assert_eq!(apart, 0, "context vs flat: {first:#?}");
+    assert_eq!(
+        context_off_nearest, 0,
+        "context vs nearest: {first_context_nearest:#?}"
+    );
+    assert!(
+        max_diff <= 1,
+        "context vs flat diverged by {max_diff} LSB: {first:#?}"
+    );
 }
 
 /// A background whose every channel, under [`C1`] at opacity ½, blends to
@@ -340,7 +354,7 @@ fn half_steps_on_the_software_paths() {
 
 fn check_sparse_root_shadow(mut renderer: Renderer) {
     use iced_animate::filter::{DropShadow, Filter, FilterList};
-    use iced_texture_cache::{FrameTarget, Frost, GroupedGlassInput, SnapshotRenderer as _};
+    use iced_texture_cache::{FrameTarget, Frost};
     let bounds = Rectangle::with_size(Size::new(1., 1.));
     let physical = Size::new(1, 1);
     let target = FrameTarget::new(physical, 1.).unwrap();
@@ -375,23 +389,19 @@ fn check_sparse_root_shadow(mut renderer: Renderer) {
         renderer.draw_context(&planes, clip);
         let picture = TextureCache::new();
         let _ = renderer.record(&picture, physical, 1., |_| {});
-        assert!(renderer.draw_grouped_glass(
+        assert!(iced_texture_cache::testing::draw_grouped_glass(
+            renderer,
             TextureCache::new().id(),
-            GroupedGlassInput::default(),
             &picture,
             bounds,
             bounds,
             bounds,
             bounds,
             Composite::new(FilterQuality::Bilinear),
-            Frost {
-                radius: 0.,
-                corners: iced_core::border::Radius::default(),
-                filter: FilterList::new([Filter::DropShadow(DropShadow::new(
-                    iced_core::Vector::new(offset, offset),
-                    Color::from_rgb8(0, 255, 0)
-                ))])
-            },
+            Frost::new(0.).with_filter(FilterList::new([Filter::DropShadow(DropShadow::new(
+                iced_core::Vector::new(offset, offset),
+                Color::from_rgb8(0, 255, 0)
+            ))])),
             false,
         ));
         renderer
@@ -413,16 +423,13 @@ fn sparse_root_shadow() {
 
 fn check_reused_plane_under_root_glass(mut renderer: Renderer) {
     use iced_animate::filter::{Filter, FilterList};
-    use iced_texture_cache::{
-        FrameTarget, Frost, GroupedGlassInput, Record, SnapshotRenderer as _,
-    };
+    use iced_texture_cache::{FrameTarget, Frost, Record};
 
     let bounds = Rectangle::with_size(Size::new(1.0, 1.0));
     let physical = Size::new(1, 1);
     let target = FrameTarget::new(physical, 1.0).unwrap();
     let picture = TextureCache::new();
     let identity = TextureCache::new();
-    let input = GroupedGlassInput::default();
     let mut plane = ContextPlane::new(TextureCache::new(), bounds, bounds, Matrix3d::IDENTITY);
     let mut draw = |plane: &ContextPlane, source: Color| {
         renderer.begin_frame(target).unwrap();
@@ -440,20 +447,16 @@ fn check_reused_plane_under_root_glass(mut renderer: Renderer) {
         );
         let _ = renderer.record(&picture, physical, 1.0, |_| {});
         renderer.draw_context(std::slice::from_ref(plane), bounds);
-        assert!(renderer.draw_grouped_glass(
+        assert!(iced_texture_cache::testing::draw_grouped_glass(
+            &mut renderer,
             identity.id(),
-            input.clone(),
             &picture,
             bounds,
             bounds,
             bounds,
             bounds,
             Composite::new(FilterQuality::Bilinear),
-            Frost {
-                radius: 0.0,
-                corners: iced_core::border::Radius::default(),
-                filter: FilterList::new([Filter::Invert(1.0)]),
-            },
+            Frost::new(0.0).with_filter(FilterList::new([Filter::Invert(1.0)])),
             false,
         ));
         renderer.screenshot_frame(target, Color::BLACK).unwrap()

@@ -306,12 +306,30 @@ where
     }
 }
 
-/// The single child of an [`ErrorBubble`] layout.
-fn child_layout(layout: Layout<'_>) -> Layout<'_> {
-    layout
-        .children()
-        .next()
-        .expect("ErrorBubble layout has exactly one child")
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_limit(value: f32) -> f32 {
+    if value.is_nan() { 0.0 } else { value.max(0.0) }
+}
+
+fn sanitize_padding(padding: Padding) -> Padding {
+    Padding {
+        top: sanitize_non_negative(padding.top),
+        right: sanitize_non_negative(padding.right),
+        bottom: sanitize_non_negative(padding.bottom),
+        left: sanitize_non_negative(padding.left),
+    }
+}
+
+/// The single child of an [`ErrorBubble`] layout, if present.
+fn child_layout(layout: Layout<'_>) -> Option<Layout<'_>> {
+    layout.children().next()
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -344,10 +362,13 @@ where
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &Limits) -> Node {
+        let Some(child_tree) = tree.children.first_mut() else {
+            return Node::new(Size::ZERO);
+        };
         let child = self
             .child
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits);
+            .layout(child_tree, renderer, limits);
 
         Node::with_children(child.size(), vec![child])
     }
@@ -362,15 +383,12 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.child.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            child_layout(layout),
-            cursor,
-            viewport,
-        );
+        let (Some(child_tree), Some(child)) = (tree.children.first(), child_layout(layout)) else {
+            return;
+        };
+        self.child
+            .as_widget()
+            .draw(child_tree, renderer, theme, style, child, cursor, viewport);
     }
 
     fn update(
@@ -384,15 +402,12 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let (Some(child_tree), Some(child)) = (tree.children.first_mut(), child_layout(layout))
+        else {
+            return;
+        };
         self.child.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            child_layout(layout),
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
+            child_tree, event, child, cursor, renderer, clipboard, shell, viewport,
         );
     }
 
@@ -403,12 +418,13 @@ where
         renderer: &Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        self.child.as_widget_mut().operate(
-            &mut tree.children[0],
-            child_layout(layout),
-            renderer,
-            operation,
-        );
+        let (Some(child_tree), Some(child)) = (tree.children.first_mut(), child_layout(layout))
+        else {
+            return;
+        };
+        self.child
+            .as_widget_mut()
+            .operate(child_tree, child, renderer, operation);
     }
 
     fn mouse_interaction(
@@ -419,13 +435,12 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.child.as_widget().mouse_interaction(
-            &tree.children[0],
-            child_layout(layout),
-            cursor,
-            viewport,
-            renderer,
-        )
+        let (Some(child_tree), Some(child)) = (tree.children.first(), child_layout(layout)) else {
+            return mouse::Interaction::default();
+        };
+        self.child
+            .as_widget()
+            .mouse_interaction(child_tree, child, cursor, viewport, renderer)
     }
 
     fn overlay<'b>(
@@ -442,13 +457,15 @@ where
             state, children, ..
         } = tree;
 
-        let child_overlay = self.child.as_widget_mut().overlay(
-            &mut children[0],
-            child_layout(layout),
-            renderer,
-            viewport,
-            translation,
-        );
+        let child_overlay = if let (Some(child_tree), Some(child)) =
+            (children.first_mut(), child_layout(layout))
+        {
+            self.child
+                .as_widget_mut()
+                .overlay(child_tree, child, renderer, viewport, translation)
+        } else {
+            None
+        };
 
         let Some(text) = self.message.as_deref() else {
             return child_overlay;
@@ -488,10 +505,16 @@ where
     Renderer: text::Renderer<Font = Font> + svg::Renderer,
 {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> Node {
+        let safe_bounds = Size::new(sanitize_limit(bounds.width), sanitize_limit(bounds.height));
+        let padding = sanitize_padding(self.metrics.padding);
+        let max_width = sanitize_non_negative(self.metrics.max_width);
+
         // The cap applies to the bubble, so the padding comes off after it.
-        let limits = Limits::new(Size::ZERO, bounds)
-            .max_width(self.metrics.max_width)
-            .shrink(self.metrics.padding);
+        let inner_max = Size::new(
+            (safe_bounds.width.min(max_width) - padding.x()).max(0.0),
+            (safe_bounds.height - padding.y()).max(0.0),
+        );
+        let limits = Limits::new(Size::ZERO, inner_max);
 
         widget::text::layout(
             &mut self.state.paragraph,
@@ -513,17 +536,17 @@ where
 
         let text_size = self.state.paragraph.raw().min_bounds();
         let bubble_size = Size::new(
-            text_size.width + self.metrics.padding.x(),
-            text_size.height + self.metrics.padding.y(),
+            text_size.width + padding.x(),
+            text_size.height + padding.y(),
         );
 
-        self.state.geometry = Some(place(self.anchor, bubble_size, bounds, &self.metrics));
+        self.state.geometry = Some(place(self.anchor, bubble_size, safe_bounds, &self.metrics));
 
         // iced clips an overlay to its node, and the arrow hangs outside the
         // bubble: the node covers the whole viewport (as a `Group` does) and
         // `draw` takes the bubble rectangle from the stored geometry. The
         // bubble never reports a mouse interaction, so it captures nothing.
-        Node::new(bounds)
+        Node::new(safe_bounds)
     }
 
     fn draw(
@@ -592,12 +615,12 @@ where
             arrow.expand(1.0),
         );
 
-        let padding = self.metrics.padding;
+        let padding = sanitize_padding(self.metrics.padding);
         let text_bounds = Rectangle {
             x: bubble.x + padding.left,
             y: bubble.y + padding.top,
-            width: bubble.width - padding.x(),
-            height: bubble.height - padding.y(),
+            width: (bubble.width - padding.x()).max(0.0),
+            height: (bubble.height - padding.y()).max(0.0),
         };
         widget::text::draw(
             renderer,
@@ -805,7 +828,7 @@ mod tests {
     #[test]
     fn the_arrow_is_painted_outside_the_bubble() {
         use iced::widget::Space;
-        use iced_texture_cache::container;
+        use iced::widget::container;
 
         // A 200 × 40 anchor at (0, 100): the bubble goes above it.
         let root: iced::Element<'_, (), iced::Theme, crate::Renderer> = container(error_bubble(
@@ -848,9 +871,9 @@ mod tests {
 
     #[test]
     fn the_child_overlay_survives_a_shown_bubble() {
+        use iced::widget::container;
         use iced::widget::pick_list;
         use iced_test::Simulator;
-        use iced_texture_cache::container;
 
         #[derive(Debug, Clone, PartialEq)]
         enum Message {

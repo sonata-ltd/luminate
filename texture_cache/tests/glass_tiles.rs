@@ -18,12 +18,12 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, space};
+use iced::widget::{container, scrollable};
 use iced::{Color, Event, Point, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
-use iced_texture_cache::{Renderer, TextureCache, cached, frosted};
-use iced_texture_cache::{container, scrollable};
+use iced_texture_cache::{Layer, Renderer, TextureCache, frosted};
 
 const WINDOW: Size = Size::new(1300.0, 80.0);
 
@@ -76,14 +76,10 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Pattern {
 }
 
 fn scene(source: &TextureCache) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     stack![
         container(
-            scrollable(cached(
+            scrollable(Layer::with_cache(
                 source.clone(),
                 canvas(Pattern).width(4000.0).height(80.0)
             ))

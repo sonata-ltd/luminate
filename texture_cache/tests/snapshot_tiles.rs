@@ -36,6 +36,7 @@ use iced::time::Instant;
 #[cfg(feature = "canvas")]
 use iced::widget::canvas;
 use iced::widget::space;
+use iced::widget::{container, scrollable};
 use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
 #[cfg(feature = "wgpu")]
 use iced_animate::filter::DropShadow;
@@ -47,25 +48,16 @@ use iced_texture_cache::effect::{Backdrop, BackdropEdge};
 use iced_texture_cache::testing::{SnapshotTiling, headless_tiny_skia, snapshot_tiling};
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{
-    FilterQuality, FrameTarget, Renderer, TextureCache, TextureRenderer as _, cached, container,
-    layer, scrollable,
+    FilterQuality, FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _, layer,
 };
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-struct CompositionRuns(bool);
+struct CompositionRuns;
 
 impl CompositionRuns {
-    fn new(enabled: bool) -> Self {
-        let previous = iced_texture_cache::testing::composition_runs_enabled();
-        iced_texture_cache::testing::composition_runs(enabled);
-        Self(previous)
-    }
-}
-
-impl Drop for CompositionRuns {
-    fn drop(&mut self) {
-        iced_texture_cache::testing::composition_runs(self.0);
+    fn new(_enabled: bool) -> Self {
+        Self
     }
 }
 
@@ -187,7 +179,7 @@ impl Caches {
 /// A member: `content` in `cache`, moved by `(x, y)` from the source's
 /// corner.
 fn member(cache: &TextureCache, x: f32, y: f32, content: El<'static>) -> El<'static> {
-    cached(cache.clone(), content)
+    Layer::with_cache(cache.clone(), content)
         .transform(TransformList::new().translate(x, y))
         .transform_origin(TransformOrigin::TOP_LEFT)
         .filter_quality(FilterQuality::Bilinear)
@@ -224,7 +216,7 @@ fn source(caches: &Caches, frame: usize) -> El<'static> {
     // reaching into column 1, changing colour on frame 7.
     let blurred = either(frame < 7, rgb(250, 120, 0), rgb(0, 90, 250));
     members.push(
-        cached(m[5].clone(), block(30.0, 30.0, blurred))
+        Layer::with_cache(m[5].clone(), block(30.0, 30.0, blurred))
             .filter(FilterList::new([Filter::Blur(Length::px(5.0))]))
             .transform(TransformList::new().translate(93.0, 200.0))
             .transform_origin(TransformOrigin::TOP_LEFT)
@@ -234,7 +226,7 @@ fn source(caches: &Caches, frame: usize) -> El<'static> {
     // Changing colour in place on frame 2.
     let still = either(frame < 2, rgb(90, 90, 0), rgb(0, 90, 90));
     members.push(member(&m[6], 300.0, 30.0, block(25.0, 25.0, still)));
-    cached(
+    Layer::with_cache(
         caches.source.clone(),
         iced::widget::Stack::with_children(members),
     )
@@ -273,11 +265,11 @@ fn readers(caches: &Caches, edge: BackdropEdge) -> Vec<El<'static>> {
     let quality = READER_QUALITY.with(std::cell::Cell::get);
     let whole = layer(space().width(WINDOW.0 - AT.0).height(WINDOW.1 - AT.1))
         .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-        .backdrop(Backdrop::of(caches.source.clone()).with_edge(edge))
+        .backdrop(Backdrop::of(caches.source.clone()).edge(edge))
         .filter_quality(quality);
     let blurred = layer(space().width(90.0).height(90.0))
         .backdrop_filter(FilterList::new([Filter::Blur(Length::px(4.0))]))
-        .backdrop(Backdrop::of(caches.source.clone()).with_edge(edge))
+        .backdrop(Backdrop::of(caches.source.clone()).edge(edge))
         .filter_quality(quality);
     vec![whole.into(), at(83.0, 83.0, blurred)]
 }
@@ -614,8 +606,8 @@ fn root_dependency_run(renderer: fn() -> Renderer, tiling: SnapshotTiling) -> Ve
         let behind = member(&contributor, 108.0, 20.0, block(8.0, 30.0, colour));
         let root_reader = layer(space().width(40.0).height(40.0))
             .backdrop_filter(FilterList::new([Filter::Blur(Length::px(10.0))]))
-            .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding));
-        let published = cached(
+            .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding));
+        let published = Layer::with_cache(
             source.clone(),
             iced::widget::Stack::with_children([
                 block(300.0, 80.0, rgb(245, 245, 245)),
@@ -626,7 +618,7 @@ fn root_dependency_run(renderer: fn() -> Renderer, tiling: SnapshotTiling) -> Ve
         .opacity(FAINT);
         let show = layer(space().width(300.0).height(80.0))
             .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-            .backdrop(Backdrop::of(source.clone()).with_edge(BackdropEdge::Surrounding));
+            .backdrop(Backdrop::of(source.clone()).edge(BackdropEdge::Surrounding));
         let scene: El<'static> =
             iced::widget::Stack::with_children([at(AT.0, AT.1, published), at(AT.0, AT.1, show)])
                 .into();
@@ -707,10 +699,11 @@ fn spatial_culling_run(
             ));
         }
         let published =
-            cached(source.clone(), iced::widget::Stack::with_children(content)).opacity(FAINT);
+            Layer::with_cache(source.clone(), iced::widget::Stack::with_children(content))
+                .opacity(FAINT);
         let show = layer(space().width(300.0).height(80.0))
             .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-            .backdrop(Backdrop::of(source.clone()).with_edge(BackdropEdge::Surrounding));
+            .backdrop(Backdrop::of(source.clone()).edge(BackdropEdge::Surrounding));
         let scene: El<'static> =
             iced::widget::Stack::with_children([at(AT.0, AT.1, published), at(AT.0, AT.1, show)])
                 .into();
@@ -972,14 +965,14 @@ fn stock_primitive_snapshot_run(
     let mut window = Window::new(renderer(), 1.25);
     let mut shots = Vec::new();
     for _ in 0..3 {
-        let published = cached(source.clone(), stock_primitives())
+        let published = Layer::with_cache(source.clone(), stock_primitives())
             .opacity(FAINT)
             .transform(TransformList::new().translate(SHIFT, SHIFT))
             .transform_origin(TransformOrigin::TOP_LEFT)
             .filter_quality(FilterQuality::Bilinear);
         let reader = layer(space().width(300.0).height(180.0))
             .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
-            .backdrop(Backdrop::of(source.clone()).with_edge(BackdropEdge::Surrounding))
+            .backdrop(Backdrop::of(source.clone()).edge(BackdropEdge::Surrounding))
             .filter_quality(FilterQuality::Bilinear);
         let scene: El<'static> =
             iced::widget::Stack::with_children([at(AT.0, AT.1, published), at(AT.0, AT.1, reader)])
@@ -1230,7 +1223,7 @@ fn assert_fractional_source_tile_owner(renderer: fn() -> Renderer) {
         let child = TextureCache::new();
         let mut window = Window::with_size(renderer(), 1.25, Size::new(320., 12.));
         for _ in 0..2 {
-            let group = cached(
+            let group = Layer::with_cache(
                 source.clone(),
                 iced::widget::Stack::with_children([
                     block(310., 8., rgb(60, 90, 120)),
@@ -1369,7 +1362,8 @@ fn complete_source(caches: &Caches, change: Change, frame: usize) -> (El<'static
                 at(
                     x + shift,
                     y,
-                    cached(m[4].clone(), content).filter_quality(FilterQuality::Bilinear),
+                    Layer::with_cache(m[4].clone(), content)
+                        .filter_quality(FilterQuality::Bilinear),
                 )
             }
             5 if change == Change::Clip => {
@@ -1378,14 +1372,15 @@ fn complete_source(caches: &Caches, change: Change, frame: usize) -> (El<'static
                     x,
                     y,
                     container(
-                        cached(m[5].clone(), content).filter_quality(FilterQuality::Bilinear),
+                        Layer::with_cache(m[5].clone(), content)
+                            .filter_quality(FilterQuality::Bilinear),
                     )
                     .width(side)
                     .height(side)
                     .clip(true),
                 )
             }
-            6 if change == Change::Filter && after => cached(m[6].clone(), content)
+            6 if change == Change::Filter && after => Layer::with_cache(m[6].clone(), content)
                 .filter(FilterList::new([Filter::Blur(Length::px(3.0))]))
                 .transform(TransformList::new().translate(x, y))
                 .transform_origin(TransformOrigin::TOP_LEFT)
@@ -1395,7 +1390,7 @@ fn complete_source(caches: &Caches, change: Change, frame: usize) -> (El<'static
         };
         children.push(child);
     }
-    let source = cached(
+    let source = Layer::with_cache(
         caches.source.clone(),
         iced::widget::Stack::with_children(children),
     )
@@ -1560,7 +1555,7 @@ fn policy_scene_at(
             block(60.0 * ratio, 60.0 * ratio, rgb(40, 40, 160)),
         ));
     }
-    let source = cached(page.clone(), iced::widget::Stack::with_children(members))
+    let source = Layer::with_cache(page.clone(), iced::widget::Stack::with_children(members))
         .opacity(FAINT)
         .filter_quality(FilterQuality::Bilinear)
         .translate(Vector::new(source_x, 0.0));
@@ -1568,11 +1563,7 @@ fn policy_scene_at(
         .backdrop_filter(FilterList::new([Filter::Invert(1.0)]))
         .backdrop(Backdrop::of(page.clone()))
         .filter_quality(FilterQuality::Bilinear);
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     let content: El<'static> =
         iced::widget::Stack::with_children([at(0.0, 0.0, source), at(10.0, 10.0, reader)]).into();
     scrollable(content)
@@ -1708,7 +1699,7 @@ fn measure_read_kernels(renderer: fn() -> Renderer, label: &str) {
     let page = TextureCache::new();
     let scene = |frame: usize, quality: Option<FilterQuality>| -> El<'static> {
         let shade = (frame % 2) as u8;
-        let source = cached(
+        let source = Layer::with_cache(
             page.clone(),
             iced::widget::Stack::with_children([
                 block(SOURCE.0, SOURCE.1, rgb(240, 230, 200 + shade)),
@@ -1872,7 +1863,17 @@ fn assert_adaptive_storage_layout(
 
 #[test]
 fn adaptive_storage_software_switch_is_exact_and_confirmed() {
-    assert_adaptive_storage_layout(headless_tiny_skia, 1024, 9, |_| SnapshotTiling::Auto);
+    assert_adaptive_storage_layout(headless_tiny_skia, 1024, 1, |_| SnapshotTiling::Auto);
+    assert_adaptive_storage_layout(headless_tiny_skia, 1024, 9, |frame| {
+        if frame < 4 {
+            SnapshotTiling::Whole
+        } else {
+            SnapshotTiling::Tiles {
+                side: 512,
+                reuse: true,
+            }
+        }
+    });
 }
 
 /// A settled sparse source moves four times before the dense sequence.
@@ -1984,7 +1985,17 @@ fn assert_policy_placement(
 #[test]
 #[ignore = "release-sized exact D24 transition; run explicitly"]
 fn adaptive_storage_reverses_and_ignores_software_placement_only_boundaries() {
-    assert_policy_placement(headless_tiny_skia, 3072, 49, |_| SnapshotTiling::Auto);
+    assert_policy_placement(headless_tiny_skia, 3072, 1, |_| SnapshotTiling::Auto);
+    assert_policy_placement(headless_tiny_skia, 3072, 49, |frame| {
+        if (4..21).contains(&frame) {
+            SnapshotTiling::Tiles {
+                side: 512,
+                reuse: true,
+            }
+        } else {
+            SnapshotTiling::Whole
+        }
+    });
 }
 
 #[cfg(feature = "wgpu")]
@@ -2049,7 +2060,6 @@ mod gpu {
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
-                iced_texture_cache::testing::force_context_cpu_decisions(false);
                 iced_texture_cache::testing::force_surface_tiles(None);
                 iced_texture_cache::testing::simulate_max_texture_size(None);
             }
@@ -2084,22 +2094,12 @@ mod gpu {
 
         iced_texture_cache::testing::force_surface_tiles(Some(1024));
         iced_texture_cache::testing::simulate_max_texture_size(Some(1120));
-        for forced in [false, true] {
-            let before = iced_texture_cache::testing::undecided_context_pixels();
-            iced_texture_cache::testing::force_context_cpu_decisions(forced);
-            let mut bounded = Window::with_size(headless_wgpu(), 1.0, size);
-            let mut actual = Vec::new();
-            for _ in 0..8 {
-                actual = bounded.frame(scene());
-            }
-            assert_eq!(actual, expected, "forced correction={forced}");
-            if forced {
-                assert!(
-                    iced_texture_cache::testing::undecided_context_pixels() > before,
-                    "the forced exact correction path ran"
-                );
-            }
+        let mut bounded = Window::with_size(headless_wgpu(), 1.0, size);
+        let mut actual = Vec::new();
+        for _ in 0..8 {
+            actual = bounded.frame(scene());
         }
+        assert_eq!(actual, expected, "bounded oversized post-filter");
     }
 
     #[test]

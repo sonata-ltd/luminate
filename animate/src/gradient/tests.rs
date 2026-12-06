@@ -308,7 +308,9 @@ fn conic_stops_outside_the_turn_shape_its_colours() {
     let g = Gradient::conic(Degrees(0.0), Position::center())
         .stop_at(RED, pct(-50.0))
         .stop_at(yellow, pct(150.0));
-    let r = g.resolve(Size::new(100.0, 100.0)).unwrap();
+    let r = g
+        .resolve_for(Size::new(100.0, 100.0), Encoding::Srgb)
+        .unwrap();
     let at = |t: f32| r.sample(t).map(|c| (c * 255.0).round() as u8);
     assert_eq!(at(0.0), [255, 64, 0, 255]); // #f40
     assert_eq!(at(359.999), [255, 191, 0, 255]); // #fb0
@@ -329,7 +331,9 @@ fn a_zero_period_repeating_gradient_is_its_average() {
         .stop_at(WHITE, px(0.0))
         .stop_at(BLUE, px(0.0))
         .with_repeating(true);
-    let r = g.resolve(Size::new(100.0, 10.0)).unwrap();
+    let r = g
+        .resolve_for(Size::new(100.0, 10.0), Encoding::Srgb)
+        .unwrap();
     let solid = r.solid().unwrap();
     for (got, want) in solid.iter().zip([0.75, 0.5, 0.75, 1.0]) {
         assert!(close(*got, want, 1e-6), "{solid:?}");
@@ -428,7 +432,7 @@ fn a_linear_ramp_filters_to_its_centre_value_for_any_footprint() {
     let r = Gradient::linear(Side::Right)
         .stop_at(BLACK, px(0.0))
         .stop_at(WHITE, px(100.0))
-        .resolve(Size::new(100.0, 10.0))
+        .resolve_for(Size::new(100.0, 10.0), Encoding::Srgb)
         .unwrap();
     for jacobian in [
         [[1.0, 0.0], [0.0, 1.0]],
@@ -453,7 +457,7 @@ fn a_minified_repeating_gradient_is_its_average() {
         .stop_at(RED, px(0.0))
         .stop_at(BLUE, px(2.0))
         .with_repeating(true)
-        .resolve(Size::new(100.0, 10.0))
+        .resolve_for(Size::new(100.0, 10.0), Encoding::Srgb)
         .unwrap();
     // A pixel 200 periods wide.
     let c = r.pixel([50.0, 5.0], [[400.0, 0.0], [0.0, 1.0]]);
@@ -470,7 +474,7 @@ fn a_pixel_on_a_conic_centre_is_the_turns_average() {
     let r = Gradient::conic(Degrees(0.0), Position::center())
         .stop(BLACK)
         .stop(WHITE)
-        .resolve(Size::new(100.0, 100.0))
+        .resolve_for(Size::new(100.0, 100.0), Encoding::Srgb)
         .unwrap();
     let c = r.pixel([50.0, 50.0], [[1.0, 0.0], [0.0, 1.0]]);
     assert!(close(c[0], 0.5, 0.02), "{c:?}");
@@ -612,8 +616,11 @@ fn extreme_finite_inputs_stay_finite() {
                 value.iter().all(|v| v.is_finite()),
                 "case {case}: {g:?} at {p:?} scale {s}: {value:?}"
             );
-            for storage in [paint::Storage::AsComputed, paint::Storage::Srgb] {
-                let _ = paint::quantise(value, Some([0.5; 4]), storage);
+            for storage in [
+                crate::dither::Storage::AsComputed,
+                crate::dither::Storage::Srgb,
+            ] {
+                let _ = crate::dither::quantise(value, Some([0.5; 4]), storage);
             }
         }
     }
@@ -811,7 +818,7 @@ fn a_decoded_colour_turn_is_integrated_accurately() {
         .with_interpolation(Interpolation::Polar(PolarSpace::Hsl, HueMethod::Longer))
         .stop(RED)
         .stop(RED);
-    let resolved = g.resolve(Size::new(2.0, 1.0)).unwrap();
+    let resolved = g.resolve_for(Size::new(2.0, 1.0), Encoding::Srgb).unwrap();
     let value = resolved.pixel([1.0, 0.5], [[1.0, 0.0], [0.0, 1.0]]);
     let expected = [1.0 / 12.0, 2.0 / 3.0, 2.0 / 3.0, 1.0];
     for c in 0..4 {
@@ -861,7 +868,9 @@ fn a_footprint_far_along_the_line_keeps_its_width() {
     let long = Gradient::linear(Side::Right)
         .stop_at(BLACK, LineOffset::amount(0.0))
         .stop_at(WHITE, LineOffset::amount(20_000_000.0));
-    let resolved = long.resolve(Size::new(20_000_000.0, 1.0)).unwrap();
+    let resolved = long
+        .resolve_for(Size::new(20_000_000.0, 1.0), Encoding::Srgb)
+        .unwrap();
     let value = resolved.pixel([10_000_000.0, 0.5], [[1.0, 0.0], [0.0, 1.0]]);
     assert!(
         (value[0] - 0.5).abs() < 1e-3 && (value[3] - 1.0).abs() < 1e-6,
@@ -2413,7 +2422,7 @@ fn distant_calc_hint_keeps_its_position_between_stops() {
         .stop_at(BLACK, LineOffset(at(0.0)))
         .hint(LineOffset(LengthPercentage::max([at(3.0), at(4.0)])))
         .stop_at(WHITE, LineOffset(at(16.0)))
-        .resolve(Size::new(1e9, 2.0))
+        .resolve_for(Size::new(1e9, 2.0), Encoding::Srgb)
         .unwrap()
         .measured_from([5e8, 1.0])
         .unwrap();
@@ -2705,4 +2714,126 @@ fn whole_segment_moments_are_the_same_wherever_measured_from() {
     );
     assert!(worst <= 2e-6, "{worst}");
     assert!(first_stop > 1e-2, "the regression: {first_stop}");
+}
+
+#[test]
+fn resolve_defaults_to_linear_and_reports_encoding() {
+    let g = Gradient::linear(Side::Right).stop(BLACK).stop(WHITE);
+    let size = Size::new(100.0, 10.0);
+
+    let default = g.resolve(size).unwrap();
+    let linear = g.resolve_for(size, Encoding::Linear).unwrap();
+    let srgb = g.resolve_for(size, Encoding::Srgb).unwrap();
+
+    assert_eq!(Encoding::default(), Encoding::Linear);
+    assert_eq!(default.encoding(), Encoding::Linear);
+    assert_eq!(linear.encoding(), Encoding::Linear);
+    assert_eq!(srgb.encoding(), Encoding::Srgb);
+    assert_eq!(default.sample(50.0), linear.sample(50.0));
+    // Mid-grey in legacy sRGB (0.5) decoded to linear light is ~0.214, not 0.5.
+    assert!(close(default.sample(50.0)[0], 0.214_041_14, 1e-5));
+    assert!(close(srgb.sample(50.0)[0], 0.5, 1e-5));
+}
+
+#[test]
+fn repeating_gradient_wraps_tiny_negative_offset_to_first_stop() {
+    let g = Gradient::linear(Side::Right)
+        .stop_at(RED, px(0.0))
+        .stop_at(BLUE, px(10.0))
+        .with_repeating(true);
+    let r = g.resolve(Size::new(100.0, 10.0)).unwrap();
+    // `(-1e-10_f32).rem_euclid(10.0)` rounds to exact `10.0 == last.end`;
+    // it must wrap to `period.first` (red), not fall through to `self.after` (blue).
+    assert_eq!(r.sample(-1e-10), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(r.sample(0.0), [1.0, 0.0, 0.0, 1.0]);
+
+    // Conic gradient near 0° from below wraps into [0, 360), never exact 360.0.
+    let conic = Gradient::conic(Degrees(-1e-10), Position::center())
+        .stop_at(RED, LineOffset::amount(0.0))
+        .stop_at(BLUE, LineOffset::amount(360.0))
+        .resolve(Size::new(100.0, 100.0))
+        .unwrap();
+    let Field::Conic { from, .. } = conic.field() else {
+        panic!("expected conic field");
+    };
+    assert!(from < 360.0, "from must stay in [0, 360): {from}");
+    // Slightly counter-clockwise of straight up (`x = -1e-10, y = -1.0`):
+    let t = conic.field().t_at([-1e-10, -1.0]);
+    assert!(
+        (0.0..360.0).contains(&t),
+        "conic t must stay in [0, 360): {t}"
+    );
+}
+
+#[test]
+fn extreme_radial_axis_ratios_and_overflowing_centre_are_safe() {
+    let size = Size::new(100.0, 100.0);
+
+    // rx / ry overflows f32 -> Field::Solid with solid colour populated.
+    let wide = Gradient::radial(RadialShape::ellipse(EllipseSize::Radii(
+        LengthPercentage::px(1e20),
+        LengthPercentage::px(1e-20),
+    )))
+    .stop(RED)
+    .stop(BLUE)
+    .resolve(size)
+    .unwrap();
+    assert_eq!(wide.field(), Field::Solid);
+    assert_eq!(wide.solid(), Some([0.0, 0.0, 1.0, 1.0]));
+    let px_wide = wide.pixel([50.0, 50.0], [[1.0, 0.0], [0.0, 1.0]]);
+    assert!(px_wide.iter().all(|v| v.is_finite()), "{px_wide:?}");
+
+    // rx / ry underflows f32 (or its reciprocal overflows) -> Field::ZeroWidth.
+    let tall = Gradient::radial(RadialShape::ellipse(EllipseSize::Radii(
+        LengthPercentage::px(1e-20),
+        LengthPercentage::px(1e20),
+    )))
+    .stop(RED)
+    .stop(BLUE)
+    .resolve(size)
+    .unwrap();
+    assert!(
+        matches!(tall.field(), Field::ZeroWidth { .. }),
+        "expected ZeroWidth, got {:?}",
+        tall.field()
+    );
+    let px_tall = tall.pixel([50.0, 50.0], [[1.0, 0.0], [0.0, 1.0]]);
+    assert!(px_tall.iter().all(|v| v.is_finite()), "{px_tall:?}");
+
+    // Centre whose f64 sum exceeds f32::MAX is rejected as NotFinite.
+    let huge_center = Position::new(
+        LengthPercentage::px(f32::MAX) + LengthPercentage::fraction(1.0),
+        LengthPercentage::px(0.0),
+    );
+    let err = Gradient::radial(RadialShape::default().with_center(huge_center))
+        .stop(RED)
+        .stop(BLUE)
+        .resolve(Size::new(f32::MAX, 10.0));
+    assert_eq!(err, Err(Invalid::NotFinite));
+}
+
+#[test]
+fn zero_height_repeating_gradient_with_overflowing_period_populates_solid() {
+    let g = Gradient::radial(RadialShape::ellipse(EllipseSize::Radii(
+        LengthPercentage::px(10.0),
+        LengthPercentage::px(0.0),
+    )))
+    .stop_at(RED, px(-f32::MAX))
+    .stop_at(BLUE, px(f32::MAX))
+    .with_repeating(true);
+    let r = g.resolve(Size::new(100.0, 100.0)).unwrap();
+    assert_eq!(r.field(), Field::Solid);
+    assert_eq!(r.period(), None);
+    assert_eq!(r.solid(), Some([0.0, 0.0, 1.0, 1.0]));
+    assert_eq!(r.sample(0.0), [0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn line_offset_explicit_unit_constructors() {
+    assert_eq!(
+        LineOffset::px(24.0),
+        LineOffset::from(LengthPercentage::px(24.0))
+    );
+    assert_eq!(LineOffset::percent(50.0), LineOffset::fraction(0.5));
+    assert_eq!(LineOffset::deg(90.0), LineOffset::from(Degrees(90.0)));
 }

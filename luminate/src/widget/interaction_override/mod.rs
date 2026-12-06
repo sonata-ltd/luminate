@@ -27,7 +27,7 @@ use iced::{Element, Event, Length, Rectangle, Size, Vector};
 /// # Example
 ///
 /// ```
-/// use iced_luminate::button;
+/// use iced_luminate::widget::button;
 /// use iced_luminate::iced::{Element, Theme};
 /// use iced_luminate::widget::interaction_override::interaction_override;
 ///
@@ -104,9 +104,10 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let Some(child) = tree.children.first_mut() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        self.content.as_widget_mut().layout(child, renderer, limits)
     }
 
     fn draw(
@@ -119,15 +120,12 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        let Some(child) = tree.children.first() else {
+            return;
+        };
+        self.content
+            .as_widget()
+            .draw(child, renderer, theme, style, layout, cursor, viewport);
     }
 
     fn update(
@@ -141,15 +139,11 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
         self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
+            child, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
     }
 
@@ -160,9 +154,12 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+            .operate(child, layout, renderer, operation);
     }
 
     fn mouse_interaction(
@@ -184,13 +181,10 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let child = tree.children.first_mut()?;
+        self.content
+            .as_widget_mut()
+            .overlay(child, layout, renderer, viewport, translation)
     }
 }
 
@@ -221,9 +215,9 @@ where
 mod tests {
     use iced::Point;
     use iced::advanced::widget::tree;
+    use iced::widget::button;
     use iced::widget::{text, text_input};
     use iced_test::Simulator;
-    use iced_texture_cache::button;
 
     use super::*;
 

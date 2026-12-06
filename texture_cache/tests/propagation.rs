@@ -20,6 +20,7 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, space};
+use iced::widget::{container, scrollable};
 use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
@@ -28,8 +29,7 @@ use iced_texture_cache::testing::{
     take_received_regions,
 };
 use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
-use iced_texture_cache::{Renderer, TextureCache, cached};
-use iced_texture_cache::{container, scrollable};
+use iced_texture_cache::{Layer, Renderer, TextureCache};
 
 /// Video memory a GPU renderer of a test here is expected to use, in MiB,
 /// where it is more than the file's default (`headless_wgpu`); measured
@@ -151,12 +151,12 @@ fn at(content: impl Into<El<'static>>, x: f32, y: f32) -> El<'static> {
 /// The chain; `singular` turns `C` edge-on, so that its map into `B` is not
 /// invertible.
 fn scene(caches: &Caches, colour: Color, singular: bool) -> El<'static> {
-    let m = cached(
+    let m = Layer::with_cache(
         caches.m.clone(),
         canvas(Patch(colour)).width(200.0).height(200.0),
     )
     .translate(Vector::new(30.0, 20.0));
-    let c = cached(
+    let c = Layer::with_cache(
         caches.c.clone(),
         stack![
             panel(300.0, 300.0, Color::from_rgb(1.0, 0.9, 0.2)),
@@ -169,7 +169,7 @@ fn scene(caches: &Caches, colour: Color, singular: bool) -> El<'static> {
     } else {
         c.scale(1.5)
     };
-    let b = cached(
+    let b = Layer::with_cache(
         caches.b.clone(),
         stack![
             panel(1500.0, 1300.0, Color::from_rgb(0.6, 0.8, 1.0)),
@@ -182,7 +182,7 @@ fn scene(caches: &Caches, colour: Color, singular: bool) -> El<'static> {
             .rotate_y(Degrees(25.0)),
     )
     .transform_origin(TransformOrigin::TOP_LEFT);
-    let a = cached(
+    let a = Layer::with_cache(
         caches.a.clone(),
         stack![
             canvas(Grid(50.0)).width(3000.0).height(3000.0),
@@ -192,11 +192,7 @@ fn scene(caches: &Caches, colour: Color, singular: bool) -> El<'static> {
     .opacity(0.5)
     .perspective(1000.0)
     .perspective_origin(TransformOrigin::TOP_LEFT);
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(a)
         .direction(scrollable::Direction::Both {
             vertical: hidden(),

@@ -201,13 +201,22 @@ mod frame_loop {
             widths[0]
         );
         assert!(
+            (widths[settled_at] - 120.0).abs() < 0.5,
+            "the settling frame already lays out at the target: {}",
+            widths[settled_at]
+        );
+        assert!(
             (widths[89] - 120.0).abs() < 0.5,
             "the final width is the target: {}",
             widths[89]
         );
         assert!(relayouts[0], "a moving width costs a relayout");
         assert!(
-            !relayouts[settled_at..].iter().any(|r| *r),
+            relayouts[settled_at],
+            "the frame that lands on the target still relayouts to show it"
+        );
+        assert!(
+            !relayouts[settled_at + 1..].iter().any(|r| *r),
             "no relayout after settling: {relayouts:?}"
         );
     }

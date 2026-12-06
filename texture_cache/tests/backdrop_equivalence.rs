@@ -23,6 +23,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{container, row};
 use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
 use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::transform::scene::TransformStyle;
@@ -31,9 +32,7 @@ use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::{Backdrop, BackdropEdge};
 use iced_texture_cache::testing::headless_tiny_skia;
-use iced_texture_cache::{
-    FilterQuality, Renderer, TextureCache, cached, container, layer, row, stack,
-};
+use iced_texture_cache::{FilterQuality, Layer, Renderer, TextureCache, layer, stack};
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -51,10 +50,14 @@ fn frames(
 ) -> (Vec<Vec<u8>>, u64) {
     let mut cache = user_interface::Cache::default();
     let mut out = Vec::new();
+    let canonical_runs = || {
+        iced_texture_cache::testing::canonical_software_backdrop_filter_runs()
+            + iced_texture_cache::testing::canonical_gpu_backdrop_filter_runs()
+    };
     let mut blurs = 0;
     for frame in 0..4_u64 {
         if frame == 2 {
-            blurs = iced_texture_cache::testing::blur_count(renderer);
+            blurs = canonical_runs();
         }
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
             UserInterface::build(root(), SIZE, cache, renderer);
@@ -78,10 +81,7 @@ fn frames(
         cache = ui.into_cache();
         out.push(renderer.screenshot(Size::new(WIDTH, SIZE.height as u32), 1.0, clear));
     }
-    (
-        out,
-        iced_texture_cache::testing::blur_count(renderer) - blurs,
-    )
+    (out, canonical_runs() - blurs)
 }
 
 fn pixel(shot: &[u8], x: u32, y: u32) -> [u8; 3] {
@@ -195,7 +195,7 @@ fn shadow_right(three_d: bool, _: &TextureCache) -> El<'static> {
                 40.0,
                 0.0,
                 pane(40.0, SIZE.height, Color::TRANSPARENT, shadow(20.0))
-                    .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
+                    .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding)),
             ),
         ],
     )
@@ -213,7 +213,7 @@ fn shadow_left(three_d: bool, _: &TextureCache) -> El<'static> {
                 40.0,
                 0.0,
                 pane(40.0, SIZE.height, Color::TRANSPARENT, shadow(-20.0))
-                    .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
+                    .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding)),
             ),
         ],
     )
@@ -251,7 +251,7 @@ fn invert_twice_by_filter(three_d: bool, _: &TextureCache) -> El<'static> {
 /// Finding 8: a pane inverting a named source drawn before the scene.
 fn named_invert(three_d: bool, named: &TextureCache) -> El<'static> {
     stack![
-        cached(named.clone(), background()),
+        Layer::with_cache(named.clone(), background()),
         scene(
             three_d,
             vec![at(
@@ -268,14 +268,14 @@ fn named_invert(three_d: bool, named: &TextureCache) -> El<'static> {
 /// Finding 8, mirrored and blurred, the source holding stripes.
 fn named_mirror_blur(three_d: bool, named: &TextureCache) -> El<'static> {
     stack![
-        cached(named.clone(), stripes()),
+        Layer::with_cache(named.clone(), stripes()),
         scene(
             three_d,
             vec![at(
                 40.0,
                 10.0,
                 pane(60.0, 40.0, Color::TRANSPARENT, blur(3.0))
-                    .backdrop(Backdrop::of(named.clone()).with_edge(BackdropEdge::Mirror)),
+                    .backdrop(Backdrop::of(named.clone()).edge(BackdropEdge::Mirror)),
             )],
         ),
     ]
@@ -288,7 +288,7 @@ fn named_in_context(three_d: bool, named: &TextureCache) -> El<'static> {
     scene(
         three_d,
         vec![
-            cached(named.clone(), stripes()).into(),
+            Layer::with_cache(named.clone(), stripes()).into(),
             at(
                 40.0,
                 10.0,
@@ -340,7 +340,11 @@ fn root_named_backdrop(three_d: bool, named: &TextureCache) -> El<'static> {
     } else {
         inner
     };
-    stack![cached(named.clone(), stripes()), at(40.0, 10.0, inner)].into()
+    stack![
+        Layer::with_cache(named.clone(), stripes()),
+        at(40.0, 10.0, inner)
+    ]
+    .into()
 }
 
 /// The root with its own backdrop, and a pane inside it reading the root
@@ -391,7 +395,7 @@ fn blur_surrounding(three_d: bool, _: &TextureCache) -> El<'static> {
                 40.0,
                 10.0,
                 pane(60.0, 40.0, Color::TRANSPARENT, blur(3.0))
-                    .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
+                    .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding)),
             ),
         ],
     )
@@ -550,14 +554,14 @@ fn glass_over_backdrop_pane(three_d: bool, named: &TextureCache) -> El<'static> 
 /// by part of a pixel, the pane mirrored and blurred.
 fn named_fractional(three_d: bool, named: &TextureCache) -> El<'static> {
     stack![
-        cached(named.clone(), stripes()).translate(Vector::new(0.25, 0.5)),
+        Layer::with_cache(named.clone(), stripes()).translate(Vector::new(0.25, 0.5)),
         scene(
             three_d,
             vec![at(
                 40.0,
                 10.0,
                 pane(60.0, 40.0, Color::TRANSPARENT, blur(2.0))
-                    .backdrop(Backdrop::of(named.clone()).with_edge(BackdropEdge::Mirror))
+                    .backdrop(Backdrop::of(named.clone()).edge(BackdropEdge::Mirror))
                     .translate(Vector::new(0.5, 0.75)),
             )],
         ),
@@ -1006,7 +1010,7 @@ fn scoped_shadow_and_nested_readers(three_d: bool) -> El<'static> {
                 40.,
                 0.,
                 pane(40., SIZE.height, Color::TRANSPARENT, shadow(20.))
-                    .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding)),
+                    .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding)),
             ),
             at(100., 0., block(60., SIZE.height, rgb(BACKGROUND))),
             at(
@@ -1075,7 +1079,7 @@ fn authored_root_after_stock_underlay() {
 fn authored_root_crosses_a_live_member(live: &TextureCache) -> El<'static> {
     let shadow = |offset| {
         pane(20., SIZE.height, Color::TRANSPARENT, shadow(offset))
-            .backdrop(Backdrop::root().with_edge(BackdropEdge::Surrounding))
+            .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding))
     };
     let authored = scene(
         false,
@@ -1086,7 +1090,8 @@ fn authored_root_crosses_a_live_member(live: &TextureCache) -> El<'static> {
             at(
                 85.,
                 0.,
-                cached(live.clone(), block(5., SIZE.height, Color::BLACK)).live_at_rest(true),
+                Layer::with_cache(live.clone(), block(5., SIZE.height, Color::BLACK))
+                    .live_at_rest(true),
             ),
             at(60., 0., shadow(-20.)),
         ],

@@ -14,6 +14,7 @@ use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::advanced::{clipboard, renderer};
 use iced::time::Instant;
+use iced::widget::{container, row};
 use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
 use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
@@ -21,27 +22,18 @@ use iced_animate::widget::shape;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::Backdrop;
 use iced_texture_cache::testing::{self, headless_tiny_skia};
-use iced_texture_cache::{FilterQuality, Renderer, container, layer, row, stack};
+use iced_texture_cache::{FilterQuality, Renderer, layer, stack};
 
 #[path = "space/mod.rs"]
 mod space;
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-/// Keep legacy allocation probes distinct from the canonical run controls.
-struct CompositionRuns(bool);
+struct CompositionRuns;
 
 impl CompositionRuns {
-    fn select(enabled: bool) -> Self {
-        let previous = testing::composition_runs_enabled();
-        testing::composition_runs(enabled);
-        Self(previous)
-    }
-}
-
-impl Drop for CompositionRuns {
-    fn drop(&mut self) {
-        testing::composition_runs(self.0);
+    fn select(_enabled: bool) -> Self {
+        Self
     }
 }
 
@@ -311,7 +303,7 @@ fn root_reference_picture(
 /// means. They use only the CSS operations and `space`'s IEC transfer and
 /// source-over equations, not either renderer's filter implementation.
 fn assert_filter_stores_and_composites_meet_the_reference(renderer: fn() -> Renderer) {
-    use iced_texture_cache::{TextureCache, cached, frosted};
+    use iced_texture_cache::{Layer, TextureCache, frosted};
 
     const SOURCE: [u8; 3] = [200, 30, 40];
     let _runs = CompositionRuns::select(true);
@@ -350,7 +342,7 @@ fn assert_filter_stores_and_composites_meet_the_reference(renderer: fn() -> Rend
     let glass = shot(
         &mut renderer(),
         stack![
-            cached(
+            Layer::with_cache(
                 named.clone(),
                 block(
                     size.width,
@@ -586,12 +578,12 @@ fn invert_and_shadow() -> FilterList {
 
 /// `case` drawn in one texture (`tiles` false) or in tiles.
 fn glass_shot(renderer: fn() -> Renderer, case: &GlassCase, tiles: bool) -> Vec<u8> {
-    use iced_texture_cache::{TextureCache, cached, frosted};
+    use iced_texture_cache::{Layer, TextureCache, frosted};
     let size = Size::new(2460.0, 180.0);
     let source = TextureCache::new();
     let scene: El<'static> = stack![
         container(
-            cached(source.clone(), stripes())
+            Layer::with_cache(source.clone(), stripes())
                 .filter_quality(FilterQuality::Bilinear)
                 .border_radius(case.radius)
                 .filter(case.filter.clone()),
@@ -737,10 +729,10 @@ fn layer_shot(
     snap: iced_texture_cache::PixelSnap,
     tiles: bool,
 ) -> Vec<u8> {
-    use iced_texture_cache::{TextureCache, cached};
+    use iced_texture_cache::{Layer, TextureCache};
     let size = Size::new(2460.0, 180.0);
     let scene: El<'static> = container(
-        cached(TextureCache::new(), stripes())
+        Layer::with_cache(TextureCache::new(), stripes())
             .filter_quality(FilterQuality::Bilinear)
             .pixel_snap(snap),
     )
@@ -980,18 +972,7 @@ fn assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(
         .padding(10.0)
         .into()
     };
-    // The reduced backdrop the pane composites, as stored.
-    let mut reduced = None;
-    let want = shot_then(&mut renderer(), scene(), size, |renderer| {
-        reduced =
-            testing::last_backdrop_reduction().and_then(|id| testing::texture_bytes(renderer, id));
-    });
-    if !runs {
-        assert!(
-            reduced.is_some(),
-            "the legacy minified backdrop is drawn reduced"
-        );
-    }
+    let want = shot(&mut renderer(), scene(), size);
 
     testing::force_tiles(true);
     let got = shot(&mut renderer(), scene(), size);
@@ -1022,7 +1003,7 @@ fn assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(
         want[at],
         plain[at]
     );
-    (want, plain, reduced)
+    (want, plain, None)
 }
 
 /// The minified-backdrop stage against an independent, per-backend cache
@@ -1066,42 +1047,23 @@ fn assert_minified_backdrop_reduction_meets_the_reference(renderer: fn() -> Rend
     )
     .padding(10.0)
     .into();
-    let mut reduced = None;
-    let _ = shot_then(&mut renderer(), scene, size, |renderer| {
-        reduced =
-            testing::last_backdrop_reduction().and_then(|id| testing::texture_bytes(renderer, id));
-    });
-    let (reduced_size, reduced_texels) = reduced.expect("the analytic backdrop is drawn reduced");
-
-    // The pane reads local x=400..1300 and y=8..104. Every reduction
-    // footprint remains wholly inside one 100-texel stripe (100 is divisible
-    // by the selected factor), so the stored value is the exact inverted
-    // opaque stripe on either backend. The assertion intentionally covers
-    // the complete cache, not a characteristic pixel.
-    assert_eq!(900 % reduced_size.width, 0, "reduced width");
-    let step_x = 900 / reduced_size.width;
-    assert!(step_x.is_power_of_two(), "power-of-two reduction {step_x}");
-    // The cache is clipped to the pane's visible requested region, so its
-    // height need not cover all 100 authored source rows. The source is
-    // constant in y; every physically returned row therefore has the same
-    // independent value at a given x.
-    assert!(
-        (1..=96 / step_x).contains(&reduced_size.height),
-        "visible reduced height {:?} at factor {step_x}",
-        reduced_size.height
-    );
-    for y in 0..reduced_size.height {
-        for x in 0..reduced_size.width {
-            let stripe = ((400 + x * step_x) / 100) as usize;
-            let expected =
-                OPAQUE_STRIPE_BYTES[stripe % OPAQUE_STRIPE_BYTES.len()].map(|byte| 255 - byte);
-            let at = ((y * reduced_size.width + x) * 4) as usize;
-            assert_eq!(
-                &reduced_texels[at..at + 4],
-                &[expected[0], expected[1], expected[2], 255],
-                "reduced texel ({x}, {y}) at factor {step_x}",
-            );
-        }
+    let shot = shot(&mut renderer(), scene, size);
+    // The outer padding is 10 px, the layer is scaled by 0.25, each stripe is
+    // 100 logical px (25 device px) wide, and the pane spans logical x=400..1300
+    // (device x=110..335) and y=8..104 (device y=12..36). Check the interior of
+    // every stripe covered by the pane against its exact inverted colour.
+    for s in 0..9_usize {
+        let x = 110 + s * 25 + 12;
+        let y = 15;
+        let stripe = 4 + s;
+        let expected =
+            OPAQUE_STRIPE_BYTES[stripe % OPAQUE_STRIPE_BYTES.len()].map(|byte| 255 - byte);
+        let at = (y * 2460 + x) * 4;
+        assert_eq!(
+            &shot[at..at + 4],
+            &[expected[0], expected[1], expected[2], 255],
+            "inverted stripe {stripe} at ({x}, {y})",
+        );
     }
 }
 

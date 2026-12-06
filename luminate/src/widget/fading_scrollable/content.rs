@@ -43,9 +43,10 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let Some(child) = tree.children.first_mut() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        self.content.as_widget_mut().layout(child, renderer, limits)
     }
     fn update(
         &mut self,
@@ -58,10 +59,13 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
         let correction = self.correction();
         let local_event = iced_texture_cache::__private::translate_pointer_event(event, correction);
         self.content.as_widget_mut().update(
-            &mut tree.children[0],
+            child,
             local_event.as_ref().unwrap_or(event),
             layout,
             cursor + correction,
@@ -82,10 +86,13 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        let Some(child) = tree.children.first() else {
+            return;
+        };
         let correction = self.correction();
         renderer.with_translation(-correction, |renderer| {
             self.content.as_widget().draw(
-                &tree.children[0],
+                child,
                 renderer,
                 theme,
                 style,
@@ -104,8 +111,11 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        let Some(child) = tree.children.first() else {
+            return mouse::Interaction::default();
+        };
         self.content.as_widget().mouse_interaction(
-            &tree.children[0],
+            child,
             layout,
             cursor + self.correction(),
             &(*viewport + self.correction()),
@@ -119,9 +129,12 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+            .operate(child, layout, renderer, operation);
     }
     fn overlay<'a>(
         &'a mut self,
@@ -131,9 +144,10 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, M, Theme, Renderer>> {
+        let child = tree.children.first_mut()?;
         let correction = self.correction();
         self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
+            child,
             layout,
             renderer,
             viewport,

@@ -37,7 +37,7 @@ mod space;
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
 use iced::{Color, Rectangle, Size};
-use iced_texture_cache::iced_animate::gradient::paint::{self, DeviceShape};
+use iced_texture_cache::iced_animate::geometry::{self, DeviceShape};
 use iced_texture_cache::iced_animate::gradient::{Gradient, Side};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{Corners, GradientPaint, Renderer};
@@ -393,7 +393,7 @@ enum Class {
 fn device(case: &Case) -> DeviceShape {
     DeviceShape {
         rect: case.edges(),
-        radii: paint::normalise_radii(case.width, case.height, case.radii),
+        radii: geometry::normalise_radii(case.width, case.height, case.radii),
     }
 }
 
@@ -598,7 +598,7 @@ fn coverage_matches_the_f64_reference_over_the_f32_range() {
                         f64::from(p[0]) + h,
                         f64::from(p[1]) + h,
                     ];
-                    let got = f64::from(paint::coverage(&shape, p, size));
+                    let got = f64::from(geometry::coverage(&shape, p, size));
                     let want = exact.coverage(square);
                     let tolerance = exact.classify(square);
                     worst.note(got, want, tolerance, || {
@@ -622,7 +622,11 @@ fn draw(renderer: &mut Renderer, case: &Case) -> Vec<u8> {
         .stop(Color::WHITE)
         .stop(Color::WHITE);
     let gradient_box = Rectangle::new(iced::Point::new(-2.0, -2.0), Size::new(20.0, 20.0));
-    let resolved = std::sync::Arc::new(white.resolve(gradient_box.size()).expect("valid"));
+    let resolved = std::sync::Arc::new(
+        white
+            .resolve_for(gradient_box.size(), renderer.gradient_encoding())
+            .expect("valid"),
+    );
     let [tl, tr, br, bl] = case.radii.map(|[x, y]| iced::Vector::new(x, y));
     let paint = GradientPaint::new(
         resolved,

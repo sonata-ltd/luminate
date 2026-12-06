@@ -26,6 +26,7 @@ use crate::texture_cache::TextureCache;
 #[derive(Debug, Clone)]
 pub(crate) enum Command<P, F> {
     StartLayer(Rectangle),
+    StartStackingLayer(Rectangle),
     EndLayer,
     StartTransformation(Transformation),
     EndTransformation,
@@ -61,12 +62,23 @@ pub(crate) enum Command<P, F> {
     Gradient(crate::GradientPaint, crate::GradientCache),
 }
 
+/// Completed payload stored inside a [`DisplayList`] captured by one of this
+/// crate's renderers.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedPayload<P, F> {
+    pub(crate) backend: crate::Backend,
+    pub(crate) direct_reader: bool,
+    pub(crate) commands: Vec<Command<P, F>>,
+}
+
 /// A display list being captured, or captured.
 #[derive(Debug, Clone)]
 pub(crate) struct Captured<P, F> {
     pub(crate) commands: Vec<Command<P, F>>,
     /// Whether every call could be kept.
     pub(crate) replayable: bool,
+    /// Whether any replayed nested list or command directly reads a source.
+    pub(crate) direct_reader: bool,
 }
 
 impl<P, F> Default for Captured<P, F> {
@@ -74,6 +86,7 @@ impl<P, F> Default for Captured<P, F> {
         Self {
             commands: Vec::new(),
             replayable: true,
+            direct_reader: false,
         }
     }
 }
@@ -137,13 +150,18 @@ impl DisplayList {
 
 impl<P: 'static, F: 'static> Captured<P, F> {
     pub(crate) fn finish(self, backend: crate::Backend) -> DisplayList {
-        let direct_reader = self.commands.iter().any(|command| match command {
-            Command::Frosted(..) | Command::FrostedSnapshot(..) => true,
-            Command::Context(planes, _) => planes.iter().any(|plane| plane.glass.is_some()),
-            _ => false,
-        });
+        let direct_reader = self.direct_reader
+            || self.commands.iter().any(|command| match command {
+                Command::Frosted(..) | Command::FrostedSnapshot(..) => true,
+                Command::Context(planes, _) => planes.iter().any(|plane| plane.glass.is_some()),
+                _ => false,
+            });
         let mut list = if self.replayable {
-            DisplayList::from_payload((backend, self.commands))
+            DisplayList::from_payload(CapturedPayload {
+                backend,
+                direct_reader,
+                commands: self.commands,
+            })
         } else {
             DisplayList::unreplayable()
         };

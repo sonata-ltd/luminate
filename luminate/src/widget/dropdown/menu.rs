@@ -3,7 +3,7 @@ use iced::advanced::{Clipboard, Layout, Shell, layout, mouse, overlay, renderer}
 use iced::keyboard::{self, key};
 use iced::{Event, Point, Size, touch};
 
-use super::{Options, Shared, search};
+use super::{Options, Shared, sanitize_non_negative, sanitize_positive, search};
 use crate::widget::virtual_list::scroll_into_view;
 use crate::{Element, Renderer, Theme};
 
@@ -59,28 +59,40 @@ impl<Message: Clone> Menu<'_, '_, Message> {
         *self.hovered = Some(position);
         self.shared.hovered.set(Some(position));
 
-        let top = self.padding_top + position as f32 * self.item_height;
+        let item_height = sanitize_positive(self.item_height, 1.0);
+        let top = sanitize_non_negative(self.padding_top) + position as f32 * item_height;
         scroll_into_view(
             self.element,
             self.tree,
             layout,
             renderer,
             top,
-            top + self.item_height,
+            top + item_height,
         );
     }
 }
 
 impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-        let below = bounds.height - (self.position.y + self.field.height) - GAP;
+        let bounds_width = sanitize_non_negative(bounds.width);
+        let bounds_height = sanitize_non_negative(bounds.height);
+        let field_width = sanitize_non_negative(self.field.width);
+        let field_height = sanitize_non_negative(self.field.height);
+        let max_height = sanitize_non_negative(self.max_height);
+
+        let below = bounds_height - (self.position.y + field_height) - GAP;
         let above = self.position.y - GAP;
-        let downward = below >= self.max_height || below >= above;
+        let downward = below >= max_height || below >= above;
         let room = if downward { below } else { above };
+        let menu_max_height = if room.is_finite() {
+            room.min(max_height).max(0.0)
+        } else {
+            max_height
+        };
 
         let limits = layout::Limits::new(
-            Size::new(self.field.width, 0.0),
-            Size::new(self.field.width, room.min(self.max_height).max(0.0)),
+            Size::new(field_width, 0.0),
+            Size::new(field_width, menu_max_height),
         );
 
         let node = self
@@ -92,10 +104,10 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
         let x = self
             .position
             .x
-            .min(bounds.width - self.field.width)
+            .min((bounds_width - field_width).max(0.0))
             .max(0.0);
         let y = if downward {
-            self.position.y + self.field.height + GAP
+            self.position.y + field_height + GAP
         } else {
             self.position.y - GAP - height
         };
@@ -178,19 +190,21 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
             return;
         };
 
-        let page = ((self.max_height / self.item_height).floor() as usize).max(1);
+        let page = page_size(self.max_height, self.item_height, self.count);
         let current = self.hovered.filter(|&i| i < self.count);
 
         let next = match (named, modifiers.shift()) {
             (key::Named::ArrowDown, _) | (key::Named::Tab, false) => {
-                Some(current.map_or(0, |i| if i >= last { 0 } else { i + 1 }))
+                Some(current.map_or(0, |i| if i >= last { 0 } else { i.saturating_add(1) }))
             }
             (key::Named::ArrowUp, _) | (key::Named::Tab, true) => {
-                Some(current.map_or(last, |i| if i == 0 { last } else { i - 1 }))
+                Some(current.map_or(last, |i| if i == 0 { last } else { i.saturating_sub(1) }))
             }
             (key::Named::Home, _) => Some(0),
             (key::Named::End, _) => Some(last),
-            (key::Named::PageDown, _) => Some(current.map_or(0, |i| (i + page).min(last))),
+            (key::Named::PageDown, _) => {
+                Some(current.map_or(0, |i| i.saturating_add(page).min(last)))
+            }
             (key::Named::PageUp, _) => Some(current.map_or(0, |i| i.saturating_sub(page))),
             (key::Named::Enter | key::Named::Space, _)
                 if *named == key::Named::Enter || self.on_search.is_none() =>
@@ -259,6 +273,20 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
     }
 }
 
+fn page_size(max_height: f32, item_height: f32, count: usize) -> usize {
+    let item_height = sanitize_positive(item_height, 1.0);
+    if !max_height.is_finite() || max_height <= 0.0 {
+        return 1;
+    }
+
+    let rows = (max_height / item_height).floor();
+    if !rows.is_finite() || rows <= 1.0 {
+        1
+    } else {
+        (rows.min(count.max(1) as f32) as usize).max(1)
+    }
+}
+
 fn option_at(count: usize, indices: Option<&[usize]>, position: usize) -> Option<usize> {
     if position >= count {
         return None;
@@ -271,7 +299,7 @@ fn option_at(count: usize, indices: Option<&[usize]>, position: usize) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::option_at;
+    use super::{option_at, page_size};
 
     #[test]
     fn stale_positions_cannot_select_after_filtering() {
@@ -279,5 +307,16 @@ mod tests {
         assert_eq!(option_at(1, Some(&[42]), 0), Some(42));
         assert_eq!(option_at(0, Some(&[]), 0), None);
         assert_eq!(option_at(5, None, 5), None);
+    }
+
+    #[test]
+    fn page_size_never_overflows_on_zero_negative_or_non_finite_heights() {
+        for item_height in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for max_height in [0.0, -10.0, 200.0, f32::NAN, f32::INFINITY] {
+                let page = page_size(max_height, item_height, 25);
+                assert!((1..=25).contains(&page), "got {page}");
+                assert_eq!(24_usize.saturating_add(page).min(24), 24);
+            }
+        }
     }
 }

@@ -77,41 +77,60 @@ pub(crate) fn clipped_cursor(cursor: mouse::Cursor, clip: Rectangle) -> mouse::C
 pub(crate) struct ClipContacts(Captures<()>);
 
 impl ClipContacts {
+    /// Routes `event` against `clip`, returning the event and cursor to forward
+    /// together with any press [`Contact`] eligible to claim capture if a child
+    /// captures the event.
+    ///
+    /// Outside `ButtonPressed` events are forwarded as-is with
+    /// [`mouse::Cursor::Unavailable`] so focused children (such as
+    /// `TextInput`) unfocus on clicks outside the clip without triggering
+    /// clicks on clipped widgets.
     pub(crate) fn route<'e>(
         &mut self,
         event: &'e Event,
         cursor: mouse::Cursor,
         clip: Rectangle,
-    ) -> (&'e Event, mouse::Cursor) {
+    ) -> (&'e Event, mouse::Cursor, Option<Contact>) {
         let (press, active) = self.0.route(event);
         let hovered = clipped_cursor(cursor, clip);
         let inside = match event {
             Event::Touch(touch::Event::FingerPressed { position, .. }) => clip.contains(*position),
-            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. }) => {
-                cursor.is_over(clip)
+            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+                if cursor.is_over(clip) {
+                    return (event, hovered, press);
+                }
+                return (event, mouse::Cursor::Unavailable, None);
             }
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => cursor.is_over(clip),
             Event::Mouse(mouse::Event::CursorMoved { position })
             | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
                 if active.is_some() {
-                    return (event, cursor);
+                    return (event, cursor, None);
                 }
                 clip.contains(*position)
             }
             // Deliver releases, cancellations, keyboard input and frame events
-            // even when the clip is empty. Hover still follows the paint clip.
-            _ => return (event, hovered),
+            // even when the clip is empty. An active drag's final release keeps
+            // the unclipped cursor; hover otherwise follows the paint clip.
+            _ => {
+                return (event, if active.is_some() { cursor } else { hovered }, None);
+            }
         };
         if inside {
-            if let Some(press) = press {
-                self.0.claim(press, ());
-            }
-            (event, hovered)
+            (event, hovered, press)
         } else {
             (
                 &Event::Mouse(mouse::Event::CursorLeft),
                 mouse::Cursor::Unavailable,
+                None,
             )
         }
+    }
+
+    /// Commits a pending press returned by [`route`](Self::route) after a
+    /// child has actually captured the event.
+    pub(crate) fn claim(&mut self, contact: Contact) {
+        self.0.claim(contact, ());
     }
 }
 
@@ -128,6 +147,35 @@ impl<Owner: Copy> Captures<Owner> {
     pub(crate) fn claim(&mut self, contact: Contact, owner: Owner) {
         self.0.retain(|(key, _)| *key != contact);
         self.0.push((contact, owner));
+    }
+
+    pub(crate) fn active_mouse(&self) -> Option<Owner> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(key, _)| matches!(key, Contact::Mouse(_)))
+            .map(|(_, owner)| *owner)
+    }
+
+    pub(crate) fn update_mouse(&mut self, owner: Owner) {
+        if let Some((_, stored)) = self
+            .0
+            .iter_mut()
+            .rev()
+            .find(|(key, _)| matches!(key, Contact::Mouse(_)))
+        {
+            *stored = owner;
+        }
+    }
+
+    pub(crate) fn update_touch(&mut self, id: touch::Finger, owner: Owner) {
+        if let Some((_, stored)) = self
+            .0
+            .iter_mut()
+            .find(|(key, _)| *key == Contact::Touch(id))
+        {
+            *stored = owner;
+        }
     }
 
     fn take(&mut self, contact: Contact) -> Option<Owner> {
@@ -174,4 +222,65 @@ impl<Owner: Copy> Captures<Owner> {
 pub fn translate_pointer_event(event: &Event, by: Vector) -> Option<Event> {
     let (pointer, point) = Pointer::read(event)?;
     Some(pointer.at(point + by))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_core::Size;
+
+    #[test]
+    fn clip_contacts_forwards_outside_button_press_with_unavailable_cursor_and_does_not_overcapture()
+     {
+        let clip = Rectangle::new(Point::new(0.0, 0.0), Size::new(50.0, 50.0));
+        let mut contacts = ClipContacts::default();
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let move_outside = Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(80.0, 10.0),
+        });
+
+        // Outside ButtonPressed keeps the original event (not CursorLeft) with Unavailable cursor.
+        let (routed, cursor, pending) = contacts.route(
+            &press,
+            mouse::Cursor::Available(Point::new(80.0, 10.0)),
+            clip,
+        );
+        assert_eq!(*routed, press);
+        assert_eq!(cursor, mouse::Cursor::Unavailable);
+        assert!(pending.is_none());
+
+        // Inside ButtonPressed returns a pending contact, but does NOT claim until committed.
+        let (routed, cursor, pending) = contacts.route(
+            &press,
+            mouse::Cursor::Available(Point::new(10.0, 10.0)),
+            clip,
+        );
+        assert_eq!(*routed, press);
+        assert_eq!(cursor, mouse::Cursor::Available(Point::new(10.0, 10.0)));
+        assert!(pending.is_some());
+
+        // Without calling `claim`, an outside move is NOT routed as an active capture.
+        let (routed, cursor, _) = contacts.route(
+            &move_outside,
+            mouse::Cursor::Available(Point::new(80.0, 10.0)),
+            clip,
+        );
+        assert_eq!(*routed, Event::Mouse(mouse::Event::CursorLeft));
+        assert_eq!(cursor, mouse::Cursor::Unavailable);
+
+        // Once claimed, an outside move IS routed as an active drag capture.
+        let (_, _, pending) = contacts.route(
+            &press,
+            mouse::Cursor::Available(Point::new(10.0, 10.0)),
+            clip,
+        );
+        contacts.claim(pending.expect("pending press"));
+        let (routed, cursor, _) = contacts.route(
+            &move_outside,
+            mouse::Cursor::Available(Point::new(80.0, 10.0)),
+            clip,
+        );
+        assert_eq!(*routed, move_outside);
+        assert_eq!(cursor, mouse::Cursor::Available(Point::new(80.0, 10.0)));
+    }
 }

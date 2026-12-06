@@ -26,23 +26,17 @@
 //!   glass behind X inside it. Evaluation follows the plan's topological
 //!   order; each `B` is filled tile by tile into one coherent picture.
 //!
-//! The semantic engine (keys, reach, plan, cache, counters) is generic over
-//! [`GlassScene`] and [`GlassEvaluator`]. [`lattice`] is a CPU evaluator
-//! over one device lattice, point-sampled per texel, which the tests check
-//! against an independent recursive reference. The renderer's 3D contexts
-//! and runs plug in through the same two traits once D71-CORE's run
-//! evaluator and D71-3D's contexts carry glass elements (build round
-//! GLASS, assumptions.md): today's renderer keeps its glass paths.
-
-// Wired into the renderer when the D71 runs carry glass (see above); until
-// then only the tests and `lattice` use it.
-#![cfg_attr(not(test), allow(dead_code))]
+//! The semantic engine (keys, reach, plan, cache) drives both the WGPU and
+//! software backends through [`RunScene`], [`Plan`], and [`RunCache`].
 
 #[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
+#[cfg(test)]
 pub(crate) mod lattice;
 #[cfg(feature = "tiny-skia")]
 pub(crate) mod soft;
+pub(crate) mod types;
+pub(crate) use types::*;
 
 #[cfg(test)]
 mod tests;
@@ -53,12 +47,9 @@ use std::sync::Arc;
 
 use iced_animate::transform::Affine;
 
-use crate::record::TextureRenderer;
-use crate::runs::Run;
-
 /// Exact root content identity at one deferred run boundary. GPU prefixes
-/// have a checked unique serial; software prefixes retain their complete
-/// stored bytes. The digest used for diagnostics is never equality.
+/// have a checked unique serial; software prefixes retain a 128-bit content
+/// hash and dimensions so settled runs never pin full-screen CPU framebuffers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RootVersion {
     Serial(u64),
@@ -76,7 +67,8 @@ pub(crate) enum RootVersion {
         /// Global device-lattice coordinate of stored texel `(0, 0)`.
         /// Equal bytes at another grid are a different root function.
         grid: (i32, i32),
-        rgba: Arc<[u8]>,
+        /// 128-bit content hash of the packed RGBA8 prefix bytes.
+        hash: [u32; 4],
     },
 }
 
@@ -95,12 +87,12 @@ impl RootVersion {
     }
 
     #[cfg(feature = "tiny-skia")]
-    pub(crate) fn pixels(size: iced_core::Size<u32>, grid: (i32, i32), rgba: Arc<[u8]>) -> Self {
+    pub(crate) fn pixels(size: iced_core::Size<u32>, grid: (i32, i32), rgba: &[u8]) -> Self {
         Self::Pixels {
             width: size.width,
             height: size.height,
             grid,
-            rgba,
+            hash: crate::hash::hash(rgba),
         }
     }
 }
@@ -321,8 +313,8 @@ fn hash_plane_geometry(plane: &crate::ContextPlane, state: &mut impl Hasher) {
     }
     plane.block.hash(state);
     match plane.op {
-        crate::runs::RunOp::Over => 0_u8.hash(state),
-        crate::runs::RunOp::Replace { opacity } => {
+        crate::glass_graph::RunOp::Over => 0_u8.hash(state),
+        crate::glass_graph::RunOp::Replace { opacity } => {
             1_u8.hash(state);
             hash_f32(opacity, state);
         }
@@ -438,8 +430,6 @@ pub(crate) enum ResolveError {
         expected: usize,
         actual: usize,
     },
-    /// Exact CPU coverage could not decide a backdrop texel.
-    Decision(crate::coverage::run::DecisionError),
     /// A plan dependency was not evaluated before the node that reads it.
     MissingNested {
         glass: usize,
@@ -538,7 +528,6 @@ impl std::fmt::Display for ResolveError {
                 f,
                 "glass plan returned {actual} pictures for {expected} prepared planes"
             ),
-            Self::Decision(error) => write!(f, "exact glass backdrop evaluation failed: {error:?}"),
             Self::MissingNested { glass, px, py } => write!(
                 f,
                 "glass dependency {glass} is missing at reader texel ({px}, {py})"
@@ -701,80 +690,61 @@ fn input_region(pane: Tile, plan: &crate::effect::FrostPlan, sources: &[Tile]) -
 /// when the storage window is only one part of that grid.
 fn named_input_region(
     pane: Tile,
-    glass: &crate::runs::GlassPlane,
+    glass: &GlassPlane,
     plan: &crate::effect::FrostPlan,
     to_device: Affine,
 ) -> Result<Tile, ResolveError> {
     if glass.mirror || plan.reach() == 0 {
         return Ok(pane);
     }
-    let crate::runs::GlassBackdrop::Named(named) = &glass.backdrop else {
+    let GlassBackdrop::Named(named) = &glass.backdrop else {
         return Err(ResolveError::InvalidFilter);
     };
     let source = named_source_plane(named)?;
-    let sources = crate::context::exact_elements(&[source], to_device);
-    Ok(sources.first().map_or(pane, |source| {
-        let [x0, y0, x1, y1] = source.footprint.bbox;
-        input_region(pane, plan, &[Tile::new(x0, y0, x1, y1)])
-    }))
+    Ok(
+        crate::context::plane_device_bbox(&source, to_device).map_or(pane, |[x0, y0, x1, y1]| {
+            input_region(pane, plan, &[Tile::new(x0, y0, x1, y1)])
+        }),
+    )
 }
 
 /// Each split reader piece's device footprint, or its required named input.
-/// Tiled named inputs use this to choose the selected cache window whose
-/// recorded gutter covers a coherent B texel; overlaps are the same global
-/// source texels and are resolved as replacement, never alpha-over twice.
 pub(crate) fn reader_piece_regions(
     run: &Run,
     pieces: &[usize],
     to_device: Affine,
     plan: Option<&crate::effect::FrostPlan>,
 ) -> Result<Vec<(usize, Tile)>, ResolveError> {
-    // The bounding box of a footprint does not depend on depth or the
-    // other planes in the run. Certify only the requested Readers here.
-    let (indices, readers): (Vec<_>, Vec<_>) = pieces
-        .iter()
-        .filter_map(|&index| {
-            let element = run.elements.get(index)?;
-            let mut reader = element
+    let mut out = Vec::new();
+    for &index in pieces {
+        let Some(element) = run.elements.get(index) else {
+            continue;
+        };
+        let mut reader = element
+            .plane
+            .glass
+            .as_ref()
+            .map_or_else(|| element.plane.clone(), |glass| (*glass.reader).clone());
+        reader.glass = None;
+        let Some(bbox) = crate::context::plane_device_bbox(&reader, to_device) else {
+            continue;
+        };
+        if !nonempty_reader_box(bbox) {
+            continue;
+        }
+        let region = Tile::new(bbox[0], bbox[1], bbox[2], bbox[3]);
+        let region = if let Some(plan) = plan {
+            let glass = run.elements[index]
                 .plane
                 .glass
                 .as_ref()
-                .map_or_else(|| element.plane.clone(), |glass| (*glass.reader).clone());
-            reader.glass = None;
-            Some((index, reader))
-        })
-        .unzip();
-    let exact = crate::context::exact_elements(&readers, to_device);
-    if std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some() {
-        eprintln!(
-            "feedback reader regions pieces={pieces:?} exact_planes={:?}",
-            exact
-                .iter()
-                .map(|element| indices[element.plane])
-                .collect::<Vec<_>>()
-        );
+                .ok_or(ResolveError::InvalidFilter)?;
+            named_input_region(region, glass, plan, to_device)?
+        } else {
+            region
+        };
+        out.push((index, region));
     }
-    // Picture-only pieces carry empty boxed Readers and contribute no region.
-    let out = exact
-        .into_iter()
-        .filter(|element| nonempty_reader_box(element.footprint.bbox))
-        .map(|element| {
-            let [x0, y0, x1, y1] = element.footprint.bbox;
-            let region = Tile::new(x0, y0, x1, y1);
-            let index = indices[element.plane];
-            let region = if let Some(plan) = plan {
-                let glass = run.elements[index]
-                    .plane
-                    .glass
-                    .as_ref()
-                    .ok_or(ResolveError::InvalidFilter)?;
-                named_input_region(region, glass, plan, to_device)?
-            } else {
-                region
-            };
-            Ok::<_, ResolveError>((index, region))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     if out.is_empty() {
         let identity = pieces
             .first()
@@ -819,14 +789,13 @@ pub(crate) fn reader_region(
 pub(crate) struct GroupPlane {
     pub(crate) original: usize,
     pub(crate) painting: usize,
-    pub(crate) group: Option<crate::coverage::run::Group>,
+    pub(crate) group: Option<Group>,
     /// Ordered G storage window for a `FilteredGroup` Picture role.
     pub(crate) post: Option<usize>,
 }
 
-/// Backend-independent expansion of a run into exact ordinary and grouped
-/// coverage roles. Backends map exact elements back through `planes[e.plane]`
-/// to obtain the canonical ordinary/P/F sample without rebuilding geometry.
+/// Backend-independent expansion of a run into ordinary and grouped
+/// coverage roles.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedGroups {
     pub(crate) planes: Vec<crate::ContextPlane>,
@@ -834,32 +803,15 @@ pub(crate) struct PreparedGroups {
 }
 
 /// Expands each glass element into its independent reader and picture
-/// footprints at one explicit logical painting rank. A standalone Frosted
-/// pane has only Reader; a grouped backdrop with `picture` has Reader and
-/// Picture. The exact evaluator folds all present roles of one identity once.
+/// footprints at one explicit logical painting rank.
 #[allow(
     clippy::too_many_lines,
     reason = "expand related Reader and Picture geometry in one run pass"
 )]
 pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveError> {
-    use crate::coverage::{
-        q32,
-        run::{GroupMode, GroupRole},
-    };
-
     let mut identities = Vec::new();
-    let mut specifications: Vec<(
-        usize,
-        u32,
-        Option<iced_animate::transform::Matrix3d>,
-        crate::coverage::Q,
-    )> = Vec::new();
-    // D83 families identify storage windows of one semantic sample. Reader
-    // and Picture/G can originate from the same surface planes, but they are
-    // independent group operands with different mask geometry. Giving every
-    // logical Reader one fresh family keeps its split windows coherent while
-    // preventing a later Picture/G Stage-S draw from overwriting its atlas
-    // sample and mask as though it were another storage candidate.
+    let mut specifications: Vec<(usize, u32, Option<iced_animate::transform::Matrix3d>, u32)> =
+        Vec::new();
     let mut reader_families = Vec::new();
     let mut planes = Vec::new();
     let mut roles = Vec::new();
@@ -876,14 +828,13 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             });
             continue;
         };
-        let crate::runs::RunOp::Replace { opacity } = element.plane.op else {
+        let RunOp::Replace { opacity } = element.plane.op else {
             return Err(ResolveError::InvalidOpacity { element: original });
         };
-        let zero = crate::coverage::Q::from_integer(0.into());
-        let one = crate::coverage::Q::from_integer(1.into());
-        let opacity = q32(opacity)
-            .filter(|opacity| opacity >= &zero && opacity <= &one)
-            .ok_or(ResolveError::InvalidOpacity { element: original })?;
+        if !(opacity.is_finite() && (0.0..=1.0).contains(&opacity)) {
+            return Err(ResolveError::InvalidOpacity { element: original });
+        }
+        let opacity_bits = opacity.to_bits();
         let dense = if let Some(dense) = identities
             .iter()
             .position(|identity| *identity == glass.identity)
@@ -891,7 +842,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             let (_, block, support, authored) = &specifications[dense];
             if *block != element.block
                 || *support != element.plane.support
-                || authored != &opacity
+                || *authored != opacity_bits
                 || glass.reader.support != element.plane.support
             {
                 return Err(ResolveError::InvalidGroup { element: original });
@@ -903,59 +854,35 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             }
             identities.push(glass.identity);
             reader_families.push(crate::sampling::fresh_family());
-            specifications.push((
-                original,
-                element.block,
-                element.plane.support,
-                opacity.clone(),
-            ));
+            specifications.push((original, element.block, element.plane.support, opacity_bits));
             identities.len() - 1
         };
         let painting = specifications[dense].0;
+        let is_named = matches!(
+            &glass.backdrop,
+            GlassBackdrop::Named(_)
+                | GlassBackdrop::NamedPrepared(_)
+                | GlassBackdrop::NamedTransparent
+        );
         let mode = if glass.post_filter.is_some() {
-            if matches!(
-                &glass.backdrop,
-                crate::runs::GlassBackdrop::Named(_)
-                    | crate::runs::GlassBackdrop::NamedPrepared(_)
-                    | crate::runs::GlassBackdrop::NamedTransparent
-            ) {
+            if is_named {
                 GroupMode::NamedFilteredGroup
             } else {
                 GroupMode::FilteredGroup
             }
-        } else if matches!(
-            &glass.backdrop,
-            crate::runs::GlassBackdrop::Named(_)
-                | crate::runs::GlassBackdrop::NamedPrepared(_)
-                | crate::runs::GlassBackdrop::NamedTransparent
-        ) {
+        } else if is_named {
             GroupMode::NamedBackdropPicture
         } else {
             GroupMode::BackdropPicture
         };
-        // A multipart named source contributes one graph piece per retained
-        // storage window so B can centre-select its canonical owner. Those
-        // secondary pieces are data only: emitting their identical Reader
-        // geometry would fold the resolved pane once per window. Their
-        // boxed reader remains available to `reader_piece_regions` and the
-        // dependency graph below.
         if element.plane.sample_only && glass.picture.is_none() {
             continue;
         }
         let mut reader = if glass.picture.is_none() {
-            // The payload reader is deliberately pre-warp graph geometry;
-            // the enclosing outer piece is the final Reader role and may
-            // carry a live warp/conservative output support.
             element.plane.clone()
         } else {
             (*glass.reader).clone()
         };
-        // P pieces carry an explicit empty Reader solely so the grouped
-        // evaluator sees one logical operation. They are not storage
-        // candidates: admitting an empty, unwarped reader into the real
-        // Reader family would let its unit mask overwrite the warped mask
-        // in Stage S. Genuine Reader pieces (including split windows) keep
-        // the shared logical Reader family.
         let samples_reader =
             glass.picture.is_none() || (reader.bounds.width > 0.0 && reader.bounds.height > 0.0);
         reader.sample_family = if samples_reader {
@@ -965,39 +892,37 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
         };
         reader.block = element.block;
         reader.glass = None;
-        reader.op = crate::runs::RunOp::Over;
+        reader.op = RunOp::Over;
         reader.opacity = 1.0;
         planes.push(reader);
         roles.push(GroupPlane {
             original,
             painting,
-            group: Some(crate::coverage::run::Group {
+            group: Some(Group {
                 identity: dense,
                 role: GroupRole::Reader,
                 mode,
-                opacity: opacity.clone(),
+                opacity,
             }),
             post: None,
         });
         if let Some(filter) = &glass.post_filter {
-            // Every physical P piece carries the shared plan, but G is one
-            // logical output set and is emitted only at its semantic rank.
             if painting == original {
                 for (post, output) in filter.output_planes.iter().enumerate() {
                     let mut plane = output.clone();
                     plane.block = element.block;
                     plane.glass = None;
-                    plane.op = crate::runs::RunOp::Over;
+                    plane.op = RunOp::Over;
                     plane.opacity = 1.0;
                     planes.push(plane);
                     roles.push(GroupPlane {
                         original,
                         painting,
-                        group: Some(crate::coverage::run::Group {
+                        group: Some(Group {
                             identity: dense,
                             role: GroupRole::Picture,
                             mode,
-                            opacity: opacity.clone(),
+                            opacity,
                         }),
                         post: Some(post),
                     });
@@ -1008,13 +933,13 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             plane.cache.clone_from(picture);
             plane.block = element.block;
             plane.glass = None;
-            plane.op = crate::runs::RunOp::Over;
+            plane.op = RunOp::Over;
             plane.opacity = 1.0;
             planes.push(plane);
             roles.push(GroupPlane {
                 original,
                 painting,
-                group: Some(crate::coverage::run::Group {
+                group: Some(Group {
                     identity: dense,
                     role: GroupRole::Picture,
                     mode,
@@ -1031,7 +956,6 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
 impl From<soft::Error> for ResolveError {
     fn from(error: soft::Error) -> Self {
         match error {
-            soft::Error::Decision(error) => Self::Decision(error),
             soft::Error::MissingNested { glass, px, py } => Self::MissingNested { glass, px, py },
             soft::Error::InvalidPicture { region, bytes } => Self::InvalidPicture { region, bytes },
             soft::Error::Allocation { region, bytes } => Self::Allocation { region, bytes },
@@ -1047,6 +971,61 @@ impl ResolveError {
     pub(crate) fn unsupported(backend: crate::Backend) -> Self {
         Self::Unsupported { backend }
     }
+
+    /// Attaches a known pane identity to this error.
+    #[cfg(any(feature = "wgpu", test))]
+    pub(crate) fn for_reader(self, identity: crate::TextureCacheId) -> ReaderFailure {
+        ReaderFailure {
+            identity: Some(identity),
+            error: self,
+        }
+    }
+}
+
+/// A graph or final-role failure, optionally attributed to the offending glass
+/// pane so per-pane failures drop only that pane while unattributed run errors
+/// propagate cleanly instead of stripping every pane.
+#[cfg(any(feature = "wgpu", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReaderFailure {
+    pub(crate) identity: Option<crate::TextureCacheId>,
+    pub(crate) error: ResolveError,
+}
+
+#[cfg(any(feature = "wgpu", test))]
+impl From<ResolveError> for ReaderFailure {
+    fn from(error: ResolveError) -> Self {
+        let identity = match error {
+            ResolveError::ReaderBudget { identity }
+            | ResolveError::EmptyReaderRegion { identity }
+            | ResolveError::WrongRoot { identity, .. }
+            | ResolveError::DuplicateIdentity { identity }
+            | ResolveError::MissingPiece { identity, .. }
+            | ResolveError::IncompletePlane { identity, .. }
+            | ResolveError::EmptyPlane { identity } => Some(identity),
+            _ => None,
+        };
+        Self { identity, error }
+    }
+}
+
+/// Attributes a `ResolveError` to its offending pane identity using `run` when
+/// the error variant identifies a run element index.
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn attribute_run_error(run: &Run, error: ResolveError) -> ReaderFailure {
+    let direct = ReaderFailure::from(error);
+    if direct.identity.is_some() {
+        return direct;
+    }
+    let identity = match error {
+        ResolveError::InvalidOpacity { element } | ResolveError::InvalidGroup { element } => run
+            .elements
+            .get(element)
+            .and_then(|el| el.plane.glass.as_ref())
+            .map(|glass| glass.identity),
+        _ => None,
+    };
+    ReaderFailure { identity, error }
 }
 
 /// One reader-lattice tile of a prepared production scene. `behind` holds
@@ -1078,19 +1057,6 @@ pub(crate) struct ReaderBudget {
 }
 
 impl ReaderBudget {
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn snapshot_area(
-        &mut self,
-        region: Tile,
-        identity: crate::TextureCacheId,
-    ) -> Result<(), ResolveError> {
-        // Each RGBA8 result has a same-size RGBA32Float AREA-class texture.
-        self.charge(
-            region.rgba8_bytes().and_then(|bytes| bytes.checked_mul(5)),
-            identity,
-        )
-    }
-
     fn charge(
         &mut self,
         bytes: Option<u64>,
@@ -1168,7 +1134,7 @@ pub(crate) struct RunScene {
     /// Incidental pane ownership, indexed like glasses. Not a semantic
     /// version/key: dropping a pane releases its cached F while immutable
     /// published/captured copies keep their own resource ownership.
-    publications: Vec<Option<crate::runs::WeakGlassPublication>>,
+    publications: Vec<Option<crate::glass_graph::WeakGlassPublication>>,
 }
 
 impl RunScene {
@@ -1315,7 +1281,7 @@ impl RunScene {
                     .glass
                     .as_ref()
                     .and_then(|payload| payload.publication.as_ref())
-                    .map(crate::runs::GlassPublication::downgrade)
+                    .map(crate::glass_graph::GlassPublication::downgrade)
             })
             .collect();
         Ok(Self {
@@ -1332,10 +1298,7 @@ impl RunScene {
 /// bytes; GPU versions its retained prefix). `source_scale` resolves each
 /// named source's texels per logical pixel. Both are semantic inputs: neither
 /// may be replaced by a transparent prefix, guessed scale, or device cap.
-#[allow(
-    clippy::too_many_lines,
-    reason = "build each glass footprint, dependency set and exact version together"
-)]
+#[cfg(any(feature = "tiny-skia", test))]
 pub(crate) fn prepare_run_scene(
     run: &Run,
     to_device: Affine,
@@ -1343,26 +1306,64 @@ pub(crate) fn prepare_run_scene(
     root_version: impl Into<RootVersion>,
     source_scale: impl Fn(crate::TextureCacheId) -> Option<f32>,
 ) -> Result<RunScene, ResolveError> {
-    use crate::coverage::run::{ElementOp, RunElement as ExactElement, behind_elements};
+    prepare_run_scene_inner(run, to_device, prefix, root_version, source_scale)
+        .map_err(|(_, error)| error)
+}
 
-    // Dependency geometry uses the same synthetic Reader/Picture roles as
-    // the final exact fold. Only a Reader role creates a graph edge (P-only
-    // coverage is an ordinary picture contribution and needs no nested F).
-    let grouped = prepare_group_planes(run)?;
-    let exact = crate::context::exact_elements(&grouped.planes, to_device);
-    // The root input includes both the captured destination and run planes
-    // that can draw beyond that destination's storage window.
-    let root_sources: Vec<_> = std::iter::once(prefix)
-        .chain(exact.iter().map(|element| {
-            let [x0, y0, x1, y1] = element.footprint.bbox;
-            Tile::new(x0, y0, x1, y1)
-        }))
+/// Like [`prepare_run_scene`], preserving the offending pane's identity on
+/// every per-pane failure so GPU admission drops only the broken pane.
+#[cfg(any(feature = "wgpu", test))]
+pub(crate) fn prepare_run_scene_attributed(
+    run: &Run,
+    to_device: Affine,
+    prefix: Tile,
+    root_version: impl Into<RootVersion>,
+    source_scale: impl Fn(crate::TextureCacheId) -> Option<f32>,
+) -> Result<RunScene, ReaderFailure> {
+    prepare_run_scene_inner(run, to_device, prefix, root_version, source_scale).map_err(
+        |(identity, error)| match identity {
+            Some(id) => error.for_reader(id),
+            None => attribute_run_error(run, error),
+        },
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "build each glass footprint, dependency set and exact version together"
+)]
+fn prepare_run_scene_inner(
+    run: &Run,
+    to_device: Affine,
+    prefix: Tile,
+    root_version: impl Into<RootVersion>,
+    source_scale: impl Fn(crate::TextureCacheId) -> Option<f32>,
+) -> Result<RunScene, (Option<crate::TextureCacheId>, ResolveError)> {
+    let grouped = prepare_group_planes(run).map_err(|err| {
+        let id = match err {
+            ResolveError::InvalidOpacity { element } | ResolveError::InvalidGroup { element } => {
+                run.elements
+                    .get(element)
+                    .and_then(|el| el.plane.glass.as_ref())
+                    .map(|g| g.identity)
+            }
+            _ => None,
+        };
+        (id, err)
+    })?;
+    let grouped_bboxes: Vec<Option<[i32; 4]>> = grouped
+        .planes
+        .iter()
+        .map(|plane| crate::context::plane_device_bbox(plane, to_device))
         .collect();
-    // Reader roles can be appended after every Picture, but equal-depth
-    // dependencies follow the group's original painting position.
-    let mut painting_order: Vec<_> = (0..exact.len()).collect();
-    painting_order
-        .sort_unstable_by_key(|&index| (grouped.roles[exact[index].plane].painting, index));
+    let root_sources: Vec<_> = std::iter::once(prefix)
+        .chain(
+            grouped_bboxes
+                .iter()
+                .flatten()
+                .map(|&[x0, y0, x1, y1]| Tile::new(x0, y0, x1, y1)),
+        )
+        .collect();
     let mut identities = Vec::new();
     let mut all_pieces: Vec<Vec<usize>> = Vec::new();
     for (index, element) in run.elements.iter().enumerate() {
@@ -1379,10 +1380,6 @@ pub(crate) fn prepare_run_scene(
             });
         all_pieces[dense].push(index);
     }
-    // A group's picture can overflow its backdrop pane. B(X, S), its
-    // filter reach and its partition marker are defined by X's reader, not
-    // by the picture/output plane. Standalone frosted panes carry the same
-    // geometry in both roles; grouped backdrops deliberately do not.
     let mut reader_planes: Vec<_> = run
         .elements
         .iter()
@@ -1396,31 +1393,12 @@ pub(crate) fn prepare_run_scene(
         .collect();
     for (plane, element) in reader_planes.iter_mut().zip(&run.elements) {
         plane.block = element.block;
-        // The reader is a geometry role of the enclosing logical glass
-        // group, never a recursively nested glass element of its own.
         plane.glass = None;
     }
-    let reader_exact = crate::context::exact_elements(&reader_planes, to_device);
-    if std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some() {
-        let readers: Vec<_> = run
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(index, element)| {
-                let glass = element.plane.glass.as_ref()?;
-                Some((
-                    index,
-                    glass.identity,
-                    glass.picture.is_some(),
-                    glass.reader.sample_only,
-                    glass.reader.bounds,
-                    glass.reader.content,
-                ))
-            })
-            .collect();
-        let exact: Vec<_> = reader_exact.iter().map(|element| element.plane).collect();
-        eprintln!("feedback reader scene candidates={readers:?} exact_planes={exact:?}");
-    }
+    let reader_bboxes: Vec<Option<[i32; 4]>> = reader_planes
+        .iter()
+        .map(|plane| crate::context::plane_device_bbox(plane, to_device))
+        .collect();
 
     let root_version = root_version.into();
     let mut root_digest = std::collections::hash_map::DefaultHasher::new();
@@ -1479,27 +1457,27 @@ pub(crate) fn prepare_run_scene(
             }
             glass.mirror.hash(&mut common);
             match &glass.backdrop {
-                crate::runs::GlassBackdrop::Named(named) => {
+                crate::glass_graph::GlassBackdrop::Named(named) => {
                     0_u8.hash(&mut common);
                     hash_named_source(named, &mut common);
                     hash_sample_family(named.sample_family, &mut sample_families, &mut common);
                 }
-                crate::runs::GlassBackdrop::Prepared(published) => {
+                crate::glass_graph::GlassBackdrop::Prepared(published) => {
                     1_u8.hash(&mut common);
                     published.semantic_version.hash(&mut common);
                     for v in published.reader_to_device.0 {
                         v.to_bits().hash(&mut common);
                     }
                 }
-                crate::runs::GlassBackdrop::NamedPrepared(published) => {
+                crate::glass_graph::GlassBackdrop::NamedPrepared(published) => {
                     4_u8.hash(&mut common);
                     published.semantic_version.hash(&mut common);
                     for v in published.reader_to_device.0 {
                         v.to_bits().hash(&mut common);
                     }
                 }
-                crate::runs::GlassBackdrop::NamedTransparent => 5_u8.hash(&mut common),
-                crate::runs::GlassBackdrop::Root => 3_u8.hash(&mut common),
+                crate::glass_graph::GlassBackdrop::NamedTransparent => 5_u8.hash(&mut common),
+                crate::glass_graph::GlassBackdrop::Root => 3_u8.hash(&mut common),
             }
             if let Some(picture) = &glass.picture {
                 // The backend may freeze P into a fresh allocation for each
@@ -1525,102 +1503,53 @@ pub(crate) fn prepare_run_scene(
             .as_ref()
             .expect("a collected glass payload");
         let scale = match &payload.backdrop {
-            crate::runs::GlassBackdrop::Named(named) => named.filter_scale,
-            crate::runs::GlassBackdrop::Root => {
-                source_scale(payload.source.id()).ok_or(ResolveError::InvalidFilter)?
-            }
+            crate::glass_graph::GlassBackdrop::Named(named) => named.filter_scale,
+            crate::glass_graph::GlassBackdrop::Root => source_scale(payload.source.id())
+                .ok_or((Some(identity), ResolveError::InvalidFilter))?,
             // F was already filtered in the exact reader lattice captured
             // with this publication. No Frost plan is run again.
-            crate::runs::GlassBackdrop::Prepared(_)
-            | crate::runs::GlassBackdrop::NamedPrepared(_)
-            | crate::runs::GlassBackdrop::NamedTransparent => 1.0,
+            crate::glass_graph::GlassBackdrop::Prepared(_)
+            | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
+            | crate::glass_graph::GlassBackdrop::NamedTransparent => 1.0,
         };
         let plan = if matches!(
             payload.backdrop,
-            crate::runs::GlassBackdrop::Prepared(_)
-                | crate::runs::GlassBackdrop::NamedPrepared(_)
-                | crate::runs::GlassBackdrop::NamedTransparent
+            crate::glass_graph::GlassBackdrop::Prepared(_)
+                | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
+                | crate::glass_graph::GlassBackdrop::NamedTransparent
         ) {
             None
         } else {
             Some(
                 crate::effect::FrostPlan::resolve(&payload.frost, scale)
-                    .ok_or(ResolveError::InvalidFilter)?,
+                    .ok_or((Some(identity), ResolveError::InvalidFilter))?,
             )
         };
-        let piece_elements: Vec<_> = reader_exact
+        let piece_elements: Vec<(usize, [i32; 4])> = pieces
             .iter()
-            .filter(|element| {
-                pieces.contains(&element.plane) && nonempty_reader_box(element.footprint.bbox)
+            .filter_map(|&piece| {
+                let bbox = reader_bboxes[piece]?;
+                nonempty_reader_box(bbox).then_some((piece, bbox))
             })
             .collect();
-        let Some(pane) = piece_elements.first() else {
-            if std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some() {
-                eprintln!(
-                    "empty reader root={:?} identity={identity:?} pieces={pieces:?} run_clip={:?} device_clip={:?} to_device={to_device:?}",
-                    run.root.id(),
-                    run.clip,
-                    to_device.bounds_of(run.clip),
-                );
-                for &piece in pieces {
-                    let plane = &run.elements[piece].plane;
-                    let glass = plane.glass.as_ref().expect("collected glass payload");
-                    let reader = &glass.reader;
-                    eprintln!(
-                        "empty reader piece={piece} picture={:?} post_filter={} outer_sample_only={} reader_sample_only={} bounds={:?} content={:?} shape={:?} transform={:?} support={:?} clip={:?} warp={:?}",
-                        glass.picture.as_ref().map(crate::TextureCache::id),
-                        glass.post_filter.is_some(),
-                        plane.sample_only,
-                        reader.sample_only,
-                        reader.bounds,
-                        reader.content,
-                        reader.shape,
-                        reader.transform,
-                        reader.support,
-                        reader.clip,
-                        reader.warp,
-                    );
-                }
-                for (index, role) in grouped.roles.iter().enumerate() {
-                    if !pieces.contains(&role.original) {
-                        continue;
-                    }
-                    let plane = &grouped.planes[index];
-                    let footprints: Vec<_> = exact
-                        .iter()
-                        .filter(|element| element.plane == index)
-                        .map(|element| &element.footprint)
-                        .collect();
-                    eprintln!(
-                        "empty reader final role_index={index} role={role:?} sample_only={} bounds={:?} content={:?} shape={:?} transform={:?} support={:?} clip={:?} warp={:?} exact_footprints={footprints:?}",
-                        plane.sample_only,
-                        plane.bounds,
-                        plane.content,
-                        plane.shape,
-                        plane.transform,
-                        plane.support,
-                        plane.clip,
-                        plane.warp,
-                    );
-                }
-            }
-            return Err(ResolveError::EmptyReaderRegion { identity });
+        let Some(&(pane_piece, pane_bbox)) = piece_elements.first() else {
+            return Err((Some(identity), ResolveError::EmptyReaderRegion { identity }));
         };
-        let [x0, y0, x1, y1] = pane.footprint.bbox;
+        let [x0, y0, x1, y1] = pane_bbox;
         let mut output = Tile::new(x0, y0, x1, y1);
         let mut piece_inputs = Vec::with_capacity(piece_elements.len());
-        for element in &piece_elements {
-            let [x0, y0, x1, y1] = element.footprint.bbox;
+        for &(piece, [x0, y0, x1, y1]) in &piece_elements {
             let tile = Tile::new(x0, y0, x1, y1);
             output = output.union(tile);
-            let glass = run.elements[element.plane]
+            let glass = run.elements[piece]
                 .plane
                 .glass
                 .as_ref()
                 .expect("collected reader");
             let part = match &plan {
-                Some(plan) if matches!(glass.backdrop, crate::runs::GlassBackdrop::Named(_)) => {
-                    named_input_region(tile, glass, plan, to_device)?
+                Some(plan) if matches!(glass.backdrop, GlassBackdrop::Named(_)) => {
+                    named_input_region(tile, glass, plan, to_device)
+                        .map_err(|err| (Some(identity), err))?
                 }
                 _ => tile,
             };
@@ -1628,7 +1557,8 @@ pub(crate) fn prepare_run_scene(
         }
         let inputs = match &plan {
             Some(plan) if !payload.mirror => {
-                let sources = if matches!(payload.backdrop, crate::runs::GlassBackdrop::Root) {
+                let sources = if matches!(payload.backdrop, crate::glass_graph::GlassBackdrop::Root)
+                {
                     &root_sources
                 } else {
                     &piece_inputs
@@ -1637,32 +1567,35 @@ pub(crate) fn prepare_run_scene(
             }
             _ => vec![output],
         };
-        let region = inputs
+        let _region = inputs
             .iter()
             .copied()
             .reduce(Tile::union)
             .expect("reader inputs");
-        let bounds = [region.x0, region.y0, region.x1, region.y1];
         let retained = inputs
             .iter()
             .try_fold(0_u64, |n, r| n.checked_add(r.rgba8_bytes()?))
-            .ok_or(ResolveError::ReaderBudget { identity })?;
+            .ok_or((Some(identity), ResolveError::ReaderBudget { identity }))?;
         let output_extra_bytes = output
             .rgba8_bytes()
-            .ok_or(ResolveError::ReaderBudget { identity })?
+            .ok_or((Some(identity), ResolveError::ReaderBudget { identity }))?
             .saturating_sub(retained);
-        budget.charge(Some(output_extra_bytes), identity)?;
-        let mut tiles = budget.tiles(&inputs, identity)?;
+        budget
+            .charge(Some(output_extra_bytes), identity)
+            .map_err(|err| (Some(identity), err))?;
+        let mut tiles = budget
+            .tiles(&inputs, identity)
+            .map_err(|err| (Some(identity), err))?;
 
         // A named source is already one selected immutable D19/D20 picture.
         // It is sampled into X's reader lattice over transparent; unrelated
         // root/run elements can neither contribute nor form dependencies.
         if matches!(
             payload.backdrop,
-            crate::runs::GlassBackdrop::Named(_)
-                | crate::runs::GlassBackdrop::NamedPrepared(_)
-                | crate::runs::GlassBackdrop::NamedTransparent
-                | crate::runs::GlassBackdrop::Prepared(_)
+            crate::glass_graph::GlassBackdrop::Named(_)
+                | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
+                | crate::glass_graph::GlassBackdrop::NamedTransparent
+                | crate::glass_graph::GlassBackdrop::Prepared(_)
         ) {
             tiles.extend(
                 inputs
@@ -1687,28 +1620,28 @@ pub(crate) fn prepare_run_scene(
                     crate::effect::hash_frost(&glass.frost, &mut version);
                     glass.mirror.hash(&mut version);
                     match &glass.backdrop {
-                        crate::runs::GlassBackdrop::Named(named) => {
+                        crate::glass_graph::GlassBackdrop::Named(named) => {
                             0_u8.hash(&mut version);
                             hash_named_source(named, &mut version);
                         }
-                        crate::runs::GlassBackdrop::Prepared(published) => {
+                        crate::glass_graph::GlassBackdrop::Prepared(published) => {
                             1_u8.hash(&mut version);
                             published.semantic_version.hash(&mut version);
                             for v in published.reader_to_device.0 {
                                 v.to_bits().hash(&mut version);
                             }
                         }
-                        crate::runs::GlassBackdrop::NamedPrepared(published) => {
+                        crate::glass_graph::GlassBackdrop::NamedPrepared(published) => {
                             4_u8.hash(&mut version);
                             published.semantic_version.hash(&mut version);
                             for v in published.reader_to_device.0 {
                                 v.to_bits().hash(&mut version);
                             }
                         }
-                        crate::runs::GlassBackdrop::NamedTransparent => {
+                        crate::glass_graph::GlassBackdrop::NamedTransparent => {
                             5_u8.hash(&mut version);
                         }
-                        crate::runs::GlassBackdrop::Root => 3_u8.hash(&mut version),
+                        crate::glass_graph::GlassBackdrop::Root => 3_u8.hash(&mut version),
                     }
                 }
             }
@@ -1717,7 +1650,7 @@ pub(crate) fn prepare_run_scene(
             // policy. Large or partitioned inputs use a single current slot.
             let standalone_blur_radius = (pieces.len() == 1
                 && output.rgba8_bytes().is_some_and(|bytes| bytes <= NAMED_F_BYTE_LIMIT)
-                && matches!(&payload.backdrop, crate::runs::GlassBackdrop::Named(named) if named.snapshot.is_some())
+                && matches!(&payload.backdrop, crate::glass_graph::GlassBackdrop::Named(named) if named.snapshot.is_some())
                 && payload.picture.is_none()
                 && payload.publication.is_none()
                 && payload.post_filter.is_none()
@@ -1739,82 +1672,37 @@ pub(crate) fn prepare_run_scene(
             continue;
         }
 
-        let marker = crate::coverage::geometry::reader_marker(bounds, &pane.footprint)
-            .map_err(|_| ResolveError::InvalidPicture { region, bytes: 0 })?
-            .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
-
-        // Replace every piece of X with one partition-only marker at X's
-        // exact support, block and paint position. Other glass stays as
-        // geometry candidates; Plan later applies path-local exclusion.
-        let mut elements = Vec::with_capacity(exact.len() + 1);
-        let mut originals = Vec::with_capacity(elements.capacity());
-        let mut marker_index = None;
-        for &at in &painting_order {
-            let element = &exact[at];
-            let role = &grouped.roles[element.plane];
-            if marker_index.is_none() && role.painting >= first {
-                marker_index = Some(elements.len());
-                elements.push(ExactElement {
-                    footprint: &marker,
-                    block: run.elements[first].block,
-                    op: ElementOp::Over,
-                });
-                originals.push(None);
-            }
-            if role
-                .group
-                .as_ref()
-                .is_some_and(|group| group.identity == dense)
-            {
-                continue;
-            }
-            elements.push(ExactElement {
-                footprint: &element.footprint,
-                block: element.block,
-                op: ElementOp::Over,
-            });
-            originals.push(Some(at));
-        }
-        let marker_index = marker_index.unwrap_or_else(|| {
-            let index = elements.len();
-            elements.push(ExactElement {
-                footprint: &marker,
-                block: run.elements[first].block,
-                op: ElementOp::Over,
-            });
-            originals.push(None);
-            index
-        });
-
+        let marker_plane = &reader_planes[pane_piece];
         for tile in inputs.iter().copied().flat_map(Tile::grid) {
-            let candidates = behind_elements(
-                &elements,
-                marker_index,
-                [tile.x0, tile.y0, tile.x1, tile.y1],
-            )
-            .map_err(ResolveError::Decision)?;
             let mut behind = Vec::new();
-            for &candidate in &candidates {
-                let Some(exact_index) = originals[candidate] else {
-                    continue;
-                };
-                let role = &grouped.roles[exact[exact_index].plane];
+            for (plane_idx, role) in grouped.roles.iter().enumerate() {
                 let Some(group) = &role.group else {
                     continue;
                 };
-                if group.role == crate::coverage::run::GroupRole::Reader && group.identity != dense
-                {
+                if group.role != GroupRole::Reader || group.identity == dense {
+                    continue;
+                }
+                if crate::context::can_be_behind(
+                    &grouped.planes[plane_idx],
+                    role.painting,
+                    marker_plane,
+                    first,
+                    to_device,
+                    [tile.x0, tile.y0, tile.x1, tile.y1],
+                ) {
                     behind.push(group.identity);
                 }
             }
             behind.sort_unstable();
             behind.dedup();
-            budget.charge(
-                (behind.capacity() as u64)
-                    .checked_add(behind.len() as u64)
-                    .and_then(|entries| entries.checked_mul(size_of::<usize>() as u64)),
-                identity,
-            )?;
+            budget
+                .charge(
+                    (behind.capacity() as u64)
+                        .checked_add(behind.len() as u64)
+                        .and_then(|entries| entries.checked_mul(size_of::<usize>() as u64)),
+                    identity,
+                )
+                .map_err(|err| (Some(identity), err))?;
             tiles.push(RunTile { tile, behind });
         }
         let mut version = ExactHasher::default();
@@ -1837,7 +1725,16 @@ pub(crate) fn prepare_run_scene(
             ),
         });
     }
-    RunScene::new(run, glasses)
+    RunScene::new(run, glasses).map_err(|err| {
+        let id = match err {
+            ResolveError::InvalidTile { glass, .. }
+            | ResolveError::DuplicateTile { glass, .. }
+            | ResolveError::InvalidDependency { glass, .. }
+            | ResolveError::NonCoherentTiles { glass, .. } => identities.get(glass).copied(),
+            _ => None,
+        };
+        (id, err)
+    })
 }
 
 /// Resolves every glass element of `run` through D109's graph, mutating its
@@ -1852,17 +1749,17 @@ pub(crate) fn prepare_run_scene(
     clippy::too_many_lines,
     reason = "resolve and publish one complete run in order"
 )]
-pub(crate) fn resolve_run<R: TextureRenderer>(
+pub(crate) fn resolve_run<R: crate::record::InternalRenderer>(
     renderer: &mut R,
     run: &mut Run,
     to_device: Affine,
-) -> Result<Stats, ResolveError> {
+) -> Result<usize, ResolveError> {
     if run
         .elements
         .iter()
         .all(|element| element.plane.glass.is_none())
     {
-        return Ok(Stats::default());
+        return Ok(0);
     }
 
     let scene = renderer.prepare_glass_scene(run, to_device)?;
@@ -1876,8 +1773,8 @@ pub(crate) fn resolve_run<R: TextureRenderer>(
             let payload = run.elements[glass.pieces[0]].plane.glass.as_ref()?;
             if !matches!(
                 payload.backdrop,
-                crate::runs::GlassBackdrop::Prepared(_)
-                    | crate::runs::GlassBackdrop::NamedPrepared(_)
+                crate::glass_graph::GlassBackdrop::Prepared(_)
+                    | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
             ) {
                 return None;
             }
@@ -1913,25 +1810,26 @@ pub(crate) fn resolve_run<R: TextureRenderer>(
             // to read the original complete token.
             if matches!(
                 payload.backdrop,
-                crate::runs::GlassBackdrop::Prepared(_)
-                    | crate::runs::GlassBackdrop::NamedPrepared(_)
+                crate::glass_graph::GlassBackdrop::Prepared(_)
+                    | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
             ) {
                 return None;
             }
             let publication = payload.publication.clone()?;
             let (source_epoch, placement_epoch) = match &payload.backdrop {
-                crate::runs::GlassBackdrop::Named(named) => (named.epoch, named.placement_epoch),
-                crate::runs::GlassBackdrop::Prepared(published)
-                | crate::runs::GlassBackdrop::NamedPrepared(published) => {
+                crate::glass_graph::GlassBackdrop::Named(named) => {
+                    (named.epoch, named.placement_epoch)
+                }
+                crate::glass_graph::GlassBackdrop::Prepared(published)
+                | crate::glass_graph::GlassBackdrop::NamedPrepared(published) => {
                     (published.source_epoch, published.placement_epoch)
                 }
-                crate::runs::GlassBackdrop::NamedTransparent | crate::runs::GlassBackdrop::Root => {
-                    (prepared.version, 0)
-                }
+                crate::glass_graph::GlassBackdrop::NamedTransparent
+                | crate::glass_graph::GlassBackdrop::Root => (prepared.version, 0),
             };
             Some((
                 publication,
-                crate::runs::PublishedGlass {
+                crate::glass_graph::PublishedGlass {
                     picture: picture.clone(),
                     reader_to_device: crate::read::Map64::from_affine(to_device)
                         .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
@@ -1975,10 +1873,7 @@ pub(crate) fn resolve_run<R: TextureRenderer>(
         }
     }
 
-    Ok(Stats {
-        keys: plan.nodes.len(),
-        ..Stats::default()
-    })
+    Ok(plan.nodes.len())
 }
 
 /// Frames a cached backdrop is kept unused.
@@ -2027,12 +1922,14 @@ impl GlassSet {
     }
 
     /// `self ∪ other`, canonical.
+    #[cfg(test)]
     pub(crate) fn union(&self, other: &Self) -> Self {
         let len = self.0.len().max(other.0.len());
         let word = |set: &Self, i: usize| set.0.get(i).copied().unwrap_or(0);
         Self((0..len).map(|i| word(self, i) | word(other, i)).collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
@@ -2101,7 +1998,7 @@ impl Tile {
         ))
     }
 
-    fn rgba8_bytes(self) -> Option<u64> {
+    pub(crate) fn rgba8_bytes(self) -> Option<u64> {
         u64::from(self.x0.abs_diff(self.x1))
             .checked_mul(u64::from(self.y0.abs_diff(self.y1)))?
             .checked_mul(4)
@@ -2149,16 +2046,13 @@ impl Tile {
 
 /// What the engine needs to know of a scene's glass: identities `0..n`
 /// (a plane's own, shared by all its pieces, tiles and chunks: D109
-/// "identity"), the lattice tiles each backdrop is needed over, the exact
-/// per-tile dependencies, and versions.
+/// "identity"), the lattice tiles each backdrop is needed over, and the exact
+/// per-tile dependencies.
 pub(crate) trait GlassScene {
     fn glass_count(&self) -> usize;
     /// The tiles of glass `x`'s Reader, including its filter reach, with
     /// every glass plane that contributes behind `x` on each tile.
     fn for_each_tile(&self, x: usize, visit: impl FnMut(Tile, &[usize]));
-    /// The version of glass `x`: the plane, and the scene content in its
-    /// backdrop-root scope.
-    fn version(&self, x: usize) -> u64;
 }
 
 impl GlassScene for RunScene {
@@ -2171,30 +2065,6 @@ impl GlassScene for RunScene {
             visit(tile.tile, &tile.behind);
         }
     }
-
-    fn version(&self, x: usize) -> u64 {
-        self.glasses[x].version
-    }
-}
-
-/// How backdrops and filtered pictures are made: the run operator and the
-/// filter executor of a backend.
-pub(crate) trait GlassEvaluator {
-    /// One coherent picture over a lattice region.
-    type Picture;
-    /// `B(x, excluded)` over `tiles`, each with the glass planes behind
-    /// `x` in it; `nested(y)` is `F(y, excluded ∪ {y})` (reduced), the
-    /// picture its replacement composites. Returns the picture and the
-    /// texels evaluated.
-    fn backdrop<'n>(
-        &mut self,
-        x: usize,
-        excluded: &GlassSet,
-        tiles: &[(Tile, Vec<usize>)],
-        nested: &'n dyn Fn(usize) -> Option<&'n Self::Picture>,
-    ) -> (Self::Picture, u64);
-    /// `F = filter(B)`: one run over the coherent picture.
-    fn filter(&mut self, x: usize, backdrop: &Self::Picture) -> Self::Picture;
 }
 
 /// `Reach(x)` for every glass plane: the glass planes reachable from `x`
@@ -2257,36 +2127,28 @@ struct PendingPlanNode {
     remaining: std::vec::IntoIter<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExactMembers(Vec<(crate::TextureCacheId, ExactVersion)>);
 
-impl PartialEq for ExactMembers {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len() && self.0.iter().all(|member| other.0.contains(member))
+impl ExactMembers {
+    fn new(mut members: Vec<(crate::TextureCacheId, ExactVersion)>) -> Self {
+        members.sort_unstable_by_key(|(id, _)| id.sort_key());
+        Self(members)
     }
 }
 
-impl Eq for ExactMembers {}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExactChildren(Vec<(crate::TextureCacheId, Arc<ExactNodeVersion>)>);
 
-impl PartialEq for ExactChildren {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().all(|(identity, version)| {
-                other
-                    .0
-                    .iter()
-                    .any(|(candidate, other)| candidate == identity && other == version)
-            })
+impl ExactChildren {
+    fn new(mut children: Vec<(crate::TextureCacheId, Arc<ExactNodeVersion>)>) -> Self {
+        children.sort_unstable_by_key(|(id, _)| id.sort_key());
+        Self(children)
     }
 }
 
-impl Eq for ExactChildren {}
-
 /// Exact persistent-cache validity for one exclusion-keyed graph node.
-/// Vectors are mathematical sets keyed by retained identities; equality is
+/// Vectors are sorted by internal identity key; equality is O(n) and
 /// independent of a prepared scene's dense enumeration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExactNodeVersion {
@@ -2299,6 +2161,7 @@ impl Plan {
     /// The plan for every glass plane of `scene`, with `reach` from
     /// [`reach`]. `visit` orders the glass planes and tiles are visited in
     /// (a permutation, for the traversal-order tests; `None`: as given).
+    #[cfg(test)]
     pub(crate) fn build(
         scene: &impl GlassScene,
         reach: &[GlassSet],
@@ -2435,72 +2298,9 @@ impl Plan {
         ))
     }
 
-    /// The exact content version of every node, in this plan's dependency
-    /// order. `RunScene::version` includes the real destination prefix;
-    /// effective exclusion members and nested outputs are added here.
-    pub(crate) fn versions(&self, scene: &impl GlassScene) -> Vec<u64> {
-        let mut versions = vec![0_u64; self.nodes.len()];
-        for &index in &self.order {
-            let node = &self.nodes[index];
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            scene.version(node.glass).hash(&mut hasher);
-            for member in node.excluded.iter() {
-                scene.version(member).hash(&mut hasher);
-            }
-            for &(y, child) in &node.children {
-                (y, versions[child]).hash(&mut hasher);
-            }
-            versions[index] = hasher.finish();
-        }
-        versions
-    }
-
-    /// [`Self::versions`] for a production scene, invariant under another
-    /// dense enumeration of the same retained planes. Identity/version pairs
-    /// are hashed individually then ordered, as sets; child dependencies do
-    /// the same. Production [`RunCache`] callers must use these versions.
-    pub(crate) fn run_versions(&self, scene: &RunScene) -> Vec<u64> {
-        fn member(identity: crate::TextureCacheId, version: u64) -> u64 {
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            (identity, version).hash(&mut hash);
-            hash.finish()
-        }
-        fn set(mut members: Vec<u64>, hasher: &mut impl Hasher) {
-            members.sort_unstable();
-            members.hash(hasher);
-        }
-
-        let mut versions = vec![0_u64; self.nodes.len()];
-        for &index in &self.order {
-            let node = &self.nodes[index];
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            member(
-                scene.glasses[node.glass].identity,
-                scene.version(node.glass),
-            )
-            .hash(&mut hasher);
-            set(
-                node.excluded
-                    .iter()
-                    .map(|dense| member(scene.glasses[dense].identity, scene.version(dense)))
-                    .collect(),
-                &mut hasher,
-            );
-            set(
-                node.children
-                    .iter()
-                    .map(|&(dense, child)| member(scene.glasses[dense].identity, versions[child]))
-                    .collect(),
-                &mut hasher,
-            );
-            versions[index] = hasher.finish();
-        }
-        versions
-    }
-
-    /// Collision-free counterparts of [`Self::run_versions`] for persistent
-    /// production cache validation. Hash digests remain useful diagnostics,
-    /// but cannot establish semantic equality (D12).
+    /// Collision-free structural versions for persistent production cache
+    /// validation, invariant under another dense enumeration of the same
+    /// retained planes.
     pub(crate) fn exact_run_versions(&self, scene: &RunScene) -> Vec<Arc<ExactNodeVersion>> {
         let mut versions: Vec<Option<Arc<ExactNodeVersion>>> = vec![None; self.nodes.len()];
         for &index in &self.order {
@@ -2509,7 +2309,7 @@ impl Plan {
                 scene.glasses[node.glass].identity,
                 scene.glasses[node.glass].exact_version.clone(),
             );
-            let excluded = ExactMembers(
+            let excluded = ExactMembers::new(
                 node.excluded
                     .iter()
                     .map(|dense| {
@@ -2520,7 +2320,7 @@ impl Plan {
                     })
                     .collect(),
             );
-            let children = ExactChildren(
+            let children = ExactChildren::new(
                 node.children
                     .iter()
                     .map(|&(dense, child)| {
@@ -2545,6 +2345,7 @@ impl Plan {
 }
 
 /// The D109 measurements (design §7.5), per evaluation.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
     /// Backdrops evaluated (made, not taken from the cache).
@@ -2563,58 +2364,41 @@ pub(crate) struct Stats {
     pub(crate) stores: u64,
 }
 
+/// Default resident VRAM/RAM byte budget for [`RunCache`]: 128 MiB.
+pub(crate) const RUN_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Default entry cap for [`RunCache`].
+pub(crate) const RUN_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Resident byte accounting for pictures held in [`RunCache`].
+pub(crate) trait CachedPictureBytes {
+    /// Approximate resident RGBA8/GPU storage bytes retained by this picture.
+    fn resident_bytes(&self) -> u64;
+}
+
 struct RunCached<P> {
     version: Arc<ExactNodeVersion>,
     filtered: P,
+    bytes: u64,
     used: u64,
-    publication: Option<crate::runs::WeakGlassPublication>,
+    last_access: u64,
+    publication: Option<crate::glass_graph::WeakGlassPublication>,
 }
 
-struct Cached<P> {
-    version: u64,
-    filtered: P,
-    used: u64,
-}
-
-/// An order-independent set of stable plane identities. `TextureCacheId`
-/// deliberately exposes no ordering; equality is set equality, and hashing
-/// sorts each member's hash. Hash collisions only share a bucket—the exact
-/// equality check still distinguishes the sets.
-#[derive(Debug, Clone)]
+/// An order-independent set of stable plane identities, sorted canonically by
+/// internal [`TextureCacheId::sort_key`] so equality and hashing are O(n) with
+/// zero heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IdentitySet(Vec<crate::TextureCacheId>);
 
 impl IdentitySet {
     fn of(scene: &RunScene, dense: &GlassSet) -> Self {
-        Self(
-            dense
-                .iter()
-                .map(|member| scene.glasses[member].identity)
-                .collect(),
-        )
-    }
-}
-
-impl PartialEq for IdentitySet {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len() && self.0.iter().all(|member| other.0.contains(member))
-    }
-}
-
-impl Eq for IdentitySet {}
-
-impl Hash for IdentitySet {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut members: Vec<u64> = self
-            .0
+        let mut ids: Vec<crate::TextureCacheId> = dense
             .iter()
-            .map(|member| {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                member.hash(&mut hash);
-                hash.finish()
-            })
+            .map(|member| scene.glasses[member].identity)
             .collect();
-        members.sort_unstable();
-        members.hash(state);
+        ids.sort_unstable_by_key(|id| id.sort_key());
+        ids.dedup();
+        Self(ids)
     }
 }
 
@@ -2643,12 +2427,14 @@ impl RunKey {
 }
 
 /// Persistent production pictures, keyed by retained root and plane
-/// identities rather than a prepared scene's transient dense indices. The
-/// backend owns one of these across deferred segments and uses [`Plan::order`]
-/// to evaluate misses. A cache hit is valid only for the caller-supplied exact
-/// node version from [`Plan::versions`].
+/// identities rather than a prepared scene's transient dense indices. Bounded
+/// by a strict resident byte budget, entry cap, and LRU eviction.
 pub(crate) struct RunCache<P> {
     entries: HashMap<RunKey, RunCached<P>>,
+    bytes: u64,
+    max_bytes: u64,
+    max_entries: usize,
+    clock: u64,
     peak: usize,
 }
 
@@ -2656,12 +2442,35 @@ impl<P> Default for RunCache<P> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            bytes: 0,
+            max_bytes: RUN_CACHE_MAX_BYTES,
+            max_entries: RUN_CACHE_MAX_ENTRIES,
+            clock: 0,
             peak: 0,
         }
     }
 }
 
 impl<P> RunCache<P> {
+    #[cfg(test)]
+    pub(crate) fn with_budget(max_bytes: u64, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Returns a current filtered picture and marks it used this frame.
     pub(crate) fn get(
         &mut self,
@@ -2675,7 +2484,9 @@ impl<P> RunCache<P> {
         if &cached.version != version {
             return None;
         }
+        self.clock = self.clock.saturating_add(1);
         cached.used = frame;
+        cached.last_access = self.clock;
         cached.publication = scene.publications.get(node.glass).cloned().flatten();
         Some(&cached.filtered)
     }
@@ -2708,7 +2519,8 @@ impl<P> RunCache<P> {
             .map(|cached| &mut cached.filtered)
     }
 
-    /// Stores one evaluated `F(X,S)`.
+    /// Stores one evaluated `F(X,S)`, evicting least-recently-used entries from
+    /// earlier frames whenever the byte budget or entry cap is exceeded.
     pub(crate) fn insert(
         &mut self,
         root: crate::TextureCacheId,
@@ -2717,122 +2529,65 @@ impl<P> RunCache<P> {
         version: Arc<ExactNodeVersion>,
         filtered: P,
         frame: u64,
-    ) {
-        let _ = self.entries.insert(
-            RunKey::of(root, scene, node),
+    ) where
+        P: CachedPictureBytes,
+    {
+        let entry_bytes = filtered.resident_bytes();
+        self.clock = self.clock.saturating_add(1);
+        let key = RunKey::of(root, scene, node);
+        if let Some(previous) = self.entries.insert(
+            key,
             RunCached {
                 version,
                 filtered,
+                bytes: entry_bytes,
                 used: frame,
+                last_access: self.clock,
                 publication: scene.publications.get(node.glass).cloned().flatten(),
             },
-        );
+        ) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(entry_bytes);
+        // Never evict entries from the current frame while a plan is still
+        // reading its child dependencies; evict stale prior-frame LRU entries
+        // immediately so animating blurs cannot grow VRAM/RAM unboundedly.
+        self.evict_lru(Some(frame));
         self.peak = self.peak.max(self.entries.len());
     }
 
     /// Releases pictures whose pane died or which went unused for [`KEEP`]
-    /// frames. A live offscreen pane and an ownerless standalone read retain
-    /// the existing age policy; published/captured copies own their bytes.
+    /// frames, then enforces the byte budget and entry cap via LRU eviction.
     pub(crate) fn finish(&mut self, frame: u64) -> (usize, usize) {
         self.entries.retain(|_, cached| {
             cached.used.wrapping_add(KEEP) > frame
                 && cached
                     .publication
                     .as_ref()
-                    .is_none_or(crate::runs::WeakGlassPublication::is_alive)
+                    .is_none_or(crate::glass_graph::WeakGlassPublication::is_alive)
         });
+        self.bytes = self
+            .entries
+            .values()
+            .fold(0_u64, |acc, cached| acc.saturating_add(cached.bytes));
+        self.evict_lru(None);
         (self.entries.len(), self.peak)
     }
-}
 
-/// The filtered backdrops by `(X, S_eff)`, kept across frames while their
-/// versions hold.
-pub(crate) struct GlassCache<P> {
-    entries: HashMap<(usize, GlassSet), Cached<P>>,
-    peak: usize,
-    /// The last plan evaluated.
-    pub(crate) plan: Plan,
-}
-
-impl<P> Default for GlassCache<P> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            peak: 0,
-            plan: Plan::default(),
-        }
-    }
-}
-
-impl<P> GlassCache<P> {
-    /// Evaluates every glass plane's top-level `F(X, {X}_eff)` for `frame`,
-    /// re-making only what changed. `visit`: see [`Plan::build`].
-    pub(crate) fn evaluate<E: GlassEvaluator<Picture = P>>(
-        &mut self,
-        scene: &impl GlassScene,
-        evaluator: &mut E,
-        frame: u64,
-        visit: Option<&[usize]>,
-    ) -> Stats {
-        let reach = reach(scene);
-        let plan = Plan::build(scene, &reach, visit);
-        let mut stats = Stats {
-            keys: plan.nodes.len(),
-            ..Stats::default()
-        };
-        let versions = plan.versions(scene);
-        for &index in &plan.order {
-            let node = &plan.nodes[index];
-            let version = versions[index];
-            let key = (node.glass, node.excluded.clone());
-            if let Some(cached) = self.entries.get_mut(&key)
-                && cached.version == version
-            {
-                cached.used = frame;
-                continue;
-            }
-            let children: HashMap<usize, (usize, GlassSet)> = node
-                .children
+    fn evict_lru(&mut self, protect_frame: Option<u64>) {
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let victim = self
+                .entries
                 .iter()
-                .map(|&(y, child)| (y, (y, plan.nodes[child].excluded.clone())))
-                .collect();
-            let entries = &self.entries;
-            let nested = |y: usize| {
-                children
-                    .get(&y)
-                    .and_then(|key| entries.get(key))
-                    .map(|cached| &cached.filtered)
+                .filter(|(_, cached)| protect_frame.is_none_or(|frame| cached.used != frame))
+                .min_by_key(|(_, cached)| cached.last_access)
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
             };
-            let (backdrop, texels) =
-                evaluator.backdrop(node.glass, &node.excluded, &node.tiles, &nested);
-            let filtered = evaluator.filter(node.glass, &backdrop);
-            stats.backdrops += 1;
-            stats.texels += texels;
-            stats.filter_runs += 1;
-            stats.stores += 2;
-            let _ = self.entries.insert(
-                key,
-                Cached {
-                    version,
-                    filtered,
-                    used: frame,
-                },
-            );
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
         }
-        self.entries
-            .retain(|_, cached| cached.used.wrapping_add(KEEP) > frame);
-        self.peak = self.peak.max(self.entries.len());
-        stats.entries = self.entries.len();
-        stats.peak_entries = self.peak;
-        self.plan = plan;
-        stats
-    }
-
-    /// The top-level filtered picture of glass `x` from the last evaluation.
-    pub(crate) fn top(&self, x: usize) -> Option<&P> {
-        let node = &self.plan.nodes[*self.plan.roots.get(x)?];
-        self.entries
-            .get(&(node.glass, node.excluded.clone()))
-            .map(|cached| &cached.filtered)
     }
 }

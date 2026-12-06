@@ -28,11 +28,10 @@
 //! resize mid-animation re-evaluates the percentages and the `min()` of
 //! both ends rather than interpolating numbers resolved at an old size.
 
-mod length_percentage;
+pub(crate) mod length_percentage;
 mod offset;
 
-pub use length_percentage::LengthPercentage;
-pub(crate) use length_percentage::PrefixValues;
+pub use length_percentage::{LengthPercentage, MAX_CALC_DEPTH};
 pub use offset::Offset;
 
 /// An absolute length in logical pixels: CSS `<length>` once the host has

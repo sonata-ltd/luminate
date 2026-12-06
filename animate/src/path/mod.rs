@@ -19,7 +19,7 @@ mod values;
 #[cfg(feature = "svg-path")]
 mod parse;
 
-pub use data::{PathBuilder, PathData, PathError};
+pub use data::{MAX_PATH_SEGMENTS, PathBuilder, PathData, PathError};
 pub use fit::{Fit, Placement};
 pub use morph::Morph;
 pub use motion::MotionPath;

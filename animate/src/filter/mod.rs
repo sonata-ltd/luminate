@@ -43,7 +43,7 @@ pub use chain::{GaussianPass, MatrixPass, Pass, Plan, ShadowPass, TexelRect};
 pub use kernel::{Accuracy, Axis, Taps};
 pub use matrix::ColorMatrix;
 pub use motion::FilterAnimation;
-pub use run::{Image, Pairwise};
+pub use run::{AlphaImage, Image, blur_alpha, try_blur_alpha};
 
 use std::sync::Arc;
 
@@ -279,13 +279,13 @@ impl DropShadow {
 ///
 /// Every function in a list holds its used value ([`new`](Self::new)).
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct FilterList(Arc<[Filter]>);
+pub struct FilterList(Arc<Vec<Filter>>);
 
 impl FilterList {
     /// `none`: no function at all.
     #[must_use]
     pub fn none() -> Self {
-        Self(Arc::from([]))
+        Self(Arc::default())
     }
 
     /// The functions, in order, each at its used value:
@@ -301,13 +301,80 @@ impl FilterList {
     ///   its identity.
     #[must_use]
     pub fn new(filters: impl IntoIterator<Item = Filter>) -> Self {
-        Self(filters.into_iter().map(checked).collect())
+        Self(Arc::new(filters.into_iter().map(checked).collect()))
     }
 
     /// Unchecked: values a structured animation reads, already used
     /// values (clamped by [`used`]).
     pub(crate) fn from_used(filters: Vec<Filter>) -> Self {
-        Self(filters.into())
+        Self(Arc::new(filters))
+    }
+
+    /// Appends `filter` at its used value (see [`new`](Self::new)).
+    #[must_use]
+    pub fn push(mut self, filter: Filter) -> Self {
+        Arc::make_mut(&mut self.0).push(checked(filter));
+        self
+    }
+
+    /// Appends `blur(std_deviation)` (logical pixels).
+    #[must_use]
+    pub fn blur(self, std_deviation: impl Into<Length>) -> Self {
+        self.push(Filter::Blur(std_deviation.into()))
+    }
+
+    /// Appends `brightness(amount)`.
+    #[must_use]
+    pub fn brightness(self, amount: f32) -> Self {
+        self.push(Filter::Brightness(amount))
+    }
+
+    /// Appends `contrast(amount)`.
+    #[must_use]
+    pub fn contrast(self, amount: f32) -> Self {
+        self.push(Filter::Contrast(amount))
+    }
+
+    /// Appends `grayscale(amount)`.
+    #[must_use]
+    pub fn grayscale(self, amount: f32) -> Self {
+        self.push(Filter::Grayscale(amount))
+    }
+
+    /// Appends `hue-rotate(angle)`.
+    #[must_use]
+    pub fn hue_rotate(self, angle: impl Into<Degrees>) -> Self {
+        self.push(Filter::HueRotate(angle.into()))
+    }
+
+    /// Appends `invert(amount)`.
+    #[must_use]
+    pub fn invert(self, amount: f32) -> Self {
+        self.push(Filter::Invert(amount))
+    }
+
+    /// Appends `opacity(amount)`.
+    #[must_use]
+    pub fn opacity(self, amount: f32) -> Self {
+        self.push(Filter::Opacity(amount))
+    }
+
+    /// Appends `saturate(amount)`.
+    #[must_use]
+    pub fn saturate(self, amount: f32) -> Self {
+        self.push(Filter::Saturate(amount))
+    }
+
+    /// Appends `sepia(amount)`.
+    #[must_use]
+    pub fn sepia(self, amount: f32) -> Self {
+        self.push(Filter::Sepia(amount))
+    }
+
+    /// Appends `drop-shadow(shadow)`.
+    #[must_use]
+    pub fn drop_shadow(self, shadow: DropShadow) -> Self {
+        self.push(Filter::DropShadow(shadow))
     }
 
     /// The functions, in order.
@@ -331,10 +398,27 @@ impl FilterList {
 
     /// The passes that run the list on a texel grid of `scale` texels per
     /// logical pixel (lengths are in the filtered element's local space;
-    /// the grid is that space times its texture scale).
+    /// the grid is that space times its texture scale), capped at the
+    /// real-time work budget ([`chain::DEFAULT_MAX_WORK`]).
     #[must_use]
     pub fn plan(&self, scale: f32) -> Plan {
         Plan::new(self, scale)
+    }
+
+    /// Like [`plan`](Self::plan), but allows blurs to escalate up to the exact
+    /// work ceiling (2 049 multiplications per output texel per axis) when
+    /// later high-gain matrices require exact accuracy to meet
+    /// [`chain::ERROR_BUDGET`].
+    #[must_use]
+    pub fn plan_exact(&self, scale: f32) -> Plan {
+        Plan::with_max_work(self, scale, chain::MAX_EXACT_WORK)
+    }
+
+    /// Like [`plan`](Self::plan), with an explicit per-axis multiplication
+    /// cap `max_work` for automatic blur-accuracy escalation.
+    #[must_use]
+    pub fn plan_with_max_work(&self, scale: f32, max_work: usize) -> Plan {
+        Plan::with_max_work(self, scale, max_work)
     }
 
     /// What the list draws for content within `bounds` (logical pixels,

@@ -18,6 +18,7 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{canvas, space};
+use iced::widget::{container, scrollable};
 use iced::{Color, Degrees, Event, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
@@ -27,7 +28,6 @@ use iced_texture_cache::testing::{
 };
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
 use iced_texture_cache::{GenieShape, Renderer, layer};
-use iced_texture_cache::{container, scrollable};
 
 /// Video memory a GPU renderer of a test here is expected to use, in MiB,
 /// where it is more than the file's default (`headless_wgpu`); measured
@@ -51,7 +51,6 @@ struct Window {
 
 impl Window {
     fn new(renderer: Renderer) -> Self {
-        iced_texture_cache::testing::composition_runs(true);
         Self {
             renderer,
             cache: Some(user_interface::Cache::default()),
@@ -268,11 +267,7 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Grid {
 
 /// `content` in a scrollable both ways, so that it keeps its size.
 fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(content.into())
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -343,7 +338,6 @@ fn assert_a_genie_shows_all_of_a_layer_past_the_budget(renderer: fn() -> Rendere
 /// reduction, and is a different source lattice (the control below).
 fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer) {
     use iced_texture_cache::transform::scene::TransformStyle;
-    iced_texture_cache::testing::composition_runs(true);
     let scene = |resolution: f32| -> El<'static> {
         // Its square lies on the coarse level's texel grid (offsets of 8 from
         // the layer's), so the two draw it alike.
@@ -502,7 +496,6 @@ fn a_coarse_group_prefilters_its_own_single_texture() {
 /// and its far part coarser; where the levels meet nothing shows: away from
 /// its colours' edges the picture is the layer's in one texture.
 fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
-    iced_texture_cache::testing::composition_runs(true);
     let scene = || -> El<'static> {
         let plane = layer(canvas(Grid(100.0)).width(4000.0).height(4000.0))
             .transform(TransformList::new().rotate_x(Degrees(-80.0)))
@@ -710,12 +703,12 @@ fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
     let mut window = Window::new(renderer());
     let _ = window.frame(scene(300.0, TransformOrigin::TOP_LEFT));
     let _ = window.frame(scene(300.0, TransformOrigin::TOP_LEFT));
-    let changed = window.frame(scene(900.0, TransformOrigin::CENTRE));
+    let changed = window.frame(scene(900.0, TransformOrigin::CENTER));
     let changed = {
         let _ = changed;
-        window.frame(scene(900.0, TransformOrigin::CENTRE))
+        window.frame(scene(900.0, TransformOrigin::CENTER))
     };
-    let fresh = shot(renderer(), || scene(900.0, TransformOrigin::CENTRE));
+    let fresh = shot(renderer(), || scene(900.0, TransformOrigin::CENTER));
     force_tiles(false);
     assert_eq!(
         worst(&changed, &fresh),
@@ -772,10 +765,10 @@ fn assert_an_image_shows_on_its_first_frame(renderer: fn() -> Renderer) {
 /// size of the pane — no texture of the layer's visible region is needed.
 /// Equal to the same over a layer one texture holds.
 fn assert_glass_reads_a_layer_too_large_for_one_texture(renderer: fn() -> Renderer) {
-    use iced_texture_cache::{TextureCache, cached, frosted};
+    use iced_texture_cache::{Layer, TextureCache, frosted};
     let scene = |source: &TextureCache, height: f32| -> El<'static> {
         stack![
-            container(unbounded(cached(
+            container(unbounded(Layer::with_cache(
                 source.clone(),
                 canvas(Quadrants).width(100.0).height(height),
             )))
@@ -860,7 +853,7 @@ impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Dot {
 /// level, from the reduction pyramid), under the named cache.
 fn dotted(cache: &iced_texture_cache::TextureCache, colour: Color) -> El<'static> {
     unbounded(
-        iced_texture_cache::cached(
+        iced_texture_cache::Layer::with_cache(
             cache.clone(),
             canvas(Dot(colour)).width(4096.0).height(4096.0),
         )
@@ -968,7 +961,7 @@ fn assert_a_far_region_shown_again_draws_nothing(renderer: fn() -> Renderer) {
     let cache = iced_texture_cache::TextureCache::new();
     let scene = |away: f32| -> El<'static> {
         unbounded(
-            iced_texture_cache::cached(
+            iced_texture_cache::Layer::with_cache(
                 cache.clone(),
                 canvas(Dot(Color::from_rgb(1.0, 1.0, 0.0)))
                     .width(4096.0)

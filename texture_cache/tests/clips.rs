@@ -31,13 +31,13 @@ use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::space;
+use iced::widget::{container, scrollable};
 use iced::{Color, Degrees, Event, Padding, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{clip_allocations, headless_tiny_skia};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::{Renderer, layer};
-use iced_texture_cache::{container, scrollable};
 
 /// Tests here whose GPU renderer is expected to use more than the file's
 /// default video memory (`headless_wgpu`): none.
@@ -111,11 +111,7 @@ fn nest(depth: usize, step: f32, side: f32) -> El<'static> {
         let clip = side - 2.0 * level as f32;
         // A scrollable clips its content in a clip layer of its own (a
         // container's `clip` only narrows the viewport it hands down).
-        let hidden = || {
-            scrollable::Scrollbar::new()
-                .with_width(0)
-                .with_scroller_width(0)
-        };
+        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
         // Its content a pixel larger to the right and below, so it
         // overflows: iced clips a scrollable only then.
         let overflowing = container(inner).padding(Padding::default().right(1).bottom(1));
@@ -146,10 +142,9 @@ fn scene(
     side: f32,
     opacity: f32,
 ) -> El<'static> {
-    let grid =
-        iced_texture_cache::column((0..rows).map(|_| {
-            iced_texture_cache::row((0..columns).map(|_| nest(depth, step, side))).into()
-        }));
+    let grid = iced::widget::column(
+        (0..rows).map(|_| iced::widget::row((0..columns).map(|_| nest(depth, step, side))).into()),
+    );
     let width = columns as f32 * side;
     let height = rows as f32 * side;
     let content: El<'static> = stack![solid(Color::BLACK, width, height), grid].into();
@@ -365,15 +360,7 @@ const CASES: [Case; 4] = [
 /// scene (and the group's retained surface)
 /// survive; at rest, no clip is allocated again. Returns the last frame of
 /// each case.
-fn assert_deep_clips_are_exact(renderer: fn() -> Renderer, path: ClipPath) -> Vec<Vec<u8>> {
-    struct RestoreRuns(bool);
-    impl Drop for RestoreRuns {
-        fn drop(&mut self) {
-            iced_texture_cache::testing::composition_runs(self.0);
-        }
-    }
-    let _restore = RestoreRuns(iced_texture_cache::testing::composition_runs_enabled());
-    iced_texture_cache::testing::composition_runs(path == ClipPath::CompositionRun);
+fn assert_deep_clips_are_exact(renderer: fn() -> Renderer, _path: ClipPath) -> Vec<Vec<u8>> {
     let mut shots = Vec::new();
     for case in &CASES {
         let Case {
@@ -388,7 +375,7 @@ fn assert_deep_clips_are_exact(renderer: fn() -> Renderer, path: ClipPath) -> Ve
         let size = Size::new(columns as f32 * side, rows as f32 * side);
         let mut window = Window::new(renderer(), size);
         let space = Space::of(&window.renderer);
-        let want = expected(space, case, path);
+        let want = expected(space, case, ClipPath::PlaneStorage);
         let first = window.frame(scene(columns, rows, depth, step, side, opacity));
         let (count, at) = misses(&first, want, size.width as usize);
         assert!(
@@ -513,18 +500,14 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn masked_clips_overlap_and_move_as_planes_do() {
-        struct Reset(bool);
+        struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                iced_texture_cache::testing::composition_runs(self.0);
                 iced_texture_cache::testing::simulate_clip_plane_limit(None);
                 iced_texture_cache::testing::simulate_clip_mask_tile(None);
             }
         }
-        let _reset = Reset(iced_texture_cache::testing::composition_runs_enabled());
-        // Composition runs integrate these clips directly. Exercise the
-        // separate composite that reads planes or samples a mask tile.
-        iced_texture_cache::testing::composition_runs(false);
+        let _reset = Reset;
         let size = Size::new(160.0, 160.0);
         let overlapping = |step: f32| -> El<'static> {
             stack![

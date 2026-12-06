@@ -380,10 +380,10 @@ fn a_disabled_icon_button_tints_its_icon_like_its_label() {
         disabled: true,
     };
     let tint = svg::Catalog::style(&theme, &class, svg::Status::Idle);
-    let label = iced_luminate::button::Catalog::style(
+    let label = iced_luminate::widget::button::Catalog::style(
         &theme,
         &iced_luminate::theme::ButtonClass::Hierarchy(ButtonHierarchy::Secondary),
-        iced_luminate::button::Status::Disabled,
+        iced_luminate::widget::button::Status::Disabled,
     );
     assert_eq!(tint.color, Some(label.text_color));
     assert_eq!(tint.color, Some(theme.button.secondary.disabled.text));

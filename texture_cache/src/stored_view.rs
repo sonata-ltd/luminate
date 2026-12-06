@@ -7,8 +7,6 @@ use std::sync::{Arc, Weak};
 pub(crate) struct StoredView {
     render: Arc<wgpu::TextureView>,
     encoded: Option<Arc<wgpu::TextureView>>,
-    area_class: Option<Arc<wgpu::TextureView>>,
-    has_area_samples: bool,
 }
 
 /// A read capability, not a guessed property of a `TextureView`'s backing
@@ -16,9 +14,8 @@ pub(crate) struct StoredView {
 #[derive(Clone, Debug)]
 pub(crate) struct ReadView {
     view: Arc<wgpu::TextureView>,
+    render: Arc<wgpu::TextureView>,
     encoded: bool,
-    area_class: Option<Arc<wgpu::TextureView>>,
-    has_area_samples: bool,
 }
 
 pub(crate) struct WeakStoredView {
@@ -60,12 +57,7 @@ impl StoredView {
                 ..Default::default()
             }))
         });
-        Self {
-            render,
-            encoded,
-            area_class: None,
-            has_area_samples: false,
-        }
+        Self { render, encoded }
     }
 
     pub(crate) fn render(&self) -> &Arc<wgpu::TextureView> {
@@ -76,26 +68,11 @@ impl StoredView {
         match &self.encoded {
             Some(view) => ReadView {
                 view: view.clone(),
+                render: self.render.clone(),
                 encoded: true,
-                area_class: self.area_class.clone(),
-                has_area_samples: self.has_area_samples,
             },
             None => ReadView::decoded(self.render.clone()),
         }
-    }
-
-    pub(crate) fn with_area_class(mut self, class: Arc<wgpu::TextureView>) -> Self {
-        self.area_class = Some(class);
-        self
-    }
-
-    pub(crate) fn with_area_samples(mut self, has_area_samples: bool) -> Self {
-        self.has_area_samples = has_area_samples;
-        self
-    }
-
-    pub(crate) fn has_area_samples(&self) -> bool {
-        self.has_area_samples
     }
 
     /// Diagnostics only. Cache reuse is governed by `read_in/frame`, not
@@ -113,10 +90,9 @@ impl ReadView {
     /// shader reference. No attempt to create an unregistered alternate view.
     pub(crate) fn decoded(view: Arc<wgpu::TextureView>) -> Self {
         Self {
+            render: view.clone(),
             view,
             encoded: false,
-            area_class: None,
-            has_area_samples: false,
         }
     }
 
@@ -124,11 +100,8 @@ impl ReadView {
         (self.view, self.encoded)
     }
 
-    pub(crate) fn area_class(&self) -> Option<Arc<wgpu::TextureView>> {
-        self.area_class.clone()
-    }
-
-    pub(crate) fn has_area_samples(&self) -> bool {
-        self.has_area_samples
+    /// Hardware-decoded view (sRGB transfer handled by the GPU sampler).
+    pub(crate) fn render(&self) -> &Arc<wgpu::TextureView> {
+        &self.render
     }
 }

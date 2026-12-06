@@ -1,1033 +1,288 @@
-//! The GPU path: one iced primitive pipeline running `gradient.wgsl`, the
-//! shader mirror of `iced_animate::gradient`. Each draw has a uniform slot
-//! (placement and the gradient's header); every draw's segments go into one
-//! growable store per frame — a read-only storage buffer, or, where the
-//! fragment stage has none (WebGL2), an `Rgba32Float` texture read with
-//! `textureLoad`, as the composite pipeline's clips do.
+//! Static GPU gradient pipeline for CPU-baked premultiplied linear-sRGB ramps.
 //!
-//! The shader is specialised (2026-12-01): a draw is drawn by the render
-//! pipeline of its [`Variant`] — the field kinds, period, snapshot and
-//! colour spaces its terms use — built from `gradient.wgsl` with the blocks
-//! for every other feature left out ([`specialise`]). The whole shader in
-//! one pipeline took Mesa ANV 36 s and 1.9 GB to compile (66 s and 3 GB
-//! with the long division `divide` was then), on the UI thread.
+//! Draws every gradient (linear, radial, zero-width, solid, conic, repeating,
+//! cross-fades, and frozen snapshots) with a single static WGSL shader compiled
+//! synchronously in milliseconds, using tight quads, a single shared static
+//! 64×64 `R8Unorm` blue-noise texture, a dynamic uniform buffer (128 bytes per
+//! draw), and hardware `wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING` inside
+//! iced's active render pass (`Primitive::draw` returns `true`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
-use iced_animate::gradient::Packed;
+use iced_animate::geometry;
+use iced_animate::gradient::{BakedGeometry, BakedRamp, BakedSegment};
 use iced_core::Rectangle;
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
 
-use super::{Device, GradientPaint, Local, PaintTerm, SnapshotRaster};
+use super::{GradientPaint, PaintTerm, SnapshotRaster, dither_phase, intersect};
 
-#[cfg(test)]
-#[path = "gpu_lifetime_tests.rs"]
-mod lifetime_tests;
-
-/// The most cross-fade terms one draw evaluates (`iced_animate`'s bound).
+/// Maximum cross-fade terms one draw evaluates (`iced_animate`'s bound).
 const MAX_TERMS: usize = iced_animate::gradient::motion::MAX_TERMS;
 
-/// The exact division (D17: its period and turn decisions), then the shader.
-const SOURCE: &str = concat!(
-    include_str!("../shader/divide.wgsl"),
-    include_str!("../shader/gradient.wgsl")
-);
-
-/// Draws a CPU-rasterised gradient (premultiplied stored levels) texel for
-/// device pixel: the fallback for a gradient whose segments the GPU store
-/// cannot hold, or whose pipeline is being built. `textureLoad`, no
-/// filtering, so the levels are the CPU's; on an sRGB target (`SRGB`, D68)
-/// a colour level `k` is written as `DECODED[k]`, as the shader writes it,
-/// so the target stores `k` (the table a uniform: [`blit_uniform`]).
-const BLIT: &str = r"
-const SRGB: bool = //@SRGB;
-struct Blit { origin: vec4<f32>, decoded: array<vec4<f32>, 64> }
-@group(0) @binding(0) var<uniform> blit: Blit;
-fn decoded(k: u32) -> f32 { return blit.decoded[k / 4u][k % 4u]; }
-@group(0) @binding(1) var image: texture_2d<f32>;
-struct Vertex { @builtin(position) position: vec4<f32> }
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
-    let positions = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    var out: Vertex;
-    out.position = vec4(positions[index], 0.0, 1.0);
-    return out;
-}
-fn blit_main(in: Vertex) -> vec4<f32> {
-    let p = vec2<i32>(floor(in.position.xy) - blit.origin.xy);
-    let size = vec2<i32>(textureDimensions(image));
-    if any(p < vec2(0)) || any(p >= size) { return vec4(0.0); }
-    let t = textureLoad(image, p, 0);
-    if SRGB {
-        let k = vec3<u32>(round(t.xyz * 255.0));
-        return vec4(decoded(k.x), decoded(k.y), decoded(k.z), t.w);
-    }
-    return t;
-}
-@group(1) @binding(1) var<uniform> blend_tables: BlendTables;
-@group(1) @binding(2) var destination: texture_2d<f32>;
-@fragment fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    return exact_over(blit_main(in), in.position);
-}
-";
-
-/// D70: a gradient's fragment (the shader's, or the CPU raster's blit) over
-/// the target by the one exact blend (`blend.wgsl`), reading the target's
-/// stored bytes from a copy made just before its pass; a transparent
-/// fragment is not stored (`over(0, d) == d`). Appended, with `blend.wgsl`,
-/// to a shader that declares `blend_tables` and `destination`.
-const EXACT_OVER: &str = r"
-fn exact_over(source: vec4<f32>, position: vec4<f32>) -> vec4<f32> {
-    if all(source == vec4<f32>(0.0)) { discard; }
-    let under = blend_bytes(textureLoad(destination, vec2<i32>(floor(position.xy)), 0));
-    return blend_store_srgb(blend_over(source, under));
-}
-";
-
-/// What `gradient.wgsl`'s fragment entry is renamed to, so the exact entry
-/// (`EXACT_ENTRY`) can wrap it.
-const GRADIENT_ENTRY: &str = "@fragment fn fs_main(in: Vertex) -> @location(0) vec4<f32> {";
-
-/// D70: the gradient shader's own fragment, renamed `gradient_main`, under
-/// an entry that blends it exactly (group 2: the tables and the
-/// destination's copy).
-const EXACT_ENTRY: &str = r"
-@group(2) @binding(1) var<uniform> blend_tables: BlendTables;
-@group(2) @binding(2) var destination: texture_2d<f32>;
-@fragment fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    return exact_over(gradient_main(in), in.position);
-}
-";
-
-/// `text` (a gradient shader, as `source` or a test's override gives it)
-/// drawn by the one exact blend (D70): its fragment entry renamed and
-/// wrapped. The colour arithmetic is untouched; `None` when `text` has no
-/// fragment entry to wrap.
-fn exact_source(text: &str) -> Option<String> {
-    (text.matches(GRADIENT_ENTRY).count() == 1).then(|| {
-        format!(
-            "{}\n{}\n{EXACT_OVER}\n{EXACT_ENTRY}",
-            text.replacen(
-                GRADIENT_ENTRY,
-                "fn gradient_main(in: Vertex) -> vec4<f32> {",
-                1
-            ),
-            crate::blend::SHADER
-        )
-    })
-}
-
-// The test hooks' settings (a forced texture store, simulated limits) and
-// the counters of stores allocated and range fallbacks travel with each
-// primitive: see `diagnostics`.
-
-/// Vectors a row of the segment texture holds.
+/// Vectors per row in the fallback `Rgba32Float` segment texture (WebGL2/GLES).
 const TEXTURE_WIDTH: u32 = 1024;
 
-/// The colour spaces `gradient.wgsl`'s blocks name, by the decoder kind a
-/// header holds (`header[2].x`, `iced_animate`'s `color::Kind`).
-const SPACES: [&str; 11] = [
-    "srgb_curve",
-    "linear_rgb",
-    "a98",
-    "prophoto",
-    "rec2020",
-    "lab",
-    "lch",
-    "oklab",
-    "oklch",
-    "hsl",
-    "hwb",
-];
+/// Vectors per term header in the segment store.
+const TERM_HEADER_LEN: usize = 6;
 
-/// The colour spaces a draw's gradient terms decode from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum Colour {
-    /// No gradient term (snapshots only): no decoding at all.
-    None,
-    /// Every gradient term in this space (`SPACES`' index).
-    One(u8),
-    /// Terms in more than one space: every space's decoding.
-    Any,
-}
+/// Vectors per baked segment in the segment store.
+const SEG_LEN: usize = 4;
 
-/// What a gradient pipeline's shader is built for: the features of
-/// `gradient.wgsl` the terms of the draws it draws use, read from the
-/// headers the shader reads (so a draw's variant never leaves out what its
-/// terms reach). A cross-fade's variant is the union of its terms'. Linear
-/// and solid fields are in every variant (a few lines).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Variant {
-    /// A radial term (field kind 1): its disk integral, `far`,
-    /// `curves_across`.
-    pub(crate) radial: bool,
-    /// A conic term (kind 4): its fan integral, turns, `conic_split`.
-    pub(crate) conic: bool,
-    /// A zero-width term (kind 2): its fold across the cusp.
-    pub(crate) zero_width: bool,
-    /// A repeating term: period reductions and pieces.
-    pub(crate) period: bool,
-    /// A snapshot term: its sampling.
-    pub(crate) snapshot: bool,
-    /// The colour spaces decoded.
-    pub(crate) colour: Colour,
-}
+/// Initial segment store capacity in `vec4<f32>` vectors.
+const INITIAL_STORE_CAPACITY: u32 = TEXTURE_WIDTH;
 
-impl Variant {
-    /// Every feature: the shader as one pipeline, as it was before the
-    /// split (token for token, see the tests).
-    pub(crate) const EVERY_FEATURE: Self = Self {
-        radial: true,
-        conic: true,
-        zero_width: true,
-        period: true,
-        snapshot: true,
-        colour: Colour::Any,
-    };
+/// Threshold above which an under-utilised store shrinks in `trim()`.
+const SHRINK_STORE_THRESHOLD: u32 = 65_536;
 
-    /// No term yet.
-    const NOTHING: Self = Self {
-        radial: false,
-        conic: false,
-        zero_width: false,
-        period: false,
-        snapshot: false,
-        colour: Colour::None,
-    };
+/// Consecutive lightly-used frames before shrinking an oversized store/uniform pool.
+const SHRINK_IDLE_FRAMES: u32 = 4;
 
-    /// Adds a gradient term, from its packed header.
-    fn add_gradient(&mut self, header: &[[f32; 4]]) {
-        match header[0][0] as u32 {
-            1 | 5 => self.radial = true,
-            2 => self.zero_width = true,
-            4 => self.conic = true,
-            _ => {}
-        }
-        if header[6][1] != 0.0 {
-            self.period = true;
-        }
-        let space = header[2][0] as u8;
-        self.colour = match self.colour {
-            Colour::None => Colour::One(space),
-            Colour::One(own) if own == space => Colour::One(space),
-            _ => Colour::Any,
-        };
-    }
+/// Safe coordinate clamp in `f64` before narrowing to `f32` for WGSL.
+const SAFE_F32_LIMIT: f64 = 1e35;
 
-    /// Whether `feature` (a name in a `//#if`) is on.
-    ///
-    /// # Panics
-    ///
-    /// For a name the shader's blocks do not use (a typo in a directive:
-    /// the tests build every variant).
-    fn on(self, feature: &str) -> bool {
-        match feature {
-            "radial" => self.radial,
-            "conic" => self.conic,
-            "zero_width" => self.zero_width,
-            "period" => self.period,
-            "snapshot" => self.snapshot,
-            space => {
-                let Some(index) = SPACES.iter().position(|s| *s == space) else {
-                    panic!("gradient.wgsl: no feature `{space}`");
-                };
-                match self.colour {
-                    Colour::None => false,
-                    Colour::One(own) => usize::from(own) == index,
-                    Colour::Any => true,
-                }
-            }
-        }
-    }
+/// Static WGSL gradient shader template.
+const SHADER_TEMPLATE: &str = include_str!("../shader/gradient.wgsl");
 
-    /// Every variant a draw can ask for.
-    #[cfg(test)]
-    pub(crate) fn every() -> Vec<Self> {
-        let colours = std::iter::once(Colour::None)
-            .chain((0..SPACES.len() as u8).map(Colour::One))
-            .chain(std::iter::once(Colour::Any))
-            .collect::<Vec<_>>();
-        let mut out = Vec::new();
-        for mask in 0..32_u32 {
-            for &colour in &colours {
-                out.push(Self {
-                    radial: mask & 1 != 0,
-                    conic: mask & 2 != 0,
-                    zero_width: mask & 4 != 0,
-                    period: mask & 8 != 0,
-                    snapshot: mask & 16 != 0,
-                    colour,
-                });
-            }
-        }
-        out
-    }
-}
-
-impl std::fmt::Display for Variant {
-    /// `radial+period/oklch`: the features on (`linear` for none), then
-    /// the colour (`none`, a space, `any`).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let features: Vec<&str> = [
-            (self.radial, "radial"),
-            (self.conic, "conic"),
-            (self.zero_width, "zero_width"),
-            (self.period, "period"),
-            (self.snapshot, "snapshot"),
-        ]
-        .into_iter()
-        .filter_map(|(on, name)| on.then_some(name))
-        .collect();
-        let features = if features.is_empty() {
-            "linear".to_owned()
-        } else {
-            features.join("+")
-        };
-        let colour = match self.colour {
-            Colour::None => "none",
-            Colour::One(space) => SPACES.get(usize::from(space)).copied().unwrap_or("?"),
-            Colour::Any => "any",
-        };
-        write!(f, "{features}/{colour}")
-    }
-}
-
-/// `text` with its `//#if a | b` … `//#else` … `//#endif` blocks resolved
-/// (nested ones too): a block's first part is kept when `on` holds for one
-/// of the names, its `//#else` part when for none. Directive lines are
-/// dropped; every other line is kept as it is.
-///
-/// # Panics
-///
-/// On an unbalanced block (the tests build every variant).
-pub(crate) fn specialise(text: &str, on: impl Fn(&str) -> bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    // Per open block: whether its condition holds, and whether past its
-    // `//#else`.
-    let mut open: Vec<(bool, bool)> = Vec::new();
-    for line in text.split_inclusive('\n') {
-        let directive = line.trim();
-        if let Some(names) = directive.strip_prefix("//#if ") {
-            open.push((names.split('|').any(|name| on(name.trim())), false));
-        } else if directive == "//#else" {
-            let block = open
-                .last_mut()
-                .expect("gradient.wgsl: an //#else outside a block");
-            assert!(!block.1, "gradient.wgsl: a second //#else");
-            block.1 = true;
-        } else if directive == "//#endif" {
-            open.pop()
-                .expect("gradient.wgsl: an //#endif outside a block");
-        } else if open.iter().all(|(holds, past_else)| holds != past_else) {
-            out.push_str(line);
-        }
-    }
-    assert!(open.is_empty(), "gradient.wgsl: an //#if left open");
-    out
-}
-
-/// The shader's source for `variant`, with a store in a texture or a
-/// buffer.
-pub(crate) fn source(texture: bool, variant: Variant) -> String {
-    substitute(&specialise(SOURCE, |feature| variant.on(feature)), texture)
-}
-
-/// `text` (`SOURCE`, specialised, or a test's) with its store and
-/// constants put in. (Its tables — blue noise, `DECODED`, the caps — are
-/// uniforms, `Params::tables`, since the build round.)
-fn substitute(text: &str, texture: bool) -> String {
+/// Builds the concrete WGSL source for either a storage-buffer store or an
+/// `Rgba32Float` 2D texture store (for WebGL2/GLES devices without fragment
+/// storage buffers).
+pub(crate) fn shader_source(texture: bool) -> String {
     let (binding, fetch) = if texture {
         (
-            "@group(1) @binding(0) var segments_texture: texture_2d<f32>;",
-            "return textureLoad(segments_texture, vec2<u32>(index % TEXTURE_WIDTH, index / TEXTURE_WIDTH), 0);",
+            "@group(1) @binding(0) var store_tex: texture_2d<f32>;",
+            "return textureLoad(store_tex, vec2<u32>(index % TEXTURE_WIDTH, index / TEXTURE_WIDTH), 0);",
         )
     } else {
         (
-            "@group(1) @binding(0) var<storage, read> segments_buffer: array<vec4<f32>>;",
-            "return segments_buffer[index];",
+            "@group(1) @binding(0) var<storage, read> store: array<vec4<f32>>;",
+            "return store[index];",
         )
     };
-    text.replace("//@BINDING", binding)
-        .replace("//@FETCH", fetch)
-        .replace(
-            "//@CONSTANTS",
-            &iced_animate::gradient::color::wgsl_constants(),
-        )
+    SHADER_TEMPLATE
+        .replace("//@STORE_BINDING", binding)
+        .replace("//@STORE_FETCH", fetch)
 }
 
-/// The fallback blit's uniform (`BLIT`'s `Blit`): the tile's origin, then
-/// `paint::srgb_decoded` (the very bits), four to a vector. A uniform, not
-/// a WGSL `const` array: one read at a runtime index is built on the stack
-/// per invocation by llvmpipe (the gradient shader's G13, build round).
-fn blit_uniform(left: i32, top: i32) -> [[f32; 4]; BLIT_VECTORS] {
-    let mut out = [[0.0; 4]; BLIT_VECTORS];
-    out[0] = [left as f32, top as f32, 0.0, 0.0];
-    for (k, value) in iced_animate::gradient::paint::srgb_decoded()
-        .iter()
-        .enumerate()
-    {
-        out[1 + k / 4][k % 4] = *value;
-    }
-    out
-}
-
-/// `blit_uniform`'s vectors: the origin and 64 of the table.
-const BLIT_VECTORS: usize = 65;
-
-/// Whether `format` stores colour sRGB-encoded (D68: what a gradient is
-/// quantised in).
-fn storage_of(format: wgpu::TextureFormat) -> iced_animate::gradient::paint::Storage {
-    if format.is_srgb() {
-        iced_animate::gradient::paint::Storage::Srgb
-    } else {
-        iced_animate::gradient::paint::Storage::AsComputed
-    }
-}
-
+/// Per-draw uniform parameters (`128` bytes, aligned to dynamic uniform stride).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    origin_scale: [f32; 4],
+    /// Tight quad in device pixels: `[left, top, right, bottom]`.
+    quad: [f32; 4],
+    /// `[ref_x, ref_y, inv_scale, opacity]`.
+    ref_scale_opacity: [f32; 4],
+    /// `[2.0 / target_w, 2.0 / target_h, dither_anchor_x, dither_anchor_y]`.
+    target_anchor: [f32; 4],
+    /// Painted area straight edges relative to `ref`: `[left, top, right, bottom]`.
     rect: [f32; 4],
+    /// Shape's own edges (for corners) relative to `ref`: `[left, top, right, bottom]`.
     corners_rect: [f32; 4],
+    /// Corner radii in device pixels: `[tl.x, tl.y, tr.x, tr.y]`.
     radii01: [f32; 4],
+    /// Corner radii in device pixels: `[br.x, br.y, bl.x, bl.y]`.
     radii23: [f32; 4],
-    anchor_dither: [f32; 4],
-    /// The terms' count; unused; unused; `w` always 0: the key of the
-    /// shader's `opaque`, which hides rounded sums from the GPU compiler's
-    /// algebra.
-    counts: [u32; 4],
-    box_size: [f32; 4],
-    /// The snapshot's uploaded texels' first column and row in its grid,
-    /// and the grid's size.
-    snapshot: [u32; 4],
-    /// Per term: its header's offset in the store, its weight's bits, and
-    /// 1 for the snapshot.
-    terms: [[u32; 4]; MAX_TERMS],
-    /// Per gradient term: the device position of the point it is measured
-    /// from ([`Device::localise`]).
-    fields: [[f32; 4]; MAX_TERMS],
-    /// The draw's CPU share (`edges.rs`): the store offset of its rows'
-    /// table, its first row, its rows, the store offset of its pixels.
-    edges: [u32; 4],
-    /// Per gradient term, its packed header (also in the store): the
-    /// shader reads it as uniforms.
-    headers: [[f32; 4]; HEADERS],
-    /// The shader's tables ([`tables`]): uniforms, read at a runtime
-    /// index (a WGSL `const` array so read, llvmpipe built on the stack for
-    /// every pixel).
-    tables: [[u32; 4]; TABLES],
+    /// `[term_count, term_headers_offset, flags, 0]`.
+    info: [u32; 4],
 }
-
-/// The header vectors `Params` holds: [`MAX_TERMS`] headers.
-const HEADERS: usize = MAX_TERMS * iced_animate::gradient::HEADER_LEN;
-const _: () = assert!(HEADERS == 128);
 
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 416 + 128 * 16 + 512 * 16);
+const _: () = assert!(PARAMS_SIZE == 128);
 
-/// How a renderer services a gradient draw on first use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GradientMode {
-    /// A single-frame capture waits for the shader.
-    Immediate,
-    /// A window displays a complete CPU raster while a shader builds.
-    Background,
-    /// The window uses the CPU raster throughout the paint's lifetime.
-    Raster,
-}
-
-/// One gradient draw. Placed in device pixels in `prepare`, from iced's
-/// own placement of the primitive and the viewport's scale factor: the
-/// authoritative ones.
+/// One GPU gradient draw primitive.
 #[derive(Debug)]
 pub(crate) struct GradientPrimitive {
     paint: GradientPaint,
-    /// The bounds handed to iced, before its transformation.
+    /// Logical bounds handed to iced before its transformation.
     logical: Rectangle,
+    /// Slot index assigned during `prepare()`.
     slot: AtomicUsize,
-    /// The test settings it was drawn under, and the drawing thread's
-    /// counters (see `diagnostics`): the pipeline follows the one and
-    /// counts in the other.
     settings: crate::diagnostics::GpuSettings,
-    counters: Arc<crate::diagnostics::Gpu>,
-    mode: GradientMode,
-    /// Where it tells the drawing widget it waited for a build
-    /// (`GradientCache::waiting`).
-    waiting: Arc<std::sync::Mutex<Option<Arc<dyn Waited>>>>,
-    frame: FrameClock,
-    recording: Option<RecordingLease>,
-}
-
-/// Lifetime of one successfully recorded source version. It owns no GPU data.
-/// The recording wrapper owns it while drawing; its stored texture then owns it.
-#[derive(Debug)]
-pub(crate) struct RecordingOwner {
-    cache: crate::TextureCacheId,
-    handle: std::sync::Weak<crate::texture_cache::Inner>,
-}
-
-impl RecordingOwner {
-    pub(crate) fn new(cache: &crate::TextureCache) -> Self {
-        Self {
-            cache: cache.id(),
-            handle: cache.liveness(),
-        }
-    }
-
-    fn live(&self) -> bool {
-        self.handle.strong_count() != 0
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RasterKey {
-    // Metadata must not retain snapshot paint resources after a recording dies.
-    terms: std::sync::Weak<[(f32, PaintTerm)]>,
-    device: Device,
-    shown: [i32; 4],
-    tile: Option<u32>,
-}
-
-impl PartialEq for RasterKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.device == other.device
-            && self.shown == other.shown
-            && self.tile == other.tile
-            && self
-                .terms
-                .upgrade()
-                .zip(other.terms.upgrade())
-                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b) || a == b)
-    }
-}
-
-/// A widget retains only metadata and tokens, never raster/texture ownership.
-#[derive(Debug, Default)]
-pub(crate) struct RetainedRasters {
-    entries: Vec<RetainedRaster>,
-}
-
-#[derive(Debug)]
-struct RetainedRaster {
-    namespace: usize,
-    cache: crate::TextureCacheId,
-    key: RasterKey,
-    lease: Arc<RasterLease>,
-}
-
-#[derive(Debug)]
-struct RasterLease {
-    frame: FrameClock,
-    recording: std::sync::Weak<RecordingOwner>,
-}
-
-impl RasterLease {
-    fn live(&self) -> bool {
-        self.frame.current().is_some()
-            && self
-                .recording
-                .upgrade()
-                .is_some_and(|recording| recording.live())
-    }
-}
-
-#[derive(Debug)]
-struct RecordingLease {
-    widget: std::sync::Weak<std::sync::Mutex<RetainedRasters>>,
-    owner: std::sync::Weak<RecordingOwner>,
-}
-
-impl RecordingLease {
-    fn retain(&self, frame: &FrameClock, key: RasterKey) -> std::sync::Weak<RasterLease> {
-        let Some(owner) = self.owner.upgrade().filter(|owner| owner.live()) else {
-            return std::sync::Weak::new();
-        };
-        let Some(widget) = self.widget.upgrade() else {
-            return std::sync::Weak::new();
-        };
-        let mut retained = widget
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retained.entries.retain(|entry| entry.lease.live());
-        let lease = Arc::new(RasterLease {
-            frame: frame.clone(),
-            recording: Arc::downgrade(&owner),
-        });
-        let weak = Arc::downgrade(&lease);
-        // Refresh the owner even for an unchanged key: the old recorded version
-        // is dropped only after this replacement recording has finished.
-        if let Some(entry) = retained.entries.iter_mut().find(|entry| {
-            entry.namespace == frame.namespace && entry.cache == owner.cache && entry.key == key
-        }) {
-            entry.lease = lease;
-        } else {
-            retained.entries.push(RetainedRaster {
-                namespace: frame.namespace,
-                cache: owner.cache,
-                key,
-                lease,
-            });
-        }
-        weak
-    }
-
-    fn release(&self, frame: &FrameClock, key: &RasterKey) {
-        let Some(owner) = self.owner.upgrade() else {
-            return;
-        };
-        let Some(widget) = self.widget.upgrade() else {
-            return;
-        };
-        let mut retained = widget
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retained.entries.retain(|entry| {
-            entry.lease.live()
-                && !(entry.namespace == frame.namespace
-                    && entry.cache == owner.cache
-                    && entry.key == *key)
-        });
-    }
-}
-
-/// Stable store namespace and its actual frame boundary clock. The weak
-/// clock never keeps a closed window/store alive. Stock Engine clones share
-/// primitive storage, so its per-segment `trim` is not a frame boundary.
-#[derive(Debug, Clone)]
-pub(crate) struct FrameClock {
-    namespace: usize,
-    clock: std::sync::Weak<std::sync::atomic::AtomicU64>,
-}
-
-impl FrameClock {
-    pub(crate) fn new(namespace: usize, clock: &Arc<std::sync::atomic::AtomicU64>) -> Self {
-        Self {
-            namespace,
-            clock: Arc::downgrade(clock),
-        }
-    }
-
-    fn current(&self) -> Option<u64> {
-        self.clock
-            .upgrade()
-            .map(|clock| clock.load(Ordering::Relaxed))
-    }
-
-    pub(super) fn diagnostic_stamp(&self) -> (usize, Option<u64>) {
-        (self.namespace, self.current())
-    }
-}
-
-/// One exact CPU cache entry's most recent logical frame, independent of
-/// how many stock segments or nested recordings were submitted that frame.
-pub(crate) struct FrameUse {
-    owner: FrameClock,
-    last: u64,
-}
-
-impl FrameUse {
-    pub(crate) fn new(owner: &FrameClock) -> Self {
-        Self {
-            owner: owner.clone(),
-            last: owner.current().unwrap_or(0),
-        }
-    }
-
-    pub(crate) fn belongs_to(&self, owner: &FrameClock) -> bool {
-        self.owner.namespace == owner.namespace
-    }
-
-    pub(crate) fn touch(&mut self) {
-        if let Some(frame) = self.owner.current() {
-            self.last = frame;
-        }
-    }
-
-    pub(crate) fn retained(&self) -> bool {
-        self.owner
-            .current()
-            .is_some_and(|now| now <= self.last.saturating_add(1))
-    }
-}
-
-/// Work done on a thread of its own: `done` once it is over, its result
-/// kept until the drawing thread takes it.
-#[derive(Debug)]
-pub(crate) struct Background<T> {
-    /// Set when the work is over (the result may have been taken since).
-    over: std::sync::atomic::AtomicBool,
-    /// The result, until the drawing thread takes it.
-    result: std::sync::Mutex<Option<T>>,
-}
-
-impl<T> Default for Background<T> {
-    fn default() -> Self {
-        Self {
-            over: std::sync::atomic::AtomicBool::new(false),
-            result: std::sync::Mutex::new(None),
-        }
-    }
-}
-
-impl<T> Background<T> {
-    /// Whether the work is over.
-    pub(crate) fn done(&self) -> bool {
-        self.over.load(Ordering::Acquire)
-    }
-
-    /// The work is over with `result`.
-    pub(crate) fn finish(&self, result: T) {
-        if let Ok(mut slot) = self.result.lock() {
-            *slot = Some(result);
-        }
-        self.over.store(true, Ordering::Release);
-    }
-
-    /// The result, once the work is over (once: it is taken).
-    pub(crate) fn take(&self) -> Option<T> {
-        self.result.lock().ok().and_then(|mut slot| slot.take())
-    }
-}
-
-/// What a drawing widget waits for (`GradientCache::waiting`): a pipeline
-/// build, or a draw's CPU share computed in the background (`edges.rs`).
-pub(crate) trait Waited: Send + Sync + std::fmt::Debug {
-    /// Whether it is over: the widget draws again.
-    fn done(&self) -> bool;
-}
-
-impl<T: Send + std::fmt::Debug> Waited for Background<T> {
-    fn done(&self) -> bool {
-        Background::done(self)
-    }
-}
-
-/// A pipeline built on a thread of its own (decision 4): `done` once it is
-/// built (or failed: `Err`, then the draws that wait for it keep the CPU's
-/// raster, as on a device that cannot build it).
-pub(crate) type Build = Background<Result<wgpu::RenderPipeline, ()>>;
-
-/// A variant's pipeline in a [`GradientPipeline`].
-enum Entry {
-    Ready(wgpu::RenderPipeline),
-    /// Being built in the background.
-    Building(Arc<Build>),
-    /// The build failed: drawn from the CPU's raster.
-    Failed,
-}
-
-/// What a draw is drawn with.
-enum Drawn {
-    /// The pipeline of this key.
-    Shader(PipelineKey),
-    /// The CPU's raster: its pipeline is being built (or failed to be).
-    Raster(Option<Arc<Build>>),
-}
-
-/// A gradient's packed header, segments and moment tree, as the shader
-/// reads them from the store.
-fn packing(resolved: &iced_animate::gradient::Resolved) -> Vec<[f32; 4]> {
-    let Packed {
-        header,
-        segments,
-        moments,
-    } = resolved.packed();
-    let mut data = header.to_vec();
-    data.extend_from_slice(&segments);
-    data.extend_from_slice(&moments);
-    data
+    counters: crate::diagnostics::GpuCounters,
 }
 
 impl GradientPrimitive {
-    /// A placed draw, with the widget's readiness handle and store clock.
-    pub(crate) fn new(
-        paint: &GradientPaint,
-        logical: Rectangle,
-        mode: GradientMode,
-        waiting: Arc<std::sync::Mutex<Option<Arc<dyn Waited>>>>,
-        frame: FrameClock,
-    ) -> Self {
-        let settings = crate::diagnostics::settings().gpu;
+    /// Creates a gradient primitive for `paint` at `logical`.
+    pub(crate) fn new(paint: &GradientPaint, logical: Rectangle) -> Self {
         Self {
             paint: paint.clone(),
             logical,
-            slot: AtomicUsize::new(0),
-            mode: if mode == GradientMode::Immediate && settings.gradient_background {
-                GradientMode::Background
-            } else {
-                mode
-            },
-            settings,
+            slot: AtomicUsize::new(usize::MAX),
+            settings: crate::diagnostics::settings().gpu,
             counters: crate::diagnostics::gpu(),
-            waiting,
-            frame,
-            recording: None,
+        }
+    }
+}
+
+/// Key for cached snapshot textures. Keying by the sampled region prevents
+/// multi-rect snapshot draws in one frame from overwriting each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SnapshotKey {
+    /// Direct upload of grid texels `[x0, y0, x1, y1)` when within device limits.
+    Grid { id: u64, rect: [u32; 4] },
+    /// Display-resolution pre-sampled region when a shrunk snapshot's grid rect
+    /// exceeds the GPU's texture dimension limit.
+    Sampled {
+        id: u64,
+        shown: [i32; 4],
+        origin_bits: [u64; 2],
+        box_bits: [u32; 2],
+        scale_bits: u32,
+        dims: [u32; 2],
+    },
+}
+
+struct SnapshotEntry {
+    grid: Arc<super::mix::Grid>,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct PreparedDraw {
+    dynamic_offset: u32,
+    target_size: (f32, f32),
+    snapshot_group: Option<wgpu::BindGroup>,
+}
+
+/// Growable/shrinkable dynamic uniform buffer for per-draw [`Params`].
+struct UniformPool {
+    stride: u64,
+    capacity: usize,
+    buffer: wgpu::Buffer,
+    default_group: wgpu::BindGroup,
+    shadow: Vec<u8>,
+    used: usize,
+    peak: usize,
+    idle_frames: u32,
+}
+
+impl UniformPool {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        no_snapshot: &wgpu::TextureView,
+    ) -> Self {
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(16);
+        let stride = PARAMS_SIZE.div_ceil(align) * align;
+        let capacity = 16;
+        let (buffer, default_group) = Self::allocate(device, layout, no_snapshot, stride, capacity);
+        Self {
+            stride,
+            capacity,
+            buffer,
+            default_group,
+            shadow: Vec::new(),
+            used: 0,
+            peak: 0,
+            idle_frames: 0,
         }
     }
 
-    fn prepare_raster(
-        &self,
-        pipeline: &mut GradientPipeline,
+    fn allocate(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        no_snapshot: &wgpu::TextureView,
+        stride: u64,
+        capacity: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_texture_cache gradient params"),
+            size: stride * capacity as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = params_bind_group(device, layout, &buffer, no_snapshot);
+        (buffer, group)
+    }
+
+    fn push(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        placed: Device,
-        shown: [i32; 4],
-        slot: usize,
-    ) {
-        let tile = self.settings.gradient_fallback_tile;
-        let terms = self.paint.terms();
-        let lease = self
-            .recording
-            .as_ref()
-            .map_or_else(std::sync::Weak::new, |recording| {
-                recording.retain(
-                    &self.frame,
-                    RasterKey {
-                        terms: Arc::downgrade(terms),
-                        device: placed,
-                        shown,
-                        tile,
-                    },
-                )
-            });
-        let kept = pipeline.rasters.iter_mut().find(|r| {
-            r.used.belongs_to(&self.frame)
-                && r.shown == shown
-                && r.tile == tile
-                && r.device == placed
-                && (Arc::ptr_eq(&r.terms, terms) || r.terms == *terms)
-        });
-        let raster = if let Some(kept) = kept {
-            kept.used.touch();
-            kept.leases
-                .retain(|lease| lease.upgrade().is_some_and(|lease| lease.live()));
-            if lease.strong_count() != 0 && !kept.leases.iter().any(|held| held.ptr_eq(&lease)) {
-                kept.leases.push(lease);
+        layout: &wgpu::BindGroupLayout,
+        no_snapshot: &wgpu::TextureView,
+        params: &Params,
+    ) -> u32 {
+        let index = self.used;
+        self.used += 1;
+        self.peak = self.peak.max(self.used);
+        let stride_usize = self.stride as usize;
+        let byte_offset = index * stride_usize;
+        if self.shadow.len() < byte_offset + stride_usize {
+            self.shadow.resize(byte_offset + stride_usize, 0);
+        }
+        let bytes = bytemuck::bytes_of(params);
+        self.shadow[byte_offset..byte_offset + bytes.len()].copy_from_slice(bytes);
+
+        if self.used > self.capacity {
+            let mut new_cap = self.capacity.max(16);
+            while new_cap < self.used {
+                new_cap = new_cap.saturating_mul(2);
             }
-            Arc::clone(&kept.raster)
+            let (buffer, group) = Self::allocate(device, layout, no_snapshot, self.stride, new_cap);
+            self.buffer = buffer;
+            self.default_group = group;
+            self.capacity = new_cap;
+            queue.write_buffer(&self.buffer, 0, &self.shadow[..self.used * stride_usize]);
         } else {
-            let raster = Arc::new(fallback(pipeline, device, queue, self, &placed, shown));
-            pipeline.rasters.push(CachedRaster {
-                terms: Arc::clone(terms),
-                device: placed,
-                shown,
-                tile,
-                raster: Arc::clone(&raster),
-                used: FrameUse::new(&self.frame),
-                leases: if lease.strong_count() == 0 {
-                    Vec::new()
-                } else {
-                    vec![lease]
-                },
-            });
-            raster
-        };
-        pipeline.fallbacks.resize_with(slot + 1, || None);
-        pipeline.skipped.resize(slot + 1, false);
-        // Nothing that can show (or nothing made): the slot draws
-        // nothing rather than the shader on another draw's parameters.
-        pipeline.skipped[slot] = raster.tiles.is_empty();
-        pipeline.fallbacks[slot] = Some(raster);
-        self.slot.store(slot, Ordering::Relaxed);
-    }
-
-    pub(crate) fn in_recording(
-        mut self,
-        widget: &Arc<std::sync::Mutex<RetainedRasters>>,
-        owner: &Arc<RecordingOwner>,
-    ) -> Self {
-        self.recording = Some(RecordingLease {
-            widget: Arc::downgrade(widget),
-            owner: Arc::downgrade(owner),
-        });
-        self
-    }
-
-    /// The device pixels of `placed` that can show: its visible part (the
-    /// widget's viewport) on the target.
-    fn shown(&self, placed: &Device, offset: [f32; 2], viewport: &Viewport) -> Option<[i32; 4]> {
-        let target = viewport.physical_size();
-        let screen = [
-            0,
-            0,
-            i32::try_from(target.width).unwrap_or(i32::MAX),
-            i32::try_from(target.height).unwrap_or(i32::MAX),
-        ];
-        let visible = self.paint.visible().map_or(placed.pixels, |visible| {
-            super::device_rect(visible, placed.scale, offset)
-        });
-        super::intersect(placed.pixels, visible).and_then(|rect| super::intersect(rect, screen))
-    }
-
-    /// Whether the shader can draw `shown` of this paint with every
-    /// intermediate in range: positions relative to each field's origin
-    /// (in the box, for a snapshot), the scale, the stop positions and the
-    /// integrals (see
-    /// [`SHADER_RANGE`]). Overflow in WGSL gives an undefined value, not
-    /// an infinity the limits could recognise, so what could overflow is
-    /// not given to the shader at all.
-    fn shader_safe(placed: &Device, shown: [i32; 4], local: &Local) -> bool {
-        let within = |v: f64| v.abs() <= SHADER_RANGE;
-        let inverse = 1.0 / f64::from(placed.scale);
-        if !within(inverse) {
-            return false;
+            queue.write_buffer(&self.buffer, byte_offset as u64, bytes);
         }
-        // The farthest a shown pixel is from `origin` (device pixels), in
-        // box units: the magnitude of the points the shader is handed.
-        let reach = |origin: [f32; 2]| {
-            [shown[0], shown[2]]
-                .iter()
-                .map(|x| (f64::from(*x) - f64::from(origin[0])) * inverse)
-                .chain(
-                    [shown[1], shown[3]]
-                        .iter()
-                        .map(|y| (f64::from(*y) - f64::from(origin[1])) * inverse),
-                )
-                .fold(0.0_f64, |most, v| most.max(v.abs()))
-        };
-        local
-            .terms
-            .iter()
-            .zip(&local.origins)
-            .all(|((_, term), origin)| {
-                let PaintTerm::Gradient(resolved) = term else {
-                    // A snapshot samples in box coordinates.
-                    return within(reach(placed.origin));
-                };
-                // Points relative to the point the gradient is measured from
-                // (see `Device::localise`): what `t` and its products are made
-                // of.
-                let reach = reach(*origin);
-                let field = match resolved.field() {
-                    iced_animate::gradient::Field::Linear { .. }
-                    | iced_animate::gradient::Field::ZeroWidth { .. }
-                    | iced_animate::gradient::Field::Solid => within(reach),
-                    iced_animate::gradient::Field::Radial { ratio, .. } => {
-                        let ratio = f64::from(ratio);
-                        ratio >= 1.0 / SHADER_RANGE
-                            && within(ratio)
-                            && within(reach * ratio.max(1.0))
-                    }
-                    iced_animate::gradient::Field::RadialWindow {
-                        inverse_radius,
-                        ratio,
-                        ..
-                    } => {
-                        let ratio = f64::from(ratio);
-                        let radius = f64::from(inverse_radius).recip();
-                        let metric_reach = reach * 1.0_f64.hypot(ratio);
-                        let nearest = radius - metric_reach;
-                        // The tangent filter is accurate over one pixel if the
-                        // maximum curvature displaces an edge by < 1/4096 px.
-                        // The CPU subdivides more strongly curved footprints.
-                        within(metric_reach)
-                            && nearest > 0.0
-                            && (ratio == 0.0
-                                || 4096.0 * inverse * (1.0 + ratio * ratio)
-                                    < nearest * ratio.min(1.0))
-                    }
-                    iced_animate::gradient::Field::Conic { from, .. } => {
-                        within(reach) && within(f64::from(from))
-                    }
-                };
-                field
-                    && resolved.finite_integrals()
-                    && resolved.period().is_none_or(|p| within(f64::from(p)))
-                    && resolved
-                        .segments()
-                        .iter()
-                        .all(|s| within(f64::from(s.start)) && within(f64::from(s.end)))
-            })
+        u32::try_from(byte_offset).unwrap_or(u32::MAX)
     }
 
-    /// `terms` measured for this draw (round 8): every gradient from one
-    /// point near what shows, the centre of the square
-    /// (`Device::square`, anchored to the box, as the CPU's) holding the
-    /// centre of `shown`. Within a target `f32` holds a pixel's offset
-    /// from it to `2^-10` of a pixel at worst (16 384 pixels across).
-    fn localise(placed: &Device, shown: [i32; 4], terms: &[(f32, PaintTerm)]) -> Local {
-        let centre = |a: i32, b: i32| (i64::from(a) + i64::from(b)).div_euclid(2);
-        placed.localise_square(
-            terms,
-            placed.square(centre(shown[0], shown[2]), centre(shown[1], shown[3])),
-        )
-    }
-
-    /// The draw's parameters; each gradient term's field the device
-    /// position of the point it is measured from (`local`).
-    fn params(device: &Device, local: &Local) -> Params {
-        let r = device.shape.radii;
-        let mut fields = [[0.0; 4]; MAX_TERMS];
-        for (field, origin) in fields.iter_mut().zip(&local.origins) {
-            *field = [origin[0], origin[1], 0.0, 0.0];
+    fn trim(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        no_snapshot: &wgpu::TextureView,
+    ) {
+        if self.capacity > 256 && self.peak * 4 < self.capacity {
+            self.idle_frames += 1;
+            if self.idle_frames >= SHRINK_IDLE_FRAMES {
+                let target = self.peak.next_power_of_two().max(64);
+                let (buffer, group) =
+                    Self::allocate(device, layout, no_snapshot, self.stride, target);
+                self.buffer = buffer;
+                self.default_group = group;
+                self.capacity = target;
+                self.shadow.clear();
+                self.shadow.shrink_to(target * self.stride as usize);
+                self.idle_frames = 0;
+            }
+        } else {
+            self.idle_frames = 0;
         }
-        Params {
-            origin_scale: [
-                device.origin[0],
-                device.origin[1],
-                1.0 / device.scale,
-                device.opacity,
-            ],
-            rect: device.shape.rect,
-            corners_rect: device.corners_rect,
-            radii01: [r[0][0], r[0][1], r[1][0], r[1][1]],
-            radii23: [r[2][0], r[2][1], r[3][0], r[3][1]],
-            anchor_dither: [
-                device.anchor[0] as f32,
-                device.anchor[1] as f32,
-                if device.dither { 1.0 } else { 0.0 },
-                if device.storage == iced_animate::gradient::paint::Storage::Srgb {
-                    1.0
-                } else {
-                    0.0
-                },
-            ],
-            counts: [0; 4],
-            box_size: [device.box_size.width, device.box_size.height, 0.0, 0.0],
-            snapshot: [0; 4],
-            terms: [[0; 4]; MAX_TERMS],
-            fields,
-            edges: [0; 4],
-            headers: [[0.0; 4]; HEADERS],
-            tables: *tables(),
-        }
+        self.used = 0;
+        self.peak = 0;
     }
 }
 
-struct Slot {
-    buffer: wgpu::Buffer,
-    group: wgpu::BindGroup,
-}
-
-/// Every draw's segments this frame, in one store that grows.
+/// Per-frame growable/shrinkable store for term headers and baked linear-sRGB segments.
 struct Store {
     texture: bool,
-    /// A simulated limit on the vectors it holds
-    /// (`testing::simulate_gradient_store_limit`; `u64::MAX`: none).
     simulated: u64,
-    /// Where allocations are counted: the drawing thread's counters.
-    counters: Arc<crate::diagnostics::Gpu>,
+    counters: crate::diagnostics::GpuCounters,
     layout: wgpu::BindGroupLayout,
-    /// Vectors the store holds.
     capacity: u32,
     buffer: Option<wgpu::Buffer>,
     image: Option<wgpu::Texture>,
     group: wgpu::BindGroup,
-    /// This frame's vectors, so a larger store can be filled again.
     shadow: Vec<[f32; 4]>,
+    peak: u32,
+    idle_frames: u32,
 }
 
 impl Store {
     fn new(
         device: &wgpu::Device,
+        blue_noise: &wgpu::TextureView,
         texture: bool,
         simulated: u64,
-        counters: Arc<crate::diagnostics::Gpu>,
+        counters: crate::diagnostics::GpuCounters,
     ) -> Self {
-        let ty = if texture {
+        let store_ty = if texture {
             wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
@@ -1041,47 +296,64 @@ impl Store {
             }
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iced_texture_cache gradient segments layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty,
-                count: None,
-            }],
+            label: Some("iced_texture_cache gradient store layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: store_ty,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let (buffer, image, group) =
-            Self::allocate(device, &layout, texture, TEXTURE_WIDTH, &counters);
+        let (buffer, image, group) = Self::allocate(
+            device,
+            &layout,
+            blue_noise,
+            texture,
+            INITIAL_STORE_CAPACITY,
+            &counters,
+        );
         Self {
             texture,
             simulated,
             counters,
             layout,
-            capacity: TEXTURE_WIDTH,
+            capacity: INITIAL_STORE_CAPACITY,
             buffer,
             image,
             group,
             shadow: Vec::new(),
+            peak: 0,
+            idle_frames: 0,
         }
     }
 
     fn allocate(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
+        blue_noise: &wgpu::TextureView,
         texture: bool,
         capacity: u32,
         counters: &crate::diagnostics::Gpu,
     ) -> (Option<wgpu::Buffer>, Option<wgpu::Texture>, wgpu::BindGroup) {
         if texture {
             crate::diagnostics::count(&counters.gradient_texture_stores);
-        } else {
-            crate::diagnostics::count(&counters.gradient_buffer_stores);
-        }
-        if texture {
             let image = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("iced_texture_cache gradient segments"),
+                label: Some("iced_texture_cache gradient store"),
                 size: wgpu::Extent3d {
                     width: TEXTURE_WIDTH,
-                    height: capacity / TEXTURE_WIDTH,
+                    height: capacity.div_ceil(TEXTURE_WIDTH).max(1),
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -1093,34 +365,46 @@ impl Store {
             });
             let view = image.create_view(&wgpu::TextureViewDescriptor::default());
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iced_texture_cache gradient segments"),
+                label: Some("iced_texture_cache gradient store"),
                 layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(blue_noise),
+                    },
+                ],
             });
             (None, Some(image), group)
         } else {
+            crate::diagnostics::count(&counters.gradient_buffer_stores);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iced_texture_cache gradient segments"),
+                label: Some("iced_texture_cache gradient store"),
                 size: u64::from(capacity) * 16,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iced_texture_cache gradient segments"),
+                label: Some("iced_texture_cache gradient store"),
                 layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(blue_noise),
+                    },
+                ],
             });
             (Some(buffer), None, group)
         }
     }
 
-    /// The most vectors this device can hold in one store.
     fn limit(&self, device: &wgpu::Device) -> u64 {
         let limits = device.limits();
         let own = if self.texture {
@@ -1131,12 +415,17 @@ impl Store {
         own.min(self.simulated)
     }
 
-    /// Appends `vectors`; returns their offset, or `None` when the device
-    /// cannot hold them.
+    fn remaining(&self, device: &wgpu::Device) -> usize {
+        let lim = self.limit(device);
+        let used = self.shadow.len() as u64;
+        usize::try_from(lim.saturating_sub(used)).unwrap_or(usize::MAX)
+    }
+
     fn push(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        blue_noise: &wgpu::TextureView,
         vectors: &[[f32; 4]],
     ) -> Option<u32> {
         let start = self.shadow.len();
@@ -1146,14 +435,21 @@ impl Store {
         }
         self.shadow.extend_from_slice(vectors);
         let needed = u32::try_from(end).ok()?.max(1);
+        self.peak = self.peak.max(needed);
         if needed > self.capacity {
-            let mut capacity = self.capacity;
+            let mut capacity = self.capacity.max(INITIAL_STORE_CAPACITY);
             while capacity < needed {
                 capacity = capacity.saturating_mul(2);
             }
             let capacity = capacity.div_ceil(TEXTURE_WIDTH) * TEXTURE_WIDTH;
-            let (buffer, image, group) =
-                Self::allocate(device, &self.layout, self.texture, capacity, &self.counters);
+            let (buffer, image, group) = Self::allocate(
+                device,
+                &self.layout,
+                blue_noise,
+                self.texture,
+                capacity,
+                &self.counters,
+            );
             self.buffer = buffer;
             self.image = image;
             self.group = group;
@@ -1177,7 +473,6 @@ impl Store {
             );
         }
         if let Some(image) = &self.image {
-            // Whole rows from the first touched.
             let first = start / TEXTURE_WIDTH as usize;
             let last = end.div_ceil(TEXTURE_WIDTH as usize);
             let mut rows = vec![[0.0_f32; 4]; (last - first) * TEXTURE_WIDTH as usize];
@@ -1209,170 +504,66 @@ impl Store {
             );
         }
     }
-}
 
-pub(crate) struct GradientPipeline {
-    compute: OnceLock<super::raster_blend::Pipeline>,
-    format: wgpu::TextureFormat,
-    layout: wgpu::BindGroupLayout,
-    slots: Vec<Slot>,
-    used: usize,
-    /// What depends on where segments are kept, built by the first
-    /// `prepare` (and again when its primitives' settings change it).
-    shaded: Option<Shaded>,
-    /// Slots drawn as nothing (an empty paint).
-    skipped: Vec<bool>,
-    /// The CPU fallback: a blit of the software raster, for a gradient
-    /// whose segments the store cannot hold this frame.
-    blit: OnceLock<wgpu::RenderPipeline>,
-    device: wgpu::Device,
-    blit_layout: wgpu::BindGroupLayout,
-    /// Per slot, the fallback's bind group (with its texture and uniform),
-    /// when that slot fell back this frame.
-    fallbacks: Vec<Option<Arc<Fallback>>>,
-    /// The CPU rasters drawn last frame, kept while drawn unchanged (a
-    /// gradient drawn from its raster while its pipeline builds is not
-    /// rasterised again every frame): by terms, placement, what shows and
-    /// the tile size.
-    rasters: Vec<CachedRaster>,
-    /// Snapshot rasters as textures, by snapshot: uploaded once, kept while
-    /// drawn.
-    /// By snapshot: its grid, the texels uploaded, their texture.
-    snapshots: HashMap<
-        u64,
-        (
-            Arc<super::mix::Grid>,
-            [u32; 4],
-            wgpu::Texture,
-            wgpu::TextureView,
-        ),
-    >,
-    snapshots_drawn: HashSet<u64>,
-    /// No snapshot: a 1×1 texture for the binding.
-    no_snapshot: (wgpu::Texture, wgpu::TextureView),
-    /// Per slot, this frame's bind group when it samples a snapshot.
-    slot_snapshot: Vec<Option<wgpu::BindGroup>>,
-    /// Per slot drawn by the shader, the pipeline it is drawn with.
-    slot_pipeline: Vec<Option<PipelineKey>>,
-    /// D70: the blend's tables, and the copy of the target each draw's
-    /// exact pass reads its destination from.
-    tables: wgpu::Buffer,
-    destination_layout: wgpu::BindGroupLayout,
-    destination: Option<crate::blend::Destination>,
-    /// D46: the passes' timestamps, on a device that has them.
-    timer: Option<crate::timing::Timer>,
-    /// The draws' CPU shares (`edges.rs`), kept while drawn unchanged.
-    shares: Vec<super::edges::Cached>,
-    /// What a fallback tile computed on a thread of its own is uploaded
-    /// through at its draw's `render` ([`FallbackTile::upload`]).
-    queue: wgpu::Queue,
-}
-
-/// The shader's tables as `Params::tables` holds them (`gradient.wgsl`
-/// `table_word`): the blue noise's 4 096 bytes four to a word (1 024
-/// words), `paint::srgb_cap`'s 256 levels four to a word (64), then
-/// `paint::srgb_decoded`'s 256 values' bits; zero after.
-fn tables() -> &'static [[u32; 4]; TABLES] {
-    static WORDS: OnceLock<[[u32; 4]; TABLES]> = OnceLock::new();
-    WORDS.get_or_init(|| {
-        let pack = |b: &[u8]| {
-            u32::from(b[0])
-                | (u32::from(b[1]) << 8)
-                | (u32::from(b[2]) << 16)
-                | (u32::from(b[3]) << 24)
-        };
-        let words: Vec<u32> = iced_animate::gradient::paint::BLUE_NOISE
-            .chunks(4)
-            .map(pack)
-            .chain(
-                iced_animate::gradient::paint::srgb_cap()
-                    .chunks(4)
-                    .map(pack),
-            )
-            .chain(
-                iced_animate::gradient::paint::srgb_decoded()
-                    .iter()
-                    .map(|v| v.to_bits()),
-            )
-            .collect();
-        assert_eq!(words.len(), 1344);
-        let mut out = [[0_u32; 4]; TABLES];
-        for (i, w) in words.into_iter().enumerate() {
-            out[i / 4][i % 4] = w;
+    fn trim(&mut self, device: &wgpu::Device, blue_noise: &wgpu::TextureView) {
+        if self.capacity > SHRINK_STORE_THRESHOLD && self.peak.saturating_mul(4) < self.capacity {
+            self.idle_frames += 1;
+            if self.idle_frames >= SHRINK_IDLE_FRAMES {
+                let target = self
+                    .peak
+                    .max(INITIAL_STORE_CAPACITY)
+                    .next_power_of_two()
+                    .div_ceil(TEXTURE_WIDTH)
+                    * TEXTURE_WIDTH;
+                let (buffer, image, group) = Self::allocate(
+                    device,
+                    &self.layout,
+                    blue_noise,
+                    self.texture,
+                    target,
+                    &self.counters,
+                );
+                self.buffer = buffer;
+                self.image = image;
+                self.group = group;
+                self.capacity = target;
+                self.shadow.clear();
+                self.shadow.shrink_to(target as usize);
+                self.idle_frames = 0;
+            }
+        } else {
+            self.idle_frames = 0;
         }
-        out
-    })
+        self.shadow.clear();
+        self.peak = 0;
+    }
 }
 
-/// The table vectors `Params` holds (1 344 words used).
-const TABLES: usize = 512;
-
-/// A shader pipeline: its variant, and the source a test put in its place
-/// (`testing::override_gradient_shader`, by address; 0 for none).
-type PipelineKey = (Variant, usize);
-
-/// A slot drawn from the CPU's raster.
-struct Fallback {
-    tiles: Vec<FallbackTile>,
-}
-
-/// A CPU raster, kept while drawn unchanged (`GradientPipeline::rasters`).
-struct CachedRaster {
-    terms: Arc<[(f32, PaintTerm)]>,
-    device: Device,
-    shown: [i32; 4],
-    tile: Option<u32>,
-    raster: Arc<Fallback>,
-    used: FrameUse,
-    leases: Vec<std::sync::Weak<RasterLease>>,
-}
-
-/// One texture of a fallback: at most the device's texture limit a side.
-struct FallbackTile {
-    compute: Option<super::raster_blend::Tile>,
-    group: wgpu::BindGroup,
-    texture: wgpu::Texture,
-    _buffer: wgpu::Buffer,
-    /// Its bytes until the first `render` that draws it uploads them
-    /// ([`FallbackTile::upload`]).
-    shading: std::sync::Mutex<Option<Shading>>,
-}
-
-/// The parts of the gradient pipeline that depend on where segments are
-/// kept: the store, and the shaders that read it, one per variant drawn.
 struct Shaded {
-    layout: wgpu::PipelineLayout,
-    pipelines: HashMap<PipelineKey, Entry>,
+    pipeline: wgpu::RenderPipeline,
     store: Store,
 }
 
-/// The magnitude every quantity the shader squares or multiplies stays
-/// within for its `f32` arithmetic never to overflow (1e18, squared, is
-/// far below `f32::MAX`).
-const SHADER_RANGE: f64 = 1e18;
+/// Shared GPU gradient pipeline stored in `iced_wgpu`'s primitive storage.
+pub(crate) struct GradientPipeline {
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
+    params_layout: wgpu::BindGroupLayout,
+    blue_noise: (wgpu::Texture, wgpu::TextureView),
+    no_snapshot: (wgpu::Texture, wgpu::TextureView),
+    uniforms: UniformPool,
+    shaded: Option<Shaded>,
+    prepared: Vec<Option<PreparedDraw>>,
+    snapshots: HashMap<SnapshotKey, SnapshotEntry>,
+    snapshots_drawn: HashSet<SnapshotKey>,
+}
 
 impl GradientPipeline {
-    /// Appends `vectors` to the segment store: see [`Store::push`].
-    fn push(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        vectors: &[[f32; 4]],
-    ) -> Option<u32> {
-        self.shaded.as_mut()?.store.push(device, queue, vectors)
-    }
-
-    /// Builds what depends on where segments are kept, unless it is built
-    /// already as `settings` ask (a texture where the device has no storage
-    /// buffers, or a test forces it): the first `prepare` builds it, and a
-    /// change of the settings its primitives carry builds it again — at a
-    /// frame's first `prepare`, as a frame's primitives are drawn under the
-    /// same settings. Allocations are counted in `counters`.
     fn adopt(
         &mut self,
         device: &wgpu::Device,
         settings: &crate::diagnostics::GpuSettings,
-        counters: &Arc<crate::diagnostics::Gpu>,
+        counters: &crate::diagnostics::GpuCounters,
     ) {
         let texture =
             settings.gradient_texture || device.limits().max_storage_buffers_per_shader_stage == 0;
@@ -1381,725 +572,112 @@ impl GradientPipeline {
             && shaded.store.texture == texture
         {
             shaded.store.simulated = simulated;
-            if !Arc::ptr_eq(&shaded.store.counters, counters) {
-                shaded.store.counters = Arc::clone(counters);
-            }
+            crate::diagnostics::adopt_gpu(&mut shaded.store.counters, counters);
             return;
         }
-        let store = Store::new(device, texture, simulated, Arc::clone(counters));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iced_texture_cache gradient"),
-            bind_group_layouts: &[&self.layout, &store.layout, &self.destination_layout],
-            push_constant_ranges: &[],
-        });
-        self.shaded = Some(Shaded {
-            layout,
-            pipelines: HashMap::new(),
-            store,
-        });
-    }
-
-    /// What draws `variant` under `settings` (after `adopt`): its pipeline,
-    /// built at once if it is not yet — or, for a `background` draw, the
-    /// CPU's raster while a thread of its own builds it (decision 4; the
-    /// build wakes the windows when done, `wake::notify`).
-    fn pipeline_for(
-        &mut self,
-        device: &wgpu::Device,
-        settings: &crate::diagnostics::GpuSettings,
-        variant: Variant,
-        background: bool,
-    ) -> Option<Drawn> {
-        let format = self.format;
-        let shaded = self.shaded.as_mut()?;
-        let key = match settings.gradient_shader {
-            Some(text) => (Variant::EVERY_FEATURE, text.as_ptr() as usize),
-            None => (variant, 0),
-        };
-        match shaded.pipelines.get(&key) {
-            Some(Entry::Ready(_)) => return Some(Drawn::Shader(key)),
-            Some(Entry::Failed) => return Some(Drawn::Raster(None)),
-            Some(Entry::Building(build)) => {
-                match build.take() {
-                    // Still building.
-                    None => return Some(Drawn::Raster(Some(Arc::clone(build)))),
-                    Some(Ok(pipeline)) => {
-                        let _ = shaded.pipelines.insert(key, Entry::Ready(pipeline));
-                        return Some(Drawn::Shader(key));
-                    }
-                    Some(Err(())) => {
-                        let _ = shaded.pipelines.insert(key, Entry::Failed);
-                        return Some(Drawn::Raster(None));
-                    }
-                }
-            }
-            None => {}
-        }
-        let texture = shaded.store.texture;
-        let text = match settings.gradient_shader {
-            Some(text) => substitute(text, texture),
-            None => source(texture, variant),
-        };
-        if !background {
-            let start = std::time::Instant::now();
-            let pipeline = build_pipeline(device, &shaded.layout, format, &text);
-            if let Ok(mut builds) = shaded.store.counters.gradient_builds.lock() {
-                builds.push((variant, start.elapsed()));
-            }
-            let _ = shaded.pipelines.insert(key, Entry::Ready(pipeline));
-            return Some(Drawn::Shader(key));
-        }
-        let build = Arc::new(Build::default());
-        log::debug!("The gradient pipeline {variant} is built in the background");
-        let (device, layout, done) = (device.clone(), shaded.layout.clone(), Arc::clone(&build));
-        let spawned = std::thread::Builder::new()
-            .name("iced_texture_cache gradient pipeline".to_owned())
-            .spawn(move || {
-                // One build at a time in the process: a driver's compile can
-                // take a gigabyte (Mesa ANV), and a page's builds side by
-                // side added up (2.7 GB on the overview's gradients page,
-                // against 1.0 GB one at a time).
-                static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _turn = ONE_AT_A_TIME
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let start = std::time::Instant::now();
-                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    build_pipeline(&device, &layout, format, &text)
-                }));
-                log::debug!(
-                    "The gradient pipeline {variant} was built in the background in {:?}",
-                    start.elapsed()
-                );
-                if built.is_err() {
-                    log::error!(
-                        "A gradient pipeline failed to build; its gradients are drawn from the \
-                         CPU's raster"
-                    );
-                }
-                done.finish(built.map_err(|_| ()));
-                super::wake::notify();
-            });
-        if spawned.is_err() {
-            // The closure (and with it the shader text) is gone: the build
-            // fails, and its gradients keep the CPU's raster.
-            log::error!(
-                "No thread to build a gradient pipeline on; its gradients are drawn from the \
-                 CPU's raster"
-            );
-            build.finish(Err(()));
-        }
-        crate::diagnostics::count(&shaded.store.counters.gradient_background_builds);
-        let _ = shaded
-            .pipelines
-            .insert(key, Entry::Building(Arc::clone(&build)));
-        Some(Drawn::Raster(Some(build)))
+        let store = Store::new(
+            device,
+            &self.blue_noise.1,
+            texture,
+            simulated,
+            counters.clone(),
+        );
+        let pipeline = build_pipeline(
+            device,
+            &self.params_layout,
+            &store.layout,
+            self.format,
+            texture,
+        );
+        self.shaded = Some(Shaded { pipeline, store });
     }
 }
 
-/// `text`'s render pipeline (`vs_main`, `fs_main`) into `format` under
-/// `layout`, its fragment blended by the one exact blend (D70:
-/// [`exact_source`]): the driver's compile, the long part.
-///
-/// # Panics
-///
-/// When `text` has no fragment entry to wrap (a test's malformed override):
-/// in a background build this fails the build, whose gradients then keep
-/// the CPU's raster, as any failed build does.
 fn build_pipeline(
     device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
+    params_layout: &wgpu::BindGroupLayout,
+    store_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
-    text: &str,
+    texture: bool,
 ) -> wgpu::RenderPipeline {
-    {
-        let text = exact_source(text).expect("a gradient shader has one fragment entry");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iced_texture_cache gradient"),
-            source: wgpu::ShaderSource::Wgsl(text.into()),
-        });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iced_texture_cache gradient"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                // D70: written by the exact blend, no hardware blending.
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        })
-    }
-}
-
-impl Pipeline for GradientPipeline {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iced_texture_cache gradient params"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(PARAMS_SIZE),
-                    },
-                    count: None,
-                },
-                // The snapshot a cross-fade samples (a 1×1 texture when none).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let no_snapshot = snapshot_texture(device, 1, 1);
-        let destination_layout = crate::blend::destination_layout(device);
-        let blit_layout = blit_layout(device);
-        Self {
-            compute: OnceLock::new(),
-            tables: crate::blend::Tables::buffer(device),
-            destination_layout,
-            destination: None,
-            format,
-            layout,
-            slots: Vec::new(),
-            used: 0,
-            shaded: None,
-            skipped: Vec::new(),
-            blit: OnceLock::new(),
-            device: device.clone(),
-            blit_layout,
-            fallbacks: Vec::new(),
-            rasters: Vec::new(),
-            snapshots: HashMap::new(),
-            snapshots_drawn: HashSet::new(),
-            no_snapshot,
-            slot_snapshot: Vec::new(),
-            slot_pipeline: Vec::new(),
-            timer: crate::timing::Timer::of(device, queue),
-            shares: Vec::new(),
-            queue: queue.clone(),
-        }
-    }
-
-    fn trim(&mut self) {
-        self.shares.retain(|share| share.used.retained());
-        self.slots.truncate(self.used);
-        self.used = 0;
-        if let Some(shaded) = &mut self.shaded {
-            shaded.store.shadow.clear();
-        }
-        self.skipped.clear();
-        self.fallbacks.clear();
-        self.rasters.retain_mut(|raster| {
-            raster
-                .leases
-                .retain(|lease| lease.upgrade().is_some_and(|lease| lease.live()));
-            raster.used.retained() || !raster.leases.is_empty()
-        });
-        self.slot_snapshot.clear();
-        self.slot_pipeline.clear();
-        let drawn = std::mem::take(&mut self.snapshots_drawn);
-        self.snapshots.retain(|id, _| drawn.contains(id));
-    }
-}
-
-impl Primitive for GradientPrimitive {
-    type Pipeline = GradientPipeline;
-
-    #[allow(clippy::too_many_lines)] // one draw's placement, terms and pipeline, top to bottom
-    fn prepare(
-        &self,
-        pipeline: &mut Self::Pipeline,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bounds: &Rectangle,
-        viewport: &Viewport,
-    ) {
-        if self.mode != GradientMode::Raster {
-            pipeline.adopt(device, &self.settings, &self.counters);
-        }
-        // D70: the copy of the target the exact pass reads, as large as the
-        // target (a frame or a cache of the viewport's size).
-        let _ = crate::blend::Destination::ensure(
-            &mut pipeline.destination,
-            device,
-            &pipeline.destination_layout,
-            &pipeline.tables,
-            pipeline.format,
-            viewport.physical_size(),
-        );
-        let slot = pipeline.used;
-        pipeline.used += 1;
-        while self.mode != GradientMode::Raster && slot >= pipeline.slots.len() {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iced_texture_cache gradient params"),
-                size: PARAMS_SIZE,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let group = params_group(device, &pipeline.layout, &buffer, &pipeline.no_snapshot.1);
-            pipeline.slots.push(Slot { buffer, group });
-        }
-        // iced's transformation of the primitive: `bounds` is `logical`
-        // under it. Device pixels are those times the viewport's scale.
-        let k = if self.logical.width > 0.0 {
-            bounds.width / self.logical.width
-        } else {
-            1.0
-        };
-        let scale = viewport.scale_factor() * k;
-        let offset = [
-            (bounds.x - self.logical.x * k) * viewport.scale_factor(),
-            (bounds.y - self.logical.y * k) * viewport.scale_factor(),
-        ];
-        let Some(mut placed) = self.paint.device(scale, offset) else {
-            pipeline.skipped.resize(slot + 1, false);
-            pipeline.skipped[slot] = true;
-            self.slot.store(slot, Ordering::Relaxed);
-            return;
-        };
-        // What can show: the paint's visible part, on the target. Nothing:
-        // the slot draws nothing (never the shader on stale parameters).
-        let Some(shown) = self.shown(&placed, offset, viewport) else {
-            pipeline.skipped.resize(slot + 1, false);
-            pipeline.skipped[slot] = true;
-            self.slot.store(slot, Ordering::Relaxed);
-            return;
-        };
-        // D68: quantised in what the target stores, by the shader and by the
-        // CPU's raster alike.
-        placed.storage = storage_of(pipeline.format);
-        if self.mode == GradientMode::Raster {
-            self.prepare_raster(pipeline, device, queue, placed, shown, slot);
-            return;
-        }
-        let local = Self::localise(&placed, shown, self.paint.terms());
-        let mut params = Self::params(&placed, &local);
-        let mut snapshot = None;
-        // Geometry past what the shader's f32 holds without overflowing
-        // (whose results WGSL leaves undefined) is drawn from the CPU's
-        // raster, as a store that cannot hold it is.
-        let safe = Self::shader_safe(&placed, shown, &local);
-        let mut fits = safe && local.terms.len() <= MAX_TERMS;
-        let mut count = 0;
-        // What the terms use: the pipeline that draws them.
-        let mut variant = Variant::NOTHING;
-        for (weight, term_of) in &local.terms {
-            if !fits {
-                break;
-            }
-            let term = &mut params.terms[count];
-            term[1] = weight.to_bits();
-            match term_of {
-                PaintTerm::Gradient(r) => {
-                    let packed = packing(r);
-                    let header = &packed[..iced_animate::gradient::HEADER_LEN];
-                    variant.add_gradient(header);
-                    let at = count * iced_animate::gradient::HEADER_LEN;
-                    params.headers[at..at + header.len()].copy_from_slice(header);
-                    match pipeline.push(device, queue, &packed) {
-                        Some(offset) => term[0] = offset,
-                        None => fits = false,
-                    }
-                }
-                PaintTerm::Snapshot(raster) => {
-                    // One snapshot per draw (a mix freezes into one), and
-                    // only one whose sampled texels fit one texture: a box
-                    // shrunk below the size it froze at samples the whole
-                    // grid across a few pixels.
-                    if snapshot.is_some() || !snapshot_fits(device, raster, &placed, shown, self) {
-                        fits = false;
-                    } else {
-                        term[2] = 1;
-                        variant.snapshot = true;
-                        snapshot = Some(Arc::clone(raster));
-                    }
-                }
-            }
-            count += 1;
-        }
-        // What draws it: its variant's pipeline, or, while that is built in
-        // the background, the CPU's raster (decision 4).
-        let drawn = if fits {
-            pipeline.pipeline_for(
-                device,
-                &self.settings,
-                variant,
-                self.mode == GradientMode::Background,
-            )
-        } else {
-            None
-        };
-        // The pixels the shader's fast path does not draw, computed on the
-        // CPU (`edges.rs`) and put in the store; where they would be most
-        // of the draw (or cannot be found), the CPU's raster draws it all.
-        let mut shared_out = false;
-        // Finish pass (GRADIENT): a share computed in the background while
-        // the raster drawn last frame is drawn again (see `edges::share`).
-        let mut deferred = None;
-        let tile = self.settings.gradient_fallback_tile;
-        if fits && matches!(drawn, Some(Drawn::Shader(_))) {
-            shared_out = true;
-            let terms = self.paint.terms();
-            let raster_at_hand = self.mode == GradientMode::Background
-                && pipeline.rasters.iter().any(|r| {
-                    r.used.belongs_to(&self.frame)
-                        && r.shown == shown
-                        && r.tile == tile
-                        && r.device == placed
-                        && (Arc::ptr_eq(&r.terms, terms) || r.terms == *terms)
-                });
-            let share = super::edges::share(
-                &mut pipeline.shares,
-                terms,
-                (&placed, &local),
-                shown,
-                &self.counters,
-                raster_at_hand,
-                &self.frame,
-            );
-            match share {
-                super::edges::Shared::Ready(Some(edges)) => {
-                    let (rows, pixels) = edges.packed();
-                    let at_rows = pipeline.push(device, queue, &rows);
-                    let at_pixels = pipeline.push(device, queue, &pixels);
-                    match (at_rows, at_pixels, u32::try_from(edges.rows.len())) {
-                        (Some(at_rows), Some(at_pixels), Ok(count)) => {
-                            params.edges = [at_rows, edges.top.max(0) as u32, count, at_pixels];
-                            if edges.top < 0 {
-                                // Rows above the target never show (`shown`
-                                // is within it): unreachable.
-                                fits = false;
-                            }
-                        }
-                        _ => fits = false,
-                    }
-                }
-                super::edges::Shared::Ready(None) => fits = false,
-                super::edges::Shared::Pending(work) => deferred = Some(work),
-            }
-        }
-        if let Some(Drawn::Raster(build)) = &drawn {
-            crate::diagnostics::count(&self.counters.gradient_pipeline_waits);
-            // The widget draws again when the build is over (a failed one
-            // leaves nothing to wait for).
-            if let Some(build) = build
-                && let Ok(mut waiting) = self.waiting.lock()
-            {
-                *waiting = Some(Arc::clone(build) as Arc<dyn Waited>);
-            }
-        }
-        if let Some(work) = &deferred
-            && let Ok(mut waiting) = self.waiting.lock()
-        {
-            // The widget draws again when the share is over.
-            *waiting = Some(Arc::clone(work));
-        }
-        if !fits || deferred.is_some() || matches!(drawn, Some(Drawn::Raster(_))) {
-            // Never drawn as nothing: the software raster's bytes, blitted.
-            if deferred.is_some() {
-                log::debug!(
-                    "A gradient is drawn from the CPU's raster while its share is computed"
-                );
-            } else if fits {
-                log::debug!(
-                    "A gradient is drawn from the CPU's raster while its pipeline is built"
-                );
-            } else if shared_out {
-                log::debug!(
-                    "A gradient's exact pixels are most of its draw (or its store is full); it \
-                     is drawn from the CPU's raster"
-                );
-            } else if safe {
-                log::warn!(
-                    "A gradient's segments exceed what the GPU's store holds this frame; it \
-                     is drawn from the CPU's raster"
-                );
-            } else {
-                log::debug!(
-                    "A gradient's geometry is past the shader's f32 range; it is drawn from \
-                     the CPU's raster"
-                );
-                crate::diagnostics::count(&self.counters.gradient_range_fallbacks);
-            }
-            self.prepare_raster(pipeline, device, queue, placed, shown, slot);
-            return;
-        }
-        params.counts[0] = count as u32;
-        if let Some(recording) = &self.recording {
-            recording.release(
-                &self.frame,
-                &RasterKey {
-                    terms: Arc::downgrade(self.paint.terms()),
-                    device: placed,
-                    shown,
-                    tile,
-                },
-            );
-        }
-        let key = match drawn {
-            Some(Drawn::Shader(key)) => Some(key),
-            _ => None,
-        };
-        // (A test's own shader is not a variant.)
-        if let Some((drawn_with, 0)) = key
-            && let Ok(mut drawn) = self.counters.gradient_variants.lock()
-        {
-            let _ = drawn.insert(drawn_with);
-        }
-        pipeline.slot_pipeline.resize_with(slot + 1, || None);
-        pipeline.slot_pipeline[slot] = key;
-        pipeline.slot_snapshot.resize_with(slot + 1, || None);
-        if let Some(raster) = snapshot {
-            bind_snapshot(
-                pipeline,
-                device,
-                queue,
-                slot,
-                &raster,
-                &placed,
-                shown,
-                &mut params,
-            );
-        }
-        queue.write_buffer(&pipeline.slots[slot].buffer, 0, bytemuck::bytes_of(&params));
-        self.slot.store(slot, Ordering::Relaxed);
-    }
-
-    /// D70: never in iced's pass (`draw` is iced's default, `false`): the
-    /// gradient over the target by the one exact blend, in its own pass —
-    /// the pixels it may write (the clip) copied first, the pass reading
-    /// that copy — in the order iced renders its layer's primitives, so a
-    /// gradient keeps its place among composites and contexts. A target the
-    /// exact blend cannot take is refused (unreachable by construction,
-    /// `blend::counts::refused`).
-    fn render(
-        &self,
-        pipeline: &Self::Pipeline,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        clip_bounds: &Rectangle<u32>,
-    ) {
-        use crate::blend::counts;
-
-        let slot = self.slot.load(Ordering::Relaxed);
-        if clip_bounds.width == 0
-            || clip_bounds.height == 0
-            || pipeline.skipped.get(slot).copied().unwrap_or(false)
-        {
-            return;
-        }
-        // What draws it: the CPU's raster, or the shader's pipeline.
-        let raster = pipeline.fallbacks.get(slot).and_then(Option::as_deref);
-        if let Some(raster) = raster
-            && raster.upload_and_blend(pipeline, encoder, target.texture(), clip_bounds)
-        {
-            return;
-        }
-        let shaded = if raster.is_some() {
-            None
-        } else {
-            let Some(binding) = pipeline.slots.get(slot) else {
-                return;
-            };
-            let Some(shaded) = &pipeline.shaded else {
-                return;
-            };
-            let Some(Entry::Ready(drawn_by)) = pipeline
-                .slot_pipeline
-                .get(slot)
-                .and_then(|key| shaded.pipelines.get(key.as_ref()?))
-            else {
-                return;
-            };
-            let group = pipeline
-                .slot_snapshot
-                .get(slot)
-                .and_then(Option::as_ref)
-                .unwrap_or(&binding.group);
-            Some((drawn_by, group, &shaded.store.group))
-        };
-        let Some(destination) = pipeline
-            .destination
-            .as_ref()
-            .filter(|destination| destination.takes(target.texture()))
-        else {
-            counts::refused(target.texture().format());
-            return;
-        };
-        destination.copy(encoder, target.texture(), clip_bounds);
-        counts::add(&counts::EXACT_PASSES, 1);
-        let timer = crate::timing::begin(pipeline.timer.as_ref(), "gradient");
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_texture_cache gradient"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
+    let source = shader_source(texture);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("iced_texture_cache gradient"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("iced_texture_cache gradient"),
+        bind_group_layouts: &[params_layout, store_layout],
+        push_constant_ranges: &[],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("iced_texture_cache gradient"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
             })],
-            depth_stencil_attachment: None,
-            timestamp_writes: crate::timing::writes(timer.as_ref()),
-            occlusion_query_set: None,
-        });
-        pass.set_scissor_rect(
-            clip_bounds.x,
-            clip_bounds.y,
-            clip_bounds.width,
-            clip_bounds.height,
-        );
-        if let Some(raster) = raster {
-            pass.set_pipeline(pipeline.blit.get_or_init(|| {
-                blit_pipeline(
-                    &pipeline.device,
-                    pipeline.format,
-                    &pipeline.blit_layout,
-                    &pipeline.destination_layout,
-                )
-            }));
-            pass.set_bind_group(1, destination.bind_group(), &[]);
-            // Pipeline creation above overlaps the worker rasterising each
-            // tile. Queue writes still precede submission of this pass.
-            for tile in &raster.tiles {
-                tile.upload(&pipeline.queue);
-                pass.set_bind_group(0, &tile.group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        } else if let Some((drawn_by, group, store)) = shaded {
-            pass.set_pipeline(drawn_by);
-            pass.set_bind_group(0, group, &[]);
-            pass.set_bind_group(1, store, &[]);
-            pass.set_bind_group(2, destination.bind_group(), &[]);
-            pass.draw(0..3, 0..1);
-        }
-        drop(pass);
-        crate::timing::finish(timer, encoder);
-    }
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
-/// Whether the texels of `raster` a draw over `shown` samples fit one
-/// texture on `device` (see [`bind_snapshot`]); when not, the draw is the
-/// CPU's raster, as for a store that cannot hold a gradient.
-fn snapshot_fits(
-    device: &wgpu::Device,
-    raster: &Arc<SnapshotRaster>,
-    placed: &Device,
-    shown: [i32; 4],
-    primitive: &GradientPrimitive,
-) -> bool {
-    let grid = raster.grid(placed.scale);
-    let rect = grid.texels_for(shown, placed.box_origin(), placed.scale, placed.box_size);
-    let side = device.limits().max_texture_dimension_2d.min(
-        primitive
-            .settings
-            .gradient_snapshot_side
-            .unwrap_or(u32::MAX),
-    );
-    rect[2] - rect[0] <= side && rect[3] - rect[1] <= side
-}
-
-/// Uploads `raster` (once per raster) and binds it for `slot`, its
-/// extent into `params`.
-#[allow(clippy::too_many_arguments)] // one slot's binding: its pipeline, device and placement
-fn bind_snapshot(
-    pipeline: &mut GradientPipeline,
+fn blue_noise_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    slot: usize,
-    raster: &Arc<SnapshotRaster>,
-    placed: &Device,
-    shown: [i32; 4],
-    params: &mut Params,
-) {
-    let id = raster.id;
-    let grid = raster.grid(placed.scale);
-    // Only the texels this draw samples, wherever they lie in the grid.
-    let rect = grid.texels_for(shown, placed.box_origin(), placed.scale, placed.box_size);
-    params.box_size[2] = grid.extent[0];
-    params.box_size[3] = grid.extent[1];
-    params.snapshot = [rect[0], rect[1], grid.width, grid.height];
-    // The device position of the first uploaded texel's centre, in `f64`:
-    // the shader places texels relative to it, so an index far into a
-    // large grid keeps its fraction.
-    if let Some(term) = params.terms.iter().position(|term| term[2] == 1) {
-        let origin = placed.box_origin();
-        let step = |k: usize, first: u32| {
-            origin[k]
-                + (f64::from(first) + 0.5) * f64::from(placed.box_size_side(k))
-                    / f64::from(grid.extent[k])
-                    * f64::from(placed.scale)
-        };
-        params.fields[term] = [step(0, rect[0]) as f32, step(1, rect[1]) as f32, 0.0, 0.0];
-    }
-    let current = pipeline
-        .snapshots
-        .get(&id)
-        .is_some_and(|(made, at, _, _)| Arc::ptr_eq(made, &grid) && *at == rect);
-    if !current {
-        let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
-        let (texture, view) = snapshot_texture(device, width, height);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&grid.half_bits(rect)),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 8),
-                rows_per_image: None,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let _ = pipeline
-            .snapshots
-            .insert(id, (Arc::clone(&grid), rect, texture, view));
-    }
-    let _ = pipeline.snapshots_drawn.insert(id);
-    let view = &pipeline.snapshots[&id].3;
-    pipeline.slot_snapshot[slot] = Some(params_group(
-        device,
-        &pipeline.layout,
-        &pipeline.slots[slot].buffer,
-        view,
-    ));
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("iced_texture_cache gradient blue noise"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &iced_animate::dither::BLUE_NOISE,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(64),
+            rows_per_image: Some(64),
+        },
+        wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
-/// An `Rgba16Float` texture of `width × height` for a snapshot, and its
-/// view.
 fn snapshot_texture(
     device: &wgpu::Device,
     width: u32,
@@ -2108,8 +686,8 @@ fn snapshot_texture(
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("iced_texture_cache gradient snapshot"),
         size: wgpu::Extent3d {
-            width,
-            height,
+            width: width.max(1),
+            height: height.max(1),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -2123,8 +701,7 @@ fn snapshot_texture(
     (texture, view)
 }
 
-/// A slot's bind group: its parameters and the snapshot it samples.
-fn params_group(
+fn params_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     buffer: &wgpu::Buffer,
@@ -2136,7 +713,11 @@ fn params_group(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: buffer.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(PARAMS_SIZE),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -2146,557 +727,860 @@ fn params_group(
     })
 }
 
-/// The fallback's shader for a target of `format`, blended exactly (D70).
-fn blit_source(format: wgpu::TextureFormat) -> String {
-    let srgb = storage_of(format) == iced_animate::gradient::paint::Storage::Srgb;
-    let blit = BLIT.replace("//@SRGB", if srgb { "true" } else { "false" });
-    format!("{blit}\n{}\n{EXACT_OVER}", crate::blend::SHADER)
-}
-
-fn blit_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
-                        [[f32; 4]; BLIT_VECTORS],
-                    >() as u64),
+impl Pipeline for GradientPipeline {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iced_texture_cache gradient params"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(PARAMS_SIZE),
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-        ],
-    })
+            ],
+        });
+        let blue_noise = blue_noise_texture(device, queue);
+        let no_snapshot = snapshot_texture(device, 1, 1);
+        let uniforms = UniformPool::new(device, &params_layout, &no_snapshot.1);
+        Self {
+            device: device.clone(),
+            format,
+            params_layout,
+            blue_noise,
+            no_snapshot,
+            uniforms,
+            shaded: None,
+            prepared: Vec::new(),
+            snapshots: HashMap::new(),
+            snapshots_drawn: HashSet::new(),
+        }
+    }
+
+    fn trim(&mut self) {
+        self.prepared.clear();
+        self.uniforms
+            .trim(&self.device, &self.params_layout, &self.no_snapshot.1);
+        if let Some(shaded) = &mut self.shaded {
+            shaded.store.trim(&self.device, &self.blue_noise.1);
+        }
+        let drawn = std::mem::take(&mut self.snapshots_drawn);
+        self.snapshots.retain(|key, _| drawn.contains(key));
+    }
 }
 
-/// The fallback's pipeline: a blit of premultiplied bytes, over the target
-/// by the one exact blend (D70; its destination's copy in group 1).
-fn blit_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    layout: &wgpu::BindGroupLayout,
-    destination_layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        source: wgpu::ShaderSource::Wgsl(blit_source(format).into()),
-    });
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        bind_group_layouts: &[layout, destination_layout],
-        push_constant_ranges: &[],
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            // D70: written by the exact blend, no hardware blending.
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview: None,
-        cache: None,
-    })
+fn map_rect_f64(rect: Rectangle, scale: f64, offset: [f64; 2]) -> [f64; 4] {
+    [
+        f64::from(rect.x) * scale + offset[0],
+        f64::from(rect.y) * scale + offset[1],
+        (f64::from(rect.x) + f64::from(rect.width)) * scale + offset[0],
+        (f64::from(rect.y) + f64::from(rect.height)) * scale + offset[1],
+    ]
 }
 
-/// The software raster of `paint` over `rect` (device pixels: what can
-/// show), uploaded in tiles no larger than the device allows: the CPU
-/// fallback (the very bytes `software.rs` draws).
-fn fallback(
-    pipeline: &GradientPipeline,
+fn f64_rect_to_pixels(r: [f64; 4]) -> [i32; 4] {
+    let clamp_i32 = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    [
+        clamp_i32(r[0].floor()),
+        clamp_i32(r[1].floor()),
+        clamp_i32(r[2].ceil()),
+        clamp_i32(r[3].ceil()),
+    ]
+}
+
+fn clamp_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32
+    }
+}
+
+fn lerp4_f64(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    let f = t.clamp(0.0, 1.0);
+    [
+        (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * f) as f32,
+        (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * f) as f32,
+        (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * f) as f32,
+        (f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * f) as f32,
+    ]
+}
+
+fn decimate_segments(src: &[BakedSegment], max_segs: usize) -> Vec<BakedSegment> {
+    let step = src.len().div_ceil(max_segs);
+    let mut out = Vec::with_capacity(max_segs);
+    let mut running = [0.0_f64; 4];
+    for chunk in src.chunks(step) {
+        let first = chunk[0];
+        let last = chunk[chunk.len() - 1];
+        let len = last.end - first.start;
+        let seg = BakedSegment {
+            start: first.start,
+            end: last.end,
+            c0: first.c0,
+            c1: last.c1,
+            prefix: running,
+        };
+        for (ch, slot) in running.iter_mut().enumerate() {
+            *slot += len * 0.5 * (f64::from(seg.c0[ch]) + f64::from(seg.c1[ch]));
+        }
+        out.push(seg);
+    }
+    out
+}
+
+/// Encodes a ramp's baked segments shifted into local coordinates around `t_ref`
+/// (and wrapped by whole periods near `t_anchor` when repeating). If the store's
+/// remaining vector budget is smaller than the full segment list, decimates
+/// uniformly so the gradient still renders cleanly on the GPU.
+fn pack_segments(
+    ramp: &BakedRamp,
+    t_ref: f64,
+    t_anchor: f64,
+    max_segs: usize,
+    out: &mut Vec<[f32; 4]>,
+) -> (u32, f32, f32, f32, f32) {
+    let (base, first_shift, period_len, has_period) = match ramp.period {
+        Some((p_first, p_len)) if p_len > 0.0 && p_len.is_finite() => {
+            let k = ((t_anchor - p_first) / p_len).round();
+            let k = if k.is_finite() { k } else { 0.0 };
+            let shifted_first = (-k).mul_add(-p_len, p_first - t_ref);
+            if shifted_first.is_finite() && (p_len as f32).is_finite() && (p_len as f32) > 0.0 {
+                (p_first, shifted_first, p_len as f32, 1.0_f32)
+            } else {
+                (t_ref, 0.0, 0.0, 0.0)
+            }
+        }
+        _ => (t_ref, 0.0, 0.0, 0.0),
+    };
+
+    if ramp.segments.is_empty() || max_segs == 0 {
+        let first = clamp_f32((ramp.first - base) + first_shift);
+        let last = clamp_f32((ramp.last - base) + first_shift);
+        return (0, first, last, period_len, has_period);
+    }
+
+    // For non-repeating gradients, subtract the prefix integral at the first
+    // segment reaching `t_anchor` so `prefix` near the viewport stays small
+    // even when an earlier stop was at `-1e9`.
+    let prefix_base = if has_period > 0.5 {
+        [0.0_f64; 4]
+    } else {
+        let idx = ramp
+            .segments
+            .partition_point(|s| s.end < t_anchor)
+            .min(ramp.segments.len() - 1);
+        ramp.segments[idx].prefix
+    };
+
+    let decimated =
+        (ramp.segments.len() > max_segs).then(|| decimate_segments(&ramp.segments, max_segs));
+    let segs: &[BakedSegment] = decimated.as_deref().unwrap_or(&ramp.segments);
+
+    let mut count = 0_u32;
+    let mut running_clamped = [0.0_f64; 4];
+    let mut recompute_prefix = false;
+    let start_out = out.len();
+
+    for seg in segs {
+        let s_raw = (seg.start - base) + first_shift;
+        let e_raw = (seg.end - base) + first_shift;
+        if !(e_raw > s_raw && s_raw.is_finite() && e_raw.is_finite()) {
+            continue;
+        }
+        let s_clamped = s_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT);
+        let e_clamped = e_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT);
+        if e_clamped <= s_clamped {
+            continue;
+        }
+        let (c0, c1) = if s_clamped != s_raw || e_clamped != e_raw {
+            recompute_prefix = true;
+            let span = e_raw - s_raw;
+            (
+                lerp4_f64(seg.c0, seg.c1, (s_clamped - s_raw) / span),
+                lerp4_f64(seg.c0, seg.c1, (e_clamped - s_raw) / span),
+            )
+        } else {
+            (seg.c0, seg.c1)
+        };
+        let s_f32 = s_clamped as f32;
+        let e_f32 = e_clamped as f32;
+        if e_f32 <= s_f32 {
+            continue;
+        }
+        let inv_len = 1.0 / (e_f32 - s_f32);
+        let prefix = if recompute_prefix {
+            running_clamped.map(clamp_f32)
+        } else {
+            [0, 1, 2, 3].map(|ch| clamp_f32(seg.prefix[ch] - prefix_base[ch]))
+        };
+        let len = f64::from(e_f32) - f64::from(s_f32);
+        for (ch, slot) in running_clamped.iter_mut().enumerate() {
+            *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
+        }
+        out.push([s_f32, e_f32, inv_len, 0.0]);
+        out.push(c0);
+        out.push(c1);
+        out.push(prefix);
+        count += 1;
+    }
+
+    if count == 0 {
+        let first = clamp_f32((ramp.first - base) + first_shift);
+        let last = clamp_f32((ramp.last - base) + first_shift);
+        return (0, first, last, period_len, has_period);
+    }
+    let first = out[start_out][0];
+    let last = out[start_out + (count as usize - 1) * SEG_LEN][1];
+    (count, first, last, period_len, has_period)
+}
+
+/// Uploads (or reuses) a snapshot's sampled region, pre-sampling at display
+/// resolution if the sampled grid rect exceeds `max_side`. Returns
+/// `(key, snap_k, snap_off)`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_snapshot(
+    snapshots: &mut HashMap<SnapshotKey, SnapshotEntry>,
+    snapshots_drawn: &mut HashSet<SnapshotKey>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    primitive: &GradientPrimitive,
-    placed: &Device,
-    rect: [i32; 4],
-) -> Fallback {
-    let area = |a: i32, b: i32| u64::try_from(i64::from(b) - i64::from(a)).unwrap_or(0);
-    crate::diagnostics::count_by(
-        &primitive.counters.gradient_raster_pixels,
-        area(rect[0], rect[2]).saturating_mul(area(rect[1], rect[3])),
-    );
-    // Only `rect` (what shows) is rasterised: never the whole paint; in
-    // tiles of at most 4 096 texels a side, or what a test simulates.
-    let tile = primitive.settings.gradient_fallback_tile.unwrap_or(4096);
-    let side = device.limits().max_texture_dimension_2d.min(tile).max(1);
-    let side = i32::try_from(side).unwrap_or(4096);
-    let mut tiles = Vec::new();
-    let mut top = rect[1];
-    while top < rect[3] {
-        let bottom = top.saturating_add(side).min(rect[3]);
-        let mut left = rect[0];
-        while left < rect[2] {
-            let right = left.saturating_add(side).min(rect[2]);
-            tiles.push(fallback_tile(
-                pipeline,
-                device,
-                queue,
-                primitive,
-                placed,
-                [left, top, right, bottom],
-            ));
-            left = right;
-        }
-        top = bottom;
-    }
-    Fallback { tiles }
-}
+    raster: &Arc<SnapshotRaster>,
+    box_origin_dev: [f64; 2],
+    box_size: iced_core::Size,
+    scale: f64,
+    shown: [i32; 4],
+    ref_px: [f64; 2],
+    max_side: u32,
+) -> (SnapshotKey, [f32; 2], [f32; 2]) {
+    let grid = raster.grid(scale as f32);
+    let rect = grid.texels_for(shown, box_origin_dev, scale as f32, box_size);
+    let src_w = (rect[2] - rect[0]).max(1);
+    let src_h = (rect[3] - rect[1]).max(1);
+    let limit = max_side.max(1);
+    let direct = src_w <= limit && src_h <= limit;
 
-/// One tile of [`fallback`]. Its bytes are computed on a thread of its own
-/// (finish pass, GRADIENT: the llvmpipe first frames), started here, and
-/// uploaded by the draw's `render` ([`FallbackTile::upload`]), which waits
-/// for them: the rasters of one frame are computed side by side, and beside
-/// the rest of the frame's preparation, rather than one after another on
-/// the drawing thread. The frame still draws the very raster, complete.
-#[allow(clippy::cast_sign_loss)] // a non-empty tile: right > left, bottom > top
-fn fallback_tile(
-    pipeline: &GradientPipeline,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    primitive: &GradientPrimitive,
-    placed: &Device,
-    [left, top, right, bottom]: [i32; 4],
-) -> FallbackTile {
-    let paint = &primitive.paint;
-    let (w, h) = ((right - left) as u32, (bottom - top) as u32);
-    let shade = {
-        let (placed, terms) = (*placed, Arc::clone(paint.terms()));
-        move || {
-            let bytes = placed.shade_rect(&terms, [left, top, right, bottom]);
-            // The refinement counts the drawing thread adds at the upload,
-            // as when it rasterised the tile itself.
-            (bytes, super::refinement())
-        }
-    };
-    let shading = if let Ok(thread) = std::thread::Builder::new()
-        .name("iced_texture_cache gradient raster".to_owned())
-        .spawn(shade)
-    {
-        Shading::Thread(thread)
-    } else {
-        // No thread: the closure is gone; shaded here instead (the same
-        // function, the same bytes).
-        let bytes = placed.shade_rect(paint.terms(), [left, top, right, bottom]);
-        Shading::Done(bytes, super::Refinement::default())
-    };
-    let compute = if primitive.mode == GradientMode::Raster
-        && super::raster_blend::Pipeline::supported(device)
-    {
-        pipeline
-            .compute
-            .get_or_init(|| super::raster_blend::Pipeline::new(device, pipeline.format))
-            .tile(device, [left, top], w, h)
-    } else {
-        None
-    };
-    let size = wgpu::Extent3d {
-        width: w,
-        height: h,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let uniform = blit_uniform(left, top);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        size: std::mem::size_of_val(&uniform) as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&uniform));
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("iced_texture_cache gradient fallback"),
-        layout: &pipeline.blit_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
+    let (key, tex_w, tex_h) = if direct {
+        (
+            SnapshotKey::Grid {
+                id: raster.id,
+                rect,
             },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-        ],
-    });
-    FallbackTile {
-        compute,
-        group,
-        texture,
-        _buffer: buffer,
-        shading: std::sync::Mutex::new(Some(shading)),
-    }
-}
-
-/// A fallback tile's bytes: being computed on a thread (which returns the
-/// refinement counts it made), or computed.
-enum Shading {
-    Thread(std::thread::JoinHandle<(Vec<[u8; 4]>, super::Refinement)>),
-    Done(Vec<[u8; 4]>, super::Refinement),
-}
-
-impl Fallback {
-    /// Upload outstanding rasters. Draw them here when all tiles and the
-    /// attachment support the transfer/compute path. Other attachments use
-    /// the exact fragment blit below in `GradientPrimitive::render`.
-    fn upload_and_blend(
-        &self,
-        pipeline: &GradientPipeline,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-        clip: &Rectangle<u32>,
-    ) -> bool {
-        let Some(compute) = pipeline.compute.get() else {
-            return false;
+            src_w,
+            src_h,
+        )
+    } else {
+        let shown_w = u32::try_from((shown[2] - shown[0]).max(1)).unwrap_or(1);
+        let shown_h = u32::try_from((shown[3] - shown[1]).max(1)).unwrap_or(1);
+        let tex_w = shown_w.min(limit).max(1);
+        let tex_h = shown_h.min(limit).max(1);
+        let key = SnapshotKey::Sampled {
+            id: raster.id,
+            shown,
+            origin_bits: [box_origin_dev[0].to_bits(), box_origin_dev[1].to_bits()],
+            box_bits: [box_size.width.to_bits(), box_size.height.to_bits()],
+            scale_bits: (scale as f32).to_bits(),
+            dims: [tex_w, tex_h],
         };
-        if !target
-            .usage()
-            .contains(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC)
-            || crate::blend::exact_format(target.format()).is_none()
-            || target.format() != pipeline.format
-            || target.sample_count() != 1
-            || self.tiles.iter().any(|tile| tile.compute.is_none())
-        {
-            return false;
-        }
-        for tile in &self.tiles {
-            tile.upload(&pipeline.queue);
-        }
-        for tile in self.tiles.iter().filter_map(|tile| tile.compute.as_ref()) {
-            tile.draw(compute, encoder, target, clip, pipeline.timer.as_ref());
-        }
-        true
-    }
-}
+        (key, tex_w, tex_h)
+    };
 
-impl FallbackTile {
-    /// Uploads the tile's bytes, waiting for them to be computed (the
-    /// first `render` that draws it; nothing after). Written through
-    /// `queue` before the frame's commands are submitted, so the frame
-    /// draws them. A panic computing them is this thread's, as when it
-    /// computed them itself.
-    fn upload(&self, queue: &wgpu::Queue) {
-        let Some(shading) = self.shading.lock().ok().and_then(|mut s| s.take()) else {
-            return;
+    let needs_upload = !snapshots
+        .get(&key)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.grid, &grid));
+    if needs_upload {
+        let (texture, view) = snapshot_texture(device, tex_w, tex_h);
+        let halves: Vec<u16> = if direct {
+            grid.half_bits(rect)
+        } else {
+            grid.half_bits_sampled(shown, box_origin_dev, scale as f32, box_size, tex_w, tex_h)
         };
-        let (bytes, counted) = match shading {
-            Shading::Thread(thread) => thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Shading::Done(bytes, counted) => (bytes, counted),
-        };
-        let bytes = bytemuck::cast_slice(&bytes);
-        if let Some(tile) = &self.compute {
-            queue.write_buffer(&tile.source, 0, bytes);
-        }
-        super::add_refinement(counted);
-        let size = self.texture.size();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
+                texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytes,
+            bytemuck::cast_slice(&halves),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(size.width * 4),
+                bytes_per_row: Some(tex_w * 8),
                 rows_per_image: None,
             },
-            size,
+            wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: 1,
+            },
         );
+        let _ = snapshots.insert(
+            key,
+            SnapshotEntry {
+                grid: Arc::clone(&grid),
+                _texture: texture,
+                view,
+            },
+        );
+    }
+    let _ = snapshots_drawn.insert(key);
+
+    let (snap_k, snap_off) = if direct {
+        let k_grid = [
+            f64::from(grid.extent[0]) / f64::from(box_size.width) / scale,
+            f64::from(grid.extent[1]) / f64::from(box_size.height) / scale,
+        ];
+        (
+            [k_grid[0] as f32, k_grid[1] as f32],
+            [
+                ((ref_px[0] - box_origin_dev[0]) * k_grid[0] - 0.5 - f64::from(rect[0])) as f32,
+                ((ref_px[1] - box_origin_dev[1]) * k_grid[1] - 0.5 - f64::from(rect[1])) as f32,
+            ],
+        )
+    } else {
+        let shown_w = f64::from((shown[2] - shown[0]).max(1));
+        let shown_h = f64::from((shown[3] - shown[1]).max(1));
+        let sx = shown_w / f64::from(tex_w);
+        let sy = shown_h / f64::from(tex_h);
+        (
+            [(1.0 / sx) as f32, (1.0 / sy) as f32],
+            [
+                ((ref_px[0] - f64::from(shown[0])) / sx - 0.5) as f32,
+                ((ref_px[1] - f64::from(shown[1])) / sy - 0.5) as f32,
+            ],
+        )
+    };
+    (key, snap_k, snap_off)
+}
+
+impl Primitive for GradientPrimitive {
+    type Pipeline = GradientPipeline;
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bounds: &Rectangle,
+        viewport: &Viewport,
+    ) {
+        let slot = pipeline.prepared.len();
+        pipeline.prepared.push(None);
+        self.slot.store(slot, Ordering::Relaxed);
+
+        if !self.paint.drawable() {
+            return;
+        }
+        let sf = f64::from(viewport.scale_factor());
+        let k = if self.logical.width > 0.0 {
+            f64::from(bounds.width) / f64::from(self.logical.width)
+        } else {
+            1.0
+        };
+        let scale = sf * k;
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let offset = [
+            (f64::from(bounds.x) - f64::from(self.logical.x) * k) * sf,
+            (f64::from(bounds.y) - f64::from(self.logical.y) * k) * sf,
+        ];
+        if !offset.iter().all(|v| v.is_finite()) {
+            return;
+        }
+
+        let shape_f64 = map_rect_f64(self.paint.shape(), scale, offset);
+        let box_f64 = map_rect_f64(self.paint.gradient_box(), scale, offset);
+        let rect_f64 = [
+            shape_f64[0].max(box_f64[0]),
+            shape_f64[1].max(box_f64[1]),
+            shape_f64[2].min(box_f64[2]),
+            shape_f64[3].min(box_f64[3]),
+        ];
+        if !(rect_f64[2] > rect_f64[0] && rect_f64[3] > rect_f64[1]) {
+            return;
+        }
+
+        let target = viewport.physical_size();
+        if target.width == 0 || target.height == 0 {
+            return;
+        }
+        let screen = [
+            0,
+            0,
+            i32::try_from(target.width).unwrap_or(i32::MAX),
+            i32::try_from(target.height).unwrap_or(i32::MAX),
+        ];
+        let mut pixels = f64_rect_to_pixels(rect_f64);
+        if let Some(visible) = self.paint.visible() {
+            if !(visible.width > 0.0 && visible.height > 0.0) {
+                return;
+            }
+            let Some(clipped) = intersect(
+                pixels,
+                f64_rect_to_pixels(map_rect_f64(visible, scale, offset)),
+            ) else {
+                return;
+            };
+            pixels = clipped;
+        }
+        let Some(shown) = intersect(pixels, screen) else {
+            return;
+        };
+
+        pipeline.adopt(device, &self.settings, &self.counters);
+        let Some(shaded) = &mut pipeline.shaded else {
+            return;
+        };
+
+        // Subtract the visible painted-rect centre in f64 so all GPU coordinates stay small.
+        let ref_px = [
+            f64::midpoint(f64::from(shown[0]), f64::from(shown[2])).floor(),
+            f64::midpoint(f64::from(shown[1]), f64::from(shown[3])).floor(),
+        ];
+        let inv_scale = 1.0 / scale;
+        let box_origin_dev = [box_f64[0], box_f64[1]];
+        let ref_box = [
+            (ref_px[0] - box_origin_dev[0]) * inv_scale,
+            (ref_px[1] - box_origin_dev[1]) * inv_scale,
+        ];
+        let half_vp_px = 0.5 * f64::from((shown[2] - shown[0]).max(shown[3] - shown[1]));
+
+        let terms = self.paint.terms();
+        let term_count = terms.len().min(MAX_TERMS);
+        if term_count == 0 {
+            return;
+        }
+
+        // Check store capacity before building headers/segments.
+        let remaining = shaded.store.remaining(device);
+        let header_vecs = term_count * TERM_HEADER_LEN;
+        if remaining < header_vecs {
+            log::warn!(
+                "Gradient store limit ({remaining} vectors) too small for {term_count} term headers; skipping draw"
+            );
+            return;
+        }
+        let seg_budget_per_term = (remaining - header_vecs) / (term_count * SEG_LEN);
+
+        let mut headers = Vec::with_capacity(header_vecs);
+        let mut seg_buf = Vec::new();
+        let mut bound_snapshot_key: Option<SnapshotKey> = None;
+        let max_snap_side = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(self.settings.gradient_snapshot_side.unwrap_or(u32::MAX));
+
+        let header_base = shaded.store.shadow.len();
+        let segs_start_in_store = header_base + header_vecs;
+
+        for (weight, term) in terms.iter().take(term_count) {
+            match term {
+                PaintTerm::Gradient(resolved) => {
+                    let ramp = resolved.baked_ramp();
+                    if ramp.empty || ramp.solid.is_some() {
+                        let fill = ramp.solid.unwrap_or([0.0; 4]);
+                        headers.push([3.0, 0.0, 0.0, *weight]);
+                        headers.push([0.0; 4]);
+                        headers.push([0.0; 4]);
+                        headers.push(fill);
+                        headers.push(fill);
+                        headers.push(fill);
+                        continue;
+                    }
+                    let (kind, geom, t_ref, t_anchor, degrade_solid) = match ramp.geometry {
+                        BakedGeometry::Solid => (3.0_f32, [0.0; 4], 0.0, 0.0, Some(ramp.before)),
+                        BakedGeometry::Linear { start, direction } => {
+                            let t_ref = (ref_box[0] - start[0]) * direction[0]
+                                + (ref_box[1] - start[1]) * direction[1];
+                            if t_ref.is_finite() {
+                                (
+                                    0.0,
+                                    [direction[0] as f32, direction[1] as f32, 0.0, 0.0],
+                                    t_ref,
+                                    t_ref,
+                                    None,
+                                )
+                            } else {
+                                let fallback = if ramp.period.is_some() {
+                                    ramp.period_avg
+                                } else if t_ref.is_sign_negative() {
+                                    ramp.before
+                                } else {
+                                    ramp.after
+                                };
+                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
+                            }
+                        }
+                        BakedGeometry::Radial { centre, ratio } => {
+                            let dx = ref_box[0] - centre[0];
+                            let dy = (ref_box[1] - centre[1]) * ratio;
+                            let r_ref = dx.hypot(dy);
+                            let half_vp = half_vp_px * inv_scale * ratio.max(1.0);
+                            if !r_ref.is_finite() || !ratio.is_finite() || ratio <= 0.0 {
+                                let fallback = if ramp.period.is_some() {
+                                    ramp.period_avg
+                                } else {
+                                    ramp.after
+                                };
+                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
+                            } else if r_ref > 4096.0 * inv_scale * ratio.max(1.0)
+                                && half_vp * half_vp / (2.0 * r_ref) < 0.02 * inv_scale
+                            {
+                                // Ultra-distant radial: locally tangent linear field in f64!
+                                (
+                                    0.0,
+                                    [(dx / r_ref) as f32, (dy / r_ref * ratio) as f32, 0.0, 0.0],
+                                    r_ref,
+                                    r_ref,
+                                    None,
+                                )
+                            } else {
+                                (
+                                    1.0,
+                                    [
+                                        clamp_f32(ref_box[0] - centre[0]),
+                                        clamp_f32(ref_box[1] - centre[1]),
+                                        clamp_f32(ratio),
+                                        0.0,
+                                    ],
+                                    0.0,
+                                    r_ref,
+                                    None,
+                                )
+                            }
+                        }
+                        BakedGeometry::ZeroWidth { centre_x } => {
+                            let dx = ref_box[0] - centre_x;
+                            let half_vp = half_vp_px * inv_scale;
+                            if !dx.is_finite() {
+                                let fallback = if ramp.period.is_some() {
+                                    ramp.period_avg
+                                } else {
+                                    ramp.after
+                                };
+                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
+                            } else if dx.abs() > 4096.0 * inv_scale + half_vp {
+                                (
+                                    0.0,
+                                    [dx.signum() as f32, 0.0, 0.0, 0.0],
+                                    dx.abs(),
+                                    dx.abs(),
+                                    None,
+                                )
+                            } else {
+                                (2.0, [clamp_f32(dx), 0.0, 0.0, 0.0], 0.0, dx.abs(), None)
+                            }
+                        }
+                        BakedGeometry::Conic { centre, from } => {
+                            let rx = ref_box[0] - centre[0];
+                            let ry = ref_box[1] - centre[1];
+                            let r_ref = rx.hypot(ry);
+                            if r_ref.is_finite() {
+                                let cscale = if r_ref > 1e6 { 1.0 / r_ref } else { 1.0 };
+                                (
+                                    4.0,
+                                    [
+                                        (rx * cscale) as f32,
+                                        (ry * cscale) as f32,
+                                        from as f32,
+                                        cscale as f32,
+                                    ],
+                                    0.0,
+                                    180.0,
+                                    None,
+                                )
+                            } else {
+                                (3.0, [0.0; 4], 0.0, 0.0, Some(ramp.period_avg))
+                            }
+                        }
+                    };
+
+                    if let Some(fill) = degrade_solid {
+                        headers.push([3.0, 0.0, 0.0, *weight]);
+                        headers.push([0.0; 4]);
+                        headers.push([0.0; 4]);
+                        headers.push(fill);
+                        headers.push(fill);
+                        headers.push(fill);
+                        continue;
+                    }
+
+                    let seg_offset = segs_start_in_store + seg_buf.len();
+                    let (seg_count, first, last, period_len, has_period) =
+                        pack_segments(ramp, t_ref, t_anchor, seg_budget_per_term, &mut seg_buf);
+                    headers.push([kind, seg_count as f32, seg_offset as f32, *weight]);
+                    headers.push(geom);
+                    headers.push([first, last, period_len, has_period]);
+                    headers.push(ramp.before);
+                    headers.push(ramp.after);
+                    headers.push(ramp.period_avg);
+                }
+                PaintTerm::Snapshot(raster) => {
+                    let (snap_key, snap_k, snap_off) = prepare_snapshot(
+                        &mut pipeline.snapshots,
+                        &mut pipeline.snapshots_drawn,
+                        device,
+                        queue,
+                        raster,
+                        box_origin_dev,
+                        self.paint.gradient_box().size(),
+                        scale,
+                        shown,
+                        ref_px,
+                        max_snap_side,
+                    );
+                    bound_snapshot_key = Some(snap_key);
+
+                    headers.push([5.0, 0.0, 0.0, *weight]);
+                    headers.push([snap_k[0], snap_k[1], snap_off[0], snap_off[1]]);
+                    headers.push([0.0; 4]);
+                    headers.push([0.0; 4]);
+                    headers.push([0.0; 4]);
+                    headers.push([0.0; 4]);
+                }
+            }
+        }
+
+        let mut payload = headers;
+        payload.extend_from_slice(&seg_buf);
+        let Some(term_headers_offset) =
+            shaded
+                .store
+                .push(device, queue, &pipeline.blue_noise.1, &payload)
+        else {
+            return;
+        };
+
+        let radii = geometry::normalise_radii(
+            self.paint.shape().width,
+            self.paint.shape().height,
+            [
+                self.paint.corners().top_left,
+                self.paint.corners().top_right,
+                self.paint.corners().bottom_right,
+                self.paint.corners().bottom_left,
+            ]
+            .map(|v| [v.x, v.y]),
+        )
+        .map(|r| r.map(|v| clamp_f32(f64::from(v) * scale)));
+        let has_corners = radii.iter().any(|r| r[0] > 0.0 && r[1] > 0.0);
+
+        let anchor = [
+            dither_phase(box_origin_dev[0]) as f32,
+            dither_phase(box_origin_dev[1]) as f32,
+        ];
+        let mut flags = 0_u32;
+        if self.paint.dither() {
+            flags |= 1;
+        }
+        if pipeline.format.is_srgb() {
+            flags |= 2;
+        } else if matches!(
+            pipeline.format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        ) {
+            flags |= 4;
+        }
+        if has_corners {
+            flags |= 8;
+        }
+
+        let params = Params {
+            quad: [
+                shown[0] as f32,
+                shown[1] as f32,
+                shown[2] as f32,
+                shown[3] as f32,
+            ],
+            ref_scale_opacity: [
+                ref_px[0] as f32,
+                ref_px[1] as f32,
+                inv_scale as f32,
+                self.paint.opacity().min(1.0),
+            ],
+            target_anchor: [
+                2.0 / target.width as f32,
+                2.0 / target.height as f32,
+                anchor[0],
+                anchor[1],
+            ],
+            rect: [
+                clamp_f32(rect_f64[0] - ref_px[0]),
+                clamp_f32(rect_f64[1] - ref_px[1]),
+                clamp_f32(rect_f64[2] - ref_px[0]),
+                clamp_f32(rect_f64[3] - ref_px[1]),
+            ],
+            corners_rect: [
+                clamp_f32(shape_f64[0] - ref_px[0]),
+                clamp_f32(shape_f64[1] - ref_px[1]),
+                clamp_f32(shape_f64[2] - ref_px[0]),
+                clamp_f32(shape_f64[3] - ref_px[1]),
+            ],
+            radii01: [radii[0][0], radii[0][1], radii[1][0], radii[1][1]],
+            radii23: [radii[2][0], radii[2][1], radii[3][0], radii[3][1]],
+            info: [term_count as u32, term_headers_offset, flags, 0],
+        };
+
+        let dynamic_offset = pipeline.uniforms.push(
+            device,
+            queue,
+            &pipeline.params_layout,
+            &pipeline.no_snapshot.1,
+            &params,
+        );
+        let snapshot_group = bound_snapshot_key.and_then(|key| {
+            pipeline.snapshots.get(&key).map(|entry| {
+                params_bind_group(
+                    device,
+                    &pipeline.params_layout,
+                    &pipeline.uniforms.buffer,
+                    &entry.view,
+                )
+            })
+        });
+
+        pipeline.prepared[slot] = Some(PreparedDraw {
+            dynamic_offset,
+            target_size: (target.width as f32, target.height as f32),
+            snapshot_group,
+        });
+    }
+
+    /// Draws the gradient directly inside iced's active render pass using
+    /// hardware `PREMULTIPLIED_ALPHA_BLENDING` and a tight quad covering only
+    /// the visible painted shape bounds.
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let slot = self.slot.load(Ordering::Relaxed);
+        let Some(prepared) = pipeline.prepared.get(slot).and_then(Option::as_ref) else {
+            return true;
+        };
+        let Some(shaded) = &pipeline.shaded else {
+            return true;
+        };
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            prepared.target_size.0,
+            prepared.target_size.1,
+            0.0,
+            1.0,
+        );
+        render_pass.set_pipeline(&shaded.pipeline);
+        let group0 = prepared
+            .snapshot_group
+            .as_ref()
+            .unwrap_or(&pipeline.uniforms.default_group);
+        render_pass.set_bind_group(0, group0, &[prepared.dynamic_offset]);
+        render_pass.set_bind_group(1, &shaded.store.group, &[]);
+        render_pass.draw(0..6, 0..1);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Variant;
+    use super::*;
 
-    /// `source`, parsed and validated, or the error shown in it.
-    fn module(source: &str) -> (naga::Module, naga::valid::ModuleInfo) {
-        let module = match naga::front::wgsl::parse_str(source) {
+    fn validate(texture: bool) -> (naga::Module, naga::valid::ModuleInfo) {
+        let src = shader_source(texture);
+        let module = match naga::front::wgsl::parse_str(&src) {
             Ok(module) => module,
-            Err(error) => panic!("{}", error.emit_to_string(source)),
+            Err(error) => panic!("{}", error.emit_to_string(&src)),
         };
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         )
         .validate(&module)
-        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&src)));
         (module, info)
     }
 
-    fn validate(texture: bool, variant: Variant) {
-        let (module, _) = module(&super::source(texture, variant));
-        let mut layouter = naga::proc::Layouter::default();
-        layouter.update(module.to_ctx()).unwrap();
-        let (_, ty) = module
-            .types
-            .iter()
-            .find(|(_, ty)| ty.name.as_deref() == Some("Params"))
-            .unwrap();
-        let naga::TypeInner::Struct { span, .. } = ty.inner else {
-            panic!("Params is a struct")
-        };
-        assert_eq!(u64::from(span), super::PARAMS_SIZE);
-    }
-
     #[test]
-    fn the_shader_validates_with_a_buffer_store() {
-        validate(false, Variant::EVERY_FEATURE);
-    }
-
-    #[test]
-    fn the_shader_validates_with_a_texture_store() {
-        validate(true, Variant::EVERY_FEATURE);
-    }
-
-    /// Every variant a draw can ask for is a valid shader (a block left out
-    /// leaves nothing it needs out), with either store.
-    #[test]
-    fn every_variant_validates() {
-        let variants = Variant::every();
-        std::thread::scope(|scope| {
-            for chunk in variants.chunks(variants.len().div_ceil(8)) {
-                let _ = scope.spawn(move || {
-                    for (i, &variant) in chunk.iter().enumerate() {
-                        validate(i % 2 == 0, variant);
-                    }
-                });
-            }
-        });
-    }
-
-    /// D70: every variant, as built (its fragment wrapped by the exact
-    /// blend), is a valid shader; and the CPU raster's exact blit too.
-    #[test]
-    fn every_variant_validates_under_the_exact_blend() {
-        let variants = Variant::every();
-        std::thread::scope(|scope| {
-            for chunk in variants.chunks(variants.len().div_ceil(8)) {
-                let _ = scope.spawn(move || {
-                    for (i, &variant) in chunk.iter().enumerate() {
-                        let text = super::source(i % 2 == 0, variant);
-                        let wrapped = super::exact_source(&text).expect("one fragment entry");
-                        let _ = module(&wrapped);
-                    }
-                });
-            }
-        });
-        for format in [
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-        ] {
-            let _ = module(&super::blit_source(format));
+    fn static_shader_validates_with_buffer_and_texture_stores_under_empty_capabilities() {
+        for texture in [false, true] {
+            let (module, _) = validate(texture);
+            let mut layouter = naga::proc::Layouter::default();
+            layouter.update(module.to_ctx()).unwrap();
+            let (_, ty) = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some("Params"))
+                .expect("Params struct present");
+            let naga::TypeInner::Struct { span, .. } = ty.inner else {
+                panic!("Params is a struct");
+            };
+            assert_eq!(u64::from(span), PARAMS_SIZE);
         }
     }
 
-    /// `text` as a stream of tokens: every comment and all white space
-    /// removed (no token of the shader holds either).
-    fn tokens(text: &str) -> String {
-        text.lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .flat_map(str::chars)
-            .filter(|c| !c.is_whitespace())
-            .collect()
-    }
-
-    /// FNV-1a, 64 bits.
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-        })
-    }
-
-    /// With every feature on, `gradient.wgsl` is the shader as it was
-    /// before the split (2026-12-01; 63 007 bytes, FNV-1a 0x8084b1209dee7c4c
-    /// as a file), token for token: the specialised shaders are that one
-    /// with blocks left out, and this pins the one they are compared with
-    /// on the GPU (`tests/gradient_variants.rs`). A deliberate change to the
-    /// shader updates the hash: at the split `0xc087_cae7_a115_42f2`; since
-    /// D68 (takeover 36: `quantise` in the stored encoding, `round_away`,
-    /// the `DECODED`/`CAPS` tables; nothing else changed) 17 987 963 268 493 699 732; since
-    /// the build round (2026-12-02, the release blocker: the shader runs
-    /// only the fast path, every other pixel the CPU's share, `edges.rs`;
-    /// headers and tables as uniforms; one decoding site per integration path, its
-    /// loops kept from unrolling) `0xb713_92e4_7fee_9c5e`; after adding
-    /// the local distant radial field the value below. The variants are still
-    /// this text with blocks left out, compared on the GPU by
-    /// `tests/gradient_variants.rs`.
     #[test]
-    fn every_feature_is_the_shader_before_the_split() {
-        let whole = super::specialise(include_str!("../shader/gradient.wgsl"), |_| true);
-        let hash = fnv(tokens(&whole).as_bytes());
-        assert_eq!(hash, 0x7581_e1dc_ebd2_42ca, "{hash:#018x}");
+    fn gradient_primitive_uses_hardware_blending_in_iceds_render_pass() {
+        let source = include_str!("gpu.rs");
+        let (code, _) = source.split_once("#[cfg(test)]").expect("test module");
+        let (_, impl_block) = code
+            .split_once("impl Primitive for GradientPrimitive")
+            .expect("GradientPrimitive implements Primitive");
+        assert!(
+            impl_block.contains("fn draw("),
+            "GradientPrimitive must implement Primitive::draw"
+        );
+        assert!(
+            !impl_block.contains("fn render("),
+            "GradientPrimitive must not break render passes with Primitive::render"
+        );
     }
 
-    /// The instructions of `source`'s naga SPIR-V after inlining: per entry
-    /// point, the instructions of its function body with each call replaced
-    /// by the callee's (recursively), summed over the entry points. naga
-    /// 27.0.3 (`Cargo.lock`) with its release options (no debug
-    /// information); debug instructions are not counted. Deterministic and
-    /// machine-independent: what a driver that inlines every call (Mesa
-    /// does) starts from, before it unrolls loops.
-    fn inlined_instructions(source: &str) -> u64 {
-        use std::collections::HashMap;
-        let (module, info) = module(source);
-        let options = naga::back::spv::Options {
-            flags: naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE
-                | naga::back::spv::WriterFlags::LABEL_VARYINGS
-                | naga::back::spv::WriterFlags::CLAMP_FRAG_DEPTH,
-            ..naga::back::spv::Options::default()
-        };
-        let words = naga::back::spv::write_vec(&module, &info, &options, None).expect("SPIR-V");
-        // Per function (by result id): its own instructions and its calls.
-        let mut own: HashMap<u32, u64> = HashMap::new();
-        let mut calls: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut entries = Vec::new();
-        let mut function = None;
-        let mut at = 5;
-        while at < words.len() {
-            let count = (words[at] >> 16) as usize;
-            let opcode = words[at] & 0xffff;
-            match opcode {
-                // OpEntryPoint: its function.
-                15 => entries.push(words[at + 2]),
-                // OpFunction.
-                54 => function = Some(words[at + 2]),
-                _ => {}
-            }
-            // Not OpSource, OpName, OpMemberName, OpString, OpLine, OpNoLine.
-            if let Some(f) = function
-                && !matches!(opcode, 3 | 5 | 6 | 7 | 8 | 317)
-            {
-                *own.entry(f).or_default() += 1;
-                // OpFunctionCall: result type, result, callee.
-                if opcode == 57 {
-                    calls.entry(f).or_default().push(words[at + 3]);
-                }
-            }
-            // OpFunctionEnd.
-            if opcode == 56 {
-                function = None;
-            }
-            at += count.max(1);
-        }
-        let mut memo = HashMap::new();
-        entries
-            .iter()
-            .map(|entry| inlined(*entry, &own, &calls, &mut memo))
-            .sum()
-    }
-
-    /// Function `f`'s instructions with every call replaced by its
-    /// callee's, recursively (`memo`: the ones known).
-    fn inlined(
-        f: u32,
-        own: &std::collections::HashMap<u32, u64>,
-        calls: &std::collections::HashMap<u32, Vec<u32>>,
-        memo: &mut std::collections::HashMap<u32, u64>,
-    ) -> u64 {
-        if let Some(&known) = memo.get(&f) {
-            return known;
-        }
-        let total = own[&f]
-            + calls.get(&f).map_or(0, |callees| {
-                callees.iter().map(|c| inlined(*c, own, calls, memo)).sum()
-            });
-        let _ = memo.insert(f, total);
-        total
-    }
-
-    /// Each variant's recorded budget (`shader_budgets.txt`).
-    fn budgets() -> std::collections::HashMap<String, u64> {
-        include_str!("shader_budgets.txt")
+    #[test]
+    fn static_shader_is_lean_and_compact() {
+        let code_lines = SHADER_TEMPLATE
             .lines()
-            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-            .map(|line| {
-                let (name, count) = line.split_once(' ').expect("`variant count`");
-                (name.to_owned(), count.trim().parse().expect("a count"))
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//")
             })
-            .collect()
+            .count();
+        assert!(
+            code_lines <= 475,
+            "gradient.wgsl should stay ultra-lean: {code_lines} non-comment lines"
+        );
+        // Verify SPIR-V instruction count is tiny compared to the old 76,653-instruction shader.
+        let (module, info) = validate(false);
+        let words =
+            naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+                .expect("SPIR-V emission");
+        assert!(
+            words.len() < 15_000,
+            "SPIR-V module should be compact: {} words",
+            words.len()
+        );
     }
 
-    /// The regression test of the gradient shader's size (2026-12-01): each
-    /// pipeline's shader, as naga SPIR-V after inlining
-    /// ([`inlined_instructions`]), is at most its recorded budget, which
-    /// changes only on purpose (`shader_budgets.txt`; set
-    /// `GRADIENT_SHADER_SIZES=1` to print every variant's count). The shader
-    /// as one pipeline with the long division (66 s and 3 GB on Mesa ANV)
-    /// was 76 653 instructions, over every budget (measured: all 416 fail).
     #[test]
-    fn every_variant_is_within_its_budget() {
-        let budgets = budgets();
-        let variants = Variant::every();
-        let counts: Vec<(Variant, u64)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = variants
-                .chunks(variants.len().div_ceil(8))
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|&v| (v, inlined_instructions(&super::source(false, v))))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().expect("a worker"))
-                .collect()
-        });
-        if std::env::var_os("GRADIENT_SHADER_SIZES").is_some() {
-            for (variant, count) in &counts {
-                println!("{variant} {count}");
-            }
-        }
-        let mut over = Vec::new();
-        for (variant, count) in &counts {
-            match budgets.get(&variant.to_string()) {
-                Some(budget) if count <= budget => {}
-                Some(budget) => over.push(format!("{variant}: {count} > {budget}")),
-                None => over.push(format!("{variant}: {count}, no budget")),
-            }
-        }
-        assert!(over.is_empty(), "{}", over.join("\n"));
+    fn snapshot_key_separates_multi_rect_draws() {
+        let a = SnapshotKey::Grid {
+            id: 7,
+            rect: [0, 0, 64, 64],
+        };
+        let b = SnapshotKey::Grid {
+            id: 7,
+            rect: [64, 0, 128, 64],
+        };
+        assert_ne!(a, b);
     }
 }

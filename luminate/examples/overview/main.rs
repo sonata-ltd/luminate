@@ -9,12 +9,10 @@
 //! `iced_luminate::router`, `iced_luminate::descriptor`, …): an application needs
 //! one dependency line.
 //!
-//! Widgets come from `iced_luminate::widget`: iced's names, with Luminate's
-//! containers (which report how they draw, so a layer around them can skip
-//! what is out of view) for `column`, `row`, `container`, `button`,
-//! `scrollable` and `stack`. The import does not change widgets built
-//! elsewhere: an `iced::widget::column` stays iced's, and a layer holding
-//! one draws its content in full, correctly.
+//! Widgets come from `iced_luminate::widget`: iced's own layout containers
+//! defaulted to Luminate's theme and renderer, Luminate's `stack` (which
+//! preserves member overflow), and the kit's widgets. Every stock iced
+//! container works natively with `Layer::culled_discovery(true)`.
 
 use iced_luminate::descriptor::{Axis, Button, ButtonHierarchy, Sidebar};
 use iced_luminate::iced::{self, Length, Subscription, Task};
@@ -52,13 +50,10 @@ fn bench_render_mode() -> bool {
     if std::env::var_os("LUMINATE_BENCH_RUNS").is_some()
         || std::env::var_os("LUMINATE_BENCH_PAGES").is_some()
     {
-        iced_texture_cache::testing::composition_runs(on);
         #[cfg(feature = "wgpu")]
         iced_texture_cache::testing::legacy_frame_format(
             std::env::var("LUMINATE_BENCH_LEGACY_FRAME").is_ok_and(|value| value == "1"),
         );
-        #[cfg(feature = "tiny-skia")]
-        iced_texture_cache::testing::exact_coverage(on);
     }
     on
 }
@@ -288,19 +283,14 @@ impl PageBench {
                 );
             }
             println!(
-                "overview callback: page={name} intervals={} cumulative_segment_metrics={:?} cumulative_undecided={}",
+                "overview callback: page={name} intervals={} cumulative_segment_metrics={:?}",
                 self.times.len(),
                 iced_texture_cache::testing::context_segment_metrics(),
-                iced_texture_cache::testing::undecided_context_pixels(),
             );
             if name == "Gradients" {
                 println!(
-                    "overview gradient counters: edges={:?} raster_pixels={} background={:?} range_fallbacks={} variants={:?}",
-                    iced_texture_cache::testing::gradient_edge_work(),
+                    "overview gradient counters: raster_pixels={}",
                     iced_texture_cache::testing::gradient_raster_pixels(),
-                    iced_texture_cache::testing::gradient_background_builds(),
-                    iced_texture_cache::testing::gradient_range_fallbacks(),
-                    iced_texture_cache::testing::gradient_variants_drawn(),
                 );
             }
         }
@@ -327,14 +317,6 @@ impl PageBench {
         }
         if let Some(last) = self.last.replace(now) {
             self.times.push((now - last).as_secs_f64() * 1e3);
-            #[cfg(feature = "wgpu")]
-            if self.archive && name == "Gradients" {
-                let ready = iced_texture_cache::testing::gradient_variant_count();
-                if self.ready_count != Some(ready) {
-                    self.readiness.push((self.times.len() - 1, ready));
-                    self.ready_count = Some(ready);
-                }
-            }
             if name == "Gradients"
                 && std::env::var("LUMINATE_BENCH_CPU").is_ok_and(|value| value == "1")
             {

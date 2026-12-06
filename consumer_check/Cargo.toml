@@ -4,6 +4,7 @@ description = "An outside consumer of iced_luminate's widget namespace; never pu
 version = "0.0.0"
 publish = false
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -26,3 +27,4 @@ wgpu = ["lum/wgpu"]
 
 [dev-dependencies]
 iced_test.workspace = true
+iced_texture_cache = { workspace = true, features = ["internal-testing"] }

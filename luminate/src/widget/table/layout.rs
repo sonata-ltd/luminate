@@ -22,18 +22,37 @@ pub(super) fn spans(
     cell_padding_x: f32,
     inset: Padding,
 ) -> (Vec<Span>, f32) {
+    let cell_padding_x = if cell_padding_x.is_finite() {
+        cell_padding_x.max(0.0)
+    } else {
+        0.0
+    };
+    let inset_left = if inset.left.is_finite() {
+        inset.left.max(0.0)
+    } else {
+        0.0
+    };
+    let inset_right = if inset.right.is_finite() {
+        inset.right.max(0.0)
+    } else {
+        0.0
+    };
     let padding = 2.0 * cell_padding_x;
-    let available = available - inset.left - inset.right;
+    let available = if available.is_finite() {
+        (available - inset_left - inset_right).max(0.0)
+    } else {
+        f32::INFINITY
+    };
 
     let rigid = |i: usize, width: Length| -> Option<f32> {
         match width {
-            Length::Fixed(px) => Some(px),
+            Length::Fixed(px) => Some(if px.is_finite() { px.max(0.0) } else { 0.0 }),
             Length::Shrink => Some(
                 measured
                     .get(i)
                     .copied()
                     .filter(|w| w.is_finite())
-                    .unwrap_or(0.0),
+                    .map_or(0.0, |w| w.max(0.0)),
             ),
             Length::Fill | Length::FillPortion(_) => None,
         }
@@ -74,7 +93,7 @@ pub(super) fn spans(
         });
     }
 
-    (spans, cursor.round() + inset.left + inset.right)
+    (spans, cursor.round() + inset_left + inset_right)
 }
 
 #[cfg(test)]
@@ -163,5 +182,23 @@ mod tests {
         assert_eq!(spans[0].x, 8.0);
         let last = spans[1];
         assert_eq!(last.x + last.width + 8.0, 200.0 - 24.0);
+    }
+
+    #[test]
+    fn degenerate_widths_and_narrow_viewports_stay_non_negative_and_finite() {
+        let widths = [
+            Length::Fixed(-20.0),
+            Length::Fixed(f32::NAN),
+            Length::Fixed(f32::INFINITY),
+            Length::Fill,
+            Length::Shrink,
+        ];
+        let inset = Padding::new(16.0);
+        let (columns, total) = spans(0.0, &widths, &[f32::NAN; 5], -5.0, inset);
+        assert!(total.is_finite() && total >= 0.0);
+        for span in columns {
+            assert!(span.x.is_finite() && span.x >= 0.0);
+            assert!(span.width.is_finite() && span.width >= 0.0);
+        }
     }
 }

@@ -840,16 +840,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coverage_reference"
-version = "0.0.0"
-dependencies = [
- "num-bigint",
- "num-integer",
- "num-rational",
- "num-traits",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1648,7 +1638,6 @@ name = "iced_animate"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "filter_reference",
  "iced",
  "iced_core",
  "iced_graphics",
@@ -1772,6 +1761,7 @@ dependencies = [
  "iced_test",
  "iced_texture_cache",
  "iced_wgpu",
+ "log",
  "luminate_examples_support",
 ]
 
@@ -1854,10 +1844,7 @@ name = "iced_texture_cache"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "coverage_reference",
  "env_logger",
- "filter_reference",
- "gradient_reference",
  "iced",
  "iced_animate",
  "iced_core",
@@ -1865,16 +1852,12 @@ dependencies = [
  "iced_renderer",
  "iced_runtime",
  "iced_test",
+ "iced_texture_cache",
  "iced_tiny_skia",
  "iced_wgpu",
- "iced_widget",
  "log",
  "luminate_examples_support",
  "naga",
- "num-bigint",
- "num-integer",
- "num-rational",
- "num-traits",
  "rayon",
  "serde_json",
  "softbuffer",
@@ -2336,6 +2319,7 @@ version = "0.0.0"
 dependencies = [
  "iced_luminate",
  "iced_test",
+ "iced_texture_cache",
 ]
 
 [[package]]
@@ -5298,6 +5282,20 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "workspace_tests"
+version = "0.1.0"
+dependencies = [
+ "filter_reference",
+ "gradient_reference",
+ "iced",
+ "iced_animate",
+ "iced_core",
+ "iced_runtime",
+ "iced_test",
+ "iced_texture_cache",
+]
 
 [[package]]
 name = "x11-dl"

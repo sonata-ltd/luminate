@@ -1,14 +1,14 @@
 //! Store-local immutable named F reuse. Capture roots and P/G never enter this cache.
 
 use std::collections::VecDeque;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use iced_animate::transform::{Affine, Matrix3d};
 
 use super::{StoredPart, StoredPicture};
 use crate::glass_graph::{self, Tile};
-use crate::runs::{GlassBackdrop, Run};
+use crate::glass_graph::{GlassBackdrop, Run};
 
 pub(crate) const ENTRY_LIMIT: usize = 8;
 /// Native level-zero retention budget, not a rendering/allocation limit.
@@ -16,8 +16,9 @@ pub(crate) use crate::glass_graph::NAMED_F_BYTE_LIMIT as BYTE_LIMIT;
 
 #[derive(Clone)]
 pub(crate) struct Key {
+    digest: u64,
     exact: Arc<[u8]>,
-    owners: Vec<Weak<crate::snapshot_mip::Pixels>>,
+    owners: Vec<Weak<crate::snapshot::Pixels>>,
     pub(crate) origin: (i32, i32),
     input: Tile,
 }
@@ -28,7 +29,8 @@ impl Key {
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.exact == other.exact
+        self.digest == other.digest
+            && self.exact == other.exact
             && self.owners.len() == other.owners.len()
             && self
                 .owners
@@ -78,12 +80,6 @@ pub(crate) fn available(
                 .views
                 .get(&named.cache.id())
                 .is_some_and(|(_, size)| *size == named.size)
-            && named.snapshot_areas.iter().all(|area| {
-                frozen
-                    .views
-                    .get(&area.cache.id())
-                    .is_some_and(|(_, size)| *size == area.size)
-            })
     })
 }
 
@@ -155,12 +151,36 @@ fn key(
     pieces: &[usize],
     to_device: Affine,
 ) -> Option<Key> {
+    key_with_limits(
+        crate::effect::gpu::side_limit(&store.gpu().device),
+        crate::diagnostics::settings().glass_tiles,
+        run,
+        pieces,
+        to_device,
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the exact reuse proof and its recorded operands together"
+)]
+fn key_with_limits(
+    side_limit: i64,
+    glass_tiles: Option<u32>,
+    run: &Run,
+    pieces: &[usize],
+    to_device: Affine,
+) -> Option<Key> {
     let [scale_x, shear_y, shear_x, scale_y, shift_x, shift_y] = to_device.to_array();
-    if [scale_x, shear_y, shear_x, scale_y] != [1., 0., 0., 1.]
-        || ![shift_x, shift_y]
-            .iter()
-            .all(|v| v.is_finite() && v.fract() == 0. && v.abs() <= (1 << 20) as f32)
-    {
+    let uniform_scale = scale_x.is_finite()
+        && scale_x > 0.0
+        && scale_x == scale_y
+        && shear_x == 0.0
+        && shear_y == 0.0;
+    let integer_shift = [shift_x, shift_y]
+        .iter()
+        .all(|v| v.is_finite() && v.fract() == 0. && v.abs() <= (1 << 20) as f32);
+    if !uniform_scale || !integer_shift {
         return None;
     }
     let payload = run.elements[*pieces.first()?].plane.glass.as_ref()?;
@@ -174,10 +194,11 @@ fn key(
     let pane = glass_graph::reader_region(run, pieces, to_device).ok()?;
     let origin = (pane.x0, pane.y0);
     let mut exact = glass_graph::ExactHasher::default();
-    // A changed diagnostic partition/allocation regime must execute its own
-    // storage path, rather than silently reuse windows from an earlier cap.
-    crate::effect::gpu::side_limit(&store.gpu().device).hash(&mut exact);
-    crate::diagnostics::settings().glass_tiles.hash(&mut exact);
+    // A changed diagnostic partition/allocation regime or HiDPI display scale
+    // must execute its own storage path rather than reuse an earlier regime.
+    side_limit.hash(&mut exact);
+    glass_tiles.hash(&mut exact);
+    scale_x.to_bits().hash(&mut exact);
     let mut owners = Vec::new();
     let mut families = Vec::new();
     relative(pane, origin)?.hash(&mut exact);
@@ -200,7 +221,6 @@ fn key(
         // Existing prepared reads and clip/near-plane coverage require their
         // own equivalence proof. They continue through the full evaluator.
         if named.sample_read.is_some()
-            || !named.snapshot_areas.is_empty()
             || named.source_clip.is_some()
             || named.destination_clip.is_some()
             || glass.reader.clip.is_some()
@@ -217,31 +237,30 @@ fn key(
             return None;
         }
         let read = crate::sampling::WindowRead::new(&source, to_device, named.size)?;
-        let dimensions = super::size(grown).ok()?;
-        if crate::snapshot_mip::uniformly_minified(read.read, (grown.x0, grown.y0), dimensions)
-            != Some(false)
+        let logical = sampling.pixels.level_size(0);
+        if crate::snapshot::mip_level_for_read(
+            &read.read,
+            (grown.x0 as f32 + 0.5, grown.y0 as f32 + 0.5),
+            logical,
+        ) != 0
         {
             return None;
         }
-        let logical = sampling.pixels.level_size(0);
-        let operands = read
-            .read
-            .area_input((i64::from(origin.0), i64::from(origin.1)), logical)?;
-        let anchors = [
-            i64::from(origin.0).checked_sub(operands.pixel[0])?,
-            i64::from(origin.1).checked_sub(operands.pixel[1])?,
-        ];
-        if !anchors.iter().chain(&operands.source).all(|v| bounded(*v)) {
+        let (h_bits, rel_anchor, src_anchor, limit_bits, is_copy) =
+            read.read.translation_invariant_key(origin)?;
+        if !rel_anchor
+            .iter()
+            .chain(&[src_anchor.0, src_anchor.1])
+            .all(|v| bounded(*v))
+        {
             return None;
         }
-        // Keep both exact canonical AREA operands and the actual Point copy
-        // flag. Translation changes only integer pixel-minus-device-anchor.
-        operands.h.map(f32::to_bits).hash(&mut exact);
-        operands.pixel.hash(&mut exact);
-        operands.source.hash(&mut exact);
-        operands.near.to_bits().hash(&mut exact);
-        operands.logical.hash(&mut exact);
-        read.read.uniform()[2][3].to_bits().hash(&mut exact);
+        h_bits.hash(&mut exact);
+        rel_anchor.hash(&mut exact);
+        src_anchor.hash(&mut exact);
+        limit_bits.hash(&mut exact);
+        is_copy.hash(&mut exact);
+        [logical.width, logical.height].hash(&mut exact);
         [read.grid.0.to_bits(), read.grid.1.to_bits()].hash(&mut exact);
         read.offset.hash(&mut exact);
         read.domain.hash(&mut exact);
@@ -293,7 +312,9 @@ fn key(
             .then_after(reader_map);
         normalized.0.map(f64::to_bits).hash(&mut exact);
     }
+    let digest = exact.finish();
     Some(Key {
+        digest,
         exact: exact.exact.into(),
         owners,
         origin,
@@ -357,6 +378,13 @@ impl Cache {
         if bytes > BYTE_LIMIT || !key.alive() {
             return;
         }
+        // Deduplicate identical keys so repeated inserts replace in place
+        // instead of holding duplicate entries against ENTRY_LIMIT/BYTE_LIMIT.
+        if let Some(at) = self.entries.iter().position(|entry| entry.key.same(&key))
+            && let Some(existing) = self.entries.remove(at)
+        {
+            self.bytes = self.bytes.saturating_sub(existing.bytes);
+        }
         while self.entries.len() >= ENTRY_LIMIT || self.bytes + bytes > BYTE_LIMIT {
             let Some(old) = self.entries.pop_front() else {
                 break;
@@ -403,4 +431,131 @@ fn rebase(picture: &StoredPicture, delta: (i32, i32)) -> Option<StoredPicture> {
         region: shifted(picture.region, delta)?,
         sampling: picture.sampling.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_core::{Point, Rectangle, Size};
+
+    fn fixture_run(scale_factor: f32) -> (Run, crate::snapshot::Sampling) {
+        let root = crate::TextureCache::new();
+        let source = crate::TextureCache::new();
+        let identity = crate::TextureCache::new();
+        let tex_size = Size::new(
+            (32.0 * scale_factor).round() as u32,
+            (32.0 * scale_factor).round() as u32,
+        );
+        let sampling =
+            crate::snapshot::Sampling::filtered(tex_size, vec![(source.clone(), (0, 0), tex_size)])
+                .expect("sampling");
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(32.0, 32.0));
+        let mut plane =
+            crate::ContextPlane::new(source.clone(), bounds, bounds, Matrix3d::IDENTITY);
+        plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
+        plane.op = crate::glass_graph::RunOp::Replace { opacity: 1.0 };
+        plane.glass = Some(crate::glass_graph::GlassPlane {
+            identity: identity.id(),
+            root: root.id(),
+            authored_scope: None,
+            backdrop: GlassBackdrop::Named(crate::node::NamedGlassSource {
+                source: source.id(),
+                cache: source.clone(),
+                size: tex_size,
+                source_scale: scale_factor,
+                space: crate::node::NamedSourceSpace::Scope,
+                to_target: Matrix3d::with_scale(32.0, 32.0, 1.0),
+                filter: crate::FilterQuality::Bilinear,
+                filter_scale: scale_factor,
+                lattice_shift: (0, 0),
+                window: None,
+                sample_family: 0,
+                sample_owned: None,
+                sample_read: None,
+                snapshot: Some(sampling.clone()),
+                source_clip: None,
+                destination_clip: None,
+                epoch: 1,
+                placement_epoch: 1,
+            }),
+            reader: Box::new(plane.clone()),
+            source,
+            picture: None,
+            post_filter: None,
+            picture_version: 0,
+            publication: None,
+            frost: crate::Frost {
+                radius: 0.0,
+                corners: iced_core::border::Radius::default(),
+                filter: FilterList::new([Filter::Invert(1.0)]),
+            },
+            mirror: false,
+            filtered: None,
+        });
+        (
+            Run {
+                root,
+                elements: vec![crate::glass_graph::RunElement { plane, block: 0 }],
+                clip: bounds,
+            },
+            sampling,
+        )
+    }
+
+    #[test]
+    fn named_cache_key_supports_hidpi_uniform_scales_and_rejects_nonuniform() {
+        let mut keys = Vec::new();
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let (run, _sampling) = fixture_run(scale);
+            let to_device = Affine::with_scale(scale, scale);
+            let k = key_with_limits(8192, None, &run, &[0], to_device);
+            assert!(
+                k.is_some(),
+                "named_cache::key must succeed at HiDPI scale {scale}"
+            );
+            keys.push((scale, k.unwrap()));
+        }
+        // Distinct scales must produce distinct keys.
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert!(
+                    !keys[i].1.same(&keys[j].1),
+                    "scales {} and {} must not share a key",
+                    keys[i].0,
+                    keys[j].0
+                );
+            }
+        }
+        // Non-uniform scale and shear must still be rejected.
+        let (run, _sampling) = fixture_run(1.0);
+        assert!(key_with_limits(8192, None, &run, &[0], Affine::with_scale(1.5, 2.0)).is_none());
+        assert!(key_with_limits(8192, None, &run, &[0], Affine::with_scale(-1.0, -1.0)).is_none());
+    }
+
+    #[test]
+    fn named_cache_insert_deduplicates_identical_keys() {
+        let (run, sampling) = fixture_run(2.0);
+        let to_device = Affine::with_scale(2.0, 2.0);
+        let k1 = key_with_limits(8192, None, &run, &[0], to_device).expect("2x key");
+        let k2 = key_with_limits(8192, None, &run, &[0], to_device).expect("2x key");
+        assert!(k1.same(&k2));
+
+        // Use an empty-parts StoredPicture so we don't need a GPU device to
+        // verify Cache::insert deduplication semantics.
+        let picture = StoredPicture {
+            parts: Arc::from([]),
+            region: Tile::new(0, 0, 64, 64),
+            sampling,
+        };
+        let mut cache = Cache::default();
+        cache.insert(k1, picture.clone());
+        assert_eq!(cache.len(), 1);
+        cache.insert(k2, picture);
+        assert_eq!(
+            cache.len(),
+            1,
+            "inserting an identical key must deduplicate"
+        );
+    }
 }

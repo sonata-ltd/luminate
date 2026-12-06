@@ -66,6 +66,13 @@ struct Ancestor {
     /// there left out. `None` when it is not one map (a warp) or unknown:
     /// regions go no further as regions.
     place: Option<Matrix3d>,
+    /// The map carrying its members into the layout space of the ancestor
+    /// around it when it is not grouped (`attachment.relative * picture.children`):
+    /// matches drawing for non-grouped parents.
+    children_place: Option<Matrix3d>,
+    /// Whether this layer composites its members into its own surface before
+    /// placing them in its parent.
+    grouped: bool,
     /// Its node, for a layer: where a member's change is accounted.
     node: Option<Rc<Node>>,
     /// How far a change of its picture reaches when the layer around reads
@@ -73,6 +80,9 @@ struct Ancestor {
     /// holds (a group's surface), else nothing — its members are drawn
     /// straight into the next surface out.
     reach: f32,
+    /// Its own plane's sampling reach ([`Node::reach`]), used when its own
+    /// texture (rather than a member passing through it ungrouped) changed.
+    own_reach: f32,
 }
 
 /// What each ancestor was told: its texture's id, the regions in its layout
@@ -85,6 +95,7 @@ thread_local! {
 }
 
 /// Takes what ancestors were told since the last call (when logging).
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn take_received() -> Vec<Received> {
     RECEIVED.with(|received| std::mem::take(&mut *received.borrow_mut()))
 }
@@ -136,8 +147,11 @@ pub(crate) fn with_ancestor<R>(cache: &TextureCache, f: impl FnOnce() -> R) -> R
             surface: None,
             perspective: None,
             place: None,
+            children_place: None,
+            grouped: false,
             node: None,
             reach: 0.0,
+            own_reach: 0.0,
         });
     });
     let _guard = Pop;
@@ -157,16 +171,18 @@ pub(crate) fn with_layer<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let picture = node.and_then(|node| node.picture.get());
+    let grouped = picture.as_ref().is_some_and(|picture| picture.grouped);
+    let own_reach = node.map_or(0.0, |node| node.reach());
     ANCESTORS.with(|stack| {
         stack.borrow_mut().push(Ancestor {
             cache: own.clone(),
             surface: Some(surface.clone()),
             perspective: picture.as_ref().and_then(|picture| picture.perspective),
             place: node.and_then(|node| node.place()),
-            reach: match (node, picture) {
-                (Some(node), Some(picture)) if picture.grouped => node.reach(),
-                _ => 0.0,
-            },
+            children_place: node.and_then(|node| node.children_place()),
+            grouped,
+            reach: if grouped { own_reach } else { 0.0 },
+            own_reach,
             node: node.cloned(),
         });
     });
@@ -190,9 +206,14 @@ fn invalidate_outwards(member: bool, source: Option<&Rc<Node>>) {
     invalidate_regions_outwards(member, None, &source);
 }
 
-/// Below this, a map's determinant over its entries' scale cubed counts as
-/// zero: not invertible.
+/// Below this, an affine map's linear 2×2 determinant over its linear scale
+/// squared counts as zero: not invertible.
 const SINGULAR: f64 = 1e-6;
+
+/// Above this squared Frobenius norm of the inverse Jacobian (a millionfold
+/// stretch in one direction, matching [`crate::discovery::usable_inverse`]),
+/// the map is too ill-conditioned to carry regions reliably.
+const MAX_INVERSE_JACOBIAN_NORM2: f64 = 1e12;
 
 /// `regions` (rectangles of a layout space) carried by `map` (from that
 /// space to an ancestor's, the ancestor's `perspective` then applied): the
@@ -213,15 +234,20 @@ fn map_regions(
     if !finite(&map.to_array()) || !finite(&flat.to_array()) {
         return None;
     }
-    // Invertible in fact, not only in rounding: a map that turns a plane
-    // edge-on (`rotateY(90°)`) keeps a determinant of order 1e-8 of its
-    // entries' scale in `f32`.
-    let h = flat.to_array().map(f64::from);
-    let determinant = h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6])
-        + h[2] * (h[3] * h[7] - h[4] * h[6]);
-    let size = h.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
-    if size == 0.0 || (determinant / size.powi(3)).abs() < SINGULAR {
-        return None;
+    // Translation-invariant linear conditioning for affine maps: exclude the
+    // translation entries (`entries[2]`, `entries[5]`) so layers positioned past
+    // 100 px do not degrade to whole-layer invalidation.
+    let entries = flat.to_array().map(f64::from);
+    if entries[6] == 0.0 && entries[7] == 0.0 {
+        let linear_det = entries[0] * entries[4] - entries[1] * entries[3];
+        let linear_size = entries[0]
+            .abs()
+            .max(entries[1].abs())
+            .max(entries[3].abs())
+            .max(entries[4].abs());
+        if linear_size == 0.0 || (linear_det / (linear_size * linear_size)).abs() < SINGULAR {
+            return None;
+        }
     }
     let inverse = flat.inverse()?;
     if !finite(&inverse.to_array()) {
@@ -229,16 +255,48 @@ fn map_regions(
     }
     // Each region grown by how far a change of its texels reaches through
     // the composite that resamples them (`reach`, in the region's units)
-    // before it is carried: the pixels it changes. A region wholly behind
-    // the eye shows nowhere: nothing to tell.
-    Some(
-        regions
-            .iter()
-            .map(|region| region.expand(reach))
-            .filter_map(|region| ClipPolygon::mapped_rect(flat, region).map(|shown| shown.bounds()))
-            .filter(|bounds| bounds.width.is_finite() && bounds.height.is_finite())
-            .collect(),
-    )
+    // before it is carried: the pixels it changes. Check local Jacobian
+    // conditioning at each region's corners and centre so an edge-on plane
+    // (`rotateY(90°)`) falls back to whole-layer invalidation even if its
+    // projected polygon collapses, while translations never affect conditioning.
+    // A region wholly behind the eye shows nowhere: nothing to tell.
+    let mut mapped = Vec::with_capacity(regions.len());
+    for region in regions {
+        let grown = region.expand(reach);
+        let samples = [
+            iced_core::Point::new(grown.x, grown.y),
+            iced_core::Point::new(grown.x + grown.width, grown.y),
+            iced_core::Point::new(grown.x, grown.y + grown.height),
+            iced_core::Point::new(grown.x + grown.width, grown.y + grown.height),
+            grown.center(),
+        ];
+        for point in samples {
+            if flat.w_at(point) <= 0.0 {
+                continue;
+            }
+            let [a, b, c, d] = flat.jacobian_at(point).map(f64::from);
+            let det = a * d - b * c;
+            let norm2 = a * a + b * b + c * c + d * d;
+            let inv_norm2 = norm2 / (det * det);
+            if !det.is_finite()
+                || !norm2.is_finite()
+                || norm2 == 0.0
+                || !inv_norm2.is_finite()
+                || inv_norm2 > MAX_INVERSE_JACOBIAN_NORM2
+            {
+                return None;
+            }
+        }
+        if let Some(shown) = ClipPolygon::mapped_rect(flat, grown) {
+            let bounds = shown.bounds();
+            if !(bounds.width.is_finite() && bounds.height.is_finite()) {
+                return None;
+            }
+            let _ = crate::discovery::usable_inverse(flat, bounds)?;
+            mapped.push(bounds);
+        }
+    }
+    Some(mapped)
 }
 
 /// [`invalidate_outwards`], each ancestor told only where it changed when
@@ -299,8 +357,17 @@ fn invalidate_regions_from(
                 _ => ancestor.cache.invalidate(),
             }
             regions = here;
-            map = ancestor.place;
-            grow = ancestor.reach;
+            if member && ancestor.surface.is_some() && !ancestor.grouped {
+                map = ancestor.children_place;
+                grow = 0.0;
+            } else {
+                map = ancestor.place;
+                grow = if ancestor.surface.is_some() {
+                    ancestor.own_reach
+                } else {
+                    ancestor.reach
+                };
+            }
             child.clone_from(&ancestor.node);
             // A layer is a member of a layer around it; anything else is
             // baked into it.
@@ -530,5 +597,76 @@ mod tests {
         });
         assert!(inner_surface.is_invalidated() && outer_surface.is_invalidated());
         assert!(!inner.is_invalidated() && !outer.is_invalidated());
+    }
+
+    #[test]
+    fn regional_invalidation_preserves_localisation_past_100_px() {
+        use iced_core::{Point, Rectangle, Size, Vector};
+
+        let outer = TextureCache::new();
+        let inner = TextureCache::new();
+        let _ = (outer.take_invalidated(), inner.take_invalidated());
+        let mut slot = inner.generation();
+        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0));
+
+        for offset in [
+            Vector::new(101.0, 0.0),
+            Vector::new(1000.0, 2000.0),
+            Vector::new(50_000.0, 75_000.0),
+        ] {
+            let _ = outer.take_invalidated();
+            inner.invalidate_region(rect);
+            with_ancestor(&outer, || {
+                assert!(propagate_from_layer(
+                    &inner,
+                    &mut slot,
+                    &Source {
+                        node: None,
+                        place: Some(Matrix3d::with_translation(offset.x, offset.y, 0.0)),
+                        reach: 2.0,
+                    },
+                ));
+            });
+            assert_eq!(
+                outer.damage_regions(),
+                Some(vec![rect.expand(2.0) + offset]),
+                "translation {offset:?} must preserve localised damage"
+            );
+        }
+
+        // Perspective combined with a large translation must also preserve localisation.
+        let perspective = Matrix3d::with_translation(1050.0, 2050.0, 0.0)
+            * Matrix3d::with_perspective(Some(800.0))
+            * Matrix3d::with_translation(-1050.0, -2050.0, 0.0);
+        let tilted = Matrix3d::with_translation(1000.0, 2000.0, 0.0)
+            * Matrix3d::with_rotation_y(30.0_f32.to_radians());
+        let mapped = map_regions(&[rect], 1.0, Some(perspective), tilted);
+        assert!(
+            mapped.as_ref().is_some_and(|regions| regions.len() == 1),
+            "tilted layer at (1000, 2000) under perspective must preserve localised regions"
+        );
+    }
+
+    #[test]
+    fn singular_and_edge_on_maps_invalidate_whole() {
+        use iced_core::{Point, Rectangle, Size};
+
+        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0));
+
+        // Zero scale: singular.
+        let zero_scale =
+            Matrix3d::with_translation(1000.0, 2000.0, 0.0) * Matrix3d::with_scale(0.0, 1.0, 1.0);
+        assert_eq!(map_regions(&[rect], 0.0, None, zero_scale), None);
+
+        // Edge-on rotateY(90°) without perspective.
+        let edge_on = Matrix3d::with_translation(1000.0, 2000.0, 0.0)
+            * Matrix3d::with_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert_eq!(map_regions(&[rect], 0.0, None, edge_on), None);
+
+        // Edge-on rotateY(90°) under perspective whose eye lies on the rotated plane's axis.
+        let perspective = Matrix3d::with_translation(1000.0, 2000.0, 0.0)
+            * Matrix3d::with_perspective(Some(800.0))
+            * Matrix3d::with_translation(-1000.0, -2000.0, 0.0);
+        assert_eq!(map_regions(&[rect], 0.0, Some(perspective), edge_on), None);
     }
 }

@@ -506,3 +506,202 @@ fn a_touch_drag_scrolls_the_menu_and_a_tap_picks() {
         "only the tap picks: {messages:?}"
     );
 }
+
+#[test]
+fn non_positive_and_non_finite_item_heights_do_not_overflow_keyboard_paging() {
+    let options = options(30);
+    for height in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let view = dropdown(&options, None::<&String>, Msg::Select)
+            .item_height(height)
+            .item_padding(0.0)
+            .text_size(0.0);
+        let mut ui = sim(page(view));
+
+        open(&mut ui);
+        for key in [
+            Named::ArrowDown,
+            Named::PageDown,
+            Named::PageDown,
+            Named::PageUp,
+            Named::ArrowUp,
+            Named::End,
+            Named::PageDown,
+            Named::Home,
+            Named::PageUp,
+            Named::Enter,
+        ] {
+            let _ = ui.tap_key(Key::Named(key));
+        }
+
+        assert_eq!(
+            ui.into_messages().collect::<Vec<_>>(),
+            vec![Msg::Select("Option 0".into())],
+            "item_height={height:?} must navigate cleanly without overflow"
+        );
+    }
+}
+
+#[test]
+fn repeated_search_keystrokes_reuse_cached_keys_and_return_exact_matches() {
+    use std::sync::Arc;
+
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    fn build_view<'a>(
+        query: &'a str,
+        slice: &'a [String],
+        revision: Option<u64>,
+        calls: &Arc<AtomicUsize>,
+    ) -> Element<'a, Msg> {
+        let calls = Arc::clone(calls);
+        let mut d = dropdown(slice, None::<&String>, Msg::Select)
+            .search(query, Msg::Search)
+            .search_key(move |option: &String| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                option.clone()
+            })
+            .select_on_exact_match(false);
+        if let Some(rev) = revision {
+            d = d.options_revision(rev);
+        }
+        page(d)
+    }
+
+    let options = options(1_000);
+    let key_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut renderer = headless_tiny_skia();
+    let size = Size::new(500.0, 600.0);
+    let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+
+    // Open the menu with the first query.
+    let mut ui = UserInterface::build(
+        build_view("Option", &options, Some(1), &key_calls),
+        size,
+        Cache::default(),
+        &mut renderer,
+    );
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let _ = ui.update(
+        &[frame()],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let after_first = key_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        after_first,
+        options.len(),
+        "initial filter must compute each option key exactly once"
+    );
+
+    // Narrow the query across several keystrokes without changing `options`.
+    for query in ["Option 4", "Option 42", "Option 420"] {
+        ui = UserInterface::build(
+            build_view(query, &options, Some(1), &key_calls),
+            size,
+            ui.into_cache(),
+            &mut renderer,
+        );
+        let _ = ui.update(
+            &[frame()],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    assert_eq!(
+        key_calls.load(Ordering::Relaxed),
+        after_first,
+        "repeated keystrokes must not recompute option keys"
+    );
+
+    // Confirm the filtered list actually narrowed to "Option 420".
+    let events = [Named::ArrowDown, Named::Enter]
+        .into_iter()
+        .flat_map(|key| iced_test::simulator::tap_key(Key::Named(key), None))
+        .collect::<Vec<_>>();
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        messages,
+        vec![Msg::Select("Option 420".into()), Msg::Search(String::new())]
+    );
+}
+
+#[test]
+fn options_revision_refreshes_in_place_mutated_options() {
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    let mut items = vec![String::from("Apple"), String::from("Banana")];
+    let mut renderer = headless_tiny_skia();
+    let size = Size::new(500.0, 600.0);
+    let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+
+    let mut ui = UserInterface::build(
+        page(
+            dropdown(&items, None::<&String>, Msg::Select)
+                .search("App", Msg::Search)
+                .options_revision(1)
+                .select_on_exact_match(false),
+        ),
+        size,
+        Cache::default(),
+        &mut renderer,
+    );
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+
+    // Mutate in place (same pointer and length), bump revision.
+    let cache = ui.into_cache();
+    items.swap(0, 1);
+
+    let mut ui = UserInterface::build(
+        page(
+            dropdown(&items, None::<&String>, Msg::Select)
+                .search("App", Msg::Search)
+                .options_revision(2)
+                .select_on_exact_match(false),
+        ),
+        size,
+        cache,
+        &mut renderer,
+    );
+    let events = [Named::ArrowDown, Named::Enter]
+        .into_iter()
+        .flat_map(|key| iced_test::simulator::tap_key(Key::Named(key), None))
+        .collect::<Vec<_>>();
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        messages,
+        vec![Msg::Select("Apple".into()), Msg::Search(String::new())]
+    );
+}

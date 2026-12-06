@@ -69,13 +69,16 @@ impl TransformEnds {
     /// reference box if the caller knows it.
     ///
     /// The interrupted pose becomes the new start and everything before it
-    /// is discarded. A pending start is resolved first — by the snapshot it
-    /// already has, or against `reference` — and the pose is taken from it.
-    /// Where the pose needs a box nobody has given, the interrupted ends are
-    /// kept, pending, until the first resolve. A run whose own start is
-    /// still pending and is interrupted with no box keeps that pending
-    /// start: such a run has not been resolved, so has not been drawn, and
-    /// its own progress is not a pose anything has shown.
+    /// is discarded. At `at == 1.0` the run has settled on `self.to`, so
+    /// `self.to` becomes the new start directly without touching any pending
+    /// previous start. Otherwise, a pending start is resolved first — by the
+    /// snapshot it already has, or against `reference` — and the pose is
+    /// taken from it. Where the pose needs a box nobody has given, the
+    /// interrupted ends are kept, pending, until the first resolve. A run
+    /// whose own start is still pending and is interrupted before settling
+    /// with no box keeps that pending start: such a run has not been
+    /// resolved, so has not been drawn, and its own progress is not a pose
+    /// anything has shown.
     pub(crate) fn interrupted(
         &self,
         at: f32,
@@ -84,20 +87,24 @@ impl TransformEnds {
         rest: f32,
         reference: Option<Size>,
     ) -> Self {
-        let start = match (&self.from, reference) {
-            (Start::Resolved(from), _) => Some(from.clone()),
-            (Start::Pending(pending), _) if pending.snapshot.get().is_some() => {
-                pending.snapshot.get().cloned()
+        let from = if at == 1.0 {
+            Start::Resolved(self.to.clone())
+        } else {
+            let start = match (&self.from, reference) {
+                (Start::Resolved(from), _) => Some(from.clone()),
+                (Start::Pending(pending), _) if pending.snapshot.get().is_some() => {
+                    pending.snapshot.get().cloned()
+                }
+                (Start::Pending(pending), Some(reference)) => Some(pending.resolve(reference)),
+                (Start::Pending(_), None) => None,
+            };
+            match start {
+                Some(from) => match from.try_interpolate(&self.to, at, reference) {
+                    Some(snapshot) => Start::Resolved(snapshot),
+                    None => Start::Pending(Pending::new(from, self.to.clone(), at)),
+                },
+                None => self.from.clone(),
             }
-            (Start::Pending(pending), Some(reference)) => Some(pending.resolve(reference)),
-            (Start::Pending(_), None) => None,
-        };
-        let from = match start {
-            Some(from) => match from.try_interpolate(&self.to, at, reference) {
-                Some(snapshot) => Start::Resolved(snapshot),
-                None => Start::Pending(Pending::new(from, self.to.clone(), at)),
-            },
-            None => self.from.clone(),
         };
         Self {
             from,
@@ -110,8 +117,9 @@ impl TransformEnds {
 
 /// A transform at one instant, waiting for the box it is drawn in.
 ///
-/// What [`Motion::transform`](crate::Motion::transform) animates, read with
-/// [`Anim::get`](crate::Anim::get), and what
+/// What [`Motion::to`](crate::Motion::to) /
+/// [`Motion::to_with`](crate::Motion::to_with) animates for a
+/// [`TransformList`], read with [`Anim::get`](crate::Anim::get), and what
 /// [`TransformList`] converts into. A transform's percentages, and the
 /// matrix a mismatched transition blends through, depend on the size of the
 /// box it transforms, which the animation does not know; a widget that
@@ -149,15 +157,30 @@ impl From<TransformList> for TransformPose {
     }
 }
 
+impl Default for TransformPose {
+    fn default() -> Self {
+        TransformList::new().into()
+    }
+}
+
 impl From<TransformList> for crate::Anim<TransformPose> {
     fn from(list: TransformList) -> Self {
         Self::constant(list.into())
     }
 }
 
-impl Default for crate::Anim<TransformPose> {
-    fn default() -> Self {
-        Self::constant(TransformList::new().into())
+impl crate::Target for TransformList {
+    type Output = TransformPose;
+    type Options = Option<Size>;
+
+    fn animate(
+        self,
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        options: Option<Size>,
+    ) -> crate::Anim<TransformPose> {
+        motion.transform_with(key, curve, self, options)
     }
 }
 
@@ -186,6 +209,9 @@ impl TransformPose {
             Repr::List(list) => return list.clone(),
             Repr::Blend { ends, t } => (ends, *t),
         };
+        if t == 1.0 {
+            return ends.to.clone();
+        }
         // A pending start resolves once, in the cell every reader of it
         // shares — handles, saved and cloned poses, and later runs that
         // started from it — so all of them read the one snapshot.
@@ -193,6 +219,9 @@ impl TransformPose {
             Start::Resolved(from) => from.clone(),
             Start::Pending(pending) => pending.resolve(reference),
         };
+        if t == 0.0 {
+            return from;
+        }
         from.interpolate_at(&ends.to, t, reference)
     }
 }
@@ -352,5 +381,124 @@ mod tests {
             next.from,
             Start::Resolved(TransformList::new().rotate(Degrees(150.0)))
         );
+    }
+
+    #[test]
+    fn interrupted_at_one_starts_from_settled_target_even_while_pending() {
+        use super::super::Offset;
+        let pending_cell = Pending::new(
+            TransformList::new().translate(Offset::with_fraction(1.0), 0.0),
+            TransformList::new().rotate(Degrees(90.0)),
+            0.3,
+        );
+        let settled_to = TransformList::new().scale(2.0, 2.0);
+        let ends = TransformEnds {
+            from: Start::Pending(Arc::clone(&pending_cell)),
+            to: settled_to.clone(),
+            run: 2,
+            rest: 1.0,
+        };
+        let target = TransformList::new().skew_x(Degrees(15.0));
+        let next = ends.interrupted(1.0, target.clone(), 3, 1.0, None);
+        assert_eq!(next.from, Start::Resolved(settled_to));
+        assert_eq!(next.to, target);
+        assert!(
+            pending_cell.snapshot.get().is_none(),
+            "settled retarget must not touch the discarded pending cell"
+        );
+    }
+
+    #[test]
+    fn resolving_at_one_does_not_poison_a_pending_start() {
+        let (pending, from, to) = percentage_interruption();
+        let expected_target = pending.to.clone();
+        let shared = Arc::new(ArcSwap::from_pointee(pending));
+
+        // Reading the target at `Size::ZERO` must return `ends.to` without
+        // latching the `OnceLock` with `Size::ZERO`.
+        let target_pose = TransformPose::blend(shared.load_full(), 1.0);
+        assert_eq!(target_pose.resolve(Size::ZERO), expected_target);
+
+        // A subsequent draw at the real layout size resolves the pending
+        // start against that real size, not `Size::ZERO`.
+        let real_box = Size::new(200.0, 100.0);
+        let start_pose = TransformPose::blend(shared.load_full(), 0.0);
+        assert_eq!(
+            start_pose.resolve(real_box),
+            from.interpolate_at(&to, 0.5, real_box)
+        );
+    }
+
+    #[test]
+    fn anim_target_resolve_with_zero_size_does_not_poison_pending_start() {
+        use super::super::Offset;
+        use crate::{Curve, Easing, Motion, key};
+        use std::time::{Duration, Instant};
+
+        let motion = Motion::new();
+        let k = key!();
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+
+        let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
+        let mid_target = TransformList::new().rotate(Degrees(90.0));
+        let final_target = TransformList::new().scale(2.0, 2.0);
+
+        let _ = motion.to(k, &curve, from.clone());
+        let _ = motion.to(k, &curve, mid_target.clone());
+        // First tick starts the clock; two 50 ms steps (below MAX_DT) advance
+        // halfway through the 200 ms linear run (`t = 0.5`).
+        let t0 = Instant::now();
+        let _ = motion.tick(t0);
+        let _ = motion.tick(t0 + Duration::from_millis(50));
+        let _ = motion.tick(t0 + Duration::from_millis(100));
+
+        // Retarget mid-flight without a reference box: Run 2 starts Pending.
+        let anim = motion.to(k, &curve, final_target.clone());
+
+        // Inspecting `anim.target()` at `Size::ZERO` before the first draw.
+        assert_eq!(anim.target().resolve(Size::ZERO), final_target);
+
+        // First draw brings the real widget box: it must resolve the
+        // interrupted Run 1 pose against `real_box`, NOT `Size::ZERO`.
+        let real_box = Size::new(200.0, 100.0);
+        assert_eq!(
+            anim.get().resolve(real_box),
+            from.interpolate_at(&mid_target, 0.5, real_box)
+        );
+    }
+
+    #[test]
+    fn anim_retarget_after_settling_while_pending_starts_from_settled_target() {
+        use super::super::Offset;
+        use crate::{Curve, Easing, Motion, key};
+        use std::time::{Duration, Instant};
+
+        let motion = Motion::new();
+        let k = key!();
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+        let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
+        let run1_to = TransformList::new().rotate(Degrees(90.0));
+        let run2_to = TransformList::new().scale(2.0, 2.0);
+        let run3_to = TransformList::new().skew_x(Degrees(20.0));
+
+        // Run 1 starts, advances halfway, then gets retargeted without a box
+        // so Run 2 has a `Pending` start.
+        let _ = motion.to(k, &curve, from);
+        let _ = motion.to(k, &curve, run1_to);
+        let t0 = Instant::now();
+        let _ = motion.tick(t0);
+        let _ = motion.tick(t0 + Duration::from_millis(50));
+        let _ = motion.to(k, &curve, run2_to.clone());
+
+        // Run 2 settles completely without ever being drawn (`Pending` stays
+        // uninitialised).
+        let _ = motion.tick(t0 + Duration::from_millis(100));
+        let _ = motion.tick(t0 + Duration::from_millis(150));
+        let _ = motion.tick(t0 + Duration::from_millis(200));
+
+        // Run 3 starts from Run 2's settled `run2_to`, not Run 1's pending pose.
+        let anim = motion.to(k, &curve, run3_to);
+        assert_eq!(anim.get().resolve(Size::new(200.0, 100.0)), run2_to);
     }
 }

@@ -73,14 +73,7 @@ impl FrozenSources {
             return;
         }
         let frozen = RootPrefix::capture(gpu, view.render(), [0, 0]);
-        let mut stored = frozen.view.whole().clone();
-        if let Some(class) = view.read().area_class() {
-            // The AREA-class view is immutable after raster assembly. Keep
-            // it with its frozen colours so replay makes the same point/AREA choice.
-            stored = stored
-                .with_area_class(class)
-                .with_area_samples(view.has_area_samples());
-        }
+        let stored = frozen.view.whole().clone();
         self.views.insert(id, (stored, size));
     }
 }

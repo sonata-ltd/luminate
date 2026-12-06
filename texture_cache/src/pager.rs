@@ -32,7 +32,7 @@ use crate::record::SnapshotRenderer;
 /// shown stale.
 ///
 /// This is the crate's one *composed* widget: it binds an `iced_animate`
-/// [`Motion`] and a [`Curve`] itself, where [`Cached`](crate::Cached) only
+/// [`Motion`] and a [`Curve`] itself, where [`Layer`](crate::Layer) only
 /// consumes [`Anim`] values.
 ///
 /// # Pages and `current`
@@ -227,7 +227,7 @@ fn visible_pages(
 }
 
 impl State {
-    fn new(motion: Option<&Motion>, curve: Curve, page_count: usize, current: usize) -> Self {
+    fn new(motion: Option<&Motion>, curve: &Curve, page_count: usize, current: usize) -> Self {
         let mut state = Self {
             contacts: crate::pointer::ClipContacts::default(),
             switch: Switch {
@@ -248,7 +248,7 @@ impl State {
     ///
     /// Idempotent, and called on every rebuild so the track is touched each
     /// build and never collected by the engine while the pager lives.
-    fn retarget(&mut self, motion: Option<&Motion>, curve: Curve) {
+    fn retarget(&mut self, motion: Option<&Motion>, curve: &Curve) {
         let target = self.switch.pending.unwrap_or(self.switch.current) as f32;
 
         let Some(motion) = motion else {
@@ -498,7 +498,7 @@ where
     fn state(&self) -> tree::State {
         tree::State::new(State::new(
             self.motion.as_ref(),
-            self.curve,
+            &self.curve,
             self.children.len(),
             self.current,
         ))
@@ -532,7 +532,7 @@ where
             state.switch.pending = Some(current);
         }
 
-        state.retarget(self.motion.as_ref(), self.curve);
+        state.retarget(self.motion.as_ref(), &self.curve);
     }
 
     fn size(&self) -> Size<Length> {
@@ -698,12 +698,18 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let bounds = layout.bounds();
+        operation.container(self.id.as_ref(), bounds);
+        crate::discovery::announce(operation, bounds, crate::discovery::Announcement::Clip);
         let visible = tree.state.downcast_ref::<State>().visible;
-
-        operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
-            for (i, child_layout) in visible_pages(visible, layout) {
-                self.children[i].operate(&mut tree.children[i], child_layout, renderer, operation);
+            for (page, child_layout) in visible_pages(visible, layout) {
+                self.children[page].operate(
+                    &mut tree.children[page],
+                    child_layout,
+                    renderer,
+                    operation,
+                );
             }
         });
     }
@@ -750,7 +756,8 @@ where
         }
 
         let clip = layout.bounds().intersection(viewport).unwrap_or_default();
-        let (event, cursor) = contacts.route(event, cursor, clip);
+        let was_captured = shell.is_event_captured();
+        let (event, cursor, pending_press) = contacts.route(event, cursor, clip);
 
         // Each page is a layer and keeps its own texture fresh.
         for (i, child_layout) in visible_pages(*visible, layout) {
@@ -764,6 +771,12 @@ where
                 shell,
                 &clip,
             );
+        }
+        if let Some(press) = pending_press
+            && !was_captured
+            && shell.is_event_captured()
+        {
+            contacts.claim(press);
         }
     }
 
@@ -818,13 +831,17 @@ where
         let _ = (state, scale);
         // Outside the viewport it shows nothing: an empty clip is no
         // drawing, not the pager's whole box.
-        let Some(clip) = bounds.intersection(viewport) else {
+        let Some(visible_viewport) = bounds.intersection(viewport) else {
             return;
         };
-        let cursor = crate::pointer::clipped_cursor(cursor, clip);
-        renderer.with_layer(clip, |renderer| {
+        let cursor = crate::pointer::clipped_cursor(cursor, visible_viewport);
+        renderer.with_layer(visible_viewport, |renderer| {
             for (i, child_layout) in visible_pages(state.visible, layout) {
-                if !child_layout.bounds().intersects(&bounds) {
+                if child_layout
+                    .bounds()
+                    .intersection(&visible_viewport)
+                    .is_none()
+                {
                     continue;
                 }
                 self.children[i].draw(
@@ -834,7 +851,7 @@ where
                     style,
                     child_layout,
                     cursor,
-                    viewport,
+                    &visible_viewport,
                 );
             }
         });
@@ -905,8 +922,8 @@ where
 mod tests {
     use super::*;
     use crate::test_support::Harness;
-    use crate::{button, column};
     use iced::widget::text;
+    use iced::widget::{button, column};
     use iced_animate::widget::shape;
     use iced_core::clipboard;
     use iced_core::time::Instant;
@@ -1294,7 +1311,7 @@ mod tests {
 
     fn filling_pages<'a>() -> Vec<crate::Element<'a, ()>> {
         (0..2)
-            .map(|i| crate::container(text(i)).height(Length::Fill).into())
+            .map(|i| iced::widget::container(text(i)).height(Length::Fill).into())
             .collect()
     }
 
@@ -1602,7 +1619,9 @@ mod tests {
         let renderer = crate::testing::headless_tiny_skia();
         let build = |filling: bool| -> TestPager<'static> {
             let page: crate::Element<'static, ()> = if filling {
-                crate::container(text("e")).height(Length::Fill).into()
+                iced::widget::container(text("e"))
+                    .height(Length::Fill)
+                    .into()
             } else {
                 shape().width(40.0).height(70.0).fill(Color::BLACK).into()
             };

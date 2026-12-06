@@ -25,7 +25,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> slot: Slot;
 @group(0) @binding(2) var<uniform> params: Params;
 
-var<workgroup> lanes: array<atomic<u32>, 4>;
+var<workgroup> wg_sums: array<vec4<u32>, 256>;
 
 // Linear light to sRGB, per channel.
 fn encode(linear: vec3<f32>) -> vec3<f32> {
@@ -52,10 +52,7 @@ fn hash(
     @builtin(global_invocation_id) id: vec3<u32>,
     @builtin(local_invocation_index) local: u32,
 ) {
-    if (local < 4u) {
-        atomicStore(&lanes[local], 0u);
-    }
-    workgroupBarrier();
+    var acc = vec4<u32>(0u);
     if (id.x < params.size.x && id.y < params.size.y) {
         var texel = clamp(textureLoad(source, vec2<i32>(id.xy), 0), vec4<f32>(0.0), vec4<f32>(1.0));
         // An sRGB-typed texture loads decoded to linear light: encoded
@@ -68,13 +65,23 @@ fn hash(
         let bytes = vec4<u32>(round(texel * 255.0));
         let value = bytes.r | (bytes.g << 8u) | (bytes.b << 16u) | (bytes.a << 24u);
         let index = id.y * params.size.x + id.x;
-        for (var lane = 0u; lane < 4u; lane++) {
-            atomicAdd(&lanes[lane], finalise(value ^ (index * INDEX[lane]) ^ SEEDS[lane]));
-        }
+        acc = vec4<u32>(
+            finalise(value ^ (index * INDEX[0]) ^ SEEDS[0]),
+            finalise(value ^ (index * INDEX[1]) ^ SEEDS[1]),
+            finalise(value ^ (index * INDEX[2]) ^ SEEDS[2]),
+            finalise(value ^ (index * INDEX[3]) ^ SEEDS[3]),
+        );
     }
+    wg_sums[local] = acc;
     workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if (local < stride) {
+            wg_sums[local] = wg_sums[local] + wg_sums[local + stride];
+        }
+        workgroupBarrier();
+    }
     if (local < 4u) {
-        atomicAdd(&slot.current[local], atomicLoad(&lanes[local]));
+        atomicAdd(&slot.current[local], wg_sums[0][local]);
     }
 }
 

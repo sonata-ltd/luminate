@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check", "gradient_reference", "filter_reference", "coverage_reference"]
+members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check", "gradient_reference", "filter_reference", "workspace_tests"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 license = "LGPL-2.1-or-later"
 authors = ["Quartix <qntlink@gmail.com>"]
 repository = "https://github.com/sonata-ltd/luminate"
@@ -34,13 +35,10 @@ iced_page_router = { version = "0.1.0", path = "router" }
 luminate_examples_support = { path = "luminate_examples_support" }
 gradient_reference = { path = "gradient_reference" }
 filter_reference = { path = "filter_reference" }
-coverage_reference = { path = "coverage_reference" }
 
 # Every crate opts in with `[lints] workspace = true`; CI runs clippy with
 # `-D warnings` on top of this table.
 [workspace.lints.rust]
-# The texture cache's checkout-only build script enables its reference tests.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(workspace_reference_tests)'] }
 missing_docs = "deny"
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
@@ -65,24 +63,14 @@ suboptimal_flops = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
 
-# Test speed: the suites rasterise thousands of frames on the CPU, ten to
-# twenty times slower unoptimised. The workspace crates build at opt-level 1
-# and every other dependency (tiny-skia, iced, ...) at 3; build scripts and
-# proc macros keep cargo's defaults. Debug assertions and overflow checks
-# stay on (they are separate settings), and Rust's floating point does not
-# depend on the optimisation level, so every test pins the same results:
-# the frames the texture_cache tests read back were compared bit for bit
-# against opt-level 0 (`TEST_DIGEST`, see `texture_cache/tests/digest`).
-#
-# Build speed and disk: full debuginfo made each test binary about 470 MB,
-# nearly all of it DWARF. The workspace crates keep line tables, so a
-# panic's backtrace still names file and line; other dependencies carry
-# none. The read-back frames were compared bit for bit against full
-# debuginfo (`TEST_DIGEST`). For a debugger session with variables, build
-# with `--config 'profile.dev.debug=true'`.
+# Test speed and debugging: the suites rasterise thousands of frames on the CPU,
+# ten to twenty times slower unoptimised. Workspace crates build at opt-level 1
+# with full debuginfo (`debug = true`), debug assertions, and overflow checks
+# enabled; external dependencies build at opt-level 3 without debuginfo so
+# incremental builds and test runs stay quick.
 [profile.dev]
 opt-level = 1
-debug = "line-tables-only"
+debug = true
 debug-assertions = true
 overflow-checks = true
 
@@ -97,8 +85,4 @@ opt-level = 3
 
 # Likewise the filter reference's untruncated image convolutions.
 [profile.dev.package.filter_reference]
-opt-level = 3
-
-# Likewise the exact coverage reference's rational arithmetic.
-[profile.dev.package.coverage_reference]
 opt-level = 3

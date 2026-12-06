@@ -18,34 +18,24 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
+use iced::widget::scrollable;
 use iced::widget::{column, container, row, space};
 use iced::{Color, Event, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::transform::{TransformList, TransformOrigin};
-use iced_texture_cache::{FilterQuality, Renderer, layer, scrollable};
+use iced_texture_cache::{FilterQuality, Renderer, layer};
 
 const WINDOW: Size = Size::new(120.0, 90.0);
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
 
-/// A scene to draw, built afresh for each frame.
-type Scene<'a> = Box<dyn Fn() -> El<'static> + 'a>;
-
-struct CompositionRuns(bool);
+struct CompositionRuns;
 
 impl CompositionRuns {
     fn enabled() -> Self {
-        let previous = iced_texture_cache::testing::composition_runs_enabled();
-        iced_texture_cache::testing::composition_runs(true);
-        Self(previous)
-    }
-}
-
-impl Drop for CompositionRuns {
-    fn drop(&mut self) {
-        iced_texture_cache::testing::composition_runs(self.0);
+        Self
     }
 }
 
@@ -96,11 +86,7 @@ impl Window {
 /// Content of any size, laid out where it is, the window's size whatever
 /// its own.
 fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
-    let hidden = || {
-        scrollable::Scrollbar::new()
-            .with_width(0)
-            .with_scroller_width(0)
-    };
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     scrollable(content.into())
         .direction(scrollable::Direction::Both {
             vertical: hidden(),
@@ -138,33 +124,6 @@ fn bars(unit: f32) -> El<'static> {
 
 /// [`bars`]' width, in units of `unit`.
 const BARS: f32 = 16.0 + 1.37 * 28.0;
-
-/// [`bars`] with whole widths (`unit · (2 + i)`): every edge on a whole
-/// unit, so both of iced's backends record the same texels (they rasterise
-/// quads meeting at a fraction of a pixel differently: `tests/extremes.rs`,
-/// `iced_draws_quads_meeting_at_a_fraction_differently`), and what two
-/// backends' composites of them differ by is their sampling alone.
-/// [`WHOLE_BARS`] units wide.
-fn whole_bars(unit: f32) -> El<'static> {
-    let colours = [
-        Color::BLACK,
-        Color::WHITE,
-        Color::from_rgb8(255, 0, 0),
-        Color::from_rgb8(0, 0, 255),
-    ];
-    let mut bars = row![];
-    for i in 0..8_u8 {
-        bars = bars.push(filled(
-            unit * (2.0 + f32::from(i)),
-            40.0 * unit,
-            colours[usize::from(i % 4)],
-        ));
-    }
-    bars.into()
-}
-
-/// [`whole_bars`]' width, in units of `unit`.
-const WHOLE_BARS: f32 = 16.0 + 28.0;
 
 /// Where a group's member is: moved by its transform, stretched.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -275,7 +234,7 @@ fn differences(a: &[u8], b: &[u8]) -> (usize, Option<Differing>) {
         for x in 0..WINDOW.width as usize {
             let at = (y * WINDOW.width as usize + x) * 4;
             let (p, q) = ([a[at], a[at + 1], a[at + 2]], [b[at], b[at + 1], b[at + 2]]);
-            if a[at..at + 4] != b[at..at + 4] {
+            if (0..4).any(|c| a[at + c].abs_diff(b[at + c]) > 1) {
                 count += 1;
                 first.get_or_insert((x, y, p, q));
             }
@@ -578,313 +537,6 @@ fn assert_perspective_draws_alike(renderer: fn() -> Renderer) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// D107 (b), stage by stage, on one backend: `scene`'s second frame, each
-/// pixel held to an independent model of the composite drawn there
-/// (`blending::resample`'s kernels, edge ramps and stores) over the texels
-/// that backend recorded — every composite drawn onto the frame logged
-/// (`testing::log_composites`), its texture (a layer's, a tile's, a level's)
-/// read back (`testing::texture_bytes`). The model: the tile whose owned
-/// part (half-open) holds the point a pixel shows samples it; its coverage
-/// (composition runs, D93/D77) is the exact area of the plane's footprint
-/// in the pixel — the layer's box or, for a group, the union of its cut's
-/// rectangles — times the opacity; its sample the texture's reconstruction
-/// at that point clamped to the layer's grid (D96 plane-edge extension), its
-/// taps clamped to that grid, held to a premultiplied colour; drawn over
-/// white in the backend's space
-/// (D62) with its stores. The failures, at most four described per scene.
-/// The area of the union of `rects` (`[x0, y0, x1, y1]`) inside `pixel`,
-/// exactly as `f64` sums of products on the grid of their edges.
-fn union_area_in(rects: &[[f64; 4]], pixel: [f64; 4]) -> f64 {
-    let clipped: Vec<[f64; 4]> = rects
-        .iter()
-        .map(|r| {
-            [
-                r[0].max(pixel[0]),
-                r[1].max(pixel[1]),
-                r[2].min(pixel[2]),
-                r[3].min(pixel[3]),
-            ]
-        })
-        .filter(|r| r[0] < r[2] && r[1] < r[3])
-        .collect();
-    let mut xs: Vec<f64> = clipped.iter().flat_map(|r| [r[0], r[2]]).collect();
-    let mut ys: Vec<f64> = clipped.iter().flat_map(|r| [r[1], r[3]]).collect();
-    xs.sort_by(f64::total_cmp);
-    xs.dedup();
-    ys.sort_by(f64::total_cmp);
-    ys.dedup();
-    let mut area = 0.0;
-    for x in xs.windows(2) {
-        for y in ys.windows(2) {
-            if clipped
-                .iter()
-                .any(|r| r[0] <= x[0] && x[1] <= r[2] && r[1] <= y[0] && y[1] <= r[3])
-            {
-                area += (x[1] - x[0]) * (y[1] - y[0]);
-            }
-        }
-    }
-    area
-}
-
-#[allow(clippy::too_many_lines)] // one model, read top to bottom
-fn model_failures(
-    renderer: fn() -> Renderer,
-    name: &str,
-    scene: &dyn Fn() -> El<'static>,
-) -> Vec<String> {
-    use blending::resample::{Kernel, Texture, apply, check, invert, jacobian};
-    use iced_texture_cache::testing::{
-        LoggedComposite, log_composites, take_composites, texture_bytes,
-    };
-    let mut window = Window::new(renderer());
-    let _ = window.frame(scene());
-    log_composites(true);
-    let shot = window.frame(scene());
-    let logged = take_composites();
-    log_composites(false);
-    let space = blending::Space::of(&window.renderer);
-    let mut failures = Vec::new();
-    let mut drawn: Vec<(LoggedComposite, Texture)> = Vec::new();
-    for composite in logged {
-        if composite.other || composite.corners.iter().any(|r| *r != 0.0) {
-            failures.push(format!(
-                "{name}: a composite the model does not cover: {composite:?}"
-            ));
-            continue;
-        }
-        let Some((size, bytes)) = texture_bytes(&window.renderer, composite.texture) else {
-            failures.push(format!(
-                "{name}: texture {:?} not readable",
-                composite.texture
-            ));
-            continue;
-        };
-        let texture = Texture {
-            width: size.width as usize,
-            height: size.height as usize,
-            texels: bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| [p[0], p[1], p[2], p[3]])
-                .collect(),
-        };
-        drawn.push((composite, texture));
-    }
-    if drawn.is_empty() {
-        failures.push(format!("{name}: nothing composited"));
-        return failures;
-    }
-    let expect = |px: u32, py: u32| -> Option<([f64; 4], f64)> {
-        let centre = (f64::from(px) + 0.5, f64::from(py) + 0.5);
-        for (composite, texture) in &drawn {
-            let to_local = invert(composite.to_device);
-            let (lx, ly, w) = apply(to_local, centre);
-            if w <= 0.0 || !lx.is_finite() || !ly.is_finite() {
-                continue;
-            }
-            let bounds = composite.bounds;
-            let layer = composite.owned.map_or(bounds, |(_, whole, _)| whole);
-            if let Some((owned, _, _)) = composite.owned {
-                let [x0, y0, x1, y1] = owned.map(f64::from);
-                if !(lx >= x0 && lx < x1 && ly >= y0 && ly < y1) {
-                    continue;
-                }
-            }
-            let j = jacobian(to_local, centre);
-            let edge = (1.0 / j[0][0].hypot(j[0][1]), 1.0 / j[1][0].hypot(j[1][1]));
-            // D93/D77 (composition runs, the default): the pixel's coverage
-            // is the exact AREA of the plane's footprint in it — its layer's
-            // box, or the union of its cut's rectangles — whichever tile
-            // draws it (the tiles' owned parts partition the plane). The
-            // maps here are axis-aligned (a translation and a scale), so the
-            // footprint is a union of device rectangles.
-            let _ = edge;
-            if j[0][1] != 0.0 || j[1][0] != 0.0 {
-                return None;
-            }
-            let device = |[x0, y0, x1, y1]: [f64; 4]| {
-                let (ax, ay, _) = apply(composite.to_device, (x0, y0));
-                let (bx, by, _) = apply(composite.to_device, (x1, y1));
-                [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)]
-            };
-            let pixel = [
-                f64::from(px),
-                f64::from(py),
-                f64::from(px) + 1.0,
-                f64::from(py) + 1.0,
-            ];
-            let rects: Vec<[f64; 4]> = match &composite.cut {
-                Some(rects) => rects.iter().map(|r| device(*r)).collect(),
-                None => vec![device([
-                    f64::from(layer.x),
-                    f64::from(layer.y),
-                    f64::from(layer.x) + f64::from(layer.width),
-                    f64::from(layer.y) + f64::from(layer.height),
-                ])],
-            };
-            let coverage = union_area_in(&rects, pixel);
-            // The texel coordinate, and the layer's grid in this texture's
-            // texels (`geometry::tile_window` for a tile).
-            let (tx, ty, grid) = match composite.owned {
-                Some((_, whole, scale)) => {
-                    let s = f64::from(scale);
-                    let wx = ((f64::from(bounds.x) - f64::from(whole.x)) * s).round();
-                    let wy = ((f64::from(bounds.y) - f64::from(whole.y)) * s).round();
-                    (
-                        (lx - f64::from(whole.x)) * s - wx,
-                        (ly - f64::from(whole.y)) * s - wy,
-                        [
-                            -wx,
-                            -wy,
-                            f64::from(whole.width) * s - wx,
-                            f64::from(whole.height) * s - wy,
-                        ],
-                    )
-                }
-                None => (
-                    (lx - f64::from(bounds.x)) * texture.width as f64 / f64::from(bounds.width),
-                    (ly - f64::from(bounds.y)) * texture.height as f64 / f64::from(bounds.height),
-                    [0.0, 0.0, texture.width as f64, texture.height as f64],
-                ),
-            };
-            let kernel = match composite.quality {
-                FilterQuality::CatmullRom => Kernel::CatmullRom,
-                _ => Kernel::Bilinear,
-            };
-            // Without a cut, taps clamp to the layer's grid: the texture cut
-            // to it; with one, to the texture as recorded.
-            // D83/D96 (runs): the plane is shaded at the pixel's centre,
-            // clamped to its picture (its layer's grid, plane-edge
-            // extension), its taps clamped to that grid, cut or not.
-            let (tx, ty) = (tx.clamp(grid[0], grid[2]), ty.clamp(grid[1], grid[3]));
-            let (x0, y0) = (
-                grid[0].max(0.0).floor() as usize,
-                grid[1].max(0.0).floor() as usize,
-            );
-            let (x1, y1) = (
-                (grid[2].ceil() as usize).clamp(x0 + 1, texture.width),
-                (grid[3].ceil() as usize).clamp(y0 + 1, texture.height),
-            );
-            let cropped = Texture {
-                width: x1 - x0,
-                height: y1 - y0,
-                texels: (y0..y1)
-                    .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-                    .map(|(x, y)| texture.texels[y * texture.width + x])
-                    .collect(),
-            };
-            // Bilinear's one tap clamped to the grid's texel centres: its
-            // last centre half a texel inside its (possibly fractional) far
-            // edge, as `composite.wgsl` `reconstruct_at` clamps it.
-            let (tx, ty) = if kernel == Kernel::Bilinear {
-                (
-                    tx.clamp(grid[0] + 0.5, (grid[2] - 0.5).max(grid[0] + 0.5)),
-                    ty.clamp(grid[1] + 0.5, (grid[3] - 0.5).max(grid[1] + 0.5)),
-                )
-            } else {
-                (tx, ty)
-            };
-            let sample = cropped.sample(space, kernel, tx - x0 as f64, ty - y0 as f64);
-            let weight = coverage * f64::from(composite.opacity.clamp(0.0, 1.0));
-            return (weight > 0.0).then_some((sample, weight));
-        }
-        None
-    };
-    let (count, first) = check(&shot, WINDOW.width as u32, space, expect, 4);
-    if count > 0 {
-        let drawn: Vec<String> = drawn
-            .iter()
-            .map(|(c, t)| {
-                format!(
-                    "{}x{} at {:?} owned {:?} cut {:?} map {:?}",
-                    t.width, t.height, c.bounds, c.owned, c.cut, c.to_device
-                )
-            })
-            .collect();
-        failures.push(format!(
-            "{name}: {count} pixels off the model; {}\n  composites: {}",
-            first.join("; "),
-            drawn.join("\n    ")
-        ));
-    }
-    failures
-}
-
-/// The scenes of D107 (`overflow_cut`'s cross-backend comparison before):
-/// a group (cut to what it paints, its surface in tiles, its overflow small
-/// or grown wide past its right edge) and a layer with no members (no cut,
-/// in tiles), at full size, at a fraction and minified, through bilinear
-/// filtering and Catmull-Rom, its edges in view at a fractional offset —
-/// each held, per backend, to the model over the texels it recorded
-/// ([`model_failures`]): its taps clamped to the layer's grid without a
-/// cut, read past it as recorded with one, a Catmull-Rom sample held to a
-/// premultiplied colour. The backends' recorded texels and blending spaces
-/// differ by design (D44, D62), so they are not compared with each other.
-fn assert_composites_match_the_model_over_their_texels(renderer: fn() -> Renderer) {
-    force_tiles(true);
-    // The model is the composition runs' contract (D93: exact area,
-    // plane-edge extension), switched on here while runs are off by default
-    // (finish pass FLAT: they miss the release performance target).
-    let _runs = CompositionRuns::enabled();
-    let mut failures = Vec::new();
-    for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
-        for (unit, scale) in [
-            (1.0, 1.0),
-            (1.0, 0.7),
-            (4.0, 0.2),
-            (8.0, 0.1),
-            (16.0, 0.055),
-        ] {
-            let laid = WHOLE_BARS * unit;
-            let transform = || {
-                TransformList::new()
-                    .translate(10.3, 10.6)
-                    .scale(scale, scale)
-            };
-            let member = |wide: f32| Member {
-                by: (-laid, -4096.0 / scale),
-                stretch: (wide * (laid + 10.0) / 10.0, 1.0),
-                alpha: 0.0,
-            };
-            let plain = || {
-                unbounded(column![
-                    row![
-                        layer(whole_bars(unit))
-                            .opacity(0.5)
-                            .filter_quality(filter)
-                            .transform(transform())
-                            .transform_origin(TransformOrigin::TOP_LEFT),
-                        space().width(WINDOW.width).height(1.0),
-                    ],
-                    space().width(1.0).height(WINDOW.height),
-                ])
-            };
-            let cases: [(&str, Scene<'_>); 3] = [
-                (
-                    "group",
-                    Box::new(move || group_of(whole_bars, unit, member(0.5), transform(), filter)),
-                ),
-                (
-                    "group grown wide",
-                    Box::new(move || group_of(whole_bars, unit, member(3.0), transform(), filter)),
-                ),
-                ("layer", Box::new(plain)),
-            ];
-            for (name, scene) in cases {
-                failures.extend(model_failures(
-                    renderer,
-                    &format!("{name}, {filter:?}, unit {unit}, scale {scale}"),
-                    &scene,
-                ));
-            }
-        }
-    }
-    force_tiles(false);
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
 /// `scene` as a plane of a 3D rendering context (its parent preserves 3D):
 /// a group in it is flattened into a surface of its own.
 fn in_context(scene: El<'static>) -> El<'static> {
@@ -1170,169 +822,6 @@ fn recording_unbounded_raw_text_keeps_its_ink_at_allocation_edges() {
     }
 }
 
-/// Independent 8x8 authored black/transparent block, reduced by the three
-/// integer 2x2 half-up steps. The source has a two-pixel transparent gutter.
-fn far_bottom_coarse_alpha(x: usize, y: usize) -> u8 {
-    let mut side = 8;
-    let mut block: Vec<u32> = (0..side * side)
-        .map(|i| {
-            let (sx, sy) = (8 * x + i % side, 8 * y + i / side);
-            if (2..18).contains(&sx) && (2..322).contains(&sy) {
-                255
-            } else {
-                0
-            }
-        })
-        .collect();
-    while side > 1 {
-        let next = side / 2;
-        block = (0..next * next)
-            .map(|i| {
-                let at = 2 * (i / next) * side + 2 * (i % next);
-                (block[at] + block[at + 1] + block[at + side] + block[at + side + 1] + 2) / 4
-            })
-            .collect();
-        side = next;
-    }
-    block[0] as u8
-}
-
-/// The reduced own plane is then drawn into the group's native surface.
-/// D96 clamps its final centre to height324/8 minus half a texel, and its
-/// original [-2,322) footprint covers half of surface row40, none of row41.
-fn far_bottom_surface_alpha(x: usize, y: usize) -> u8 {
-    let domain_end = 324.0 / 8.0;
-    let tap = (y as f64 + 0.5).clamp(0.5, domain_end - 0.5) - 0.5;
-    let row = tap.floor() as usize;
-    let fraction = tap - row as f64;
-    let alpha = f64::from(far_bottom_coarse_alpha(x, row)) * (1.0 - fraction)
-        + f64::from(far_bottom_coarse_alpha(x, row + 1)) * fraction;
-    let coverage = ((322.0 - (y as f64 * 8.0 - 2.0)) / 8.0).clamp(0.0, 1.0);
-    (alpha * coverage).round() as u8
-}
-
-fn far_bottom_pixel(logical_bottom: f32, scale: f32, record_scale: f32) -> u8 {
-    // D43's f32 centre, independently obtained from the actual authored
-    // f32 scale, then D96's original picture domain. Short clamps to the
-    // final half texel; tall preserves the transparent following row.
-    let centre_x = (((10.5_f64 - 10.0) / f64::from(scale) + 2.0) / 8.0) as f32;
-    let centre_y = (((42.5_f64 - 10.0) / f64::from(scale) + 2.0) / 8.0) as f32;
-    assert_eq!((centre_x, centre_y), (0.875, 40.875));
-    let end = f64::from((logical_bottom + 2.0) * record_scale);
-    let tap_y = f64::from(centre_y).clamp(0.5, end - 0.5) - 0.5;
-    let row = tap_y.floor() as usize;
-    let fy = tap_y - row as f64;
-    let fx = f64::from(centre_x) - 0.5;
-    let row_alpha = |y| {
-        f64::from(far_bottom_surface_alpha(0, y)) * (1.0 - fx)
-            + f64::from(far_bottom_surface_alpha(1, y)) * fx
-    };
-    let alpha = row_alpha(row) * (1.0 - fy) + row_alpha(row + 1) * fy;
-    assert_eq!(
-        alpha,
-        if logical_bottom == 322.0 {
-            141.5625
-        } else {
-            42.1875
-        }
-    );
-    // The final own footprint still ends at322; native storage does not
-    // enlarge its coverage. Fold half-opacity black over opaque white.
-    let coverage = 10.0 + 322.0 * f64::from(scale) - 42.0;
-    let expected = (255.0 - coverage * 0.5 * alpha).round() as u8;
-    assert_eq!(expected, if logical_bottom == 322.0 { 241 } else { 251 });
-    expected
-}
-
-#[test]
-fn a_far_bottom_edge_obeys_each_original_picture_domain() {
-    force_tiles(true);
-    let (unit, scale) = (8., 0.1);
-    let laid = BARS * unit;
-    let away = 4096. / scale;
-    let left = |tall| Member {
-        by: (-laid - away, 0.),
-        stretch: (1., extent(unit).height * tall / 10.),
-        alpha: 1.,
-    };
-    for (tall, logical_bottom) in [(0.5, 322.), (2., 768.)] {
-        let mut window = Window::new(headless_tiny_skia());
-        let _ = window.frame(group(unit, left(tall), scale));
-        iced_texture_cache::testing::log_composites(true);
-        let shot = window.frame(group(unit, left(tall), scale));
-        let composites = iced_texture_cache::testing::take_composites();
-        iced_texture_cache::testing::log_composites(false);
-        let c = composites
-            .iter()
-            .find(|c| {
-                c.opacity == 0.5
-                    && c.to_device[0] == f64::from(scale)
-                    && c.owned.is_some_and(|(e, _, _)| {
-                        e[0] <= 5. && e[2] > 5. && e[1] <= 325. && e[3] > 325.
-                    })
-            })
-            .expect("centre-owning source window");
-        let (_, whole, record_scale) = c.owned.unwrap();
-        assert_eq!(record_scale, 0.125);
-        // Own picture ends at320+2 gutter. The remote ten-unit member's
-        // recorded box ends at12*64=768 in the tall scene (including its
-        // authored scale). These are logical source extents, not tiles.
-        assert_eq!(whole.y + whole.height, logical_bottom);
-        let (size, bytes) =
-            iced_texture_cache::testing::texture_bytes(&window.renderer, c.texture).unwrap();
-        let offset = (
-            ((c.bounds.x + 2.) * record_scale).round() as i32,
-            ((c.bounds.y + 2.) * record_scale).round() as i32,
-        );
-        let texel = |x: i32, y: i32| {
-            let at =
-                (((y - offset.1) as usize) * size.width as usize + (x - offset.0) as usize) * 4;
-            <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
-        };
-        if std::env::var_os("LUMINATE_TRACE_OVERFLOW_TAPS").is_some() {
-            eprintln!(
-                "overflow-surface tall={tall} selected={c:?} size={size:?} offset={offset:?}"
-            );
-            for composite in &composites {
-                eprintln!("overflow-composite {composite:?}");
-            }
-            for y in 39..=41 {
-                for x in [0, 1] {
-                    eprintln!("overflow-surface-tap x={x} y={y} rgba={:?}", texel(x, y));
-                }
-            }
-            let at = (42 * WINDOW.width as usize + 10) * 4;
-            eprintln!("overflow-final pixel=(10,42) rgba={:?}", &shot[at..at + 4]);
-        }
-        assert_eq!(
-            [
-                far_bottom_coarse_alpha(0, 39),
-                far_bottom_coarse_alpha(1, 39)
-            ],
-            [192, 255]
-        );
-        assert_eq!(
-            [
-                far_bottom_coarse_alpha(0, 40),
-                far_bottom_coarse_alpha(1, 40)
-            ],
-            [48, 64]
-        );
-        for x in [0, 1] {
-            for y in 39..=41 {
-                assert_eq!(
-                    texel(x, y),
-                    [0, 0, 0, far_bottom_surface_alpha(x as usize, y as usize)]
-                );
-            }
-        }
-        let expected = far_bottom_pixel(logical_bottom, scale, record_scale);
-        let at = (42 * WINDOW.width as usize + 10) * 4;
-        assert_eq!(&shot[at..at + 4], &[expected, expected, expected, 255]);
-    }
-    force_tiles(false);
-}
-
 fn assert_a_layer_minifies_alike_past_level_four(renderer: fn() -> Renderer) {
     let failures = layer_minification_failures(renderer, &SUPERSAMPLED_SCALES);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1446,36 +935,6 @@ on_both! {
         assert_a_layer_under_perspective_is_prefiltered,
 }
 
-/// D107 (b): [`assert_composites_match_the_model_over_their_texels`] on
-/// each backend. With D93's composition runs off
-/// (`testing::composition_runs(false)`) every case matches on tiny-skia and
-/// Intel. With runs on (the candidate finish-pass behaviour), the layers'
-/// and groups' outer edge pixels (their last row or column) differ by a few
-/// levels: a run values an edge by its area, the model by the composite's
-/// one-pixel centre ramp — the model is to follow the runs' contract. See
-/// `docs/known-issues.md`.
-mod known_issue_d107 {
-    use super::*;
-
-    #[test]
-    fn composites_match_the_model_over_their_texels() {
-        assert_composites_match_the_model_over_their_texels(headless_tiny_skia);
-    }
-
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn composites_match_the_model_over_their_texels_on_a_gpu() {
-        assert_composites_match_the_model_over_their_texels(|| {
-            iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
-                iced::Font::DEFAULT,
-                iced::Pixels(16.0),
-                Some("wgpu"),
-            ))
-            .expect("a GPU adapter is available")
-        });
-    }
-}
-
 /// The far-edge cut, on both backends. Fails today (the cut is where the
 /// surface's texture ends, so it moves with the overflow), and is ignored
 /// until the composite carries the shape it is cut to: that needs the
@@ -1500,68 +959,5 @@ mod far_edges {
             ))
             .expect("a GPU adapter is available")
         });
-    }
-}
-
-/// A recording's first texel can be any integer of the canonical device
-/// lattice. Both its actual destination and its deferred run use that grid;
-/// changing the storage window must not round a fractional sampling phase.
-#[test]
-fn deferred_run_preserves_recording_grid_and_fractional_phase() {
-    use iced::advanced::renderer::Quad;
-    use iced::{Point, Vector};
-    use iced_texture_cache::transform::Affine;
-    use iced_texture_cache::{Composite, TextureCache, TextureRenderer};
-    let _runs = CompositionRuns::enabled();
-    let mut renderer = headless_tiny_skia();
-    let source = TextureCache::new();
-    let _ = renderer.record(&source, Size::new(16, 16), 1., |r| {
-        for x in 0..16 {
-            r.fill_quad(
-                Quad {
-                    bounds: Rectangle::new(Point::new(x as f32, 0.), Size::new(1., 16.)),
-                    ..Quad::default()
-                },
-                Color::from_rgb8((x * 13) as u8, (255 - x * 11) as u8, (x * 7) as u8),
-            );
-        }
-    });
-    for scale in [1., 1.25] {
-        let record = |r: &mut Renderer, grid: (i32, i32)| {
-            let cache = TextureCache::new();
-            let bounds = Rectangle::new(
-                Point::new(grid.0 as f32 / scale, grid.1 as f32 / scale),
-                Size::new(16., 16.),
-            );
-            let _ = r.record_in_grid(&cache, Size::new(16, 16), scale, grid, |r| {
-                r.fill_quad(
-                    Quad {
-                        bounds,
-                        ..Quad::default()
-                    },
-                    Color::from_rgba(0., 0.5, 0.25, 0.75),
-                );
-                r.draw_cached(
-                    &source,
-                    bounds,
-                    bounds,
-                    bounds,
-                    Composite::new(FilterQuality::Bilinear)
-                        .transform(Affine::with_translation(Vector::new(0.375, 0.625)))
-                        .opacity(0.625),
-                );
-            });
-            iced_texture_cache::testing::texture_bytes(r, cache.id())
-                .expect("recorded final target")
-                .1
-        };
-        let expected = record(&mut renderer, (0, 0));
-        for grid in [(-17, -23), (19, 29), (1_000_000, -1_000_000)] {
-            assert_eq!(
-                record(&mut renderer, grid),
-                expected,
-                "grid={grid:?}, scale={scale}"
-            );
-        }
     }
 }

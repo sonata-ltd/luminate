@@ -126,7 +126,7 @@ mod tests {
     use crate::{Curve, Motion, key};
 
     /// Seconds until a track under `curve` covers 99 % of a 0 → 100 move.
-    fn arrival(curve: Curve) -> f32 {
+    fn arrival(curve: &Curve) -> f32 {
         let m = Motion::new();
         let k = key!();
         let mut clock = FrameClock::new(&m);
@@ -160,7 +160,7 @@ mod tests {
             ("sharp::QUICK", sharp::QUICK, 0.138_230),
             ("sharp::STRUCTURAL", sharp::STRUCTURAL, 0.282_743),
         ] {
-            let arrived = arrival(curve);
+            let arrived = arrival(&curve);
             assert!(
                 (arrived - duration).abs() <= duration * 0.15,
                 "{name}: duration {duration} s, arrived at {arrived} s"
@@ -183,7 +183,7 @@ mod tests {
             ("STRUCTURAL", sharp::STRUCTURAL, 0.45),
         ] {
             let expected = 6.638 / (10.0 / former);
-            let arrived = arrival(curve);
+            let arrived = arrival(&curve);
             assert!(
                 (arrived - expected).abs() <= 2.0 * FRAME.as_secs_f32(),
                 "sharp::{name}: expected the former {expected} s, got {arrived} s"
@@ -198,7 +198,7 @@ mod tests {
             ("QUICK", QUICK, sharp::QUICK),
             ("STRUCTURAL", STRUCTURAL, sharp::STRUCTURAL),
         ] {
-            let (slow, fast) = (arrival(shipped), arrival(brisk));
+            let (slow, fast) = (arrival(&shipped), arrival(&brisk));
             assert!(fast < slow, "{name}: {fast} s is not brisker than {slow} s");
         }
     }

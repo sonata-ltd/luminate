@@ -43,8 +43,8 @@ use iced_core::{
 };
 use iced_graphics::mesh;
 
+use crate::glass_graph::{AuthoredRunScope, ScopeOccurrence, StockScope};
 use crate::renderer::FrameEnd;
-use crate::runs::{AuthoredRunScope, ScopeOccurrence, StockScope};
 
 thread_local! {
     /// `testing::stock_software_frames`; on by default when the
@@ -61,8 +61,76 @@ pub(crate) fn stock() -> bool {
 }
 
 /// See [`stock`].
+#[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn set_stock(on: bool) {
     STOCK.with(|stock| stock.set(on));
+}
+
+/// Clamps `bounds` into finite `[-max_coord, max_coord]` coordinates, returning
+/// `None` for empty or NaN rectangles so `raster_damage` never panics on
+/// `Rectangle::INFINITE` or extreme coordinates.
+fn clamp_finite_bounds(bounds: Rectangle, max_coord: f32) -> Option<Rectangle> {
+    if bounds.x.is_nan()
+        || bounds.y.is_nan()
+        || bounds.width.is_nan()
+        || bounds.height.is_nan()
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+    {
+        return None;
+    }
+    let clamp_axis = |origin: f32, extent: f32| -> (f32, f32) {
+        let start = origin.clamp(-max_coord, max_coord);
+        let end = if extent.is_infinite() && extent.is_sign_positive() {
+            max_coord
+        } else {
+            #[allow(clippy::cast_possible_truncation)] // clamped inside f32 range
+            {
+                (f64::from(origin) + f64::from(extent))
+                    .clamp(f64::from(-max_coord), f64::from(max_coord)) as f32
+            }
+        };
+        (start, (end - start).max(0.0))
+    };
+    let (x, width) = clamp_axis(bounds.x, bounds.width);
+    let (y, height) = clamp_axis(bounds.y, bounds.height);
+    (width > 0.0 && height > 0.0).then_some(Rectangle {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Outward-rounds `damage` and falls back to `base` if multiplying by
+/// `safe_scale` would leave finite device coordinates.
+fn round_damage_outward(damage: Rectangle, base: Rectangle, safe_scale: f32) -> Rectangle {
+    let left = damage.x.next_down();
+    let top = damage.y.next_down();
+    let right = (damage.x + damage.width).next_up();
+    let bottom = (damage.y + damage.height).next_up();
+    let rounded = Rectangle {
+        x: left,
+        y: top,
+        width: (right - left).next_up(),
+        height: (bottom - top).next_up(),
+    };
+    let physical = rounded * safe_scale;
+    if [
+        physical.x,
+        physical.y,
+        physical.width,
+        physical.height,
+        physical.x + physical.width,
+        physical.y + physical.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        rounded
+    } else {
+        base
+    }
 }
 
 /// The physical destination clips writes; it is not an authored clip. Stock
@@ -74,22 +142,39 @@ pub(crate) fn raster_damage(
     renderer: &mut iced_tiny_skia::Renderer,
     viewport: &iced_graphics::Viewport,
 ) -> Rectangle {
-    let mut damage = Rectangle::with_size(viewport.logical_size());
+    let scale = viewport.scale_factor();
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // Keep logical coordinates safely within `i32` device coordinates even
+    // after multiplying by `scale_factor` and outward rounding, while still
+    // covering coarse tiles (`safe_scale < 1`) whose logical extent is large.
+    #[allow(clippy::cast_possible_truncation)] // clamped inside f32::MAX / 8.0
+    let max_coord =
+        (f64::from(i32::MAX / 4) / f64::from(safe_scale)).min(f64::from(f32::MAX / 8.0)) as f32;
+
+    let logical = viewport.logical_size();
+    let base = clamp_finite_bounds(Rectangle::with_size(logical), max_coord).unwrap_or_else(|| {
+        Rectangle::with_size(Size::new(
+            if logical.width.is_finite() && logical.width > 0.0 {
+                logical.width.min(max_coord)
+            } else {
+                1.0
+            },
+            if logical.height.is_finite() && logical.height > 0.0 {
+                logical.height.min(max_coord)
+            } else {
+                1.0
+            },
+        ))
+    });
+    let mut damage = base;
     let mut include = |bounds: Rectangle| {
-        assert!(
-            [
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                bounds.x + bounds.width,
-                bounds.y + bounds.height
-            ]
-            .into_iter()
-            .all(f32::is_finite),
-            "software recording support exceeds finite raster coordinates"
-        );
-        damage = damage.union(&bounds);
+        if let Some(finite) = clamp_finite_bounds(bounds, max_coord) {
+            damage = damage.union(&finite);
+        }
     };
     for layer in renderer.layers() {
         for (quad, _) in &layer.quads {
@@ -149,31 +234,7 @@ pub(crate) fn raster_damage(
     }
     // Outward rounding also covers division/multiplication by the viewport
     // scale in stock draw. This is a containing damage bound, not geometry.
-    let left = damage.x.next_down();
-    let top = damage.y.next_down();
-    let right = (damage.x + damage.width).next_up();
-    let bottom = (damage.y + damage.height).next_up();
-    let damage = Rectangle {
-        x: left,
-        y: top,
-        width: (right - left).next_up(),
-        height: (bottom - top).next_up(),
-    };
-    let physical = damage * viewport.scale_factor();
-    assert!(
-        [
-            physical.x,
-            physical.y,
-            physical.width,
-            physical.height,
-            physical.x + physical.width,
-            physical.y + physical.height
-        ]
-        .into_iter()
-        .all(f32::is_finite),
-        "software recording support exceeds finite device coordinates"
-    );
-    damage
+    round_damage_outward(damage, base, safe_scale)
 }
 
 /// Stock iced's premultiplied BGRA raster and RGBA readback, with the same
@@ -392,8 +453,9 @@ enum Shadowed {
 /// `iced_tiny_skia::Renderer` behind a frame held until it ends: see the
 /// module documentation. Public only as the software half's backend (in
 /// its associated types); not nameable outside the crate.
+#[derive(Default)]
 pub struct TapeRenderer {
-    real: iced_tiny_skia::Renderer,
+    real: Option<iced_tiny_skia::Renderer>,
     tape: Tape,
     /// Shadow images by what they depend on: the ones handed over in the
     /// last frame and in this one, so a shadow that did not change keeps its
@@ -411,11 +473,17 @@ impl std::fmt::Debug for TapeRenderer {
 impl TapeRenderer {
     pub(crate) fn new(real: iced_tiny_skia::Renderer) -> Self {
         Self {
-            real,
+            real: Some(real),
             tape: Tape::new(),
             shadows: HashMap::new(),
             shadows_now: HashMap::new(),
         }
+    }
+
+    fn real_ref(&self) -> &iced_tiny_skia::Renderer {
+        self.real
+            .as_ref()
+            .expect("TapeRenderer has an active software backend")
     }
 }
 
@@ -429,7 +497,9 @@ impl TapeRenderer {
     /// The renderer the frame was handed to: what a present or a screenshot
     /// draws. Holds the last frame handed over.
     pub(crate) fn real(&mut self) -> &mut iced_tiny_skia::Renderer {
-        &mut self.real
+        self.real
+            .as_mut()
+            .expect("TapeRenderer has an active software backend")
     }
 
     fn rest(&mut self, op: Op) {
@@ -507,8 +577,11 @@ impl TapeRenderer {
         resolve: &mut impl FnMut(u64, &[u8], ResolveHistory) -> ResolvedImages,
     ) {
         let start = std::time::Instant::now();
-        let trace_root_history =
-            std::env::var_os("LUMINATE_TRACE_AUTHORED_STOCK_HISTORY").is_some();
+        let trace_root_history = {
+            static TRACE_AUTHORED_HISTORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE_AUTHORED_HISTORY
+                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_AUTHORED_STOCK_HISTORY").is_some())
+        };
         let held = self.tape.layers.len();
         if trace_root_history {
             eprintln!("authored-root tape target={physical:?} scale={scale_factor} layers={held}");
@@ -519,7 +592,7 @@ impl TapeRenderer {
 
         let root = tape.root;
         if let Some(root) = root {
-            renderer::Renderer::reset(&mut self.real, root);
+            renderer::Renderer::reset(self.real(), root);
         }
         let mut handed = Handed {
             pushed: Vec::new(),
@@ -598,9 +671,9 @@ impl TapeRenderer {
                         );
                         replay.handed.close(replay.renderer);
                     }
-                    handed.open(&mut self.real, bounds);
-                    image::Renderer::draw_image(&mut self.real, image, image_bounds, image_bounds);
-                    handed.close(&mut self.real);
+                    handed.open(self.real(), bounds);
+                    image::Renderer::draw_image(self.real(), image, image_bounds, image_bounds);
+                    handed.close(self.real());
                 }
                 let ops = if run == last { rest.take() } else { None };
                 if quads.is_empty() && ops.as_ref().is_none_or(Vec::is_empty) {
@@ -609,7 +682,7 @@ impl TapeRenderer {
                 // The root's first run is drawn into the root itself.
                 let own = index != 0 || run != 0;
                 if own {
-                    handed.open(&mut self.real, bounds);
+                    handed.open(self.real(), bounds);
                 }
                 let mut replay_layer =
                     own && replay.as_ref().is_some_and(|track| track.current.is_some());
@@ -621,7 +694,7 @@ impl TapeRenderer {
                         replay.handed.under(replay.renderer, state);
                         renderer::Renderer::fill_quad(replay.renderer, quad, background);
                     }
-                    handed.under(&mut self.real, state);
+                    handed.under(self.real(), state);
                     if trace_root_history {
                         eprintln!(
                             "authored-root tape native layer={index} quad={:?} background={background:?} transform={:?}",
@@ -629,7 +702,7 @@ impl TapeRenderer {
                             Tape::composed(&tape.states[state]),
                         );
                     }
-                    renderer::Renderer::fill_quad(&mut self.real, quad, background);
+                    renderer::Renderer::fill_quad(self.real(), quad, background);
                 }
                 for (op, state, _) in ops.into_iter().flatten() {
                     if let Op::DeferredSegment(token) = op {
@@ -640,12 +713,8 @@ impl TapeRenderer {
                             );
                             continue;
                         };
-                        let prefix = screenshot_canonical(
-                            &mut self.real,
-                            physical,
-                            scale_factor,
-                            background,
-                        );
+                        let prefix =
+                            screenshot_canonical(self.real(), physical, scale_factor, background);
                         if trace_root_history && physical.width >= 88 && physical.height > 30 {
                             let at = |x: usize| {
                                 let start = (30 * physical.width as usize + x) * 4;
@@ -695,9 +764,9 @@ impl TapeRenderer {
                         // layer before later iced operations. The handle's
                         // straight bytes are chosen to premultiply back to
                         // the exact target bytes.
-                        seed(&mut self.real, &mut handed, root, resolved.actual);
+                        seed(self.real(), &mut handed, root, resolved.actual);
                         if own {
-                            handed.open(&mut self.real, bounds);
+                            handed.open(self.real(), bounds);
                         }
                         continue;
                     }
@@ -706,20 +775,20 @@ impl TapeRenderer {
                             clone_stock(&op).expect("an admitted native operation is replayable");
                         replay.handed.draw(replay.renderer, state, copy);
                     }
-                    handed.draw(&mut self.real, state, op);
+                    handed.draw(self.real(), state, op);
                 }
                 if own {
-                    handed.close(&mut self.real);
+                    handed.close(self.real());
                 }
                 if replay_layer && let Some(replay) = &mut replay {
                     replay.handed.close(replay.renderer);
                 }
             }
         }
-        handed.under_identity(&mut self.real);
+        handed.under_identity(self.real());
         log::trace!(
             "software frame handed over: layers={held} handed={} shadows={} us={}",
-            self.real.layers().len(),
+            self.real().layers().len(),
             self.shadows_now
                 .values()
                 .filter(|shadowed| matches!(shadowed, Shadowed::Image(_)))
@@ -940,6 +1009,7 @@ impl FrameEnd for TapeRenderer {
     fn into_ended(mut self, scale_factor: f32) -> iced_tiny_skia::Renderer {
         self.end_frame(scale_factor);
         self.real
+            .expect("TapeRenderer has an active software backend")
     }
 }
 
@@ -1034,7 +1104,7 @@ impl renderer::Renderer for TapeRenderer {
         handle: &image::Handle,
         callback: impl FnOnce(Result<image::Allocation, image::Error>) + Send + 'static,
     ) {
-        self.real.allocate_image(handle, callback);
+        self.real().allocate_image(handle, callback);
     }
 }
 
@@ -1053,11 +1123,11 @@ impl text::Renderer for TapeRenderer {
     const ICED_LOGO: char = <iced_tiny_skia::Renderer as text::Renderer>::ICED_LOGO;
 
     fn default_font(&self) -> Self::Font {
-        self.real.default_font()
+        self.real_ref().default_font()
     }
 
     fn default_size(&self) -> Pixels {
-        self.real.default_size()
+        self.real_ref().default_size()
     }
 
     fn fill_paragraph(
@@ -1123,7 +1193,7 @@ impl mesh::Renderer for TapeRenderer {
 #[cfg(feature = "svg")]
 impl iced_core::svg::Renderer for TapeRenderer {
     fn measure_svg(&self, handle: &iced_core::svg::Handle) -> Size<u32> {
-        self.real.measure_svg(handle)
+        self.real_ref().measure_svg(handle)
     }
 
     fn draw_svg(&mut self, svg: iced_core::Svg, bounds: Rectangle, clip_bounds: Rectangle) {
@@ -1136,7 +1206,7 @@ impl iced_graphics::geometry::Renderer for TapeRenderer {
     type Frame = <iced_tiny_skia::Renderer as iced_graphics::geometry::Renderer>::Frame;
 
     fn new_frame(&self, bounds: Rectangle) -> Self::Frame {
-        self.real.new_frame(bounds)
+        self.real_ref().new_frame(bounds)
     }
 
     fn draw_geometry(&mut self, geometry: Self::Geometry) {
@@ -1148,11 +1218,11 @@ impl image::Renderer for TapeRenderer {
     type Handle = image::Handle;
 
     fn load_image(&self, handle: &Self::Handle) -> Result<image::Allocation, image::Error> {
-        self.real.load_image(handle)
+        self.real_ref().load_image(handle)
     }
 
     fn measure_image(&self, handle: &Self::Handle) -> Option<Size<u32>> {
-        self.real.measure_image(handle)
+        self.real_ref().measure_image(handle)
     }
 
     fn draw_image(
@@ -1177,7 +1247,7 @@ impl Headless for TapeRenderer {
     }
 
     fn name(&self) -> String {
-        Headless::name(&self.real)
+        Headless::name(self.real_ref())
     }
 
     fn screenshot(
@@ -1187,7 +1257,7 @@ impl Headless for TapeRenderer {
         background_color: Color,
     ) -> Vec<u8> {
         self.end_frame(scale_factor);
-        screenshot_canonical(&mut self.real, size, scale_factor, background_color)
+        screenshot_canonical(self.real(), size, scale_factor, background_color)
     }
 }
 
@@ -1219,6 +1289,69 @@ impl ShadowRaster {
     }
 }
 
+struct ShadowRegion {
+    origin: (i32, i32),
+    end: (i32, i32),
+    size: (u32, u32),
+    byte_len: usize,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn shadow_pixel_region(
+    physical_bounds: Rectangle,
+    shadow_bounds: Rectangle,
+) -> Option<ShadowRegion> {
+    if ![
+        physical_bounds.x,
+        physical_bounds.y,
+        physical_bounds.width,
+        physical_bounds.height,
+        shadow_bounds.x,
+        shadow_bounds.y,
+        shadow_bounds.width,
+        shadow_bounds.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+        || shadow_bounds.width <= 0.0
+        || shadow_bounds.height <= 0.0
+    {
+        return None;
+    }
+    let x_f = f64::from(shadow_bounds.x).trunc();
+    let y_f = f64::from(shadow_bounds.y).trunc();
+    let w_f = f64::from(shadow_bounds.width).trunc();
+    let h_f = f64::from(shadow_bounds.height).trunc();
+    if x_f < f64::from(i32::MIN)
+        || x_f > f64::from(i32::MAX)
+        || y_f < f64::from(i32::MIN)
+        || y_f > f64::from(i32::MAX)
+        || w_f < 1.0
+        || h_f < 1.0
+        || w_f > f64::from(crate::record::CPU_MAX_DIMENSION)
+        || h_f > f64::from(crate::record::CPU_MAX_DIMENSION)
+    {
+        return None;
+    }
+    let (x, y, width, height) = (x_f as i32, y_f as i32, w_f as u32, h_f as u32);
+    if !crate::record::fits_cpu(Size::new(width, height)) {
+        return None;
+    }
+    let x_end = x.checked_add(i32::try_from(width).ok()?)?;
+    let y_end = y.checked_add(i32::try_from(height).ok()?)?;
+    let byte_len = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    let _ = tiny_skia::IntSize::from_wh(width, height)?;
+    Some(ShadowRegion {
+        origin: (x, y),
+        end: (x_end, y_end),
+        size: (width, height),
+        byte_len,
+    })
+}
+
 /// See [`ShadowRaster`]; `quad.bounds` as `iced_tiny_skia` stores them
 /// (logical, after the layer's transformation). `None` when iced paints
 /// nothing.
@@ -1229,6 +1362,9 @@ impl ShadowRaster {
     clippy::cast_precision_loss
 )] // iced's own casts, kept as they are
 pub(crate) fn shadow_raster(quad: Quad, scale_factor: f32) -> Option<ShadowRaster> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
     let transformation = Transformation::scale(scale_factor);
     let physical_bounds = quad.bounds * transformation;
 
@@ -1251,26 +1387,20 @@ pub(crate) fn shadow_raster(quad: Quad, scale_factor: f32) -> Option<ShadowRaste
         width: quad.bounds.width + shadow.blur_radius * 2.0,
         height: quad.bounds.height + shadow.blur_radius * 2.0,
     } * transformation;
+    let region = shadow_pixel_region(physical_bounds, shadow_bounds)?;
 
     let radii = fill_border_radius
         .into_iter()
         .map(|radius| radius * transformation.scale_factor())
         .collect::<Vec<_>>();
-    let (x, y, width, height) = (
-        shadow_bounds.x as u32,
-        shadow_bounds.y as u32,
-        shadow_bounds.width as u32,
-        shadow_bounds.height as u32,
-    );
     let half_width = physical_bounds.width / 2.0;
     let half_height = physical_bounds.height / 2.0;
     let size = tiny_skia::Size::from_wh(half_width, half_height)?;
-    let _ = tiny_skia::IntSize::from_wh(width, height)?;
     let color = into_color(shadow.color)?;
 
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for py in y..y + height {
-        for px in x..x + width {
+    let mut rgba = Vec::with_capacity(region.byte_len);
+    for py in region.origin.1..region.end.1 {
+        for px in region.origin.0..region.end.0 {
             let (px, py) = (px as f32, py as f32);
             let shadow_distance = rounded_box_sdf(
                 Vector::new(
@@ -1302,8 +1432,8 @@ pub(crate) fn shadow_raster(quad: Quad, scale_factor: f32) -> Option<ShadowRaste
     }
 
     Some(ShadowRaster {
-        origin: (x as i32, y as i32),
-        size: (width, height),
+        origin: region.origin,
+        size: region.size,
         rgba,
     })
 }
@@ -1399,18 +1529,31 @@ fn exact_axis(origin: i32, texels: u32, scale_factor: f32) -> Option<(f32, f32)>
         if scale_factor * texel != 1.0 {
             continue;
         }
-        // A position whose quotient is at least `origin` and truncates to
-        // it, from the nearest one up.
-        let mut position = (f64::from(origin) * f64::from(texel)) as f32;
-        for _ in 0..STEPS {
+        // `f32 as i32` truncates toward zero, so valid quotients lie in
+        // `[origin, origin + 1)` when `origin >= 0` and in
+        // `(origin - 1, origin]` when `origin < 0`. Search outward from the
+        // nearest `f32` position, trying the away-from-zero direction first.
+        let base = (f64::from(origin) * f64::from(texel)) as f32;
+        let prefer = if origin < 0 { -1 } else { 1 };
+        for step in 0..=2 * STEPS {
+            let delta = if step == 0 {
+                0
+            } else if step % 2 == 1 {
+                prefer * ((step + 1) / 2)
+            } else {
+                -prefer * (step / 2)
+            };
+            let Some(position) = nudge(base, delta) else {
+                continue;
+            };
             let drawn = position / texel;
-            if drawn >= origin as f32 {
-                if drawn as i32 == origin {
-                    return Some((position, extent));
-                }
-                break;
+            if drawn.is_finite()
+                && drawn >= i32::MIN as f32
+                && drawn < 2_147_483_648.0_f32
+                && drawn as i32 == origin
+            {
+                return Some((position, extent));
             }
-            position = nudge(position, 1)?;
         }
     }
     None
@@ -1482,7 +1625,7 @@ mod tests {
             Vec::new()
         });
         assert_eq!(observed.as_deref(), Some(expected.as_slice()));
-        let result = Headless::screenshot(&mut marked.real, Size::new(1, 1), 1.0, background);
+        let result = Headless::screenshot(marked.real(), Size::new(1, 1), 1.0, background);
         assert_eq!(
             result, expected,
             "an empty deferred segment preserves its prefix"
@@ -1536,7 +1679,7 @@ mod tests {
                 clip: bounds,
             }]
         });
-        let result = Headless::screenshot(&mut renderer.real, physical, scale, Color::TRANSPARENT);
+        let result = Headless::screenshot(renderer.real(), physical, scale, Color::TRANSPARENT);
         let at = (15 * physical.width as usize + 55) * 4;
         // `Headless::screenshot` exposes the target's premultiplied bytes.
         assert_eq!(&result[at..at + 4], &[3, 0, 0, 4]);
@@ -1592,5 +1735,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_axis_succeeds_for_negative_origins() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            for origin in [-1_i32, -17, -1000] {
+                for size in [1_u32, 17, 64, 257] {
+                    assert!(
+                        lands((origin, origin), (size, size), scale),
+                        "negative origin {origin}, size {size}, scale {scale} must land exactly"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_raster_and_raster_damage_handle_infinite_huge_and_negative_bounds() {
+        use super::{raster_damage, shadow_raster};
+        use iced_core::{Point, Shadow, Vector};
+
+        let shadow = Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            offset: Vector::ZERO,
+            blur_radius: 10.0,
+        };
+        // Infinite and huge bounds must return `None` without panicking or OOMing.
+        assert!(
+            shadow_raster(
+                Quad {
+                    bounds: Rectangle::INFINITE,
+                    shadow,
+                    ..Quad::default()
+                },
+                1.0
+            )
+            .is_none()
+        );
+        assert!(
+            shadow_raster(
+                Quad {
+                    bounds: Rectangle::new(Point::ORIGIN, Size::new(1e7, 1e7)),
+                    shadow,
+                    ..Quad::default()
+                },
+                1.0
+            )
+            .is_none()
+        );
+        // Negative shadow origins must remain signed rather than saturating to 0.
+        let negative = shadow_raster(
+            Quad {
+                bounds: Rectangle::new(Point::new(0.0, 0.0), Size::new(20.0, 20.0)),
+                shadow,
+                ..Quad::default()
+            },
+            1.0,
+        )
+        .expect("bounded negative-origin shadow rasterises");
+        assert_eq!(negative.origin, (-10, -10));
+        assert_eq!(negative.size, (40, 40));
+
+        // `raster_damage` must clamp/reject non-finite & huge bounds without panicking.
+        let mut renderer =
+            iced_tiny_skia::Renderer::new(iced_core::Font::DEFAULT, iced_core::Pixels(16.0));
+        let viewport = iced_graphics::Viewport::with_physical_size(Size::new(64, 64), 2.0);
+        renderer::Renderer::reset(&mut renderer, Rectangle::with_size(Size::new(32.0, 32.0)));
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            Quad {
+                bounds: Rectangle::INFINITE,
+                ..Quad::default()
+            },
+            Background::Color(Color::BLACK),
+        );
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            Quad {
+                bounds: Rectangle::new(Point::new(-1e30, -1e30), Size::new(2e30, 2e30)),
+                ..Quad::default()
+            },
+            Background::Color(Color::WHITE),
+        );
+        let damage = raster_damage(&mut renderer, &viewport);
+        let physical = damage * viewport.scale_factor();
+        assert!(
+            [
+                damage.x,
+                damage.y,
+                damage.width,
+                damage.height,
+                physical.x,
+                physical.y,
+                physical.width,
+                physical.height,
+                physical.x + physical.width,
+                physical.y + physical.height,
+            ]
+            .into_iter()
+            .all(f32::is_finite),
+            "raster_damage must stay finite: {damage:?}"
+        );
     }
 }

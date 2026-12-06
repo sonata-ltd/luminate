@@ -10,6 +10,7 @@ categories = ["gui"]
 license = "LGPL-2.1-or-later AND OFL-1.1"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -27,6 +28,7 @@ iced = { workspace = true, features = ["svg"] }
 iced_animate.workspace = true
 iced_texture_cache = { workspace = true, features = ["svg"] }
 iced_page_router.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 # `selector` for `iced_test::Simulator::find`/`click`, `canvas` for the
@@ -34,8 +36,8 @@ iced_page_router.workspace = true
 # from this crate's own defaults.
 iced = { workspace = true, features = ["selector", "canvas"] }
 # The renderers the example runs on implement the canvas geometry traits only
-# with this crate's `canvas`.
-iced_texture_cache = { workspace = true, features = ["canvas"] }
+# with this crate's `canvas`; tests and examples also opt into `internal-testing`.
+iced_texture_cache = { workspace = true, features = ["canvas", "internal-testing"] }
 # The overview's motion and SVG toolset pages draw with `animate::widget::path`.
 iced_animate = { workspace = true, features = ["geometry", "svg-path"] }
 iced_test.workspace = true
@@ -62,7 +64,6 @@ default = [
     "linux-theme-detection",
     "x11",
     "wayland",
-    "tokio",
 ]
 # Embeds InterVariable.ttf and InterVariable-Italic.ttf (1.8 MB together) and
 # exposes `theme::typography::{FONT_INTER, FONT_INTER_ITALIC}`. Off,
@@ -71,8 +72,7 @@ default = [
 bundled-font = []
 # Pass-throughs to `iced` and, where the feature exists there, to
 # `iced_texture_cache`, so `default-features = false` here keeps control of
-# every backend and platform feature. iced's `web-colors` is never enabled:
-# colour is gamma-correct linear only.
+# every backend and platform feature.
 wgpu = ["iced/wgpu", "iced_texture_cache/wgpu"]
 tiny-skia = ["iced/tiny-skia", "iced_texture_cache/tiny-skia"]
 crisp = ["iced/crisp", "iced_texture_cache/crisp"]
@@ -80,8 +80,6 @@ thread-pool = ["iced/thread-pool"]
 linux-theme-detection = ["iced/linux-theme-detection"]
 x11 = ["iced/x11", "iced_texture_cache/x11"]
 wayland = ["iced/wayland", "iced_texture_cache/wayland"]
-# Always enabled through `[dependencies]`; listed so it can be named.
-svg = ["iced/svg", "iced_texture_cache/svg"]
 image = ["iced/image", "iced_texture_cache/image"]
 canvas = ["iced/canvas", "iced_texture_cache/canvas", "iced_animate/geometry", "iced_animate/svg-path"]
 # Hot reloading of the iced application (`iced/hot`).

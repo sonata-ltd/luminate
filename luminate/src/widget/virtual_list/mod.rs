@@ -26,6 +26,44 @@ use crate::{Element, Renderer, Theme};
 /// The first layout comes before the first `update`, when the visible range is unknown.
 const INITIAL_ROWS: usize = 32;
 
+/// Upper bound on overscan in logical pixels, preventing unbounded materialization.
+const MAX_OVERSCAN: f32 = 4_096.0;
+
+fn sanitize_item_height(height: f32) -> f32 {
+    if height.is_finite() {
+        height.max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_padding(padding: Padding) -> Padding {
+    Padding {
+        top: sanitize_non_negative(padding.top),
+        right: sanitize_non_negative(padding.right),
+        bottom: sanitize_non_negative(padding.bottom),
+        left: sanitize_non_negative(padding.left),
+    }
+}
+
+fn sanitize_overscan(pixels: f32) -> f32 {
+    if pixels.is_finite() {
+        pixels.clamp(0.0, MAX_OVERSCAN)
+    } else if pixels.is_infinite() && pixels.is_sign_positive() {
+        MAX_OVERSCAN
+    } else {
+        0.0
+    }
+}
+
 /// A vertical list of equal-height items that builds only the visible ones.
 pub struct VirtualList<'a, Message> {
     count: usize,
@@ -39,14 +77,15 @@ pub struct VirtualList<'a, Message> {
 }
 
 struct Built<'a, Message> {
-    key: u64,
+    key: (u64, usize),
     element: Element<'a, Message>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     wanted: Option<Range<usize>>,
-    trees: HashMap<u64, Tree>,
+    trees: HashMap<(u64, usize), Tree>,
+    warned_duplicate_keys: bool,
 }
 
 impl<'a, Message> VirtualList<'a, Message> {
@@ -59,7 +98,7 @@ impl<'a, Message> VirtualList<'a, Message> {
     ) -> Self {
         Self {
             count,
-            item_height: item_height.max(1.0),
+            item_height: sanitize_item_height(item_height),
             padding: Padding::default(),
             overscan: None,
             width: Length::Fill,
@@ -72,7 +111,7 @@ impl<'a, Message> VirtualList<'a, Message> {
     /// Padding of the list.
     #[must_use]
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
-        self.padding = padding.into();
+        self.padding = sanitize_padding(padding.into());
         self
     }
 
@@ -84,9 +123,10 @@ impl<'a, Message> VirtualList<'a, Message> {
     }
 
     /// Extra pixels built above and below the visible area. Defaults to half of its height.
+    /// Clamped to a finite bounded range (`0.0..=4096.0`); `NaN` and negative values become `0.0`.
     #[must_use]
     pub fn overscan(mut self, pixels: f32) -> Self {
-        self.overscan = Some(pixels.max(0.0));
+        self.overscan = Some(sanitize_overscan(pixels));
         self
     }
 
@@ -102,13 +142,14 @@ impl<'a, Message> VirtualList<'a, Message> {
     }
 
     fn rows_between(&self, top: f32, bottom: f32) -> Range<usize> {
-        let first = ((top - self.padding.top) / self.item_height)
-            .floor()
-            .max(0.0) as usize;
-        let last = (((bottom - self.padding.top) / self.item_height)
-            .ceil()
-            .max(0.0) as usize)
-            .min(self.count);
+        if !top.is_finite() || !bottom.is_finite() {
+            return 0..0;
+        }
+
+        let item_height = sanitize_item_height(self.item_height);
+        let first = ((top - self.padding.top) / item_height).floor().max(0.0) as usize;
+        let last =
+            (((bottom - self.padding.top) / item_height).ceil().max(0.0) as usize).min(self.count);
 
         first.min(last)..last
     }
@@ -146,22 +187,45 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let state = tree.state.downcast_mut::<State>();
 
         // `f32` holds integers exactly up to 2^24: about 500 thousand items of 32 px.
-        let padding = self.padding;
-        let full_height = self.count as f32 * self.item_height + padding.top + padding.bottom;
+        let padding = sanitize_padding(self.padding);
+        let item_height = sanitize_item_height(self.item_height);
+        let raw_full_height = self.count as f32 * item_height + padding.top + padding.bottom;
+        let full_height = if raw_full_height.is_finite() {
+            raw_full_height.max(0.0)
+        } else {
+            f32::MAX
+        };
         let size = limits.resolve(self.width, Length::Shrink, Size::new(0.0, full_height));
 
         let wanted = state.wanted.clone().unwrap_or(0..INITIAL_ROWS);
         let wanted = wanted.start.min(self.count)..wanted.end.min(self.count);
 
-        let item = Size::new(size.width - padding.right - padding.left, self.item_height);
+        let item_width =
+            (sanitize_non_negative(size.width) - padding.right - padding.left).max(0.0);
+        let item = Size::new(item_width, item_height);
         let item_limits = layout::Limits::new(item, item);
 
         self.built.clear();
         let mut nodes = Vec::with_capacity(wanted.len());
+        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(wanted.len());
 
         for index in wanted {
             let mut element = (self.view)(index);
-            let key = self.key_of(index);
+            let raw_key = self.key_of(index);
+            let occurrence = {
+                let count = seen.entry(raw_key).or_insert(0);
+                let current = *count;
+                *count += 1;
+                current
+            };
+            if occurrence > 0 && !state.warned_duplicate_keys {
+                state.warned_duplicate_keys = true;
+                log::warn!(
+                    "VirtualList received duplicate row key {raw_key}; \
+                     disambiguating by occurrence index"
+                );
+            }
+            let key = (raw_key, occurrence);
 
             let child = state
                 .trees
@@ -172,20 +236,14 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
             let node = element
                 .as_widget_mut()
                 .layout(child, renderer, &item_limits)
-                .move_to((padding.left, index as f32 * self.item_height + padding.top));
+                .move_to((padding.left, index as f32 * item_height + padding.top));
 
             nodes.push(node);
             self.built.push(Built { key, element });
         }
 
-        let alive: HashSet<u64> = self.built.iter().map(|built| built.key).collect();
+        let alive: HashSet<(u64, usize)> = self.built.iter().map(|built| built.key).collect();
         state.trees.retain(|key, _| alive.contains(key));
-
-        debug_assert_eq!(
-            alive.len(),
-            self.built.len(),
-            "VirtualList: row keys must be unique"
-        );
 
         layout::Node::with_children(size, nodes)
     }
@@ -204,9 +262,14 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
 
-        let top = viewport.y - bounds.y;
-        let bottom = top + viewport.height;
-        let overscan = self.overscan.unwrap_or(viewport.height / 2.0);
+        let viewport_height = sanitize_non_negative(viewport.height);
+        let top = if viewport.y.is_finite() && bounds.y.is_finite() {
+            viewport.y - bounds.y
+        } else {
+            0.0
+        };
+        let bottom = top + viewport_height;
+        let overscan = sanitize_overscan(self.overscan.unwrap_or(viewport_height / 2.0));
 
         let visible = self.rows_between(top, bottom);
         let built = state.wanted.clone().unwrap_or(0..0);
@@ -315,7 +378,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let state = tree.state.downcast_mut::<State>();
 
         // One `&mut` into a `HashMap` per item: split it into independent ones.
-        let mut trees: HashMap<u64, &'b mut Tree> = state
+        let mut trees: HashMap<(u64, usize), &'b mut Tree> = state
             .trees
             .iter_mut()
             .map(|(key, tree)| (*key, tree))

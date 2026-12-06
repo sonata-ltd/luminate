@@ -10,9 +10,8 @@ use iced_luminate::animate::values::LengthPercentage;
 use iced_luminate::descriptor::Button;
 use iced_luminate::iced::{Color, Degrees, Length};
 use iced_luminate::router::{Action, Page, Registry};
-use iced_luminate::stack;
-use iced_luminate::texture::{TextureCache, cached, gradient};
-use iced_luminate::widget::{column, container, pick_list, row, slider, text};
+use iced_luminate::texture::{TextureCache, gradient, layer};
+use iced_luminate::widget::{column, container, pick_list, row, slider, stack, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 /// An interpolation space a sample can be shown in.
@@ -169,7 +168,7 @@ impl Page for GradientPage {
                     sample("Repeating", fill(stripes).into()),
                     sample(
                         "Radial, inside cached",
-                        cached(self.cache.clone(), fill(radial)).into()
+                        layer(fill(radial)).cache(self.cache.clone()).into()
                     ),
                 ]
                 .spacing(16),

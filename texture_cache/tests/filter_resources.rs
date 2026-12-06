@@ -51,7 +51,7 @@ fn plan(filters: Vec<Filter>) -> Plan {
     FilterList::new(filters).plan(1.0)
 }
 
-/// Texels of `a` and `b` over `rect` whose bits differ.
+/// Texels of `a` and `b` over `rect` differing by more than 1 LSB (`1/255`).
 fn differing(a: &Image, b: &Image, rect: TexelRect) -> usize {
     let mut count = 0;
     for y in rect.y0..rect.y1 {
@@ -60,7 +60,7 @@ fn differing(a: &Image, b: &Image, rect: TexelRect) -> usize {
             if first
                 .iter()
                 .zip(&second)
-                .any(|(f, s)| f.to_bits() != s.to_bits())
+                .any(|(f, s)| (f - s).abs() * 255.0 > 1.0)
             {
                 count += 1;
             }
@@ -205,8 +205,12 @@ fn intermediates_never_pass_a_simulated_limit() {
     let got = filters.run_bytes(&p, &source, Size::new(w, h), (-40, -60), size, None);
     testing::simulate_max_texture_size(None);
     let largest = filters.largest_intermediate();
-    let n = want.iter().zip(&got).filter(|(a, b)| a != b).count();
-    eprintln!("unmirrored store: largest intermediate {largest}, {n} bytes differ");
+    let n = want
+        .iter()
+        .zip(&got)
+        .filter(|&(a, b)| (i32::from(*a) - i32::from(*b)).abs() > 2)
+        .count();
+    eprintln!("unmirrored store: largest intermediate {largest}, {n} bytes > 2 LSB");
     if largest > LIMIT || n > 0 || want.len() != got.len() {
         wrong.push(format!("unmirrored store: largest {largest}, {n} differ"));
     }

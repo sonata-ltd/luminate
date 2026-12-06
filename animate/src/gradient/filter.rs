@@ -20,9 +20,9 @@
 #![allow(clippy::many_single_char_names, clippy::manual_midpoint)]
 // `!(x > 0.0)` is meant throughout: true for a NaN, which `x <= 0.0` is not.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
-use super::color::Decoder;
 use super::field::Field;
 use super::resolve::{Resolved, Segment, sample_in};
+use crate::color::Decoder;
 
 /// The index of the last segment starting at or before `t`: at a position
 /// shared by several stops (zero-length segments), the colour is the last
@@ -691,9 +691,15 @@ fn filtered(resolved: &Resolved, s: f32, alpha: f32, beta: f32) -> [f32; 4] {
     // Reduce `s` into one period first: exact by periodicity, and it keeps
     // `f32` precision far from the line's origin.
     let s = if resolved.field.is_conic() {
-        s.rem_euclid(360.0)
+        let s = s.rem_euclid(360.0);
+        if s >= 360.0 { 0.0 } else { s }
     } else if let Some(period) = resolved.period {
-        period.first + (s - period.first).rem_euclid(period.length)
+        let s = period.first + (s - period.first).rem_euclid(period.length);
+        if resolved.segments.last().is_some_and(|last| s >= last.end) {
+            period.first
+        } else {
+            s
+        }
     } else {
         s
     };
@@ -1016,12 +1022,12 @@ fn folded(resolved: &Resolved, s: f32, a: f32, b: f32) -> [f32; 4] {
 }
 
 /// `atan2(y, x)` in radians, by the polynomial the shader shares
-/// ([`atan2_degrees`](super::color::atan2_degrees)), so the sectors of
+/// ([`atan2_degrees`](crate::color::atan2_degrees)), so the sectors of
 /// `radial_disk`'s areas are the same on both paths and accurate (WGSL's
 /// `atan2` may be off by 4 096 ULP; on a needle-thin footprint the areas
 /// are differences of such sectors).
 fn angle_of(y: f32, x: f32) -> f32 {
-    super::color::atan2_degrees(y, x) * 0.017_453_292
+    crate::color::atan2_degrees(y, x) * 0.017_453_292
 }
 
 /// Whether `t = |x|` (`x` relative to a radial centre, in the disk's
@@ -1150,7 +1156,8 @@ impl Resolved {
     /// `gradient_evidence` pixel (49, 5) of "conic from 20deg".)
     fn sample_unwrapped(&self, t: f32) -> [f32; 4] {
         if self.field.is_conic() {
-            self.sample(t.rem_euclid(360.0))
+            let t = t.rem_euclid(360.0);
+            self.sample(if t >= 360.0 { 0.0 } else { t })
         } else {
             self.sample(t)
         }
@@ -1247,8 +1254,10 @@ impl Resolved {
         };
         // The conic parameter: degrees clockwise from the top (y down),
         // from the gradient's start angle.
-        let angle =
-            |x: [f32; 2]| (super::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+        let angle = |x: [f32; 2]| {
+            let a = (crate::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+            if a >= 360.0 { 0.0 } else { a }
+        };
         // A piece across a whole period (or turn) is the minified regime:
         // integrated as one piece by the periodic sums, its jumps not cut.
         let whole_period =
@@ -1340,7 +1349,7 @@ impl Resolved {
                     let x = [a[0] + e[0] * l, a[1] + e[1] * l];
                     let mut d = angle(x) - u;
                     d -= 360.0 * ((d + 180.0) / 360.0).floor();
-                    let rate = big_k / (x[0] * x[0] + x[1] * x[1]) * super::color::DEGREES * span;
+                    let rate = big_k / (x[0] * x[0] + x[1] * x[1]) * crate::color::DEGREES * span;
                     (d, rate)
                 });
                 llo + span * f
@@ -1475,8 +1484,10 @@ impl Resolved {
         if sides.iter().all(|&v| v >= 0.0) || sides.iter().all(|&v| v <= 0.0) {
             return None;
         }
-        let angle =
-            |x: [f32; 2]| (super::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+        let angle = |x: [f32; 2]| {
+            let a = (crate::color::atan2_degrees(x[0], -x[1]) - from).rem_euclid(360.0);
+            if a >= 360.0 { 0.0 } else { a }
+        };
         let s = angle(rel);
         let unwrap = |a: f32| {
             let mut d = a - s;
@@ -1530,7 +1541,7 @@ impl Resolved {
                 let mut d = theta_of(x) - u;
                 d -= 360.0 * ((d + 180.0) / 360.0).floor();
                 let rate =
-                    cross(q, delta) / (q[0] * q[0] + q[1] * q[1]) * super::color::DEGREES * span;
+                    cross(q, delta) / (q[0] * q[0] + q[1] * q[1]) * crate::color::DEGREES * span;
                 (d, rate)
             });
             m0 + span * f
@@ -2149,12 +2160,16 @@ impl Resolved {
             return false;
         }
         let (s, end) = if self.field.is_conic() {
-            (s.rem_euclid(360.0), 360.0)
+            let s = s.rem_euclid(360.0);
+            (if s >= 360.0 { 0.0 } else { s }, 360.0)
         } else if let Some(period) = self.period {
-            (
-                period.first + (s - period.first).rem_euclid(period.length),
-                period.first + period.length,
-            )
+            let s = period.first + (s - period.first).rem_euclid(period.length);
+            let s = if self.segments.last().is_some_and(|last| s >= last.end) {
+                period.first
+            } else {
+                s
+            };
+            (s, period.first + period.length)
         } else {
             (s, f32::INFINITY)
         };

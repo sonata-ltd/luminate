@@ -248,7 +248,7 @@ pub enum SizeLayout {
     /// between. Both tracks are [`Tier::Layout`] (the box moves), and
     /// [`WeightLayout`] does not apply. A composited frame draws in a layer
     /// of its own, so a sibling drawn after the text in the same layer
-    /// renders beneath it; see `iced_texture_cache::Cached`.
+    /// renders beneath it; see `iced_texture_cache::Layer`.
     Composited,
 }
 
@@ -580,7 +580,7 @@ where
     /// it costs a redraw per frame and never a relayout ([`Tier::Paint`]),
     /// and a size or a weight animating underneath keeps animating.
     ///
-    /// Wrapping the text in an `iced_texture_cache::Cached` to fade it does
+    /// Wrapping the text in an `iced_texture_cache::Layer` to fade it does
     /// the same for less: the text is swapped for a texture for the length
     /// of the fade, recorded with its box snapped to the pixel grid and its
     /// glyphs off their sub-pixel phase, so it shifts by up to half a pixel

@@ -1,0 +1,474 @@
+//! A retained layer's [`Picture`], its [`VisualEffects`], [`IsolationScope`],
+//! [`Attachment`], and drawing [`Strategy`].
+//!
+//! [`VisualEffects`] is the single source of truth for effect capability
+//! queries (isolation scope, grouping, 3D flattening, live-draw eligibility,
+//! local ink/filter bounds outset, and local hit-test clipping) shared by
+//! [`Layer`](crate::Layer) and the retained scene graph.
+
+use iced_animate::filter::FilterList;
+use iced_animate::transform::Matrix3d;
+use iced_animate::transform::scene::BackfaceVisibility;
+use iced_core::{Point, Rectangle, Size, Transformation, border};
+
+use crate::effect::Backdrop;
+use crate::geometry::CompositeGeometry;
+use crate::record::Composite;
+use crate::warp::Warp;
+
+/// How a layer's visual effects isolate backdrop reads and compositing groups
+/// (CSS Filter Effects 2 §3 and Compositing & Blending 1 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum IsolationScope {
+    /// No isolation boundary: backdrop reads pass through to enclosing layers.
+    #[default]
+    None,
+    /// Establishes a backdrop root boundary without requiring an offscreen
+    /// group surface of its own (for example, a non-`none` identity CSS
+    /// `filter` such as `filter: invert(0)`).
+    PassiveRoot,
+    /// Requires an isolated compositing group / backdrop root driven by an
+    /// active visual effect (`opacity < 1`, non-identity `filter`,
+    /// `backdrop-filter`, live `warp`, active `morph`, and future blend/mask
+    /// effects).
+    EffectGroup,
+}
+
+/// Local-space logical-pixel outset painted outside a layer's layout box
+/// (e.g., CSS filter ink overflow and future box/text shadows).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct InkOutset {
+    /// Outset to the left (`-x`), in logical pixels (`>= 0`).
+    pub(crate) left: f32,
+    /// Outset above (`-y`), in logical pixels (`>= 0`).
+    pub(crate) top: f32,
+    /// Outset to the right (`+x`), in logical pixels (`>= 0`).
+    pub(crate) right: f32,
+    /// Outset below (`+y`), in logical pixels (`>= 0`).
+    pub(crate) bottom: f32,
+}
+
+impl InkOutset {
+    /// Zero outset on every side.
+    pub(crate) const ZERO: Self = Self {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+
+    /// Whether every side is zero.
+    pub(crate) fn is_zero(self) -> bool {
+        self.left <= 0.0 && self.top <= 0.0 && self.right <= 0.0 && self.bottom <= 0.0
+    }
+
+    /// Component-wise maximum of two outsets.
+    #[allow(dead_code)] // forward hook for Item 5 multi-shadow ink-bounds union
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// Expands `rect` outward by this outset in logical pixels.
+    pub(crate) fn expand_rect(self, rect: Rectangle) -> Rectangle {
+        if self.is_zero() {
+            return rect;
+        }
+        let left = self.left.max(0.0);
+        let top = self.top.max(0.0);
+        let right = self.right.max(0.0);
+        let bottom = self.bottom.max(0.0);
+        Rectangle {
+            x: rect.x - left,
+            y: rect.y - top,
+            width: rect.width + left + right,
+            height: rect.height + top + bottom,
+        }
+    }
+}
+
+/// Unified visual-effect configuration carried on a layer's [`Picture`].
+///
+/// Centralises all effect-driven capability queries so isolation, grouping,
+/// 3D flattening, live drawing, ink/filter bounds expansion, and local hit
+/// testing consult one authoritative model.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VisualEffects {
+    /// The CSS filter the layer and its members are drawn through, as one
+    /// picture, before it is composited (`draw_filtered`). A nonempty
+    /// identity list still bounds descendants' backdrop reads.
+    pub(crate) filter: FilterList,
+    /// Its CSS backdrop filter, if any: the list and how it reads.
+    pub(crate) backdrop: Option<(FilterList, Backdrop)>,
+    /// Rounded corners applied to the composited layer.
+    pub(crate) corners: border::Radius,
+    /// Non-affine warp applied when compositing.
+    pub(crate) warp: Warp,
+    /// Whether an active morph crop is applied this frame.
+    pub(crate) morph: bool,
+    /// Group opacity in `0.0..=1.0`.
+    pub(crate) opacity: f32,
+}
+
+impl Default for VisualEffects {
+    fn default() -> Self {
+        Self {
+            filter: FilterList::none(),
+            backdrop: None,
+            corners: border::Radius::default(),
+            warp: Warp::None,
+            morph: false,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl VisualEffects {
+    /// Whether `corners` round any corner at all.
+    pub(crate) fn has_corners(&self) -> bool {
+        <[f32; 4]>::from(self.corners)
+            .iter()
+            .any(|radius| *radius > 0.0)
+    }
+
+    /// The isolation scope established by these effects (CSS Filter Effects 2 §3).
+    ///
+    /// Opacity below one, a non-identity filter, any backdrop filter, a live
+    /// warp, or an active morph establishes an [`IsolationScope::EffectGroup`].
+    /// A non-`none` identity filter (e.g. `invert(0)`) establishes a
+    /// [`IsolationScope::PassiveRoot`]. Rounded corners do not establish a
+    /// backdrop root, matching CSS.
+    pub(crate) fn isolation_scope(&self) -> IsolationScope {
+        if self.opacity < 1.0
+            || !self.filter.is_identity()
+            || self.backdrop.is_some()
+            || self.warp.is_live()
+            || self.morph
+        {
+            IsolationScope::EffectGroup
+        } else if !self.filter.is_none() {
+            IsolationScope::PassiveRoot
+        } else {
+            IsolationScope::None
+        }
+    }
+
+    /// Whether these effects establish a backdrop root / isolation boundary.
+    pub(crate) fn requires_isolation(&self) -> bool {
+        self.isolation_scope() != IsolationScope::None
+    }
+
+    /// Whether these effects establish an active compositing effect backdrop
+    /// root (as opposed to a passive identity filter).
+    pub(crate) fn is_effect_backdrop_root(&self) -> bool {
+        self.isolation_scope() == IsolationScope::EffectGroup
+    }
+
+    /// Whether a grouping property requires this layer and its members to be
+    /// composited as one picture (`Layer::grouped`).
+    pub(crate) fn forces_grouped(&self) -> bool {
+        self.opacity < 1.0
+            || self.has_corners()
+            || self.warp.is_live()
+            || self.morph
+            || !self.filter.is_identity()
+    }
+
+    /// Whether these effects force `transform-style: preserve-3d` to a used
+    /// style of `flat` (CSS Transforms 2 §7.1 + backdrop-filter interop).
+    pub(crate) fn flattens_3d(&self) -> bool {
+        self.forces_grouped() || self.requires_isolation()
+    }
+
+    /// Whether these effects allow the layer to be drawn live directly without
+    /// an intermediate texture (`Layer::live_at_rest`).
+    pub(crate) fn supports_live_draw(&self) -> bool {
+        self.opacity >= 1.0
+            && self.filter.is_identity()
+            && self.backdrop.is_none()
+            && !self.warp.is_live()
+            && !self.morph
+            && !self.has_corners()
+    }
+
+    /// Local logical-pixel outset painted outside the layer's own layout box
+    /// by own-plane decorative effects before filtering.
+    ///
+    /// Hook for future own-plane ink-overflow effects (`box-shadow`,
+    /// `text-shadow`): returning a non-zero outset here expands own-plane
+    /// extent, culling, damage, and group surface bounds from one place.
+    #[allow(clippy::unused_self)] // extension hook for own-plane shadows
+    pub(crate) fn ink_outset(&self) -> InkOutset {
+        InkOutset::ZERO
+    }
+
+    /// Total logical-pixel outset around the layer's layout box at `scale`,
+    /// combining [`Self::ink_outset`] with any CSS `filter` outset.
+    #[allow(dead_code)] // forward hook for Item 5 shadow + filter bounds queries
+    pub(crate) fn bounds_outset(&self, scale: f32) -> InkOutset {
+        let own = self.ink_outset();
+        if self.filter.is_identity() {
+            return own;
+        }
+        let probe = Rectangle::new(Point::ORIGIN, Size::ZERO);
+        let grown = self.filter.extent(probe, scale);
+        let filter_outset = InkOutset {
+            left: (-grown.x).max(0.0),
+            top: (-grown.y).max(0.0),
+            right: (grown.x + grown.width).max(0.0),
+            bottom: (grown.y + grown.height).max(0.0),
+        };
+        InkOutset {
+            left: own.left + filter_outset.left,
+            top: own.top + filter_outset.top,
+            right: own.right + filter_outset.right,
+            bottom: own.bottom + filter_outset.bottom,
+        }
+    }
+
+    /// Local-space hit-test predicate evaluated in the layer's layout space.
+    ///
+    /// Hook for future geometric clipping effects (`clip-path`, `mask`):
+    /// returning `false` rejects pointer hits outside the clipped/masked area
+    /// for both flat and 3D layers from one place.
+    #[allow(clippy::unused_self)] // extension hook for clip-path / mask
+    pub(crate) fn hit_test_local(&self, _bounds: Rectangle, _point: Point) -> bool {
+        true
+    }
+}
+
+/// A node's [`Picture`], read and written whole as a `Cell` would be (it
+/// is `Clone`, not `Copy`: its composite may carry a shared clip).
+#[derive(Debug, Default)]
+pub(crate) struct PictureCell(std::cell::RefCell<Option<Picture>>);
+
+impl PictureCell {
+    /// A copy of the picture.
+    pub(crate) fn get(&self) -> Option<Picture> {
+        self.0.borrow().clone()
+    }
+
+    /// Replaces the picture.
+    pub(crate) fn set(&self, picture: Option<Picture>) {
+        *self.0.borrow_mut() = picture;
+    }
+}
+
+/// What a layer draws, in its parent's layout space: written by the layer
+/// whenever it is updated or drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Picture {
+    /// The authored layout box's origin in this picture's layout space.
+    /// This remains distinct from `geometry.cache_bounds`: overflow may
+    /// extend before the layout box and must not redefine source-local S.
+    pub(crate) layout_origin: Point,
+    /// Where and how large its texture is.
+    pub(crate) geometry: CompositeGeometry,
+    /// What of the texture is shown: the content, or a morph's crop.
+    pub(crate) content: Rectangle,
+    /// A morph's crop, which the composite is cut to: its frame on screen.
+    pub(crate) crop: Option<Rectangle>,
+    /// How the texture is composited: its map (snapped, morph included),
+    /// opacity, corners, warp and kernel. The map is from the layer's own
+    /// layout space to its parent's.
+    pub(crate) composite: Composite,
+    /// The map its members are carried by: the layer's own placement,
+    /// snapped as drawn, without a morph.
+    pub(crate) children: Matrix3d,
+    /// The perspective its members are seen through, in its layout space.
+    pub(crate) perspective: Option<Matrix3d>,
+    /// Whether it keeps its members in 3D.
+    pub(crate) preserves: bool,
+    /// Whether a grouping property makes it and its members one picture.
+    pub(crate) grouped: bool,
+    pub(crate) backface: BackfaceVisibility,
+    /// Nothing to draw: fully transparent, or a morph with nothing showing.
+    pub(crate) hidden: bool,
+    /// For a group surface's grid (see `surface_picture`): the layer's own
+    /// extent it was grown from to hold its members' overflow. Its corner
+    /// is where the texels of every level of the surface's tiles are
+    /// anchored (`anchored`), and the surface's quadtree has every level
+    /// (`visible_tiles`), so that how far the members reach — to the left
+    /// or the top, or anywhere — never moves a level's texels or caps the
+    /// level a view gets. `None`: a layer's own grid, anchored at its
+    /// corner, its levels its extent's.
+    pub(crate) grown_from: Option<Rectangle>,
+    /// Unified visual effects (CSS filter, backdrop filter, corners, warp,
+    /// morph, opacity) and their isolation / bounds / hit-testing hooks.
+    pub(crate) effects: VisualEffects,
+}
+
+/// Where a member lies in its parent's content: the translations and the
+/// clip layers of the content between the two.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Attachment {
+    /// From the parent's layout space to the member's.
+    pub(crate) relative: Transformation,
+    /// The clips between, as one rectangle in the parent's layout space.
+    pub(crate) clip: Option<Rectangle>,
+}
+
+impl Default for Attachment {
+    fn default() -> Self {
+        Self {
+            relative: Transformation::IDENTITY,
+            clip: None,
+        }
+    }
+}
+
+/// How a node's own plane is drawn, chosen from the layer's settings and
+/// size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Strategy {
+    /// One recorded texture.
+    #[default]
+    Texture,
+    /// The content drawn directly, from its display list, at the layer's
+    /// place (`live_at_rest`).
+    Live,
+    /// Content too large for one texture: recorded, through its own
+    /// drawing, into the tiles of a quadtree over what is visible, coarser
+    /// where it is minified.
+    Tiled,
+}
+
+pub(super) fn same_picture(a: &Picture, b: &Picture) -> bool {
+    a.composite == b.composite && a.children == b.children && same_content(a, b)
+}
+
+/// [`same_picture`] but for where and how the picture is composited
+/// (`Picture::composite`: its transform, opacity, clip, warp, quality; and
+/// `children`, the same placement its members are carried by in its
+/// parent's space): what its own content and a filter of it depend on
+/// (D102). The texture's geometry (scale, extent, grid) stays: the content
+/// is recorded on it; and a group surface holds its members in the layer's
+/// own layout space, which neither placement moves.
+pub(super) fn same_content(a: &Picture, b: &Picture) -> bool {
+    a.geometry == b.geometry
+        && a.content == b.content
+        && a.crop == b.crop
+        && a.perspective == b.perspective
+        && a.preserves == b.preserves
+        && a.grouped == b.grouped
+        && a.backface == b.backface
+        && a.hidden == b.hidden
+        // What a layer's filter and backdrop filter draw is its picture
+        // too: a change reaches every surface built from its version.
+        && a.effects.filter == b.effects.filter
+        && a.effects.backdrop == b.effects.backdrop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_animate::filter::Filter;
+    use iced_animate::values::Length;
+
+    #[test]
+    fn default_effects_require_no_isolation_and_allow_live_draw() {
+        let fx = VisualEffects::default();
+        assert_eq!(fx.isolation_scope(), IsolationScope::None);
+        assert!(!fx.requires_isolation());
+        assert!(!fx.is_effect_backdrop_root());
+        assert!(!fx.forces_grouped());
+        assert!(!fx.flattens_3d());
+        assert!(fx.supports_live_draw());
+        assert!(fx.ink_outset().is_zero());
+        assert!(fx.bounds_outset(2.0).is_zero());
+        assert!(fx.hit_test_local(Rectangle::with_size(Size::new(10.0, 10.0)), Point::ORIGIN));
+    }
+
+    #[test]
+    fn identity_filter_is_passive_root_and_flattens_3d_without_grouping() {
+        let fx = VisualEffects {
+            filter: FilterList::new([Filter::Invert(0.0)]),
+            ..VisualEffects::default()
+        };
+        assert_eq!(fx.isolation_scope(), IsolationScope::PassiveRoot);
+        assert!(fx.requires_isolation());
+        assert!(!fx.is_effect_backdrop_root());
+        assert!(!fx.forces_grouped());
+        assert!(fx.flattens_3d());
+        assert!(fx.supports_live_draw());
+    }
+
+    #[test]
+    fn opacity_filter_backdrop_morph_and_corners_match_css_semantics() {
+        let faded = VisualEffects {
+            opacity: 0.5,
+            ..VisualEffects::default()
+        };
+        assert_eq!(faded.isolation_scope(), IsolationScope::EffectGroup);
+        assert!(faded.requires_isolation());
+        assert!(faded.forces_grouped());
+        assert!(faded.flattens_3d());
+        assert!(!faded.supports_live_draw());
+
+        let rounded = VisualEffects {
+            corners: border::Radius::from(8.0),
+            ..VisualEffects::default()
+        };
+        // Corners group and flatten 3D, and disallow live draw, but are NOT a backdrop root.
+        assert_eq!(rounded.isolation_scope(), IsolationScope::None);
+        assert!(!rounded.requires_isolation());
+        assert!(rounded.forces_grouped());
+        assert!(rounded.flattens_3d());
+        assert!(!rounded.supports_live_draw());
+
+        let blurred = VisualEffects {
+            filter: FilterList::new([Filter::Blur(Length::px(4.0))]),
+            ..VisualEffects::default()
+        };
+        assert_eq!(blurred.isolation_scope(), IsolationScope::EffectGroup);
+        let outset = blurred.bounds_outset(1.0);
+        assert!(outset.left > 0.0 && outset.top > 0.0 && outset.right > 0.0 && outset.bottom > 0.0);
+
+        let backdrop = VisualEffects {
+            backdrop: Some((
+                FilterList::new([Filter::Invert(0.0)]),
+                Backdrop::root().into(),
+            )),
+            ..VisualEffects::default()
+        };
+        assert_eq!(backdrop.isolation_scope(), IsolationScope::EffectGroup);
+        assert!(backdrop.requires_isolation());
+        assert!(backdrop.flattens_3d());
+        assert!(!backdrop.supports_live_draw());
+    }
+
+    #[test]
+    fn ink_outset_expands_rect_and_unions_edges() {
+        let a = InkOutset {
+            left: 2.0,
+            top: 4.0,
+            right: 6.0,
+            bottom: 8.0,
+        };
+        let b = InkOutset {
+            left: 5.0,
+            top: 1.0,
+            right: 3.0,
+            bottom: 10.0,
+        };
+        let u = a.union(b);
+        assert_eq!(
+            u,
+            InkOutset {
+                left: 5.0,
+                top: 4.0,
+                right: 6.0,
+                bottom: 10.0
+            }
+        );
+        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 50.0));
+        assert_eq!(
+            u.expand_rect(rect),
+            Rectangle::new(Point::new(5.0, 16.0), Size::new(111.0, 64.0))
+        );
+    }
+}

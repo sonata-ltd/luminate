@@ -10,7 +10,7 @@ use iced_luminate::descriptor::{Button, ButtonHierarchy, Card, Input, Pager};
 use iced_luminate::iced::font::Weight;
 use iced_luminate::iced::{Length, Padding};
 use iced_luminate::router::{Action, Page, Registry};
-use iced_luminate::texture::{Cached, TextureCache};
+use iced_luminate::texture::{Layer, TextureCache};
 use iced_luminate::theme::typography::{TextSize, TextStyle, styled_text};
 use iced_luminate::widget::{column, container, row, scrollable, space};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
@@ -85,7 +85,7 @@ impl Page for CardPage {
         let can_go_back = self.current > 0;
         let can_go_next = self.current + 1 < STEPS;
 
-        let controls = Cached::new(
+        let controls = Layer::with_cache(
             self.controls_cache.clone(),
             row![
                 space().width(Length::Fill),

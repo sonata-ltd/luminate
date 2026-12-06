@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
+use iced::widget::{Column, Row};
 use iced::{Alignment, Pixels};
-use iced_texture_cache::{Column, Row};
 
 use crate::Element;
 use crate::luminate::Luminate;

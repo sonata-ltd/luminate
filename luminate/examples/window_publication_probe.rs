@@ -22,7 +22,7 @@ use iced_luminate::iced::{
     mouse, window,
 };
 use iced_luminate::texture::effect::{Mapping, Publisher};
-use iced_luminate::texture::{PublicationScope, TextureCache, cached, frosted, publishing};
+use iced_luminate::texture::{PublicationScope, TextureCache, frosted, layer, publishing};
 
 const WINDOW: Size = Size::new(240.0, 180.0);
 const SOURCE_SIZE: Size = Size::new(96.0, 72.0);
@@ -583,16 +583,14 @@ impl Probe {
             Role::Reader
         };
         let content: Element<'_, Message, iced::Theme, Renderer> = match role {
-            Role::Source => cached(
-                self.source_cache.clone(),
-                Element::new(DynamicBlock {
-                    red: Arc::clone(&self.red),
-                }),
-            )
+            Role::Source => layer(Element::new(DynamicBlock {
+                red: Arc::clone(&self.red),
+            }))
+            .cache(self.source_cache.clone())
             .into(),
             Role::Reader => {
                 let mut pane = frosted(self.source_cache.clone())
-                    .with_mapping(Mapping::at_origin())
+                    .mapping(Mapping::at_origin())
                     .filter(Filter::Brightness(1.0))
                     .width(SOURCE_SIZE.width)
                     .height(SOURCE_SIZE.height);
@@ -601,7 +599,7 @@ impl Probe {
                     None => Publisher::window(self.source),
                 };
                 assert_eq!(publisher.id(), self.source);
-                pane = pane.with_publisher(publisher);
+                pane = pane.publisher(publisher);
                 pane.into()
             }
         };

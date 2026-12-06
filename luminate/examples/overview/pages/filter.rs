@@ -8,10 +8,9 @@ use iced_luminate::animate::values::Length as CssLength;
 use iced_luminate::descriptor::Button;
 use iced_luminate::iced::{Color, Degrees, Length, Vector};
 use iced_luminate::router::{Action, Page, Registry};
-use iced_luminate::stack;
 use iced_luminate::texture::effect::{Backdrop, BackdropEdge};
-use iced_luminate::texture::{TextureCache, cached, frosted, layer};
-use iced_luminate::widget::{column, container, row, slider, text};
+use iced_luminate::texture::{TextureCache, frosted, layer};
+use iced_luminate::widget::{column, container, row, slider, stack, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 #[derive(Debug, Clone)]
@@ -115,7 +114,7 @@ impl Page for FilterPage {
                 Filter::Saturate(1.8),
                 Filter::Brightness(1.2),
             ]))
-            .backdrop(Backdrop::root().with_edge(edge)),
+            .backdrop(Backdrop::root().edge(edge)),
         )
         .padding(30);
         let backdrop = layer(stack![stripes(), pane]);
@@ -165,7 +164,7 @@ impl FilterPage {
     /// A pane of glass over a named source, with a chain after its blur.
     fn glass(&self) -> Element<'_, Message> {
         stack![
-            cached(self.stripes.clone(), stripes()),
+            layer(stripes()).cache(self.stripes.clone()),
             container(
                 frosted(self.stripes.clone())
                     .radius(6.0)

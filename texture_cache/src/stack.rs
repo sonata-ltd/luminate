@@ -199,7 +199,7 @@ where
             };
             if clip {
                 // Even the first child can paint past its layout bounds.
-                crate::report::clip_to_viewport(renderer, viewport, draw);
+                renderer.with_layer(*viewport, draw);
             } else if i == 0 {
                 draw(renderer);
             } else {
@@ -295,8 +295,22 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.container(None, layout.bounds());
-        crate::report::operate(self, tree, layout, renderer, operation);
+        let bounds = layout.bounds();
+        operation.container(None, bounds);
+        if self.clip {
+            crate::discovery::announce(operation, bounds, crate::discovery::Announcement::Clip);
+        }
+        operation.traverse(&mut |operation| {
+            self.children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+                .for_each(|((child, state), layout)| {
+                    child
+                        .as_widget_mut()
+                        .operate(state, layout, renderer, operation);
+                });
+        });
     }
 
     fn update(
@@ -313,14 +327,20 @@ where
         if self.children.is_empty() {
             return;
         }
+        let Tree {
+            state,
+            children: trees,
+            ..
+        } = tree;
         let clip;
-        let (event, mut cursor, viewport) = if self.clip {
+        let was_captured = shell.is_event_captured();
+        let (event, mut cursor, viewport, pending_press) = if self.clip {
             clip = layout.bounds().intersection(viewport).unwrap_or_default();
-            let contacts = tree.state.downcast_mut::<crate::pointer::ClipContacts>();
-            let (event, cursor) = contacts.route(event, cursor, clip);
-            (event, cursor, &clip)
+            let contacts = state.downcast_mut::<crate::pointer::ClipContacts>();
+            let (event, cursor, pending_press) = contacts.route(event, cursor, clip);
+            (event, cursor, &clip, pending_press)
         } else {
-            (event, cursor, viewport)
+            (event, cursor, viewport, None)
         };
         let is_over = cursor.is_over(layout.bounds());
         let end = self.children.len() - 1;
@@ -328,7 +348,7 @@ where
             .children
             .iter_mut()
             .rev()
-            .zip(tree.children.iter_mut().rev())
+            .zip(trees.iter_mut().rev())
             .zip(layout.children().rev())
             .enumerate()
         {
@@ -336,7 +356,7 @@ where
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
             if shell.is_event_captured() {
-                return;
+                break;
             }
             if i < end && is_over && !cursor.is_levitating() {
                 let interaction = child
@@ -346,6 +366,14 @@ where
                     cursor = cursor.levitate();
                 }
             }
+        }
+        if let Some(press) = pending_press
+            && !was_captured
+            && shell.is_event_captured()
+        {
+            state
+                .downcast_mut::<crate::pointer::ClipContacts>()
+                .claim(press);
         }
     }
 
@@ -396,26 +424,22 @@ where
             return;
         };
         let clip = self.clip;
-        let cursor = if clip {
-            crate::pointer::clipped_cursor(cursor, intersection)
+        let (cursor, child_viewport) = if clip {
+            (
+                crate::pointer::clipped_cursor(cursor, intersection),
+                intersection,
+            )
         } else {
-            cursor
+            (cursor, *viewport)
         };
-        // Cut to its bounds when asked to clip: a narrowed viewport, handed
-        // through `report::hand` so that a culled pass keeps the full one.
-        crate::report::hand(
+        self.draw_layers(
+            tree,
             renderer,
-            viewport,
-            |viewport| {
-                if clip {
-                    bounds.intersection(viewport)
-                } else {
-                    Some(*viewport)
-                }
-            },
-            |renderer, viewport| {
-                self.draw_layers(tree, renderer, theme, style, layout, cursor, viewport);
-            },
+            theme,
+            style,
+            layout,
+            cursor,
+            &child_viewport,
         );
     }
 
@@ -435,44 +459,6 @@ where
             viewport,
             translation,
         )
-    }
-}
-
-impl<Message, Theme, Renderer> crate::report::DrawReporting<Renderer>
-    for Stack<'_, Message, Theme, Renderer>
-where
-    Renderer: iced_core::Renderer + TextureRenderer,
-{
-    /// A clipping stack draws every child inside the intersection of its
-    /// bounds and the viewport. An overflowing stack only tests whether
-    /// its bounds meet the viewport before drawing the children.
-    fn draw_report(&self, _tree: &Tree, layout: Layout<'_>) -> crate::report::DrawReport {
-        let bounds = layout.bounds();
-        crate::report::DrawReport::new().children(layout.children().map(|_| {
-            let child = crate::report::ChildReport::new();
-            if self.clip {
-                child.clipped_to(bounds)
-            } else {
-                child.culled_by(bounds)
-            }
-        }))
-    }
-
-    fn operate_child(
-        &mut self,
-        index: usize,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        if let (Some(child), Some(layout)) =
-            (self.children.get_mut(index), layout.children().nth(index))
-        {
-            child
-                .as_widget_mut()
-                .operate(&mut tree.children[index], layout, renderer, operation);
-        }
     }
 }
 

@@ -4,7 +4,7 @@
 
 use super::{BackfaceVisibility, Matrix3d, Node, Picture, Rectangle, Vector, scene_node};
 use crate::clip::ClipPolygon;
-use crate::report::{Announcement, Step};
+use crate::discovery::Announcement;
 use iced_animate::transform::Homography;
 use iced_animate::transform::scene::Plane;
 use iced_core::{
@@ -44,31 +44,70 @@ fn inside<T>(parent: Parent, f: impl FnOnce() -> T) -> T {
 }
 
 /// iced's widget and layout trees can have different shapes. An operation
-/// with preorder indices for layout x coordinates identifies the nodes handed
-/// to scrollables and member layers, even when siblings have identical bounds.
-/// Scroll offsets depend on sizes, which this traversal keeps unchanged.
+/// with lossless 48-bit preorder indices encoded as exact 24-bit integer
+/// `(x, y)` pairs identifies the nodes handed to scrollables and member
+/// layers, even when siblings have identical bounds. Scroll offsets depend on
+/// sizes, which this traversal keeps unchanged (and verified on lookup).
 #[derive(Default)]
 struct Branch {
+    size: iced_core::Size,
     member: bool,
     scroll: Option<Vector>,
-    steps: Vec<Step>,
+    clip: bool,
 }
 
-fn indexed(layout: Layout<'_>, parent: usize, branches: &mut Vec<Branch>) -> layout::Node {
+const INDEX_LO_MASK: usize = (1 << 24) - 1;
+const INDEX_MAX_PART: f32 = INDEX_LO_MASK as f32;
+
+fn encode_index(index: usize) -> (f32, f32) {
+    (
+        (index & INDEX_LO_MASK) as f32,
+        ((index >> 24) & INDEX_LO_MASK) as f32,
+    )
+}
+
+fn decode_index(bounds: Rectangle, branches: &[Branch]) -> Option<usize> {
+    if !(bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.x >= 0.0
+        && bounds.y >= 0.0
+        && bounds.x <= INDEX_MAX_PART
+        && bounds.y <= INDEX_MAX_PART
+        && bounds.x.fract() == 0.0
+        && bounds.y.fract() == 0.0)
+    {
+        return None;
+    }
+    let lo = bounds.x as usize;
+    let hi = bounds.y as usize;
+    let index = (hi << 24) | lo;
+    branches
+        .get(index)
+        .is_some_and(|branch| branch.size == bounds.size())
+        .then_some(index)
+}
+
+fn indexed(layout: Layout<'_>, parent: (f32, f32), branches: &mut Vec<Branch>) -> layout::Node {
     let index = branches.len();
-    branches.push(Branch::default());
+    let size = layout.bounds().size();
+    branches.push(Branch {
+        size,
+        ..Branch::default()
+    });
+    let coords = encode_index(index);
     let children = layout
         .children()
-        .map(|child| indexed(child, index, branches))
+        .map(|child| indexed(child, coords, branches))
         .collect();
-    layout::Node::with_children(layout.bounds().size(), children)
-        .move_to(((index - parent) as f32, 0.0))
+    layout::Node::with_children(size, children).move_to((coords.0 - parent.0, coords.1 - parent.1))
 }
 
 struct Branches(Vec<Branch>);
 
 thread_local! {
     static INDEXING: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    pub(crate) static OVERLAY_WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) fn indexing() -> bool {
@@ -88,48 +127,33 @@ impl Operation for Branches {
         offset: Vector,
         _: &mut dyn Scrollable,
     ) {
-        if let Some(branch) = self.0.get_mut(bounds.x as usize) {
-            branch.scroll = Some(-offset);
+        if let Some(index) = decode_index(bounds, &self.0) {
+            self.0[index].scroll = Some(-offset);
         }
     }
 
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
-        let Some(branch) = self.0.get_mut(bounds.x as usize) else {
+        let Some(index) = decode_index(bounds, &self.0) else {
             return;
         };
+        let branch = &mut self.0[index];
         match state.downcast_ref::<Announcement>() {
             Some(Announcement::Layer(_)) => branch.member = true,
-            Some(Announcement::Report(report))
-                if branch.scroll.is_none()
-                    && let Some(first) = report.children.first() =>
-            {
-                // Apply the clip and translation shared by the children of
-                // this container. A scrollable already reported both through
-                // iced's scrollable operation.
-                let effects = |steps: &[Step]| {
-                    steps
-                        .iter()
-                        .copied()
-                        .filter(|step| {
-                            matches!(step, Step::Translated(_))
-                                || matches!(step, Step::Clipped(rect) if *rect == bounds)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let common = effects(&first.steps);
-                if !common.is_empty()
-                    && report
-                        .children
-                        .iter()
-                        .skip(1)
-                        .all(|child| effects(&child.steps) == common)
-                {
-                    branch.steps.extend(common);
-                }
-            }
+            Some(Announcement::Clip) if branch.scroll.is_none() => branch.clip = true,
             _ => {}
         }
     }
+}
+
+/// Bit-exact cache key for a [`Projection`], allowing [`Layer`](crate::Layer)
+/// to reuse its projected overlay layout tree across repeated `overlay()` calls
+/// without re-running `operate` or cloning `layout::Node`s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProjectionKey {
+    map: [u32; 9],
+    shift: [u32; 2],
+    outside: [u32; 2],
+    clip: Option<Vec<[u32; 2]>>,
 }
 
 pub(super) struct Projection {
@@ -140,6 +164,20 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    pub(super) fn cache_key(&self) -> ProjectionKey {
+        ProjectionKey {
+            map: self.map.to_array().map(f32::to_bits),
+            shift: [self.shift.x.to_bits(), self.shift.y.to_bits()],
+            outside: [self.outside.x.to_bits(), self.outside.y.to_bits()],
+            clip: self.clip.as_ref().map(|clip| {
+                clip.points()
+                    .iter()
+                    .map(|p| [p.x.to_bits(), p.y.to_bits()])
+                    .collect()
+            }),
+        }
+    }
+
     pub(super) fn layout(
         &self,
         layout: Layout<'_>,
@@ -151,8 +189,10 @@ impl Projection {
                 INDEXING.set(self.0);
             }
         }
+        #[cfg(test)]
+        OVERLAY_WALKS.with(|walks| walks.set(walks.get() + 1));
         let mut branches = Branches(Vec::new());
-        let indices = indexed(layout, 0, &mut branches.0);
+        let indices = indexed(layout, (0.0, 0.0), &mut branches.0);
         {
             let _restore = Restore(INDEXING.replace(true));
             walk(Layout::new(&indices), &mut branches);
@@ -185,12 +225,8 @@ impl Projection {
                 bounds + self.shift + offset,
             )?)
         };
-        for step in &branch.steps {
-            match step {
-                Step::Translated(by) => offset += *by,
-                Step::Clipped(_) => clip = clipped(clip, offset),
-                _ => {}
-            }
+        if branch.clip {
+            clip = clipped(clip, offset);
         }
         // Members enter their own overlay traversal with their original
         // layout and the translation accumulated by the actual containers.
@@ -213,7 +249,10 @@ impl Projection {
                 let visible = clip.intersect(&ClipPolygon::mapped_rect(self.map, rect)?)?;
                 Some(
                     at.filter(|at| clip.contains(*at))
-                        .unwrap_or_else(|| visible.points()[0]),
+                        .unwrap_or_else(|| match at {
+                            Some(at) => nearest_point_on_polygon(visible.points(), at),
+                            None => top_left_vertex(visible.points()),
+                        }),
                 )
             });
             anchor.unwrap_or(self.outside) - offset
@@ -229,6 +268,48 @@ impl Projection {
         let relative = position - parent;
         layout::Node::with_children(bounds.size(), children).move_to((relative.x, relative.y))
     }
+}
+
+/// Nearest point on the boundary of convex polygon `points` to `target`.
+///
+/// Used to clamp a partially clipped overlay anchor continuously onto the
+/// visible polygon edge instead of jumping to an arbitrary Sutherland–Hodgman
+/// vertex.
+fn nearest_point_on_polygon(points: &[Point], target: Point) -> Point {
+    let tx = f64::from(target.x);
+    let ty = f64::from(target.y);
+    let mut best = points[0];
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+        let (dx, dy) = (f64::from(b.x) - ax, f64::from(b.y) - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((tx - ax) * dx + (ty - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = ax + dx * t;
+        let py = ay + dy * t;
+        let d2 = (tx - px) * (tx - px) + (ty - py) * (ty - py);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Point::new(px as f32, py as f32);
+        }
+    }
+    best
+}
+
+/// Deterministic top-leftmost vertex fallback when the original logical anchor
+/// lies behind the eye plane under perspective.
+fn top_left_vertex(points: &[Point]) -> Point {
+    points
+        .iter()
+        .copied()
+        .min_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)))
+        .unwrap_or(Point::ORIGIN)
 }
 
 pub(super) fn place<T>(
@@ -255,7 +336,7 @@ pub(super) fn place<T>(
     };
 
     // ContentStack already includes the carried slide in iced's translation.
-    let to_window = to_window * shift(-node.carried.get());
+    let to_window = to_window * shift(-node.lifecycle_state.carried.get());
     let transform = to_window * picture.composite.transform.to_matrix();
     let warp = picture.composite.warp.affine_transform(picture.content)?;
     let transform = transform * scene_node::matrix_of(warp);
@@ -317,4 +398,75 @@ pub(super) fn place<T>(
         }
     });
     Some(overlay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_core::Size;
+
+    #[test]
+    fn index_encoding_is_lossless_past_24_bits_and_rejects_shifted_bounds() {
+        let large = (1usize << 24) + 12_345;
+        let (x, y) = encode_index(large);
+        assert_eq!(x.fract(), 0.0);
+        assert_eq!(y.fract(), 0.0);
+        assert_eq!(((y as usize) << 24) | (x as usize), large);
+
+        let branches = vec![
+            Branch {
+                size: Size::new(50.0, 20.0),
+                ..Branch::default()
+            },
+            Branch {
+                size: Size::new(80.0, 30.0),
+                ..Branch::default()
+            },
+        ];
+        // Exact match succeeds.
+        assert_eq!(
+            decode_index(
+                Rectangle::new(Point::new(1.0, 0.0), Size::new(80.0, 30.0)),
+                &branches
+            ),
+            Some(1)
+        );
+        // Fractional shift or mismatched size is rejected.
+        assert_eq!(
+            decode_index(
+                Rectangle::new(Point::new(1.5, 0.0), Size::new(80.0, 30.0)),
+                &branches
+            ),
+            None
+        );
+        assert_eq!(
+            decode_index(
+                Rectangle::new(Point::new(1.0, 0.0), Size::new(99.0, 30.0)),
+                &branches
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn partially_clipped_anchor_clamps_to_nearest_polygon_point() {
+        // Visible clipped rectangle [50..150, 0..20] in arbitrary vertex order
+        // (starting at bottom-right so `points[0]` would have jumped!).
+        let poly = [
+            Point::new(150.0, 20.0),
+            Point::new(50.0, 20.0),
+            Point::new(50.0, 0.0),
+            Point::new(150.0, 0.0),
+        ];
+        // Logical top-left scrolled 10px above the top clip edge.
+        let clamped = nearest_point_on_polygon(&poly, Point::new(50.0, -10.0));
+        assert_eq!(clamped, Point::new(50.0, 0.0));
+
+        // Logical top-left clipped on the left edge.
+        let clamped_left = nearest_point_on_polygon(&poly, Point::new(20.0, 12.0));
+        assert_eq!(clamped_left, Point::new(50.0, 12.0));
+
+        // Deterministic fallback when logical anchor is behind the eye.
+        assert_eq!(top_left_vertex(&poly), Point::new(50.0, 0.0));
+    }
 }

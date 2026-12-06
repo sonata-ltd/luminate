@@ -35,15 +35,39 @@ fn collapse_of(axis: Axis, size: Size) -> f32 {
     }
 }
 
+fn sanitize_limit(value: f32) -> f32 {
+    if value.is_nan() { 0.0 } else { value.max(0.0) }
+}
+
+fn sanitize_non_negative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Limits for the flex body: `header` subtracted along the flex main axis
 /// (never below zero).
 pub(super) fn body_limits(axis: Axis, limits: &Limits, header: f32) -> Limits {
+    let header = sanitize_non_negative(header);
     let shrink = |size: Size| match axis {
-        Axis::Vertical => Size::new(size.width, (size.height - header).max(0.0)),
-        Axis::Horizontal => Size::new((size.width - header).max(0.0), size.height),
+        Axis::Vertical => Size::new(
+            sanitize_limit(size.width),
+            (sanitize_limit(size.height) - header).max(0.0),
+        ),
+        Axis::Horizontal => Size::new(
+            (sanitize_limit(size.width) - header).max(0.0),
+            sanitize_limit(size.height),
+        ),
     };
 
-    Limits::new(shrink(limits.min()), shrink(limits.max()))
+    let min = shrink(limits.min());
+    let max = shrink(limits.max());
+    Limits::new(
+        Size::new(min.width.min(max.width), min.height.min(max.height)),
+        max,
+    )
 }
 
 /// The body's limits when measuring its natural size: unbounded and
@@ -86,14 +110,16 @@ pub(super) fn collapse(
     collapsed_size: f32,
     progress: f32,
 ) -> Collapse {
+    let collapsed_size = sanitize_non_negative(collapsed_size);
+    let natural = sanitize_non_negative(natural);
     let intrinsic = match axis {
         Axis::Vertical => Size::new(natural.max(collapsed_size), 0.0),
         Axis::Horizontal => Size::new(0.0, natural.max(collapsed_size)),
     };
     let full = collapse_of(axis, limits.resolve(width, height, intrinsic));
 
-    let min = collapse_of(axis, limits.min());
-    let max = collapse_of(axis, limits.max());
+    let min = sanitize_limit(collapse_of(axis, limits.min()));
+    let max = sanitize_limit(collapse_of(axis, limits.max()));
     let current = interpolate(full, collapsed_size, progress)
         .max(min)
         .min(max);
@@ -120,7 +146,7 @@ where
 {
     let axis = bar.axis;
     let progress = tree.state.downcast_ref::<State>().progress();
-    let header = bar.header_extent();
+    let header = sanitize_non_negative(bar.header_extent());
     let collapsed_size = bar.collapsed_size;
     let width = bar.width.resolve();
     let height = bar.height.resolve();
@@ -182,10 +208,22 @@ where
         .cloned()
         .map(|node| node.translate(offset))
         .collect();
-    let size = match axis {
+    let raw = match axis {
         Axis::Vertical => Size::new(current, header + body.size().height),
         Axis::Horizontal => Size::new(header + body.size().width, current),
     };
+    let min = limits.min();
+    let max = limits.max();
+    let size = Size::new(
+        raw.width
+            .max(sanitize_limit(min.width))
+            .min(sanitize_limit(max.width))
+            .max(0.0),
+        raw.height
+            .max(sanitize_limit(min.height))
+            .min(sanitize_limit(max.height))
+            .max(0.0),
+    );
 
     Node::with_children(size, children)
 }
@@ -344,5 +382,29 @@ mod tests {
         );
         assert_eq!(expanded.full, 150.0, "clamped down to the maximum");
         assert_eq!(expanded.current, 150.0);
+    }
+
+    #[test]
+    fn narrow_and_zero_limits_never_go_negative_or_exceed_max() {
+        let zero = limits((0.0, 0.0), (0.0, 0.0));
+        let v_body = body_limits(Axis::Vertical, &zero, 44.0);
+        assert_eq!(v_body.min(), Size::ZERO);
+        assert_eq!(v_body.max(), Size::ZERO);
+
+        let h_body = body_limits(Axis::Horizontal, &zero, 44.0);
+        assert_eq!(h_body.min(), Size::ZERO);
+        assert_eq!(h_body.max(), Size::ZERO);
+
+        let tiny = limits((0.0, 0.0), (1.0, 1.0));
+        let v_collapse = collapse(
+            Axis::Vertical,
+            &tiny,
+            Length::Fixed(200.0),
+            Length::Fill,
+            200.0,
+            50.0,
+            1.0,
+        );
+        assert!(v_collapse.current >= 0.0 && v_collapse.current <= 1.0);
     }
 }

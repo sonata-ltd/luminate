@@ -6,6 +6,11 @@ use iced_core::{Point, Rectangle, Size};
 
 use super::cubic::Cubic;
 
+/// The most cubic segments (or SVG path commands) a single [`PathData`] may
+/// contain before parsing or building rejects it with
+/// [`PathError::TooManySegments`].
+pub const MAX_PATH_SEGMENTS: usize = 65_536;
+
 /// A path normalised into absolute cubic Bézier segments.
 ///
 /// Every command a path can be written in — lines, quadratics, cubics,
@@ -45,10 +50,18 @@ impl PathData {
         PathBuilder::default()
     }
 
-    /// Validates `subpaths`: at least one, every point finite.
+    /// Validates `subpaths`: at least one, within [`MAX_PATH_SEGMENTS`],
+    /// every point finite.
     pub(crate) fn from_subpaths(subpaths: Vec<Subpath>) -> Result<Self, PathError> {
         if subpaths.is_empty() {
             return Err(PathError::Empty);
+        }
+
+        let total = subpaths
+            .iter()
+            .try_fold(0_usize, |acc, s| acc.checked_add(s.segments.len()));
+        if total.is_none_or(|n| n > MAX_PATH_SEGMENTS) {
+            return Err(PathError::TooManySegments);
         }
 
         if !subpaths
@@ -145,6 +158,8 @@ pub enum PathError {
     NonFinite,
     /// The SVG path data does not parse.
     Syntax,
+    /// The path exceeds [`MAX_PATH_SEGMENTS`].
+    TooManySegments,
 }
 
 impl fmt::Display for PathError {
@@ -153,6 +168,7 @@ impl fmt::Display for PathError {
             Self::Empty => "the path draws nothing",
             Self::NonFinite => "the path has a coordinate that is not a finite number",
             Self::Syntax => "the path data does not parse",
+            Self::TooManySegments => "the path exceeds the maximum segment limit",
         })
     }
 }

@@ -11,13 +11,84 @@
 //! corners, cut before the filter (Filter Effects 1 §5 with CSS's overflow
 //! clip: a shadow follows the rounding).
 
-pub(crate) mod boundary;
 #[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 mod mapping;
 
 pub use crate::publication::PublicationScope;
 pub use mapping::{Anchor, DesktopOrigins, Fit, FitAlign, Mapping, Publisher, SourceMapping};
+
+/// Analytic IEC 61966-2-1 sRGB decode (encoded `0..=1` to linear).
+#[cfg(any(feature = "wgpu", test))]
+#[must_use]
+pub(crate) fn srgb_to_linear(encoded: f32) -> f32 {
+    let c = encoded.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Analytic IEC 61966-2-1 sRGB encode (linear `0..=1` to encoded).
+#[cfg(any(feature = "wgpu", test))]
+#[must_use]
+pub(crate) fn linear_to_srgb(linear: f32) -> f32 {
+    let c = linear.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts a premultiplied linear-light sRGB cache texel (as stored in
+/// [`CACHE_FORMAT`](crate::CACHE_FORMAT)) into CSS Filter Effects'
+/// premultiplied encoded-sRGB working space analytically, keeping full
+/// floating-point precision at low alphas without quantising to 8-bit
+/// working bytes.
+#[cfg(any(feature = "wgpu", test))]
+#[must_use]
+pub(crate) fn cache_to_working(texel: [u8; 4]) -> [f32; 4] {
+    let a = f32::from(texel[3]) / 255.0;
+    if a <= 0.0 {
+        return [0.0; 4];
+    }
+    let channel = |byte: u8| {
+        let straight = (srgb_to_linear(f32::from(byte) / 255.0) / a).clamp(0.0, 1.0);
+        linear_to_srgb(straight) * a
+    };
+    [channel(texel[0]), channel(texel[1]), channel(texel[2]), a]
+}
+
+/// Converts a premultiplied encoded-sRGB filter working value into a
+/// [`CACHE_FORMAT`](crate::CACHE_FORMAT) (linear-light premultiplied,
+/// sRGB-encoded) RGBA8 texel analytically.
+#[cfg(any(feature = "wgpu", test))]
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn working_to_cache(texel: [f32; 4]) -> [u8; 4] {
+    let a = texel[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return [0; 4];
+    }
+    let alpha = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let channel = |p: f32| {
+        let straight = (p / a).clamp(0.0, 1.0);
+        (linear_to_srgb(srgb_to_linear(straight) * a) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        channel(texel[0]),
+        channel(texel[1]),
+        channel(texel[2]),
+        alpha,
+    ]
+}
 
 use std::sync::Arc;
 
@@ -27,10 +98,12 @@ use iced_core::Size;
 
 /// Frames a derived texture of a pane of glass ([`Frost`](crate::Frost)) may
 /// go unused before it is released — about a second at 60 Hz.
+#[cfg(feature = "wgpu")]
 pub(crate) const DERIVED_IDLE_FRAMES: u32 = 60;
 
 /// Which derived texture of a pane of glass: its source, and the chain and
 /// scale it was filtered with (hashed).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FrostKey {
     source: crate::TextureCacheId,
@@ -120,10 +193,14 @@ pub(crate) fn hash_filter_list<H: std::hash::Hasher>(
 #[derive(Debug, Clone)]
 pub(crate) struct FrostPlan {
     plan: Arc<Plan>,
+    #[cfg(test)]
     chain: u64,
+    #[cfg(test)]
     exact: Arc<[ExactFilter]>,
+    #[cfg(test)]
     scale: u32,
     reach: i64,
+    #[cfg(test)]
     block: i64,
 }
 
@@ -147,10 +224,13 @@ impl FrostPlan {
         if functions.is_empty() {
             return None;
         }
+        #[cfg(test)]
         let exact: Arc<[ExactFilter]> = functions.iter().copied().map(exact_filter).collect();
         let list = FilterList::new(functions);
+        #[cfg(test)]
         let scale_bits = scale.to_bits();
         let plan = list.plan(scale);
+        #[cfg(test)]
         let chain = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -167,28 +247,37 @@ impl FrostPlan {
                 .max(rect.y0.saturating_neg())
                 .max(rect.y1 - 1)
         });
-        let mut block = 1_u64;
-        for pass in plan.passes() {
-            let axes = match pass {
-                iced_animate::filter::chain::Pass::Blur(blur) => [blur.x(), blur.y()],
-                iced_animate::filter::chain::Pass::Shadow(shadow) => [shadow.x(), shadow.y()],
-                iced_animate::filter::chain::Pass::Matrix(_) => continue,
-            };
-            for axis in axes {
-                block = block.max(axis.downscale());
+        #[cfg(test)]
+        let block = {
+            let mut block = 1_u64;
+            for pass in plan.passes() {
+                let axes = match pass {
+                    iced_animate::filter::chain::Pass::Blur(blur) => [blur.x(), blur.y()],
+                    iced_animate::filter::chain::Pass::Shadow(shadow) => [shadow.x(), shadow.y()],
+                    iced_animate::filter::chain::Pass::Matrix(_) => continue,
+                };
+                for axis in axes {
+                    block = block.max(axis.downscale());
+                }
             }
-        }
+            block
+        };
         Some(Self {
             plan: Arc::new(plan),
+            #[cfg(test)]
             chain,
+            #[cfg(test)]
             exact,
+            #[cfg(test)]
             scale: scale_bits,
             reach,
+            #[cfg(test)]
             block: i64::try_from(block).unwrap_or(i64::MAX),
         })
     }
 
     /// The derived texture's key for `source`.
+    #[cfg(test)]
     pub(crate) fn key(&self, source: crate::TextureCacheId) -> FrostKey {
         FrostKey {
             source,
@@ -198,52 +287,16 @@ impl FrostPlan {
     }
 
     /// The chain's hash.
+    #[cfg(test)]
     pub(crate) fn chain(&self) -> u64 {
         self.chain
     }
 
-    /// Where the whole chain can draw for a source of `size` texels, in the
-    /// source's texels (D13): the source's extent grown by every pass's
-    /// reach — each blur's support under the error budget, each shadow's
-    /// offset and blur — as [`Plan::extent`] gives it. `None` when it is
-    /// empty or its size does not fit `u32`.
-    ///
-    /// `anchor` is where the source's corner lies in the lattice the chain
-    /// runs in ([`FilterJob::with_anchor`]): the reductions' grid, and so the
-    /// reach, depend on it.
-    pub(crate) fn grown(&self, size: Size<u32>, anchor: (i64, i64)) -> Option<TexelRect> {
-        let source = TexelRect::new(
-            anchor.0,
-            anchor.1,
-            anchor.0.checked_add(i64::from(size.width))?,
-            anchor.1.checked_add(i64::from(size.height))?,
-        );
-        let rect = self.plan.extent(&[source]).into_iter().reduce(|a, b| {
-            TexelRect::new(
-                a.x0.min(b.x0),
-                a.y0.min(b.y0),
-                a.x1.max(b.x1),
-                a.y1.max(b.y1),
-            )
-        })?;
-        let rect = TexelRect::new(
-            rect.x0.checked_sub(anchor.0)?,
-            rect.y0.checked_sub(anchor.1)?,
-            rect.x1.checked_sub(anchor.0)?,
-            rect.y1.checked_sub(anchor.1)?,
-        );
-        let width = u32::try_from(rect.x1.checked_sub(rect.x0)?).ok()?;
-        let height = u32::try_from(rect.y1.checked_sub(rect.y0)?).ok()?;
-        (width > 0 && height > 0).then_some(rect)
-    }
-
-    /// The job filtering a source of `size` texels into a derivative over
-    /// `rect` (source texels: [`grown`](Self::grown), or the source itself
-    /// for a glass input cut from a tiled layer): what lies past the source
-    /// transparent, the reductions anchored at the lattice's origin, the
-    /// source's corner at `anchor` in it ([`FilterJob::with_anchor`]),
-    /// whatever `rect` is, so derivatives over different rects agree texel
-    /// for texel where both draw.
+    /// The job filtering a source into a derivative over `rect` (source
+    /// texels): what lies past the source transparent, the reductions
+    /// anchored at the lattice's origin, the source's corner at `anchor`
+    /// in it ([`FilterJob::with_anchor`]), whatever `rect` is, so
+    /// derivatives over different rects agree texel for texel where both draw.
     pub(crate) fn job_over(&self, rect: TexelRect, scale: f32, anchor: (i64, i64)) -> FilterJob {
         let size = Size::new(
             u32::try_from(rect.x1 - rect.x0).unwrap_or(0),
@@ -272,6 +325,7 @@ impl FrostPlan {
     /// The coarsest reduction block of the chain, in texels: a part of a
     /// picture filtered on its own agrees with the whole when it starts on
     /// a multiple of it (the reductions are anchored at the part's corner).
+    #[cfg(test)]
     pub(crate) fn block(&self) -> i64 {
         self.block
     }
@@ -288,22 +342,172 @@ impl FrostPlan {
     }
 }
 
-/// What a [`Layer::backdrop_filter`](crate::Layer::backdrop_filter) reads,
-/// and how it treats the backdrop's edges.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Backdrop {
+/// Configuration for a CSS backdrop-root read ([`Backdrop::root`]).
+///
+/// Converts into [`Backdrop`] via [`From`] (so it can be passed directly to
+/// [`Layer::backdrop`](crate::Layer::backdrop)). Because a backdrop root has
+/// no named source, only [`edge`](Self::edge) can be configured; source
+/// mapping and publisher selection are compile-time errors on this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RootBackdrop {
     edge: BackdropEdge,
-    source: Option<crate::TextureCache>,
+}
+
+impl RootBackdrop {
+    /// Sets how edges past the layer's border box are treated (default
+    /// [`BackdropEdge::Mirror`]).
+    #[must_use]
+    pub fn edge(mut self, edge: BackdropEdge) -> Self {
+        self.edge = edge;
+        self
+    }
+
+    /// How edges past the layer's border box are treated.
+    #[must_use]
+    pub fn edge_mode(&self) -> BackdropEdge {
+        self.edge
+    }
+}
+
+impl From<RootBackdrop> for Backdrop {
+    fn from(root: RootBackdrop) -> Self {
+        Self::Root { edge: root.edge }
+    }
+}
+
+/// Configuration for a named-source backdrop read ([`Backdrop::of`]).
+///
+/// Converts into [`Backdrop`] via [`From`] (so it can be passed directly to
+/// [`Layer::backdrop`](crate::Layer::backdrop)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedBackdrop {
+    source: crate::TextureCache,
+    edge: BackdropEdge,
     mapping: SourceMapping,
     publisher: Option<Publisher>,
 }
 
+impl NamedBackdrop {
+    /// Sets how edges past the layer's border box are treated (default
+    /// [`BackdropEdge::Surrounding`]).
+    #[must_use]
+    pub fn edge(mut self, edge: BackdropEdge) -> Self {
+        self.edge = edge;
+        self
+    }
+
+    /// Reads the named source through `mapping` (default
+    /// [`SourceMapping::AsDrawn`]).
+    #[must_use]
+    pub fn mapping(mut self, mapping: impl Into<SourceMapping>) -> Self {
+        self.mapping = mapping.into();
+        self
+    }
+
+    /// Selects the window renderer publishing the named source.
+    #[must_use]
+    pub fn publisher(mut self, publisher: Publisher) -> Self {
+        self.publisher = Some(publisher);
+        self
+    }
+
+    /// The named source texture cache.
+    #[must_use]
+    pub fn source(&self) -> &crate::TextureCache {
+        &self.source
+    }
+
+    /// How edges past the layer's border box are treated.
+    #[must_use]
+    pub fn edge_mode(&self) -> BackdropEdge {
+        self.edge
+    }
+
+    /// How the named source is placed under this reader.
+    #[must_use]
+    pub fn source_mapping(&self) -> SourceMapping {
+        self.mapping
+    }
+
+    /// The application identity of the window publishing the named source.
+    #[must_use]
+    pub fn target_publisher(&self) -> Option<Publisher> {
+        self.publisher
+    }
+}
+
+impl From<NamedBackdrop> for Backdrop {
+    fn from(named: NamedBackdrop) -> Self {
+        Self::Source(named)
+    }
+}
+
+/// What a [`Layer::backdrop_filter`](crate::Layer::backdrop_filter) reads,
+/// and how it treats the backdrop's edges.
+///
+/// Build a CSS backdrop-root configuration with [`Backdrop::root`] or a
+/// named-source configuration with [`Backdrop::of`]. Source-only options
+/// (`.mapping(...)` and `.publisher(...)`) exist only on [`NamedBackdrop`], so
+/// attaching them to a backdrop root is rejected at compile time:
+///
+/// ```compile_fail,E0599
+/// use iced_texture_cache::effect::{Backdrop, Mapping};
+///
+/// let _ = Backdrop::root().mapping(Mapping::at_origin());
+/// ```
+///
+/// ```compile_fail,E0599
+/// use iced_texture_cache::effect::{Backdrop, Publisher};
+/// use iced_texture_cache::PublicationScope;
+///
+/// let scope = PublicationScope::new();
+/// let publisher: Publisher = scope.publisher(iced_core::window::Id::unique());
+/// let _ = Backdrop::root().publisher(publisher);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Backdrop {
+    /// CSS's backdrop: what lies behind the layer, painted from its nearest
+    /// backdrop root up to it (Filter Effects 2 §3).
+    Root {
+        /// How edges past the layer's border box are treated.
+        edge: BackdropEdge,
+    },
+    /// A named source's backdrop, as [`frosted`](crate::frosted) reads one.
+    Source(NamedBackdrop),
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self::Root {
+            edge: BackdropEdge::Mirror,
+        }
+    }
+}
+
 impl Backdrop {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match self {
+            Self::Root { edge } => {
+                0_u8.hash(hasher);
+                (*edge as u8).hash(hasher);
+            }
+            Self::Source(named) => {
+                1_u8.hash(hasher);
+                (named.edge as u8).hash(hasher);
+                named.source.id().hash(hasher);
+                named.mapping.hash_canonical(hasher);
+                named.publisher.hash(hasher);
+            }
+        }
+    }
+
     /// CSS's backdrop: what lies behind the layer, painted from its nearest
     /// backdrop root up to it (Filter Effects 2 §3), with mirrored edges.
     #[must_use]
-    pub fn root() -> Self {
-        Self::default()
+    pub fn root() -> RootBackdrop {
+        RootBackdrop::default()
     }
 
     /// A named source's backdrop, as [`frosted`](crate::frosted) reads one:
@@ -336,10 +540,10 @@ impl Backdrop {
     /// frame; it stops once the snapshots settle and nothing else is
     /// pending (D12). Feedback that changes forever keeps running.
     #[must_use]
-    pub fn of(source: crate::TextureCache) -> Self {
-        Self {
+    pub fn of(source: crate::TextureCache) -> NamedBackdrop {
+        NamedBackdrop {
+            source,
             edge: BackdropEdge::Surrounding,
-            source: Some(source),
             mapping: SourceMapping::default(),
             publisher: None,
         }
@@ -349,63 +553,38 @@ impl Backdrop {
     /// root ([`root`](Self::root)).
     #[must_use]
     pub fn source(&self) -> Option<&crate::TextureCache> {
-        self.source.as_ref()
-    }
-
-    /// How the named source is placed under this reader.
-    ///
-    /// The default is [`SourceMapping::AsDrawn`]. A backdrop root has no
-    /// named source, so a mapping on it is a programming error and is
-    /// ignored.
-    #[must_use]
-    pub fn mapping(&self) -> SourceMapping {
-        self.mapping
-    }
-
-    /// Reads the named source through `mapping`.
-    #[must_use]
-    pub fn with_mapping(mut self, mapping: impl Into<SourceMapping>) -> Self {
-        if self.source.is_none() {
-            log::error!("a backdrop root has no named source to map");
-            debug_assert!(false, "a backdrop root has no named source to map");
-            return self;
+        match self {
+            Self::Root { .. } => None,
+            Self::Source(named) => Some(&named.source),
         }
-        self.mapping = mapping.into();
-        self
+    }
+
+    /// How the named source is placed under this reader, or `None` for a
+    /// backdrop root.
+    #[must_use]
+    pub fn mapping(&self) -> Option<SourceMapping> {
+        match self {
+            Self::Root { .. } => None,
+            Self::Source(named) => Some(named.mapping),
+        }
     }
 
     /// The application identity of the window publishing the named source.
     #[must_use]
     pub fn publisher(&self) -> Option<Publisher> {
-        self.publisher
-    }
-
-    /// Selects the window renderer publishing the named source.
-    ///
-    /// A backdrop root has no named source, so a publisher on it is a
-    /// programming error and is ignored.
-    #[must_use]
-    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
-        if self.source.is_none() {
-            log::error!("a backdrop root has no named source publisher");
-            debug_assert!(false, "a backdrop root has no named source publisher");
-            return self;
+        match self {
+            Self::Root { .. } => None,
+            Self::Source(named) => named.publisher,
         }
-        self.publisher = Some(publisher);
-        self
     }
 
     /// How its edges are treated.
     #[must_use]
     pub fn edge(&self) -> BackdropEdge {
-        self.edge
-    }
-
-    /// With another treatment of its edges.
-    #[must_use]
-    pub fn with_edge(mut self, edge: BackdropEdge) -> Self {
-        self.edge = edge;
-        self
+        match self {
+            Self::Root { edge } => *edge,
+            Self::Source(named) => named.edge,
+        }
     }
 }
 
@@ -615,6 +794,17 @@ pub struct CornerMask {
 }
 
 impl CornerMask {
+    pub(crate) fn hash_canonical(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for v in self.rect {
+            crate::node::hash_f64(v, hasher);
+        }
+        for v in self.radii {
+            crate::node::hash_f64(v, hasher);
+        }
+        self.shift.hash(hasher);
+    }
+
     /// The rectangle `[x0, y0, x1, y1]` with `radii` (top-left, top-right,
     /// bottom-right, bottom-left), all in texels.
     #[must_use]
@@ -632,6 +822,7 @@ impl CornerMask {
     /// `(dx, dy)`: texel `(x, y)` of the result keeps exactly the coverage
     /// texel `(x + dx, y + dy)` keeps here (D75: a part of a picture cut as
     /// the whole picture is cut, bit for bit, with no coordinate recomputed).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn translated(mut self, dx: i64, dy: i64) -> Self {
         self.shift = (self.shift.0 + dx, self.shift.1 + dy);
@@ -660,8 +851,7 @@ impl CornerMask {
     /// The fraction of texel `(x, y)`'s square inside the rounded
     /// rectangle: inside a corner's square, the exact area (rounded to
     /// `f32` once); elsewhere, the `f32` product of the column's and the
-    /// row's overlaps with the rectangle — the same `f32` operations the GPU
-    /// makes from [`gpu_data`](Self::gpu_data), so both cut alike.
+    /// row's overlaps with the rectangle.
     #[must_use]
     pub fn coverage(&self, x: i64, y: i64) -> f32 {
         self.coverage_in_lattice(x + self.shift.0, y + self.shift.1)
@@ -709,42 +899,38 @@ impl CornerMask {
         ]
     }
 
-    /// The mask over the texels of `rect` for the GPU: per column, then per
-    /// row, the overlap; then per corner square, its texels `[x, y, width,
-    /// height]` relative to `rect` and their coverages, row by row.
+    /// Rectangle `[x0, y0, x1, y1]` relative to `origin` (in mask texels) and
+    /// clamped corner radii `[tl, tr, br, bl]`, as `f32` for analytic WGSL
+    /// evaluation.
+    #[cfg(any(feature = "wgpu", test))]
     #[must_use]
-    pub fn gpu_data(&self, rect: TexelRect) -> Vec<f32> {
-        // In `rect`'s own lattice; positions below are relative to `rect`,
-        // so they are the same either way.
-        let rect = TexelRect::new(
-            rect.x0 + self.shift.0,
-            rect.y0 + self.shift.1,
-            rect.x1 + self.shift.0,
-            rect.y1 + self.shift.1,
-        );
-        let mut data: Vec<f32> = (rect.x0..rect.x1).map(|x| self.overlap(x, 0)).collect();
-        data.extend((rect.y0..rect.y1).map(|y| self.overlap(y, 1)));
-        for square in self.corner_squares().into_iter().flatten() {
-            let s = Span {
-                x0: square.x0.max(rect.x0),
-                y0: square.y0.max(rect.y0),
-                x1: square.x1.min(rect.x1),
-                y1: square.y1.min(rect.y1),
-            };
-            let (w, h) = ((s.x1 - s.x0).max(0), (s.y1 - s.y0).max(0));
-            data.extend([
-                (s.x0 - rect.x0) as f32,
-                (s.y0 - rect.y0) as f32,
-                w as f32,
-                h as f32,
-            ]);
-            for y in s.y0..s.y0 + h {
-                for x in s.x0..s.x0 + w {
-                    data.push(self.coverage_in_lattice(x, y));
-                }
-            }
-        }
-        data
+    pub(crate) fn relative_to(&self, origin: (i64, i64)) -> ([f32; 4], [f32; 4]) {
+        let ox = self.shift.0.saturating_add(origin.0) as f64;
+        let oy = self.shift.1.saturating_add(origin.1) as f64;
+        let rect = [
+            (self.rect[0] - ox) as f32,
+            (self.rect[1] - oy) as f32,
+            (self.rect[2] - ox) as f32,
+            (self.rect[3] - oy) as f32,
+        ];
+        (rect, self.radii.map(|r| r as f32))
+    }
+
+    /// Whether `(x, y)` falls in one of the four corner squares.
+    #[cfg(feature = "internal-testing")]
+    #[must_use]
+    pub(crate) fn in_corner_square(&self, x: i64, y: i64) -> bool {
+        self.corner_squares()
+            .iter()
+            .flatten()
+            .any(|s| s.contains(x, y))
+    }
+
+    /// Exact `f64` coverage area of texel `(x, y)` for workspace reference tests.
+    #[cfg(feature = "internal-testing")]
+    #[must_use]
+    pub(crate) fn exact_area(&self, x: i64, y: i64) -> f64 {
+        self.area(x, y)
     }
 
     /// The exact area of texel `(x, y)`'s square inside the rounded
@@ -811,14 +997,6 @@ impl Span {
 fn order(a: f64, b: f64) -> (f64, f64) {
     if a <= b { (a, b) } else { (b, a) }
 }
-
-/// The most a corner texel's area as [`CornerMask`] evaluates it in `f64`
-/// may differ from the exact area: five times the analysis of `disc_part`
-/// (about ten roundings of the texel's unit area, 2e-15), which also
-/// covers the reference's quadrature (`filter_reference::disc`, within
-/// 1e-14 of the analytic cases).
-#[cfg(all(test, workspace_reference_tests))]
-const AREA_ERROR: f64 = 1e-14;
 
 /// The area of `[ua, ub] × [va, vb]` (within `[0, r]²`) inside the disc of
 /// radius `r` about the origin: `∫ (clamp(s(u), va, vb) − va) du` with
@@ -942,27 +1120,7 @@ pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> V
     )
 }
 
-/// A single materialized pass holds its source, gathered input, horizontal
-/// intermediate and output images concurrently. Keep large or multi-stage
-/// jobs on the existing tiled GPU path. The dimensional bound includes the
-/// horizontal pass (target columns by source rows).
-#[cfg(feature = "wgpu")]
-pub(crate) fn fits_native_image(size: Size<u32>, job: &FilterJob) -> bool {
-    let width = u64::from(size.width.max(job.size.width));
-    let height = u64::from(size.height.max(job.size.height));
-    // Reserve up to eight f32 RGBA images against the filter pool's budget.
-    job.mirror.is_none()
-        && job.plan.passes().len() <= 1
-        && width * height <= gpu::POOL_BUDGET / (8 * 16)
-}
-
-/// Exact layer filter on lavapipe's native cache bytes. The boundary table
-/// includes the white-at-alpha cap and the executor's working-byte rounding.
-#[cfg(feature = "wgpu")]
-pub(crate) fn run_native_image(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> Vec<u8> {
-    run_image(pixels, size, job, boundary::load, boundary::store)
-}
-
+#[cfg(feature = "tiny-skia")]
 fn run_image(
     pixels: &[u8],
     size: Size<u32>,
@@ -1288,99 +1446,10 @@ mod tests {
                     );
                 }
             }
-            let rect = TexelRect::new(-2, -2, 66, 52);
-            let moved_rect = TexelRect::new(-2 - dx, -2 - dy, 66 - dx, 52 - dy);
-            let bits = |data: Vec<f32>| data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-            assert_eq!(bits(moved.gpu_data(moved_rect)), bits(mask.gpu_data(rect)));
+            let (moved_rect, moved_radii) = moved.relative_to((-2 - dx, -2 - dy));
+            let (orig_rect, orig_radii) = mask.relative_to((-2, -2));
+            assert_eq!(moved_rect.map(f32::to_bits), orig_rect.map(f32::to_bits));
+            assert_eq!(moved_radii.map(f32::to_bits), orig_radii.map(f32::to_bits));
         }
-    }
-
-    /// Review r1 #11: a corner's coverage against the independent reference
-    /// (`filter_reference::disc`: quadrature in double-double, no closed
-    /// form), for radii from 1 to 1e9 and texels on and beside the arc at
-    /// angles from the tangents to the diagonal (the review's texel
-    /// (29289321, 29289321) at radius 1e8 among them). The coverage is the
-    /// `f32` rounding of the area, so it may differ from the reference by
-    /// half an `f32` step of the value; past that, [`AREA_ERROR`] for the
-    /// `f64` evaluation (see `disc_part`).
-    #[test]
-    #[cfg(workspace_reference_tests)]
-    fn large_corners_keep_their_coverage() {
-        use filter_reference::disc::disc_cell_area;
-        let mut worst = (0.0_f64, 0.0_f64, 0_i64, 0_i64);
-        let mut worst64 = 0.0_f64;
-        let mut failures = Vec::new();
-        for radius in [
-            1.0_f32, 2.5, 7.3, 64.0, 1000.25, 1e5, 1e6, 1e7, 1e8, 3e8, 1e9,
-        ] {
-            let side = 2.0 * radius + 4.0;
-            let mask = CornerMask::new([0.0, 0.0, side, side], [radius, 0.0, 0.0, 0.0]);
-            let r = mask.radii()[0];
-            let [x0, y0, x1, y1] = mask.rect();
-            let mut texels = vec![(29_289_321, 29_289_321)];
-            for degrees in [
-                0.0_f64, 0.01, 1.0, 5.0, 15.0, 30.0, 45.0, 60.0, 75.0, 85.0, 89.0, 89.99, 90.0,
-            ] {
-                let angle = degrees.to_radians();
-                let (px, py) = (r - r * angle.cos(), r - r * angle.sin());
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        texels.push((px.floor() as i64 + dx, py.floor() as i64 + dy));
-                    }
-                }
-            }
-            for (x, y) in texels {
-                let (tx0, ty0) = (x as f64, y as f64);
-                let (tx1, ty1) = (tx0 + 1.0, ty0 + 1.0);
-                let overlap =
-                    |a0: f64, a1: f64, b0: f64, b1: f64| (a1.min(b1) - a0.max(b0)).max(0.0);
-                // The texel in the rectangle, less what of its part in the
-                // corner's square lies outside the disc.
-                let inside = overlap(tx0, tx1, x0, x1) * overlap(ty0, ty1, y0, y1);
-                let (sx0, sx1) = (tx0.max(x0), tx1.min(x0 + r));
-                let (sy0, sy1) = (ty0.max(y0), ty1.min(y0 + r));
-                let cut = if sx1 > sx0 && sy1 > sy0 {
-                    (sx1 - sx0) * (sy1 - sy0)
-                        - disc_cell_area(r, x0 + r, y0 + r, sx0, sx1, sy0, sy1)
-                } else {
-                    0.0
-                };
-                let want = (inside - cut).clamp(0.0, 1.0);
-                // The `f64` area itself, where the corner's square holds the
-                // texel: within `AREA_ERROR`.
-                if mask
-                    .corner_squares()
-                    .iter()
-                    .flatten()
-                    .any(|s| s.contains(x, y))
-                {
-                    let error = (mask.area(x, y) - want).abs();
-                    worst64 = worst64.max(error);
-                    if error > AREA_ERROR {
-                        failures.push(format!(
-                            "radius {radius}, texel ({x}, {y}): f64 area {} vs {want}",
-                            mask.area(x, y)
-                        ));
-                    }
-                }
-                let got = f64::from(mask.coverage(x, y));
-                let half_step =
-                    f64::from(f32::EPSILON) * want.max(f64::from(f32::MIN_POSITIVE)) / 2.0;
-                let error = (got - want).abs();
-                if error > worst.0 {
-                    worst = (error, f64::from(radius), x, y);
-                }
-                if error > half_step + AREA_ERROR {
-                    failures.push(format!(
-                        "radius {radius}, texel ({x}, {y}): {got} vs {want}"
-                    ));
-                }
-            }
-        }
-        eprintln!(
-            "corner coverage: worst {:e} at radius {}, texel ({}, {}); f64 area worst {worst64:e}",
-            worst.0, worst.1, worst.2, worst.3
-        );
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

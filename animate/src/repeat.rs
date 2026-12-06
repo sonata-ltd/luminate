@@ -2,7 +2,23 @@
 
 use std::time::Duration;
 
-/// How many times a curve runs, whether every other run goes back, and how
+/// Which way each run of a [`Repeat`] cycle moves (CSS
+/// `animation-direction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RepeatDirection {
+    /// Every run moves from start to end (`normal`, the default).
+    #[default]
+    Normal,
+    /// Every run moves from end to start (`reverse`).
+    Reverse,
+    /// Odd runs move start → end, even runs move end → start (`alternate`).
+    Alternate,
+    /// Odd runs move end → start, even runs move start → end
+    /// (`alternate-reverse`).
+    AlternateReverse,
+}
+
+/// How many times a curve runs, which direction each run moves, and how
 /// long it pauses in between. Attach one with
 /// [`Curve::repeat`](crate::Curve::repeat).
 ///
@@ -15,21 +31,25 @@ use std::time::Duration;
 ///     .repeat(Repeat::forever().alternate());
 /// ```
 ///
-/// **A run** goes from the start of the cycle to its end. For
-/// [`Motion::play`](crate::Motion::play) those are `from` and `to`; for
-/// [`Motion::to`](crate::Motion::to) the start is the value at the moment of
-/// the retarget. A key seen for the first time is created *at* its target,
-/// so `to` on a new key has nothing to cycle between and rests: start a
-/// pulse that should run from the first frame with `play`.
+/// **A run** goes from the start of the cycle to its end (or end to start on
+/// a reversed run). For [`Motion::play`](crate::Motion::play) those are
+/// `from` and `to`; for [`Motion::to`](crate::Motion::to) the start is the
+/// value at the moment of the retarget. A key seen for the first time is
+/// created *at* its target, so `to` on a new key has nothing to cycle between
+/// and rests: start a pulse that should run from the first frame with `play`.
 ///
 /// **Counting.** [`times(n)`](Self::times) is the number of runs in total,
 /// not of repeats after the first: `times(1)` is a plain curve. CSS
 /// (`animation-iteration-count`) counts the same way; anime.js's `loop: n`
 /// is `times(n + 1)`.
 ///
-/// **Alternate** runs the even runs backwards, in reversed time: an ease-out
-/// going out is an ease-in coming back, as with CSS `alternate`. Without it
-/// the value jumps back to the start after every run.
+/// **Direction.** [`RepeatDirection::Normal`] runs every cycle forward;
+/// [`RepeatDirection::Reverse`] runs every cycle backwards;
+/// [`RepeatDirection::Alternate`] runs odd cycles forward and even cycles
+/// backwards (as CSS `alternate`, in reversed time: an ease-out going out is
+/// an ease-in coming back, and CSS `steps()` uses the `before` flag);
+/// [`RepeatDirection::AlternateReverse`] starts backwards on run 1 and
+/// alternates from there.
 ///
 /// **Springs** end a run when they settle, so a repeating spring overshoots
 /// at every turn; the time a frame runs past that point is not carried into
@@ -47,7 +67,7 @@ use std::time::Duration;
 pub struct Repeat {
     /// Total runs; `0` for ever.
     runs: u32,
-    alternate: bool,
+    direction: RepeatDirection,
     gap: Duration,
 }
 
@@ -55,7 +75,7 @@ impl Repeat {
     /// One run: no repeat.
     pub const ONCE: Self = Self {
         runs: 1,
-        alternate: false,
+        direction: RepeatDirection::Normal,
         gap: Duration::ZERO,
     };
 
@@ -77,10 +97,33 @@ impl Repeat {
         }
     }
 
-    /// Runs every other run backwards.
+    /// Sets the playback direction for runs in this cycle.
+    #[must_use]
+    pub const fn with_direction(mut self, direction: RepeatDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// Runs every run backwards ([`RepeatDirection::Reverse`]).
+    #[must_use]
+    pub const fn reverse(mut self) -> Self {
+        self.direction = RepeatDirection::Reverse;
+        self
+    }
+
+    /// Runs odd runs forward and even runs backwards
+    /// ([`RepeatDirection::Alternate`]).
     #[must_use]
     pub const fn alternate(mut self) -> Self {
-        self.alternate = true;
+        self.direction = RepeatDirection::Alternate;
+        self
+    }
+
+    /// Runs odd runs backwards and even runs forward
+    /// ([`RepeatDirection::AlternateReverse`]).
+    #[must_use]
+    pub const fn alternate_reverse(mut self) -> Self {
+        self.direction = RepeatDirection::AlternateReverse;
         self
     }
 
@@ -107,10 +150,21 @@ impl Repeat {
         self.runs == 0
     }
 
-    /// `true` when even runs go backwards.
+    /// The direction runs play in.
+    #[must_use]
+    pub const fn direction(self) -> RepeatDirection {
+        self.direction
+    }
+
+    /// `true` when consecutive runs alternate direction
+    /// ([`RepeatDirection::Alternate`] or
+    /// [`RepeatDirection::AlternateReverse`]).
     #[must_use]
     pub const fn is_alternate(self) -> bool {
-        self.alternate
+        matches!(
+            self.direction,
+            RepeatDirection::Alternate | RepeatDirection::AlternateReverse
+        )
     }
 
     /// The pause between runs.
@@ -120,18 +174,23 @@ impl Repeat {
     }
 
     pub(crate) const fn is_once(self) -> bool {
-        self.runs == 1
+        self.runs == 1 && matches!(self.direction, RepeatDirection::Normal)
     }
 
-    /// Whether the last run ends back at the start: an even number of
-    /// alternating runs.
+    /// Whether the last run ends at the start (`origin`): true for any
+    /// finite cycle whose last run plays in reverse.
     pub(crate) const fn rests_at_start(self) -> bool {
-        self.alternate && self.runs != 0 && self.runs.is_multiple_of(2)
+        self.runs != 0 && self.is_reversed(self.runs)
     }
 
     /// Whether run `run` (counted from 1) goes from the end to the start.
     pub(crate) const fn is_reversed(self, run: u32) -> bool {
-        self.alternate && run.is_multiple_of(2)
+        match self.direction {
+            RepeatDirection::Normal => false,
+            RepeatDirection::Reverse => true,
+            RepeatDirection::Alternate => run.is_multiple_of(2),
+            RepeatDirection::AlternateReverse => !run.is_multiple_of(2),
+        }
     }
 
     /// Whether another run follows run `run`.
@@ -258,7 +317,7 @@ mod tests {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let bouncy = Curve::spring(SpringParams::new(0.3, Duration::from_millis(300)));
-        let once = m.play(key!(), bouncy, 0.0_f32, 100.0);
+        let once = m.play(key!(), &bouncy, 0.0_f32, 100.0);
         let twice = m.play(
             key!(),
             bouncy.repeat(Repeat::times(2).alternate()),
@@ -323,12 +382,12 @@ mod tests {
         let pulse = linear().repeat(Repeat::forever().alternate());
 
         let _ = m.to(key, linear(), 0.0_f32);
-        let value = m.to(key, pulse, 10.0_f32);
+        let value = m.to(key, &pulse, 10.0_f32);
         let _ = clock.run(1);
         let _ = clock.run(8); // 133 ms: a third of the way back
         let mut last = value.get();
         for _ in 0..2 {
-            let _ = m.to(key, pulse, 10.0_f32);
+            let _ = m.to(key, &pulse, 10.0_f32);
             let _ = clock.run(1);
             assert!(
                 value.get() < last,
@@ -351,11 +410,11 @@ mod tests {
         let mut clock = FrameClock::new(&m);
         let forever = linear().repeat(Repeat::forever().alternate());
 
-        let fresh = m.to(key!(), forever, 5.0_f32);
+        let fresh = m.to(key!(), &forever, 5.0_f32);
         assert!(!fresh.is_animating(), "a new key rests at its target");
         assert!(!clock.run(2).animating);
 
-        let still = m.play(key!(), forever, 3.0_f32, 3.0);
+        let still = m.play(key!(), &forever, 3.0_f32, 3.0);
         assert!(
             clock.run_until_settled() <= 10,
             "one run of nothing, then rest"
@@ -369,8 +428,8 @@ mod tests {
         let mut clock = FrameClock::new(&m);
         let forever = linear().repeat(Repeat::forever());
 
-        let held = m.play(key!(), forever, 0.0_f32, 1.0);
-        drop(m.play(key!(), forever, 0.0_f32, 1.0));
+        let held = m.play(key!(), &forever, 0.0_f32, 1.0);
+        drop(m.play(key!(), &forever, 0.0_f32, 1.0));
         let _ = clock.run(2);
 
         for _ in 0..=GC_IDLE_BUILDS {
@@ -395,16 +454,67 @@ mod tests {
         let forever = linear().repeat(Repeat::forever());
 
         let arriving = key!();
-        let _ = m.enter(arriving, forever, 0.0_f32, 1.0);
+        let _ = m.enter(arriving, &forever, 0.0_f32, 1.0);
         assert_eq!(m.presence(arriving), Presence::Entering);
 
         let leaving = key!();
         let _ = m.to(leaving, linear(), 0.0_f32);
-        let _ = m.retire(leaving, forever, 1.0_f32);
+        let _ = m.retire(leaving, &forever, 1.0_f32);
         assert_eq!(m.presence(leaving), Presence::Exiting);
 
         assert!(clock.run_until_settled() < 20);
         assert_eq!(m.presence(arriving), Presence::Present);
         assert_eq!(m.presence(leaving), Presence::Gone);
+    }
+
+    #[test]
+    fn repeat_directions_follow_css_semantics() {
+        use super::RepeatDirection;
+
+        assert_eq!(Repeat::ONCE.direction(), RepeatDirection::Normal);
+        assert_eq!(
+            Repeat::times(2).reverse().direction(),
+            RepeatDirection::Reverse
+        );
+        assert_eq!(
+            Repeat::times(2).alternate().direction(),
+            RepeatDirection::Alternate
+        );
+        assert_eq!(
+            Repeat::times(2).alternate_reverse().direction(),
+            RepeatDirection::AlternateReverse
+        );
+
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+
+        let rev_once = m.play(
+            key!(),
+            linear().repeat(Repeat::ONCE.reverse()),
+            0.0_f32,
+            10.0,
+        );
+        let alt_rev_two = m.play(
+            key!(),
+            linear().repeat(Repeat::times(2).alternate_reverse()),
+            0.0_f32,
+            10.0,
+        );
+
+        // Both start reversed on Run 1, so they begin at `to` (10.0).
+        assert_eq!(rev_once.get(), 10.0);
+        assert_eq!(alt_rev_two.get(), 10.0);
+        // `rev_once` ends at start (0.0); `alt_rev_two` runs reverse then forward, ending at 10.0.
+        assert_eq!(rev_once.target(), 0.0);
+        assert_eq!(alt_rev_two.target(), 10.0);
+
+        let _ = clock.run(1); // start clock
+        let _ = clock.run(3); // ~50ms into Run 1 (reversed: ~5.0)
+        assert!(rev_once.get() > 3.0 && rev_once.get() < 7.0);
+        assert!(alt_rev_two.get() > 3.0 && alt_rev_two.get() < 7.0);
+
+        let _ = clock.run_until_settled();
+        assert_eq!(rev_once.get(), 0.0);
+        assert_eq!(alt_rev_two.get(), 10.0);
     }
 }

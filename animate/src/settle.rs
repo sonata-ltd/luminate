@@ -121,6 +121,7 @@
 //! history cannot be known in `update` cannot be settled this way.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced_core::time::Instant;
 use iced_core::widget::{Operation, Tree, tree};
@@ -130,6 +131,9 @@ use iced_core::{
     layout, mouse, overlay, renderer, window,
 };
 
+/// Messages the application processed ([`message`]).
+static MESSAGES: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// Inside a capture: what was asked for ([`Asks`]). `None` outside.
     static ASKED: Cell<Option<Asks>> = const { Cell::new(None) };
@@ -138,8 +142,6 @@ thread_local! {
     static QUADS_SNAP: Cell<bool> = const { Cell::new(true) };
     /// Inside a root's call into its content: a root there passes through.
     static ROOTED: Cell<bool> = const { Cell::new(false) };
-    /// Messages the application processed on this thread ([`message`]).
-    static MESSAGES: Cell<u64> = const { Cell::new(0) };
     /// Asks no root or capture took ([`unserved_asks`]), and whether that
     /// was warned about.
     static UNSERVED: Cell<(u64, bool)> = const { Cell::new((0, false)) };
@@ -272,11 +274,11 @@ pub fn ask(reason: Reason) -> bool {
 /// window's frame is drawn — one its own update produced — is that frame's
 /// own doing, not work for that window's next frame.
 pub fn message() {
-    MESSAGES.with(|messages| messages.set(messages.get().wrapping_add(1)));
+    MESSAGES.fetch_add(1, Ordering::Release);
 }
 
 fn messages() -> u64 {
-    MESSAGES.with(Cell::get)
+    MESSAGES.load(Ordering::Acquire)
 }
 
 /// Inside a root's call into its content.
@@ -357,9 +359,28 @@ impl Frames {
     }
 }
 
+/// Which kind of event accumulated in [`Pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayEvent {
+    /// A `RedrawRequested` event at this frame instant.
+    Redraw(Instant),
+    /// Any other event.
+    Other,
+}
+
+impl OverlayEvent {
+    fn of(event: &Event) -> Self {
+        match *event {
+            Event::Window(window::Event::RedrawRequested(now)) => Self::Redraw(now),
+            _ => Self::Other,
+        }
+    }
+}
+
 /// What the overlays' updates of one event told the root, before its own.
 #[derive(Debug, Clone, Copy, Default)]
 struct Pass {
+    event: Option<OverlayEvent>,
     asked: bool,
     next: bool,
     at: Option<Instant>,
@@ -447,18 +468,17 @@ impl Window {
     /// `None` for a root inside a root.
     pub(crate) fn rebuilt(&self, id: Option<window::Id>) -> Option<Rooted> {
         if rooted() {
+            self.retire();
             return None;
         }
-        if let Some(id) = id
-            && self.id.get() != Some(id)
-        {
-            // Another window's interface (iced keys them by `window::Id`,
-            // so it never happens there): a record of its own.
+        if self.id.get() != id {
+            // Another window's interface (or switching between keyed and
+            // unkeyed): retire any previous window id and start afresh.
             self.retire();
-            self.id.set(Some(id));
+            self.id.set(id);
             self.frames.set(Frames::default());
-            self.overlays.set(Pass::default());
         }
+        self.overlays.set(Pass::default());
         self.with(|frames| {
             // Inside a frame, a view built anew is one the frame's own
             // messages asked for.
@@ -496,7 +516,13 @@ impl Window {
     /// overlays' part; asks for a settling frame when one was asked for and
     /// the frame is not settle-only.
     fn finish<Message>(&self, event: &Event, asked: bool, shell: &mut Shell<'_, Message>) {
+        let kind = OverlayEvent::of(event);
         let overlays = self.overlays.take();
+        let overlays = if overlays.event == Some(kind) {
+            overlays
+        } else {
+            Pass::default()
+        };
         let asked = asked || overlays.asked;
         let request = shell.redraw_request();
         let next = overlays.next || request == RedrawRequest::NextFrame;
@@ -508,7 +534,7 @@ impl Window {
                 frames.due = earliest(frames.due, at);
                 return false;
             };
-            if frames.frame != Some(now) {
+            if !frames.drawing || frames.frame != Some(now) {
                 frames.begin(now, messages());
             }
             // This pass's request: iced keeps the last pass's only.
@@ -533,8 +559,17 @@ impl Window {
             let _rooted = Rooted::enter();
             capture(|| content(shell))
         };
+        let kind = OverlayEvent::of(event);
         let request = shell.redraw_request();
-        let mut pass = self.overlays.get();
+        let existing = self.overlays.get();
+        let mut pass = if existing.event == Some(kind) {
+            existing
+        } else {
+            Pass {
+                event: Some(kind),
+                ..Pass::default()
+            }
+        };
         pass.asked |= asks.any();
         pass.next |= request == RedrawRequest::NextFrame;
         pass.at = earliest(pass.at, timed(request));
@@ -552,6 +587,7 @@ impl Window {
             content();
             return;
         }
+        self.overlays.set(Pass::default());
         self.with(|frames| {
             if frames.drawing {
                 frames.drawing = false;
@@ -901,6 +937,27 @@ pub fn quads_snap() -> bool {
 /// `false`.
 pub fn set_quads_snap(snaps: bool) {
     QUADS_SNAP.with(|cell| cell.set(snaps));
+}
+
+/// Replaces this thread's quad-snapping flag with `snaps` and returns the
+/// previous value, so scoped guards can restore it cleanly.
+#[must_use]
+pub fn replace_quads_snap(snaps: bool) -> bool {
+    QUADS_SNAP.with(|cell| cell.replace(snaps))
+}
+
+/// Runs `f` with [`quads_snap`] set to `snaps`, restoring the previous value
+/// when `f` returns or unwinds.
+pub fn with_quads_snap<R>(snaps: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUADS_SNAP.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = QUADS_SNAP.with(|cell| cell.replace(snaps));
+    let _restore = Restore(previous);
+    f()
 }
 
 #[cfg(test)]

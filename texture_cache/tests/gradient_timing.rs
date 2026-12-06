@@ -171,48 +171,4 @@ fn gradient_pass_timing() {
             ms(times[TIMED - 1])
         );
     }
-    // The gradient pass with a shader that computes nothing (a constant
-    // colour, blended exactly as every gradient is): the pass's own cost —
-    // the copy of the target, the exact blend — apart from the gradient's.
-    let _reset = Reset;
-    iced_texture_cache::testing::override_gradient_shader(Some(CONSTANT));
-    let paint = Gradient::linear(Degrees(30.0))
-        .stop(Color::from_rgb(1.0, 0.0, 0.0))
-        .stop(Color::from_rgb(0.0, 0.0, 1.0));
-    for _ in 0..WARM {
-        let _ = frame(&mut renderer, root(Some(&paint)));
-    }
-    let mut times: Vec<Duration> = (0..TIMED)
-        .map(|_| frame(&mut renderer, root(Some(&paint))))
-        .collect();
-    times.sort();
-    println!(
-        "timing the pass alone (a constant shader): median {:.2} ms",
-        times[TIMED / 2].as_secs_f64() * 1e3
-    );
 }
-
-/// Puts the gradient shader back when dropped.
-struct Reset;
-
-impl Drop for Reset {
-    fn drop(&mut self) {
-        iced_texture_cache::testing::override_gradient_shader(None);
-    }
-}
-
-/// A gradient shader that draws one colour (`gradient_pass_timing`).
-const CONSTANT: &str = r"
-struct Vertex {
-    @builtin(position) position: vec4<f32>,
-}
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
-    let positions = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-    var out: Vertex;
-    out.position = vec4(positions[index], 0.0, 1.0);
-    return out;
-}
-@fragment fn fs_main(in: Vertex) -> @location(0) vec4<f32> {
-    return vec4(0.25, 0.5, 0.75, 1.0);
-}
-";
