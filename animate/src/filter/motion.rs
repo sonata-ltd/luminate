@@ -235,10 +235,18 @@ impl Function {
                         options.shadow_colors,
                     )
                 } else {
-                    plan_color(color, *space, &target, options.shadow_colors, leaves)
+                    plan_color(
+                        color,
+                        *space,
+                        [false; 4],
+                        &target,
+                        options.shadow_colors,
+                        leaves,
+                    )
                 };
                 if let Some(plan) = plan {
-                    apply_color(color, space, plan, leaves);
+                    let mut missing = [false; 4];
+                    apply_color(color, space, &mut missing, plan, leaves);
                 } else {
                     // Not representable leaf by leaf (a leaf past `f32` in
                     // the new space): the colour jumps to the target.

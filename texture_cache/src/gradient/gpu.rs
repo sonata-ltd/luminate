@@ -934,6 +934,57 @@ fn rebase_prefixes(out: &mut [[f32; 4]], start_out: usize, count: usize, anchor_
 /// even when earlier stops lie at extreme offsets such as `-1e9`. If the
 /// store's remaining vector budget is smaller than the full segment list,
 /// decimates uniformly so the gradient still renders cleanly on the GPU.
+/// Chooses which whole period index `k` (either `floor` containing `t_anchor`
+/// or `round` whose start is nearest `t_anchor`) preserves the most `f32`
+/// segments and keeps local stops closest to `t_anchor - t_ref`.
+fn choose_repeating_period_k(
+    segs: &[BakedSegment],
+    p_first: f64,
+    p_len: f64,
+    t_ref: f64,
+    t_anchor: f64,
+) -> f64 {
+    let k_floor = ((t_anchor - p_first) / p_len).floor();
+    let k_round = ((t_anchor - p_first) / p_len).round();
+    if !k_floor.is_finite() || !k_round.is_finite() {
+        return 0.0;
+    }
+    if k_round == k_floor || segs.is_empty() {
+        return k_round;
+    }
+    let local_anchor = t_anchor - t_ref;
+    let score = |cand: f64| -> (usize, f64) {
+        let shift = (-cand).mul_add(-p_len, p_first - t_ref);
+        if !shift.is_finite() {
+            return (0, f64::INFINITY);
+        }
+        let mut survived = 0usize;
+        let mut dist_sum = 0.0_f64;
+        for seg in segs {
+            let s_raw = (seg.start - p_first) + shift;
+            let e_raw = (seg.end - p_first) + shift;
+            if !(e_raw > s_raw && s_raw.is_finite() && e_raw.is_finite()) {
+                continue;
+            }
+            let s_f32 = s_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32;
+            let e_f32 = e_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32;
+            if e_f32 > s_f32 {
+                survived += 1;
+                let mid = f64::midpoint(s_raw, e_raw);
+                dist_sum += (mid - local_anchor).abs();
+            }
+        }
+        (survived, dist_sum)
+    };
+    let (s_floor, d_floor) = score(k_floor);
+    let (s_round, d_round) = score(k_round);
+    if s_round > s_floor || (s_round == s_floor && d_round <= d_floor) {
+        k_round
+    } else {
+        k_floor
+    }
+}
+
 fn pack_segments(
     ramp: &BakedRamp,
     t_ref: f64,
@@ -941,10 +992,17 @@ fn pack_segments(
     max_segs: usize,
     out: &mut Vec<[f32; 4]>,
 ) -> (u32, f32, f32, f32, f32) {
+    let decimated = (max_segs > 0 && ramp.segments.len() > max_segs)
+        .then(|| decimate_segments(&ramp.segments, max_segs));
+    let segs: &[BakedSegment] = if max_segs == 0 {
+        &[]
+    } else {
+        decimated.as_deref().unwrap_or(&ramp.segments)
+    };
+
     let (base, first_shift, period_len, has_period) = match ramp.period {
         Some((p_first, p_len)) if p_len > 0.0 && p_len.is_finite() => {
-            let k = ((t_anchor - p_first) / p_len).floor();
-            let k = if k.is_finite() { k } else { 0.0 };
+            let k = choose_repeating_period_k(segs, p_first, p_len, t_ref, t_anchor);
             let shifted_first = (-k).mul_add(-p_len, p_first - t_ref);
             if shifted_first.is_finite() && (p_len as f32).is_finite() && (p_len as f32) > 0.0 {
                 (p_first, shifted_first, p_len as f32, 1.0_f32)
@@ -955,15 +1013,11 @@ fn pack_segments(
         _ => (t_ref, 0.0, 0.0, 0.0),
     };
 
-    if ramp.segments.is_empty() || max_segs == 0 {
+    if segs.is_empty() {
         let first = clamp_f32((ramp.first - base) + first_shift);
         let last = clamp_f32((ramp.last - base) + first_shift);
         return (0, first, last, period_len, has_period);
     }
-
-    let decimated =
-        (ramp.segments.len() > max_segs).then(|| decimate_segments(&ramp.segments, max_segs));
-    let segs: &[BakedSegment] = decimated.as_deref().unwrap_or(&ramp.segments);
 
     let mut count = 0_u32;
     let start_out = out.len();
@@ -1007,26 +1061,11 @@ fn pack_segments(
         return (0, first, last, period_len, has_period);
     }
 
-    // Rebase cumulative integrals at the exact anchor position (wrapped into
-    // `[p_first, p_first + p_len)` when repeating) and accumulate outwards in
-    // `f64` over the emitted segments. This keeps `prefix` centred at `0` near
-    // the viewport for clamped, repeating, decimated, and extreme-stop ramps
-    // alike without losing precision even when a leading segment spans `1e15`.
-    let anchor_orig = if has_period > 0.5 {
-        if let Some((p_first, p_len)) = ramp.period {
-            let rem = (t_anchor - p_first).rem_euclid(p_len);
-            if rem.is_finite() {
-                p_first + rem
-            } else {
-                p_first
-            }
-        } else {
-            t_anchor
-        }
-    } else {
-        t_anchor
-    };
-    let anchor_shifted_raw = (anchor_orig - base) + first_shift;
+    // Rebase cumulative integrals at the local anchor `t_anchor - t_ref`
+    // (clamped into `[first, last]` by `rebase_prefixes`). Because `k` already
+    // placed the emitted period bordering or spanning `t_anchor - t_ref`, local
+    // stops right past `first` rebase near `0` instead of wrapping to `p_len`.
+    let anchor_shifted_raw = t_anchor - t_ref;
     let anchor_shifted = if anchor_shifted_raw.is_finite() {
         anchor_shifted_raw
     } else {
@@ -1894,5 +1933,53 @@ mod tests {
         assert!((conic_anchor(10.0, 0.0, 30.0) - 60.0).abs() < 1e-9);
         assert!((conic_anchor(0.0, -10.0, 30.0) - 330.0).abs() < 1e-9);
         assert!((conic_anchor(0.0, 0.0, 45.0) - 180.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pack_segments_preserves_local_stops_and_small_prefixes_for_large_period_near_seam() {
+        // Issue #4: red@52, green@56, blue@60, blue@52+1e8 (period = 1e8).
+        let specs = [
+            (52.0, 56.0, [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]),
+            (56.0, 60.0, [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
+            (60.0, 52.0 + 1e8, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
+        ];
+        let ramp = make_ramp(build_baked_segments(&specs), Some((52.0, 1e8)));
+
+        // 96×4 widget: t_ref = t_anchor = 48.0 (4px before p_first = 52.0).
+        // Must pick k = 0 (not -1), preserving all 3 segments at [4, 8, 12]
+        // and rebasing prefixes near 0 (NOT at 1e8!).
+        let mut out_96 = Vec::new();
+        let (count_96, first_96, _, period_96, has_period_96) =
+            pack_segments(&ramp, 48.0, 48.0, 1024, &mut out_96);
+        assert_eq!(count_96, 3);
+        assert_eq!(has_period_96, 1.0);
+        assert!((first_96 - 4.0).abs() < 1e-4, "first_96={first_96}");
+        assert!((period_96 - 1e8_f32).abs() < 1.0);
+        assert_eq!(out_96[0][0], 4.0);
+        assert_eq!(out_96[0][1], 8.0);
+        assert_eq!(out_96[SEG_LEN][0], 8.0);
+        assert_eq!(out_96[SEG_LEN][1], 12.0);
+        assert!(
+            out_96[3][3].abs() < 1e-4 && out_96[SEG_LEN + 3][3].abs() < 10.0,
+            "local prefixes on 96×4 must stay near 0: p0={:?} p1={:?}",
+            out_96[3],
+            out_96[SEG_LEN + 3]
+        );
+
+        // 128×4 widget: t_ref = t_anchor = 64.0 (12px past p_first = 52.0).
+        let mut out_128 = Vec::new();
+        let (count_128, first_128, _, _, has_period_128) =
+            pack_segments(&ramp, 64.0, 64.0, 1024, &mut out_128);
+        assert_eq!(count_128, 3);
+        assert_eq!(has_period_128, 1.0);
+        assert!((first_128 - (-12.0)).abs() < 1e-4, "first_128={first_128}");
+        assert_eq!(out_128[0][0], -12.0);
+        assert_eq!(out_128[0][1], -8.0);
+        assert_eq!(out_128[SEG_LEN][0], -8.0);
+        assert_eq!(out_128[SEG_LEN][1], -4.0);
+        assert!(
+            out_128[3][3].abs() < 20.0 && out_128[2 * SEG_LEN + 3][3].abs() < 20.0,
+            "local prefixes on 128×4 must stay near 0"
+        );
     }
 }

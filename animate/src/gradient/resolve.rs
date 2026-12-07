@@ -364,6 +364,28 @@ impl Resolved {
     /// The colour at `t` on the line: premultiplied, storage encoding.
     #[must_use]
     pub fn sample(&self, t: f32) -> [f32; 4] {
+        self.sample_f64(f64::from(t))
+    }
+
+    /// The colour at `t` (`f64`) on the line (wrapping into one period when
+    /// repeating): premultiplied, storage encoding.
+    pub(crate) fn sample_f64(&self, t: f64) -> [f32; 4] {
+        if let Some(solid) = self.solid {
+            return solid;
+        }
+        if let Some(period) = self.period {
+            let w = wrap_into_period(t, f64::from(period.first), f64::from(period.length));
+            return self.sample_line_f64(w, true);
+        }
+        self.sample_line_f64(t, false)
+    }
+
+    /// The colour at `u` (`f64`) on the bare (non-repeating) line. When
+    /// `in_period` is `true`, `u` has already been wrapped into
+    /// `[period.first, period.first + period.length)` and stays inside the
+    /// last positive-length segment rather than falling through to `after` or
+    /// a zero-length hard stop at `last.end`.
+    pub(crate) fn sample_line_f64(&self, u: f64, in_period: bool) -> [f32; 4] {
         if let Some(solid) = self.solid {
             return solid;
         }
@@ -371,32 +393,62 @@ impl Resolved {
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
             return self.before;
         };
-        let t = match self.period {
-            Some(period) => {
-                let t = period.first + (t - period.first).rem_euclid(period.length);
-                if t >= last.end { period.first } else { t }
-            }
-            None => t,
-        };
-        if t < first.start {
+        if !u.is_finite() {
+            return if !in_period && u == f64::INFINITY {
+                self.after
+            } else {
+                self.before
+            };
+        }
+        if u < f64::from(first.start) {
             return self.before;
         }
-        if t >= last.end {
+        if !in_period && u >= f64::from(last.end) {
             // Right-continuous at the last stop; a repeating gradient never
-            // gets here (its `t` is wrapped below `last.end` above).
+            // gets here (`in_period` keeps wrapped points below `last.end`).
             return self.after;
         }
-        let k = super::filter::find(segments, t);
-        sample_in(&segments[k], t, &self.decoder)
+        let k = if in_period {
+            super::filter::find_in_period(segments, u)
+        } else {
+            super::filter::find_f64(segments, u)
+        };
+        sample_in_f64(&segments[k], u, &self.decoder)
+    }
+}
+
+/// Wraps `t` into `[first, first + length)` in `f64`, preserving the left side
+/// of a period seam: a value strictly below `first` wraps near `first + length`
+/// (the end of the last segment) rather than snapping forward to `first`.
+pub(crate) fn wrap_into_period(t: f64, first: f64, length: f64) -> f64 {
+    if !t.is_finite() || !length.is_finite() || length <= 0.0 {
+        return t;
+    }
+    let rem = (t - first).rem_euclid(length);
+    let end = first + length;
+    let wrapped = first + rem;
+    if wrapped >= end {
+        // Reached only when `rem` rounded up to `length` (a tiny negative
+        // `t - first` below half an `f64` ULP of `length`, or `first + rem`
+        // rounding up to `end`): mathematically the point lies strictly before
+        // the seam, at the end of the period.
+        end.next_down().max(first)
+    } else {
+        wrapped
     }
 }
 
 /// The colour of `segment` at `u`, `start ≤ u ≤ end` (clamped).
 pub(crate) fn sample_in(segment: &Segment, u: f32, decoder: &Decoder) -> [f32; 4] {
+    sample_in_f64(segment, f64::from(u), decoder)
+}
+
+/// The colour of `segment` at `u` (`f64`), `start ≤ u ≤ end` (clamped).
+pub(crate) fn sample_in_f64(segment: &Segment, u: f64, decoder: &Decoder) -> [f32; 4] {
     if segment.constant {
         return decoder.decode(segment.c0);
     }
-    let p = ((u - segment.origin) * segment.inv_len).clamp(0.0, 1.0);
+    let p = ((u - f64::from(segment.origin)) * f64::from(segment.inv_len)).clamp(0.0, 1.0) as f32;
     let c = ease(p, segment.hint);
     let mix = |a: f32, b: f32| a + (b - a) * c;
     decoder.decode([

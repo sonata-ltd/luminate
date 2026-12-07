@@ -190,7 +190,11 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
             return;
         };
 
-        let page = page_size(self.max_height, self.item_height, self.count);
+        let visible_height = layout
+            .children()
+            .next()
+            .map_or(bounds.height, |child| child.bounds().height);
+        let page = page_size(visible_height, self.item_height, self.count);
         let current = self.hovered.filter(|&i| i < self.count);
 
         let next = match (named, modifiers.shift()) {
@@ -273,13 +277,13 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
     }
 }
 
-fn page_size(max_height: f32, item_height: f32, count: usize) -> usize {
+fn page_size(visible_height: f32, item_height: f32, count: usize) -> usize {
     let item_height = sanitize_positive(item_height, 1.0);
-    if !max_height.is_finite() || max_height <= 0.0 {
+    if !visible_height.is_finite() || visible_height <= 0.0 {
         return 1;
     }
 
-    let rows = (max_height / item_height).floor();
+    let rows = (visible_height / item_height).floor();
     if !rows.is_finite() || rows <= 1.0 {
         1
     } else {

@@ -1071,3 +1071,48 @@ fn unversioned_default_keys_reuse_cache_within_build_and_versioned_cache_across_
         "stable options_revision must reuse cached default Display keys across rebuilds"
     );
 }
+
+#[test]
+fn page_down_and_page_up_step_by_clamped_visible_menu_height() {
+    let options = options(20);
+    let build = || -> Element<'_, Msg> {
+        // 100 px window, 20 px field at y = 0, 4 px gap -> 76 px room below.
+        // With 30 px items and menu_height(400.0), only 2 full rows fit (floor(76 / 30) = 2),
+        // whereas using menu_height(400.0) would jump 13 rows.
+        dropdown(&options, None::<&String>, Msg::Select)
+            .height(20.0)
+            .item_padding([4.0, 8.0])
+            .item_height(30.0)
+            .menu_height(400.0)
+            .menu_padding(0.0)
+            .into()
+    };
+
+    // PageDown from Home must advance by the visible page (2), not 13.
+    let mut ui = Simulator::with_size(Settings::default(), Size::new(500.0, 100.0), build());
+    ui.point_at(Point::new(100.0, 10.0));
+    let _ = ui.simulate(iced_test::simulator::click());
+    let _ = ui.simulate([frame()]);
+    let _ = ui.tap_key(Key::Named(Named::Home));
+    let _ = ui.tap_key(Key::Named(Named::PageDown));
+    let _ = ui.tap_key(Key::Named(Named::Enter));
+    assert_eq!(
+        ui.into_messages().collect::<Vec<_>>(),
+        vec![Msg::Select("Option 2".into())],
+        "PageDown in a 100 px window must step by the clamped visible page (2), not max_height (13)"
+    );
+
+    // PageUp from End must step back by the visible page (19 - 2 = 17), not 13 (6).
+    let mut ui = Simulator::with_size(Settings::default(), Size::new(500.0, 100.0), build());
+    ui.point_at(Point::new(100.0, 10.0));
+    let _ = ui.simulate(iced_test::simulator::click());
+    let _ = ui.simulate([frame()]);
+    let _ = ui.tap_key(Key::Named(Named::End));
+    let _ = ui.tap_key(Key::Named(Named::PageUp));
+    let _ = ui.tap_key(Key::Named(Named::Enter));
+    assert_eq!(
+        ui.into_messages().collect::<Vec<_>>(),
+        vec![Msg::Select("Option 17".into())],
+        "PageUp in a 100 px window must step back by the clamped visible page (2), not max_height (13)"
+    );
+}

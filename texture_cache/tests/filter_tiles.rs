@@ -1187,6 +1187,152 @@ fn extreme_finite_blur_does_not_panic() {
     assert_extreme_finite_blur_does_not_panic(headless_tiny_skia);
 }
 
+/// Issue #1: a live genie warp on a filtered layer computes a conservative
+/// bounded local demand instead of `OutputDemand::Unbounded`, so `blur(1e19)`
+/// completes immediately without hanging and `blur(200)` at a simulated
+/// 64-texel limit plans only a bounded number of chunks and matches the
+/// unlimited reference.
+fn assert_genie_blur_bounded_and_matches_reference(make: impl Fn() -> Renderer, max_diff: u8) {
+    use iced_texture_cache::{Corner, GenieShape};
+
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            testing::simulate_max_texture_size(self.0);
+        }
+    }
+    let previous = testing::simulated_max_texture_size();
+    let _restore = RestoreLimit(previous);
+
+    let size = Size::new(32.0, 32.0);
+    let shape_for = |anchor| GenieShape {
+        anchor,
+        ..Default::default()
+    };
+
+    // 1. `blur(1e19)` + live `genie(0.5, TopLeft)` in 32×32 viewport must
+    //    complete rapidly without hanging.
+    testing::simulate_max_texture_size(None);
+    let extreme_scene: El<'static> = layer(block(8.0, 8.0, Color::from_rgb(1.0, 0.0, 0.0)))
+        .filter(FilterList::new([Filter::Blur(Length::px(1e19))]))
+        .genie(0.5, shape_for(Corner::TopLeft))
+        .into();
+    let extreme_pixels = shot_frames(&mut make(), extreme_scene, size, 1);
+    assert_eq!(extreme_pixels.len(), 32 * 32 * 4);
+
+    // 2. `blur(200)` + live `genie(0.5, anchor)` across all 4 corners at
+    //    simulated 64-texel limit must plan bounded chunks and match the
+    //    un-limited reference.
+    for anchor in [
+        Corner::TopLeft,
+        Corner::TopRight,
+        Corner::BottomLeft,
+        Corner::BottomRight,
+    ] {
+        let make_scene = || -> El<'static> {
+            layer(block(8.0, 8.0, Color::from_rgb(1.0, 0.0, 0.0)))
+                .filter(FilterList::new([Filter::Blur(Length::px(200.0))]))
+                .genie(0.5, shape_for(anchor))
+                .into()
+        };
+        testing::simulate_max_texture_size(None);
+        let reference = shot_frames(&mut make(), make_scene(), size, 1);
+
+        testing::simulate_max_texture_size(Some(64));
+        let before = testing::planned_filter_chunks();
+        let limited = shot_frames(&mut make(), make_scene(), size, 1);
+        let chunks = testing::planned_filter_chunks() - before;
+        assert!(
+            chunks > 0 && chunks <= 64,
+            "anchor={anchor:?}: expected bounded chunk count (<= 64), got {chunks}"
+        );
+        let diff = worst(&limited, &reference);
+        assert!(
+            diff <= max_diff,
+            "anchor={anchor:?}: limited blur(200)+genie differs from reference by {diff} steps"
+        );
+    }
+}
+
+#[test]
+fn genie_blur_extreme_and_limited_matches_reference_without_hanging() {
+    assert_genie_blur_bounded_and_matches_reference(headless_tiny_skia, 0);
+}
+
+/// Issue #5: 7 doubling diagonal zero-blur shadows (`16..=1024`) on an `8×8`
+/// layer in a `32×32` viewport must stay on the sparse windowed path (never
+/// densely allocating a `2040×2040` texture) and render exact pixels.
+fn assert_seven_doubling_sparse_shadows_bounded_and_exact(make: impl Fn() -> Renderer) {
+    let red = Color::from_rgb8(255, 0, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let filters = FilterList::new(
+        [16.0_f32, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0].map(|d| {
+            Filter::DropShadow(DropShadow::new(Vector::new(d, d), blue).with_blur(Length::px(0.0)))
+        }),
+    );
+    let size = Size::new(32.0, 32.0);
+    let scene: El<'static> = layer(shape().width(8.0).height(8.0).fill(red))
+        .filter(filters)
+        .into();
+
+    let runs_before = testing::filter_runs();
+    let chunks_before = testing::planned_filter_chunks();
+    let pixels = shot_frames(&mut make(), scene, size, 1);
+    let single_runs = testing::filter_runs() - runs_before;
+    let chunks = testing::planned_filter_chunks() - chunks_before;
+    assert_eq!(
+        single_runs, 0,
+        "sparse 7-shadow chain must not run a dense single-texture filter"
+    );
+    assert!(
+        chunks > 0 && chunks <= 4,
+        "only the visible shadow clusters in 32×32 should be chunked, got {chunks}"
+    );
+
+    let at = |x: usize, y: usize| &pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+    for y in 0..32_usize {
+        for x in 0..32_usize {
+            let expected = if x < 8 && y < 8 {
+                [255, 0, 0, 255]
+            } else if (16..24).contains(&x) && (16..24).contains(&y) {
+                [0, 0, 255, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            assert_eq!(at(x, y), &expected, "mismatch at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn seven_doubling_sparse_shadows_render_fast_and_match_reference() {
+    assert_seven_doubling_sparse_shadows_bounded_and_exact(headless_tiny_skia);
+}
+
+#[test]
+fn large_mostly_offscreen_dense_filter_routes_to_windowed_chunks() {
+    let red = Color::from_rgb8(255, 0, 0);
+    let make_scene = || -> El<'static> {
+        layer(block(8.0, 8.0, red))
+            .filter(FilterList::new([Filter::Blur(Length::px(100.0))]))
+            .into()
+    };
+    let small = Size::new(32.0, 32.0);
+    let runs_before = testing::filter_runs();
+    let chunks_before = testing::planned_filter_chunks();
+    let windowed = shot_frames(&mut headless_tiny_skia(), make_scene(), small, 1);
+    assert_eq!(
+        testing::filter_runs() - runs_before,
+        0,
+        "large mostly-offscreen dense blur(100) must route to windowed chunks"
+    );
+    assert!(
+        testing::planned_filter_chunks() - chunks_before > 0,
+        "windowed chunks should be planned for visible 32×32 region"
+    );
+    assert_eq!(windowed.len(), 32 * 32 * 4);
+}
+
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::*;
@@ -1283,5 +1429,17 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn gpu_extreme_finite_blur_does_not_panic() {
         assert_extreme_finite_blur_does_not_panic(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_genie_blur_extreme_and_limited_matches_reference_without_hanging() {
+        assert_genie_blur_bounded_and_matches_reference(headless_wgpu, 1);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_seven_doubling_sparse_shadows_render_fast_and_match_reference() {
+        assert_seven_doubling_sparse_shadows_bounded_and_exact(headless_wgpu);
     }
 }

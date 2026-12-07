@@ -1178,9 +1178,6 @@ pub(super) fn output_demand(
 ) -> OutputDemand {
     use iced_animate::filter::chain::TexelRect;
 
-    if composite.warp.is_live() {
-        return OutputDemand::Unbounded;
-    }
     let visible = match &composite.clip {
         Some(clip) => match viewport.intersection(&clip.bounds()) {
             Some(visible) => visible,
@@ -1203,17 +1200,40 @@ pub(super) fn output_demand(
     if !crate::geometry::is_finite(back) {
         return OutputDemand::Unbounded;
     }
+    let live_warp = composite.warp.is_live();
+    let [bx0, by0, bx1, by1] = if live_warp {
+        let warp_frame = composite.warp_frame(source_bounds);
+        match composite.warp.inverse_demand_bounds(warp_frame, back) {
+            crate::warp::InverseDemand::Empty => return OutputDemand::Empty,
+            crate::warp::InverseDemand::Unbounded => return OutputDemand::Unbounded,
+            crate::warp::InverseDemand::Bounds(bounds) => bounds,
+        }
+    } else {
+        [
+            f64::from(back.x),
+            f64::from(back.y),
+            f64::from(back.x) + f64::from(back.width),
+            f64::from(back.y) + f64::from(back.height),
+        ]
+    };
     let s = f64::from(scale);
-    let x0_raw = (f64::from(back.x) - f64::from(source_bounds.x)) * s;
-    let y0_raw = (f64::from(back.y) - f64::from(source_bounds.y)) * s;
-    let x1_raw = (f64::from(back.x) + f64::from(back.width) - f64::from(source_bounds.x)) * s;
-    let y1_raw = (f64::from(back.y) + f64::from(back.height) - f64::from(source_bounds.y)) * s;
-    let exact_grid = inverse == Homography::IDENTITY
+    let x0_raw = (bx0 - f64::from(source_bounds.x)) * s;
+    let y0_raw = (by0 - f64::from(source_bounds.y)) * s;
+    let x1_raw = (bx1 - f64::from(source_bounds.x)) * s;
+    let y1_raw = (by1 - f64::from(source_bounds.y)) * s;
+    let exact_grid = !live_warp
+        && inverse == Homography::IDENTITY
         && x0_raw.fract() == 0.0
         && y0_raw.fract() == 0.0
         && x1_raw.fract() == 0.0
         && y1_raw.fract() == 0.0;
-    let pad = if exact_grid { 0.0 } else { 1.0 };
+    let pad = if live_warp {
+        2.0
+    } else if exact_grid {
+        0.0
+    } else {
+        1.0
+    };
     let x0 = x0_raw.floor() - pad;
     let y0 = y0_raw.floor() - pad;
     let x1 = x1_raw.ceil() + pad;

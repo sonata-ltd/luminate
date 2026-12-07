@@ -167,7 +167,7 @@ fn avg_clamped(t: Term, a: f32, b: f32) -> Eval {
     if w <= 1e-7 {
         let u = 0.5 * (a + b);
         if u < first { return Eval(t.before, true); }
-        if u >= last || t.seg_count == 0u { return Eval(t.after, true); }
+        if t.seg_count == 0u || u > last || (u >= last && t.span.w <= 0.5) { return Eval(t.after, true); }
         let base = t.seg_base + find_seg(t.seg_base, t.seg_count, u) * SEG_LEN;
         let s0 = fetch(base);
         let c0 = fetch(base + 1u);
@@ -234,9 +234,8 @@ fn integrate_line(t: Term, a: f32, b: f32) -> Eval {
     let period = t.span.z;
     if w >= 1024.0 * period { return Eval(t.avg, false); }
     if w <= 1e-7 {
-        var u = 0.5 * (a + b);
-        u = u - period * floor((u - t.span.x) / period);
-        if u >= t.span.y { u = t.span.x; }
+        let u0 = 0.5 * (a + b);
+        let u = clamp(u0 - period * floor((u0 - t.span.x) / period), t.span.x, t.span.y);
         return avg_clamped(t, u, u);
     }
     let n_full = floor(w / period);
@@ -244,17 +243,19 @@ fn integrate_line(t: Term, a: f32, b: f32) -> Eval {
     var sum = t.avg * (n_full * period);
     var flat = n_full == 0.0;
     if rem > 0.0 {
-        let a0 = clamp(a - period * floor((a - t.span.x) / period), t.span.x, t.span.y);
-        let b0 = a0 + rem;
-        let wraps = b0 > t.span.y;
+        let ka = floor((a - t.span.x) / period);
+        let a0 = clamp(a - period * ka, t.span.x, t.span.y);
+        let dist = max(select(select(t.span.y - a0, t.span.y - a, ka == 0.0), t.span.x - a, ka == -1.0), 0.0);
+        let wraps = rem > dist;
+        let w0 = select(rem, dist, wraps);
         let n_pieces = select(1u, 2u, wraps);
         for (var p = 0u; p < n_pieces; p = p + 1u) {
-            let lo = select(a0, t.span.x, p == 1u);
-            let hi = select(min(b0, t.span.y), t.span.x + (b0 - t.span.y), p == 1u);
-            let pw = hi - lo;
-            if pw > 0.0 {
-                let e = avg_clamped(t, lo, hi);
-                sum += e.color * pw;
+            let start = select(a0, t.span.x, p == 1u);
+            let want = select(w0, rem - w0, p == 1u);
+            if want > 0.0 {
+                let hi = clamp(start + want, start, t.span.y);
+                let e = avg_clamped(t, start, hi);
+                sum += e.color * want;
                 flat = flat && !wraps && e.flat;
             }
         }

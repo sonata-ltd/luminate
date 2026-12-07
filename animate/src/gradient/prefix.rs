@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::structured::{Leaf, Leaves, Reader};
 use crate::values::length_percentage::{
-    Node, NodeState, Operator, State as LpState, StateRef, max_nan, mix,
+    Node, NodeState, Operator, State as LpState, StateRef, max_nan, mix, mix_u64,
 };
 use crate::values::{LengthPercentage, Offset};
 
@@ -20,6 +20,7 @@ pub(crate) struct PrefixSummary {
     pub(crate) has_pct: bool,
     pub(crate) node_count: usize,
     pub(crate) max_depth: u16,
+    pub(crate) operands_hash: u64,
 }
 
 type PrefixCache = ((u64, bool), Vec<f64>);
@@ -52,6 +53,7 @@ impl PrefixValues {
             has_pct: false,
             node_count: 0,
             max_depth: 0,
+            operands_hash: 0,
         };
         let summaries = operands
             .iter()
@@ -63,6 +65,7 @@ impl PrefixValues {
                 summary.has_pct |= pct;
                 summary.node_count = summary.node_count.saturating_add(value.node_count());
                 summary.max_depth = summary.max_depth.max(value.depth());
+                summary.operands_hash = mix_u64(summary.operands_hash, value.struct_hash());
                 summary
             })
             .collect();

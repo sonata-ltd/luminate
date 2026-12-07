@@ -1017,6 +1017,46 @@ pub(crate) struct InSpace {
     pub(crate) alpha: Option<f64>,
 }
 
+/// Applies CSS Color 4 §13.4 analogous missing-component carry-forward when
+/// converting from `source` to `space`.
+pub(crate) fn carry_forward_missing(
+    source: ColorSpace,
+    missing: [bool; 3],
+    space: ColorSpace,
+) -> [bool; 3] {
+    if source == space {
+        return missing;
+    }
+    let mut out = [false; 3];
+    let (from_cats, to_cats) = (categories(source), categories(space));
+    // Carried forward: individually analogous components…
+    for (j, to_cat) in to_cats.iter().enumerate() {
+        if let Some(cat) = to_cat
+            && let Some(i) = from_cats.iter().position(|c| c == &Some(*cat))
+            && missing[i]
+        {
+            out[j] = true;
+        }
+    }
+    // …and the analogous set of what remains.
+    let mut has_remaining_from = false;
+    let mut all_remaining_missing = true;
+    for i in 0..3 {
+        if from_cats[i].is_none_or(|c| !to_cats.contains(&Some(c))) {
+            has_remaining_from = true;
+            all_remaining_missing &= missing[i];
+        }
+    }
+    if has_remaining_from && all_remaining_missing {
+        for (j, slot) in out.iter_mut().enumerate() {
+            if to_cats[j].is_none_or(|c| !from_cats.contains(&Some(c))) {
+                *slot = true;
+            }
+        }
+    }
+    out
+}
+
 /// `color` converted to `space`, with CSS Color 4 §13.4's carried-forward
 /// missing components and powerless hues as missing.
 pub(crate) fn convert(color: &StopColor, space: ColorSpace) -> InSpace {
@@ -1033,41 +1073,10 @@ pub(crate) fn convert(color: &StopColor, space: ColorSpace) -> InSpace {
         from_xyz(space, to_xyz(source, values))
     };
     let mut out = converted.map(|v| if v.is_nan() { None } else { Some(v) });
-    if source == space {
-        for (slot, component) in out.iter_mut().zip(given) {
-            if component == Component::Missing {
-                *slot = None;
-            }
-        }
-        return InSpace {
-            components: out,
-            alpha,
-        };
-    }
-    // Carried forward: individually analogous components…
-    let (from_cats, to_cats) = (categories(source), categories(space));
-    for (j, to_cat) in to_cats.iter().enumerate() {
-        if let Some(cat) = to_cat
-            && let Some(i) = from_cats.iter().position(|c| c == &Some(*cat))
-            && given[i] == Component::Missing
-        {
-            out[j] = None;
-        }
-    }
-    // …and the analogous set of what remains.
-    let remaining_from: Vec<usize> = (0..3)
-        .filter(|&i| from_cats[i].is_none_or(|c| !to_cats.contains(&Some(c))))
-        .collect();
-    let remaining_to: Vec<usize> = (0..3)
-        .filter(|&j| to_cats[j].is_none_or(|c| !from_cats.contains(&Some(c))))
-        .collect();
-    if !remaining_from.is_empty()
-        && remaining_from
-            .iter()
-            .all(|&i| given[i] == Component::Missing)
-    {
-        for j in remaining_to {
-            out[j] = None;
+    let carried = carry_forward_missing(source, given.map(|c| c == Component::Missing), space);
+    for (slot, is_missing) in out.iter_mut().zip(carried) {
+        if is_missing {
+            *slot = None;
         }
     }
     InSpace {

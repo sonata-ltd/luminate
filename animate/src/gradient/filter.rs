@@ -21,18 +21,41 @@
 // `!(x > 0.0)` is meant throughout: true for a NaN, which `x <= 0.0` is not.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use super::field::Field;
-use super::resolve::{Resolved, Segment, sample_in};
+use super::resolve::{Resolved, Segment, sample_in, sample_in_f64, wrap_into_period};
 use crate::color::Decoder;
 
 /// The index of the last segment starting at or before `t`: at a position
 /// shared by several stops (zero-length segments), the colour is the last
 /// stop's (right-continuous). `t` is within `[first.start, last.end)`.
 pub(crate) fn find(segments: &[Segment], t: f32) -> usize {
+    find_f64(segments, f64::from(t))
+}
+
+/// [`find`] in `f64`.
+pub(crate) fn find_f64(segments: &[Segment], t: f64) -> usize {
     let (mut lo, mut hi) = (0, segments.len());
     // First index whose start is > t, minus one.
     while lo < hi {
         let mid = usize::midpoint(lo, hi);
-        if segments[mid].start <= t {
+        if f64::from(segments[mid].start) <= t {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.saturating_sub(1)
+}
+
+/// The index of the last segment starting at or before `u` (`f64`) that starts
+/// strictly before `last.end`, so a wrapped coordinate near the end of a period
+/// never lands on a zero-length hard stop at `last.end`.
+pub(crate) fn find_in_period(segments: &[Segment], u: f64) -> usize {
+    let last_end = segments.last().map_or(f64::INFINITY, |s| f64::from(s.end));
+    let (mut lo, mut hi) = (0, segments.len());
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        let start = f64::from(segments[mid].start);
+        if start <= u && start < last_end {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -150,9 +173,39 @@ impl Weight {
         self.w0 * (y - x) + self.w1 * 0.5 * (y - x) * (y + x)
     }
 
-    /// The same weight, `u` moved by `shift` (`u = v + shift`), as a
-    /// function of `v`.
-    fn shifted(self, shift: f32) -> Self {
+    fn to_f64(self) -> Weight64 {
+        Weight64 {
+            w0: f64::from(self.w0),
+            w1: f64::from(self.w1),
+            origin: f64::from(self.origin),
+        }
+    }
+}
+
+/// [`Weight`] in `f64`, used for periodic wrapping and large-period
+/// integration so `f32` quantisation near `origin + length` never loses
+/// coverage or distorts ramp weights.
+#[derive(Debug, Clone, Copy)]
+struct Weight64 {
+    w0: f64,
+    w1: f64,
+    origin: f64,
+}
+
+impl Weight64 {
+    fn at(self, u: f64) -> f64 {
+        self.w0 + self.w1 * (u - self.origin)
+    }
+
+    /// `∫ w` over `[x, y]`.
+    fn over(self, x: f64, y: f64) -> f64 {
+        let (x, y) = (x - self.origin, y - self.origin);
+        self.w0 * (y - x) + self.w1 * 0.5 * (y - x) * (y + x)
+    }
+
+    /// The same weight, `u` moved by `shift` (`u = v + shift`), as a function
+    /// of `v`.
+    fn shifted(self, shift: f64) -> Self {
         Self {
             origin: self.origin - shift,
             ..self
@@ -559,51 +612,234 @@ struct Cycle {
     total1: [f32; 4],
 }
 
-/// `∫_a^b` of `inner` repeated by `cycle`, against `weight`. `inner` is
-/// handed intervals within `[origin, origin + length]`.
-fn periodic(
-    a: f32,
-    b: f32,
-    weight: Weight,
-    cycle: Cycle,
-    inner: &impl Fn(f32, f32, Weight) -> [f32; 4],
+/// Graded 3-point Gauss–Legendre over `[a, b]` within `seg`, in `f64`.
+fn quadrature_f64(seg: &Segment, a: f64, b: f64, weight: Weight64, decoder: &Decoder) -> [f64; 4] {
+    let (levels, toward_end) = grading(seg.hint);
+    let (origin, length) = if seg.inv_len > 0.0 {
+        (f64::from(seg.origin), 1.0 / f64::from(seg.inv_len))
+    } else {
+        (
+            f64::from(seg.start),
+            f64::from(seg.end) - f64::from(seg.start),
+        )
+    };
+    let mut out = [0.0_f64; 4];
+    for k in 0..=levels {
+        let (lo, hi) = graded_piece(k, levels, toward_end);
+        let pa = if lo == 0.0 {
+            a
+        } else {
+            (origin + f64::from(lo) * length).max(a)
+        };
+        let pb = if hi == 1.0 {
+            b
+        } else {
+            (origin + f64::from(hi) * length).min(b)
+        };
+        if !(pb > pa) {
+            continue;
+        }
+        let (mid, half) = (0.5 * (pa + pb), 0.5 * (pb - pa));
+        for (node, gw) in GAUSS3 {
+            let u = mid + half * node;
+            let wt = gw * half * weight.at(u);
+            let g = sample_in_f64(seg, u, decoder);
+            for i in 0..4 {
+                out[i] += f64::from(g[i]) * wt;
+            }
+        }
+    }
+    out
+}
+
+/// Segment-by-segment `f64` integration over `[a, b]` for intervals where
+/// `f32` cannot resolve the endpoints or midpoint accurately (for example near
+/// the end of a huge period such as `1e8`).
+fn line_integral_f64_exact(
+    resolved: &Resolved,
+    a: f64,
+    b: f64,
+    weight: Weight64,
+    in_period: bool,
 ) -> [f32; 4] {
+    let mut out = [0.0_f64; 4];
+    if !(b > a) {
+        return [0.0; 4];
+    }
+    let segments = &resolved.segments;
+    let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
+        let mass = weight.over(a, b);
+        return resolved.before.map(|c| (f64::from(c) * mass) as f32);
+    };
+    let (lo, hi) = (f64::from(first.start), f64::from(last.end));
+    if a < lo {
+        let mass = weight.over(a, b.min(lo));
+        for (slot, &c) in out.iter_mut().zip(&resolved.before) {
+            *slot += f64::from(c) * mass;
+        }
+    }
+    if !in_period && b > hi {
+        let mass = weight.over(a.max(hi), b);
+        for (slot, &c) in out.iter_mut().zip(&resolved.after) {
+            *slot += f64::from(c) * mass;
+        }
+    }
+    let seg_a = a.max(lo);
+    let seg_b = if in_period { b } else { b.min(hi) };
+    if !(seg_b > seg_a) {
+        return out.map(|v| v as f32);
+    }
+    let decoder = &resolved.decoder;
+    let k0 = if in_period {
+        find_in_period(segments, seg_a)
+    } else {
+        find_f64(segments, seg_a)
+    };
+    let end_probe = seg_b.next_down().max(seg_a);
+    let k1 = if in_period {
+        find_in_period(segments, end_probe)
+    } else {
+        find_f64(segments, end_probe)
+    };
+    for k in k0..=k1 {
+        let seg = &segments[k];
+        let x = seg_a.max(f64::from(seg.start));
+        let y = if in_period && k == k1 {
+            seg_b
+        } else {
+            seg_b.min(f64::from(seg.end))
+        };
+        if !(y > x) {
+            continue;
+        }
+        if seg.constant {
+            let c = decoder.decode(seg.c0);
+            let mass = weight.over(x, y);
+            for i in 0..4 {
+                out[i] += f64::from(c[i]) * mass;
+            }
+        } else {
+            let part = quadrature_f64(seg, x, y, weight, decoder);
+            for i in 0..4 {
+                out[i] += part[i];
+            }
+        }
+    }
+    out.map(|v| v as f32)
+}
+
+/// [`line_integral`] driven by `f64` endpoints: delegates to the precomputed
+/// `f32` moment-tree path whenever `f32` resolves `[a, b]` cleanly, and falls
+/// back to [`line_integral_f64_exact`] when `f32` quantisation would collapse
+/// or distort the interval.
+fn line_integral_f64(
+    resolved: &Resolved,
+    a: f64,
+    b: f64,
+    weight: Weight64,
+    in_period: bool,
+) -> [f32; 4] {
+    let w64 = b - a;
+    if !(w64 > 0.0) {
+        return [0.0; 4];
+    }
+    let scale = a.abs().max(b.abs());
+    let (a32, b32) = (a as f32, b as f32);
+    let w32 = f64::from(b32) - f64::from(a32);
+    let ends_ok = w32 > 0.0
+        && scale <= 1e18
+        && scale * 1e-5 <= w64
+        && (w32 - w64).abs() <= 1e-3 * w64
+        && (!in_period || resolved.segments.last().is_none_or(|last| b32 <= last.end));
+    if ends_ok {
+        let w0 = weight.at(f64::from(a32)) as f32;
+        let w1 = weight.w1 as f32;
+        let w1_ok = w1.is_finite() && (weight.w1 == 0.0 || w1.abs() >= 1e-30);
+        if w0.is_finite() && w1_ok {
+            let out = line_integral(
+                resolved,
+                a32,
+                b32,
+                Weight {
+                    w0,
+                    w1,
+                    origin: a32,
+                },
+            );
+            if out.iter().all(|c| c.is_finite()) {
+                return out;
+            }
+        }
+    }
+    line_integral_f64_exact(resolved, a, b, weight, in_period)
+}
+
+/// `∫_a^b` of `inner` repeated by `cycle`, against `weight`, in `f64`. `inner`
+/// is handed intervals within `[origin, origin + length]`; if shifting a piece
+/// collapses even in `f64`, `sample_at` preserves its full weight mass.
+fn periodic_f64(
+    a: f64,
+    b: f64,
+    weight: Weight64,
+    cycle: Cycle,
+    inner: &impl Fn(f64, f64, Weight64) -> [f32; 4],
+    sample_at: &impl Fn(f64) -> [f32; 4],
+) -> [f32; 4] {
+    if !(b > a) {
+        return [0.0; 4];
+    }
     let Cycle {
         origin,
         length,
         total0,
         total1,
     } = cycle;
-    let ja = ((a - origin) / length).floor();
-    let jb = ((b - origin) / length).floor();
+    let (o64, l64) = (f64::from(origin), f64::from(length));
+    let end64 = o64 + l64;
+    let ja = ((a - o64) / l64).floor();
+    let jb = ((b - o64) / l64).floor();
+
+    let piece = |x: f64, y: f64, j: f64| -> [f32; 4] {
+        let w = y - x;
+        if !(w > 0.0) {
+            return [0.0; 4];
+        }
+        let shift = j * l64;
+        let u = (x - shift).clamp(o64, end64);
+        let v = (y - shift).clamp(o64, end64);
+        let shifted_w = v - u;
+        if !(shifted_w > 0.0) || (shifted_w - w).abs() > 1e-6 * w {
+            let at = (0.5 * (u + v)).min(end64.next_down().max(o64));
+            let mass = weight.over(x, y);
+            return sample_at(at).map(|c| (f64::from(c) * mass) as f32);
+        }
+        inner(u, v, weight.shifted(shift))
+    };
+
     if ja == jb {
-        let shift = ja * length;
-        return inner(a - shift, b - shift, weight.shifted(shift));
+        return piece(a, b, ja);
     }
-    let mut out = inner(
-        a - ja * length,
-        origin + length,
-        weight.shifted(ja * length),
-    );
-    let last = inner(origin, b - jb * length, weight.shifted(jb * length));
+    let mut out = piece(a, o64 + (ja + 1.0) * l64, ja);
+    let last = piece(o64 + jb * l64, b, jb);
     add(&mut out, last, 1.0);
     // Whole periods j = ja+1 ..= jb-1: Σ_j (w0 + w1 (origin + jL − o)) T0 + w1 T1.
     let n = jb - ja - 1.0;
     if n > 0.0 {
         let mean_j = 0.5 * (ja + jb);
-        let k0 = n * weight.at(origin + mean_j * length);
+        let k0 = (n * weight.at(o64 + mean_j * l64)) as f32;
+        let n_w1 = (n * weight.w1) as f32;
         for i in 0..4 {
-            out[i] += k0 * total0[i] + n * weight.w1 * total1[i];
+            out[i] += k0 * total0[i] + n_w1 * total1[i];
         }
     }
     out
 }
 
-/// The line (repeated, if it repeats) integrated over `[a, b]`.
-fn repeated_integral(resolved: &Resolved, a: f32, b: f32, weight: Weight) -> [f32; 4] {
+/// The line (repeated, if it repeats) integrated over `[a, b]` in `f64`.
+fn repeated_integral_f64(resolved: &Resolved, a: f64, b: f64, weight: Weight64) -> [f32; 4] {
     match resolved.period {
-        None => line_integral(resolved, a, b, weight),
-        Some(period) => periodic(
+        None => line_integral_f64(resolved, a, b, weight, false),
+        Some(period) => periodic_f64(
             a,
             b,
             weight,
@@ -613,19 +849,21 @@ fn repeated_integral(resolved: &Resolved, a: f32, b: f32, weight: Weight) -> [f3
                 total0: resolved.total0,
                 total1: resolved.period1,
             },
-            &|a, b, w| line_integral(resolved, a, b, w),
+            &|u, v, w| line_integral_f64(resolved, u, v, w, true),
+            &|u| resolved.sample_line_f64(u, true),
         ),
     }
 }
 
-/// As [`repeated_integral`], with a conic gradient's turn: the line
+/// As [`repeated_integral_f64`], with a conic gradient's turn: the line
 /// restricted to `[0, 360)` and repeated every 360°.
-fn integral(resolved: &Resolved, a: f32, b: f32, weight: Weight) -> [f32; 4] {
+fn integral_f64(resolved: &Resolved, a: f64, b: f64, weight: Weight64) -> [f32; 4] {
     if let Some(solid) = resolved.solid {
-        return solid.map(|c| c * weight.over(a, b));
+        let mass = weight.over(a, b);
+        return solid.map(|c| (f64::from(c) * mass) as f32);
     }
     if resolved.field.is_conic() {
-        periodic(
+        periodic_f64(
             a,
             b,
             weight,
@@ -635,46 +873,78 @@ fn integral(resolved: &Resolved, a: f32, b: f32, weight: Weight) -> [f32; 4] {
                 total0: resolved.turn0,
                 total1: resolved.turn1,
             },
-            &|a, b, w| repeated_integral(resolved, a, b, w),
+            &|u, v, w| repeated_integral_f64(resolved, u, v, w),
+            &|u| resolved.sample_f64(u),
         )
     } else {
-        repeated_integral(resolved, a, b, weight)
+        repeated_integral_f64(resolved, a, b, weight)
     }
+}
+
+/// [`integral_f64`] for `f32` callers.
+fn integral(resolved: &Resolved, a: f32, b: f32, weight: Weight) -> [f32; 4] {
+    integral_f64(resolved, f64::from(a), f64::from(b), weight.to_f64())
 }
 
 /// A conic gradient's integrals over one turn: `∫ g` and `∫ u·g` over
 /// `[0, 360)`.
 pub(crate) fn turn_integrals(resolved: &Resolved) -> ([f32; 4], [f32; 4]) {
-    let constant = Weight {
+    let constant = Weight64 {
         w0: 1.0,
         w1: 0.0,
         origin: 0.0,
     };
-    let ramp = Weight {
+    let ramp = Weight64 {
         w0: 0.0,
         w1: 1.0,
         origin: 0.0,
     };
     (
-        repeated_integral(resolved, 0.0, 360.0, constant),
-        repeated_integral(resolved, 0.0, 360.0, ramp),
+        repeated_integral_f64(resolved, 0.0, 360.0, constant),
+        repeated_integral_f64(resolved, 0.0, 360.0, ramp),
     )
 }
 
 /// The segment the support `[s − half, s + half]` lies within, if one
-/// (a reduced `s`, so no period boundary is crossed inside it).
-fn within_one(resolved: &Resolved, s: f32, half: f32) -> Option<&Segment> {
+/// (a reduced `s` in `f64`, so no period boundary is crossed inside it).
+fn within_one_f64(resolved: &Resolved, s: f64, half: f64) -> Option<&Segment> {
     let segments = &resolved.segments;
     let (first, last) = (segments.first()?, segments.last()?);
     let (lo, hi) = (s - half, s + half);
-    if lo < first.start || hi >= last.end {
+    if resolved.field.is_conic() && (lo < 0.0 || hi > 360.0) {
         return None;
     }
-    if resolved.field.is_conic() && (lo < 0.0 || hi >= 360.0) {
+    if let Some(period) = resolved.period {
+        let p_start = f64::from(period.first);
+        let p_end = p_start + f64::from(period.length);
+        if lo < p_start || hi > p_end {
+            return None;
+        }
+        let k_lo = find_in_period(segments, lo);
+        let last_end = f64::from(last.end);
+        let hi_in = if hi > lo && hi >= last_end {
+            last_end.next_down().max(lo)
+        } else {
+            hi
+        };
+        let k_hi = find_in_period(segments, hi_in);
+        return (k_lo == k_hi).then(|| &segments[k_lo]);
+    }
+    if lo < f64::from(first.start) || hi >= f64::from(last.end) {
         return None;
     }
-    let k = find(segments, lo);
-    (find(segments, hi) == k).then(|| &segments[k])
+    let k = find_f64(segments, lo);
+    (find_f64(segments, hi) == k).then(|| &segments[k])
+}
+
+/// Samples a coordinate already reduced into the conic turn (for conics) or
+/// into one period (for non-conic repeating gradients).
+fn sample_reduced(resolved: &Resolved, s64: f64) -> [f32; 4] {
+    if resolved.field.is_conic() {
+        resolved.sample_f64(s64)
+    } else {
+        resolved.sample_line_f64(s64, resolved.period.is_some())
+    }
 }
 
 /// The trapezoid-filtered colour at `s`: `t` spread over a pixel by
@@ -688,31 +958,32 @@ fn filtered(resolved: &Resolved, s: f32, alpha: f32, beta: f32) -> [f32; 4] {
     } else {
         (f32::INFINITY, f32::INFINITY)
     };
-    // Reduce `s` into one period first: exact by periodicity, and it keeps
-    // `f32` precision far from the line's origin.
-    let s = if resolved.field.is_conic() {
-        let s = s.rem_euclid(360.0);
-        if s >= 360.0 { 0.0 } else { s }
+    // Reduce `s` into one period in `f64` first: exact by periodicity, and
+    // keeping `f64` prevents a pre-seam point just below `period.first` from
+    // rounding up to `last.end` (and snapping to `period.first`) when
+    // `period.length` is large.
+    let s64 = if resolved.field.is_conic() {
+        wrap_into_period(f64::from(s), 0.0, 360.0)
     } else if let Some(period) = resolved.period {
-        let s = period.first + (s - period.first).rem_euclid(period.length);
-        if resolved.segments.last().is_some_and(|last| s >= last.end) {
-            period.first
-        } else {
-            s
-        }
+        wrap_into_period(
+            f64::from(s),
+            f64::from(period.first),
+            f64::from(period.length),
+        )
     } else {
-        s
+        f64::from(s)
     };
     // Limits, so that no infinity or NaN reaches the integrals: a centre
     // or a footprint past `f32` (an extreme map or position), and a
     // footprint over a million periods or turns, which the filter has
     // converged on the average of (D6).
-    if let Some(limit) = limit(resolved, s, a) {
+    if let Some(limit) = limit(resolved, s64, a) {
         return limit;
     }
     if a < 1e-6 {
-        return resolved.sample(s);
+        return sample_reduced(resolved, s64);
     }
+    let (a64, b64) = (f64::from(a), f64::from(b));
     // A footprint wholly in a pad is the pad's colour, decided from the
     // distances to the line's ends (exact enough far along the line, where
     // `s ± ½` could round to one value) before any endpoint is built.
@@ -720,11 +991,11 @@ fn filtered(resolved: &Resolved, s: f32, alpha: f32, beta: f32) -> [f32; 4] {
         && !resolved.field.is_conic()
         && let (Some(first), Some(last)) = (resolved.segments.first(), resolved.segments.last())
     {
-        let reach = 0.5 * a + 0.5 * b;
-        if last.end - s <= -reach {
+        let reach = 0.5 * a64 + 0.5 * b64;
+        if f64::from(last.end) - s64 <= -reach {
             return resolved.after;
         }
-        if first.start - s >= reach {
+        if f64::from(first.start) - s64 >= reach {
             return resolved.before;
         }
     }
@@ -735,72 +1006,68 @@ fn filtered(resolved: &Resolved, s: f32, alpha: f32, beta: f32) -> [f32; 4] {
     // of its curvature (under a hundred-thousandth of a byte at w/len =
     // 1/64). Else the trapezoid by Gauss–Legendre in the footprint's own
     // coordinate.
+    let half = 0.5 * a64 + 0.5 * b64;
     if resolved.solid.is_none()
-        && let Some(segment) = within_one(resolved, s, 0.5 * a + 0.5 * b)
+        && let Some(segment) = within_one_f64(resolved, s64, half)
     {
-        // Halves first, as everywhere `a + b` could overflow.
-        if !steep_end_in(segment) && (0.5 * a + 0.5 * b) < (segment.end - segment.start) / 128.0 {
-            return sample_in(segment, s, &resolved.decoder);
+        if !steep_end_in(segment)
+            && half < (f64::from(segment.end) - f64::from(segment.start)) / 128.0
+        {
+            return sample_in_f64(segment, s64, &resolved.decoder);
         }
-        return local(segment, s, a, b, &resolved.decoder);
+        return local(segment, s64, a, b, &resolved.decoder);
     }
     if b < 1e-4 * a {
-        let (lo, hi) = (s - 0.5 * a, s + 0.5 * a);
-        // Normalised over the interval `f32` represents, which far along
-        // the line can be narrower than `a` (or empty).
+        let (lo, hi) = (s64 - 0.5 * a64, s64 + 0.5 * a64);
         let width = hi - lo;
         if !(width > 0.0) {
-            return resolved.sample(s);
+            return sample_reduced(resolved, s64);
         }
-        let box_weight = Weight {
+        let box_weight = Weight64 {
             w0: 1.0 / width,
             w1: 0.0,
-            origin: s,
+            origin: s64,
         };
-        return integral(resolved, lo, hi, box_weight);
+        return integral_f64(resolved, lo, hi, box_weight);
     }
-    // Halves first: `a + b` may overflow where each is finite.
-    let (outer, inner) = (0.5 * a + 0.5 * b, 0.5 * a - 0.5 * b);
+    let (outer, inner) = (0.5 * a64 + 0.5 * b64, 0.5 * a64 - 0.5 * b64);
     // Relative to s: rising (v + outer)/(a·b), flat 1/a, falling
     // (outer − v)/(a·b). The ramps are integrated against (v ± outer)/a —
     // weights of order 1/a, as the flat part's — and the result divided by
-    // b: neither `a·b` (overflow) nor `1/(a·b)` (underflow, for a footprint
-    // of 10²³ and more) is ever formed.
-    let ramp = 1.0 / a;
-    let ends = [s - outer, s - inner, s + inner, s + outer];
+    // b: neither `a·b` nor `1/(a·b)` is ever formed.
+    let ramp = 1.0 / a64;
+    let ends = [s64 - outer, s64 - inner, s64 + inner, s64 + outer];
     let weights = [
-        Weight {
+        Weight64 {
             w0: outer * ramp,
             w1: ramp,
-            origin: s,
+            origin: s64,
         },
-        Weight {
-            w0: 1.0 / a,
+        Weight64 {
+            w0: 1.0 / a64,
             w1: 0.0,
-            origin: s,
+            origin: s64,
         },
-        Weight {
+        Weight64 {
             w0: outer * ramp,
             w1: -ramp,
-            origin: s,
+            origin: s64,
         },
     ];
-    let divisors = [b, 1.0, b];
-    // The weights' own mass over the intervals `f32` represents: 1 where
-    // they are exact, less far along the line, where the ends round. The
-    // result is normalised by it, so no footprint loses coverage to
-    // rounding; one that rounds away entirely is its centre's colour.
-    let mut mass = 0.0;
-    let mut out = [0.0; 4];
+    let divisors = [b64, 1.0, b64];
+    let mut mass = 0.0_f64;
+    let mut out = [0.0_f64; 4];
     for k in 0..3 {
         mass += weights[k].over(ends[k], ends[k + 1]) / divisors[k];
-        let part = integral(resolved, ends[k], ends[k + 1], weights[k]);
-        add(&mut out, part, 1.0 / divisors[k]);
+        let part = integral_f64(resolved, ends[k], ends[k + 1], weights[k]);
+        for i in 0..4 {
+            out[i] += f64::from(part[i]) / divisors[k];
+        }
     }
     if !(mass > 0.0) || !mass.is_finite() {
-        return resolved.sample(s);
+        return sample_reduced(resolved, s64);
     }
-    out.map(|c| c / mass)
+    out.map(|c| (c / mass) as f32)
 }
 
 /// `1 − 2^-21`: how near the stop pair's end, as a share of its length,
@@ -834,13 +1101,14 @@ fn steep_end_in(segment: &Segment) -> bool {
 /// v/L`, so nothing is lost to `s`'s magnitude. 5-point Gauss–Legendre on
 /// the ramps and the flat part (the weights are linear on each: exact for
 /// them), normalised by the weights' own sum.
-fn local(segment: &Segment, s: f32, a: f32, b: f32, decoder: &Decoder) -> [f32; 4] {
-    let base = (s - segment.origin) * segment.inv_len;
+fn local(segment: &Segment, s: f64, a: f32, b: f32, decoder: &Decoder) -> [f32; 4] {
+    let base = (s - f64::from(segment.origin)) * f64::from(segment.inv_len);
+    let inv_len = f64::from(segment.inv_len);
     let at = |v: f32| -> [f32; 4] {
         if segment.constant {
             return decoder.decode(segment.c0);
         }
-        let p = (base + v * segment.inv_len).clamp(0.0, 1.0);
+        let p = (base + f64::from(v) * inv_len).clamp(0.0, 1.0) as f32;
         let c = super::resolve::ease(p, segment.hint);
         let mix = |x: f32, y: f32| x + (y - x) * c;
         decoder.decode([
@@ -883,7 +1151,7 @@ fn local(segment: &Segment, s: f32, a: f32, b: f32, decoder: &Decoder) -> [f32; 
         }
     }
     if !(mass > 0.0) {
-        return sample_in(segment, s, decoder);
+        return sample_in_f64(segment, s, decoder);
     }
     out.map(|c| c / mass)
 }
@@ -896,7 +1164,8 @@ fn reach_finite(s: f32, a: f32) -> bool {
 }
 
 /// [`filtered`]'s limits; `None` within them. The shader takes the same.
-fn limit(resolved: &Resolved, s: f32, a: f32) -> Option<[f32; 4]> {
+fn limit(resolved: &Resolved, s64: f64, a: f32) -> Option<[f32; 4]> {
+    let s32 = s64 as f32;
     let periodic = if resolved.field.is_conic() {
         Some((360.0, resolved.turn0.map(|c| c / 360.0)))
     } else {
@@ -905,21 +1174,21 @@ fn limit(resolved: &Resolved, s: f32, a: f32) -> Option<[f32; 4]> {
             .map(|period| (period.length, super::resolve::average(resolved)))
     };
     match periodic {
-        Some((_, average)) if !resolved.finite => Some(if s.is_finite() {
-            resolved.sample(s)
+        Some((_, average)) if !resolved.finite => Some(if s64.is_finite() {
+            sample_reduced(resolved, s64)
         } else {
             average
         }),
-        Some((length, average)) => (!reach_finite(s, a) || a * 1e-6 >= length).then_some(average),
+        Some((length, average)) => (!reach_finite(s32, a) || a * 1e-6 >= length).then_some(average),
         // A footprint reaching past `f32` (`a` itself, or its ends):
         // mostly the pads either side.
-        None if s.is_nan() || (s.is_finite() && !reach_finite(s, a)) => {
+        None if s64.is_nan() || (s64.is_finite() && !reach_finite(s32, a)) => {
             Some([0, 1, 2, 3].map(|i| 0.5 * resolved.before[i] + 0.5 * resolved.after[i]))
         }
-        None if s == f32::INFINITY => Some(resolved.after),
-        None if s == f32::NEG_INFINITY => Some(resolved.before),
+        None if s64 == f64::INFINITY => Some(resolved.after),
+        None if s64 == f64::NEG_INFINITY => Some(resolved.before),
         // Integrals past `f32` (see `Resolved::finite`): the centre.
-        None if !resolved.finite => Some(resolved.sample(s)),
+        None if !resolved.finite => Some(sample_reduced(resolved, s64)),
         None => None,
     }
 }
@@ -1156,8 +1425,8 @@ impl Resolved {
     /// `gradient_evidence` pixel (49, 5) of "conic from 20deg".)
     fn sample_unwrapped(&self, t: f32) -> [f32; 4] {
         if self.field.is_conic() {
-            let t = t.rem_euclid(360.0);
-            self.sample(if t >= 360.0 { 0.0 } else { t })
+            let t = wrap_into_period(f64::from(t), 0.0, 360.0);
+            self.sample_f64(t)
         } else {
             self.sample(t)
         }
@@ -1194,15 +1463,24 @@ impl Resolved {
     fn piece(&self, lo: f32, hi: f32, weight: Weight) -> [f32; 4] {
         let width = hi - lo;
         let reduced = if self.field.is_conic() {
-            lo.rem_euclid(360.0)
+            wrap_into_period(f64::from(lo), 0.0, 360.0) as f32
         } else if let Some(period) = self.period {
-            period.first + (lo - period.first).rem_euclid(period.length)
+            wrap_into_period(
+                f64::from(lo),
+                f64::from(period.first),
+                f64::from(period.length),
+            ) as f32
         } else {
             lo
         };
         if ((reduced + width) - reduced - width).abs() > 1e-3 * width {
-            let mid = 0.5 * (lo + hi);
-            return self.sample_unwrapped(mid).map(|c| c * weight.over(lo, hi));
+            let mid = 0.5 * (f64::from(lo) + f64::from(hi));
+            let c = if self.field.is_conic() {
+                self.sample_f64(wrap_into_period(mid, 0.0, 360.0))
+            } else {
+                self.sample_f64(mid)
+            };
+            return c.map(|v| v * weight.over(lo, hi));
         }
         integral(self, lo, hi, weight)
     }
@@ -2159,41 +2437,51 @@ impl Resolved {
         if !s.is_finite() || !half.is_finite() {
             return false;
         }
-        let (s, end) = if self.field.is_conic() {
-            let s = s.rem_euclid(360.0);
-            (if s >= 360.0 { 0.0 } else { s }, 360.0)
+        let half64 = f64::from(half);
+        let (s64, start, end) = if self.field.is_conic() {
+            (wrap_into_period(f64::from(s), 0.0, 360.0), 0.0, 360.0)
         } else if let Some(period) = self.period {
-            let s = period.first + (s - period.first).rem_euclid(period.length);
-            let s = if self.segments.last().is_some_and(|last| s >= last.end) {
-                period.first
-            } else {
-                s
-            };
-            (s, period.first + period.length)
+            let p_start = f64::from(period.first);
+            let p_len = f64::from(period.length);
+            (
+                wrap_into_period(f64::from(s), p_start, p_len),
+                p_start,
+                p_start + p_len,
+            )
         } else {
-            (s, f32::INFINITY)
+            (f64::from(s), f64::NEG_INFINITY, f64::INFINITY)
         };
-        let (lo, hi) = (s - half, s + half);
-        let start = if self.field.is_conic() {
-            0.0
-        } else {
-            self.period.map_or(f32::NEG_INFINITY, |p| p.first)
-        };
-        if lo < start || hi >= end {
+        let (lo, hi) = (s64 - half64, s64 + half64);
+        if lo < start || hi > end {
             return false;
         }
         let segments = &self.segments;
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
             return true;
         };
-        if hi < first.start || lo >= last.end {
+        let (first_start, last_end) = (f64::from(first.start), f64::from(last.end));
+        if let Some(period) = self.period {
+            let p_start = f64::from(period.first);
+            let p_end = p_start + f64::from(period.length);
+            if lo < p_start || hi > p_end {
+                return false;
+            }
+            let k_lo = find_in_period(segments, lo);
+            let hi_in = if hi > lo && hi >= last_end {
+                last_end.next_down().max(lo)
+            } else {
+                hi
+            };
+            return k_lo == find_in_period(segments, hi_in) && segments[k_lo].constant;
+        }
+        if hi < first_start || lo >= last_end {
             return true;
         }
-        if lo < first.start || hi >= last.end {
+        if lo < first_start || hi >= last_end {
             return false;
         }
-        let k = find(segments, lo);
-        k == find(segments, hi) && segments[k].constant
+        let k = find_f64(segments, lo);
+        k == find_f64(segments, hi) && segments[k].constant
     }
 
     fn affine_pixel(&self, p: [f32; 2], jacobian: [[f32; 2]; 2]) -> [f32; 4] {

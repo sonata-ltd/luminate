@@ -2757,3 +2757,157 @@ fn float16_bound_holds_across_simulated_f16_chains() {
     assert!(extreme_f16.is_finite(), "extreme_f16={extreme_f16}");
     assert!(!extreme.meets_budget_for(IntermediatePrecision::Float16));
 }
+
+/// Issue #5 (`iced_animate`): seven doubling diagonal zero-blur shadows on an
+/// `8×8` rect produce 128 disjoint `8×8` patches (exceeding `MAX_REGION_RECTS`
+/// = 64). `simplify` must cluster spatially closest pairs down to at most 64
+/// disjoint compact regions instead of collapsing everything into one giant
+/// `2040×2040` bounding box, while strictly covering every shadow patch.
+#[test]
+fn seven_doubling_diagonal_shadows_cluster_without_collapsing() {
+    let src = TexelRect::new(0, 0, 8, 8);
+    let offsets = [16.0_f32, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0];
+    let list = FilterList::new(offsets.into_iter().map(|d| shadow(d, d, 0.0, Color::BLACK)));
+    let plan = list.plan(1.0);
+
+    let regions = plan.extent(&[src]);
+    assert!(
+        regions.len() > 1 && regions.len() <= super::chain::MAX_REGION_RECTS,
+        "expected multiple compact clusters (2..=64), got {}",
+        regions.len()
+    );
+
+    // Returned regions must be non-empty and pairwise disjoint.
+    for (i, a) in regions.iter().enumerate() {
+        assert!(!a.is_empty(), "empty region at {i}: {a:?}");
+        for b in &regions[i + 1..] {
+            let meet = a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+            assert!(!meet, "regions overlap or touch: {a:?} and {b:?}");
+        }
+    }
+
+    // Total area must be a tiny fraction of the dense 2040×2040 bounding box.
+    let total_area: u128 = regions
+        .iter()
+        .map(|r| u128::from(r.x1.abs_diff(r.x0)) * u128::from(r.y1.abs_diff(r.y0)))
+        .sum();
+    let dense_area = 2040_u128 * 2040_u128;
+    assert!(
+        total_area * 10 < dense_area,
+        "clustered area {total_area} is too large relative to dense box {dense_area}"
+    );
+
+    // Every single one of the 128 exact 8×8 diagonal patches must be strictly
+    // contained in at least one returned region.
+    for k in 0_i64..128 {
+        let off = k * 16;
+        let patch = TexelRect::new(off, off, off + 8, off + 8);
+        assert!(
+            regions.iter().any(|r| r.x0 <= patch.x0
+                && r.y0 <= patch.y0
+                && r.x1 >= patch.x1
+                && r.y1 >= patch.y1),
+            "patch {patch:?} not covered by any region"
+        );
+    }
+
+    // Extreme coordinate extents (e.g. from `blur(1e19)`) and > 256 disjoint
+    // rects never overflow `u128` area arithmetic in `simplify`.
+    let mut many: Vec<TexelRect> = (0_i64..400)
+        .map(|k| TexelRect::new(k * 20, k * 20, k * 20 + 8, k * 20 + 8))
+        .collect();
+    many.push(TexelRect::new(
+        i64::MIN,
+        i64::MIN,
+        i64::MIN + 10,
+        i64::MIN + 10,
+    ));
+    many.push(TexelRect::new(
+        i64::MAX - 10,
+        i64::MAX - 10,
+        i64::MAX,
+        i64::MAX,
+    ));
+    let simplified = super::chain::simplify(many.clone());
+    assert!(simplified.len() > 1 && simplified.len() <= super::chain::MAX_REGION_RECTS);
+    for patch in &many {
+        assert!(
+            simplified.iter().any(|r| r.x0 <= patch.x0
+                && r.y0 <= patch.y0
+                && r.x1 >= patch.x1
+                && r.y1 >= patch.y1),
+            "extreme patch {patch:?} not covered"
+        );
+    }
+}
+
+/// Issue #6: chaining `blur(1e19).extent(...)` into `blur(1.0).extent(...)`
+/// and `blur(1.0).input_for(...)` (plus non-finite / huge bounds and extreme
+/// scales) must never panic with `i64` overflow/underflow and must return
+/// finite rectangles for finite inputs.
+#[test]
+fn extreme_blur_extent_chains_into_extent_and_input_for_without_panic() {
+    let rect = Rectangle::new(
+        iced_core::Point::new(0.0, 0.0),
+        iced_core::Size::new(100.0, 100.0),
+    );
+    let huge = FilterList::none().blur(1e19);
+    let small = FilterList::none().blur(1.0);
+    let ext = huge.extent(rect, 1.0);
+
+    let assert_sane = |r: Rectangle, label: &str| {
+        assert!(
+            r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite(),
+            "{label}: non-finite rectangle {r:?}"
+        );
+        assert!(
+            r.width >= 0.0 && r.height >= 0.0,
+            "{label}: negative dimensions {r:?}"
+        );
+    };
+
+    assert_sane(ext, "blur(1e19).extent(rect, 1.0)");
+
+    for scale in [0.5_f32, 1.0, 2.0, 1e-30] {
+        let chained_ext = small.extent(ext, scale);
+        let chained_in = small.input_for(ext, scale);
+        assert_sane(chained_ext, &format!("chained extent scale={scale}"));
+        assert_sane(chained_in, &format!("chained input_for scale={scale}"));
+    }
+
+    // Huge finite bounds right at `f32::MAX` / `-f32::MAX`.
+    let huge_bounds = [
+        Rectangle::new(
+            iced_core::Point::new(-f32::MAX, -f32::MAX),
+            iced_core::Size::new(f32::MAX, f32::MAX),
+        ),
+        Rectangle::new(
+            iced_core::Point::new(f32::MAX, f32::MAX),
+            iced_core::Size::new(0.0, 0.0),
+        ),
+        Rectangle::new(
+            iced_core::Point::new(-f32::MAX, -f32::MAX),
+            iced_core::Size::new(0.0, 0.0),
+        ),
+    ];
+    for b in huge_bounds {
+        assert_sane(small.extent(b, 2.0), "huge finite extent");
+        assert_sane(small.input_for(b, 2.0), "huge finite input_for");
+    }
+
+    // Non-finite bounds degrade without panicking.
+    let non_finite = [
+        Rectangle::new(
+            iced_core::Point::new(f32::NAN, 0.0),
+            iced_core::Size::new(10.0, 10.0),
+        ),
+        Rectangle::new(
+            iced_core::Point::new(f32::NEG_INFINITY, 0.0),
+            iced_core::Size::new(f32::INFINITY, 10.0),
+        ),
+    ];
+    for b in non_finite {
+        let _ = small.extent(b, 1.0);
+        let _ = small.input_for(b, 1.0);
+    }
+}

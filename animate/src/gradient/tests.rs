@@ -2736,16 +2736,32 @@ fn resolve_defaults_to_linear_and_reports_encoding() {
 }
 
 #[test]
-fn repeating_gradient_wraps_tiny_negative_offset_to_first_stop() {
+fn repeating_gradient_wraps_tiny_negative_offset_to_period_end() {
     let g = Gradient::linear(Side::Right)
         .stop_at(RED, px(0.0))
         .stop_at(BLUE, px(10.0))
         .with_repeating(true);
     let r = g.resolve(Size::new(100.0, 10.0)).unwrap();
-    // `(-1e-10_f32).rem_euclid(10.0)` rounds to exact `10.0 == last.end`;
-    // it must wrap to `period.first` (red), not fall through to `self.after` (blue).
-    assert_eq!(r.sample(-1e-10), [1.0, 0.0, 0.0, 1.0]);
+    // `-1e-10` lies strictly before `period.first`, at the end of the previous
+    // period (`10 - 1e-10`), so it must sample the end of the last segment
+    // (blue) rather than snapping forward across the seam to `period.first`
+    // (red). Exact period multiples (`0.0`, `10.0`) still land on `period.first`.
+    assert_eq!(r.sample(-1e-10), [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(r.sample(0.0), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(r.sample(10.0), [1.0, 0.0, 0.0, 1.0]);
+
+    // With a zero-length hard stop at `last.end`, a point just before
+    // `period.first` still samples the end of the last positive-length segment
+    // (blue), never falling through to `self.after` (green) or snapping to red.
+    let hard_end = Gradient::linear(Side::Right)
+        .stop_at(RED, px(0.0))
+        .stop_at(BLUE, px(10.0))
+        .stop_at(GREEN, px(10.0))
+        .with_repeating(true)
+        .resolve(Size::new(100.0, 10.0))
+        .unwrap();
+    assert_eq!(hard_end.sample(-1e-10), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(hard_end.sample(0.0), [1.0, 0.0, 0.0, 1.0]);
 
     // Conic gradient near 0° from below wraps into [0, 360), never exact 360.0.
     let conic = Gradient::conic(Degrees(-1e-10), Position::center())
@@ -2763,6 +2779,102 @@ fn repeating_gradient_wraps_tiny_negative_offset_to_first_stop() {
         (0.0..360.0).contains(&t),
         "conic t must stay in [0, 360): {t}"
     );
+}
+
+/// Issue #4 (CPU): a repeating gradient with a huge period (`1e8`) whose
+/// first stop sits inside the box (`52px`) must render pixels immediately
+/// before the seam (`0..52`, especially `48..52` within half an `f32` ULP of
+/// `1e8`) as solid opaque blue (the end of the last segment) with full alpha,
+/// never snapping to `period.first` (red) or collapsing the pre-seam interval
+/// width to zero.
+#[test]
+fn repeating_gradient_large_period_preserves_pre_seam_colour_and_alpha() {
+    let g = Gradient::linear(Side::Right)
+        .stop_at(RED, px(52.0))
+        .stop_at(GREEN, px(56.0))
+        .stop_at(BLUE, px(60.0))
+        .stop_at(BLUE, px(52.0 + 1e8))
+        .with_repeating(true);
+    let size = Size::new(96.0, 4.0);
+    let jacobian = [[1.0_f32, 0.0], [0.0, 1.0]];
+    let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    for encoding in [Encoding::Linear, Encoding::Srgb] {
+        let base = g.resolve_for(size, encoding).unwrap();
+        let at_zero = base.measured_from([0.0, 0.0]).unwrap();
+        for (label, resolved) in [("default", &base), ("measured_from_0", &at_zero)] {
+            for x in 0..96 {
+                let cx = x as f32 + 0.5;
+                let p = [cx, 2.0];
+                let t = resolved.field().t(p);
+                let sampled = resolved.sample(t);
+                let filtered = resolved.pixel(p, jacobian);
+
+                assert_eq!(
+                    to_byte(sampled[3]),
+                    255,
+                    "{encoding:?} {label} x={x} sampled={sampled:?}"
+                );
+                assert_eq!(
+                    to_byte(filtered[3]),
+                    255,
+                    "{encoding:?} {label} x={x} filtered={filtered:?}"
+                );
+
+                if !(52..60).contains(&x) {
+                    // Pixels `0..52` (including `48, 49, 50, 51` right before
+                    // the seam) and `60..96` (including pixel 67) are solid
+                    // opaque blue.
+                    assert_eq!(
+                        sampled,
+                        [0.0, 0.0, 1.0, 1.0],
+                        "{encoding:?} {label} x={x} sampled"
+                    );
+                    assert_eq!(
+                        filtered,
+                        [0.0, 0.0, 1.0, 1.0],
+                        "{encoding:?} {label} x={x} filtered"
+                    );
+                    assert!(
+                        resolved.is_flat(p, jacobian),
+                        "{encoding:?} {label} x={x} should be flat"
+                    );
+                } else if x < 56 {
+                    // `[52, 56]` transitions red -> green, no blue.
+                    assert!(
+                        filtered[0] > 0.0 && filtered[1] > 0.0 && filtered[2] == 0.0,
+                        "{encoding:?} {label} x={x} filtered={filtered:?}"
+                    );
+                } else {
+                    // `[56, 60]` transitions green -> blue, no red.
+                    assert!(
+                        filtered[0] == 0.0 && filtered[1] > 0.0 && filtered[2] > 0.0,
+                        "{encoding:?} {label} x={x} filtered={filtered:?}"
+                    );
+                }
+            }
+
+            // Seam-straddling footprints (both axis-aligned box and rotated
+            // trapezoid centred on `x = 52.0`) must keep full alpha and blend
+            // the pre-seam blue half with the post-seam red half.
+            let rot = [
+                [0.707_106_77_f32, 0.707_106_77],
+                [-0.707_106_77, 0.707_106_77],
+            ];
+            for (kind, jac) in [("box", jacobian), ("trapezoid", rot)] {
+                let seam = resolved.pixel([52.0, 2.0], jac);
+                assert!(
+                    close(seam[3], 1.0, 1e-4),
+                    "{encoding:?} {label} {kind} seam lost alpha: {seam:?}"
+                );
+                assert_eq!(to_byte(seam[3]), 255);
+                assert!(
+                    seam[0] > 0.25 && seam[2] > 0.45,
+                    "{encoding:?} {label} {kind} seam missing red or blue half: {seam:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

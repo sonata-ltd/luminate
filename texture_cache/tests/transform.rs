@@ -1491,6 +1491,60 @@ fn a_scrolled_native_menu_projects_its_visible_owner_and_leaves_with_it() {
 }
 
 #[test]
+fn a_pick_list_clipped_by_border_radius_hides_its_menu_and_ignores_clicks() {
+    use iced::widget::{container, pick_list};
+
+    let owner = TextureCache::new();
+    let mut h = Harness::new(headless_tiny_skia());
+    let view = |radius: f32| {
+        let pick = pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+            .padding(0)
+            .text_size(6)
+            .width(8);
+        let content = container(pick).width(80).height(80);
+        Layer::with_cache(owner.clone(), content).border_radius(radius)
+    };
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let _ = h.frame(view(0.0));
+    // Click the 8×8 pick list in the top-left corner to open its menu.
+    let _ = h.run(
+        view(0.0),
+        mouse::Cursor::Available(Point::new(4.0, 4.0)),
+        &[press],
+    );
+    let menu_pixels = |frame: &[u8]| {
+        (12..80_u32)
+            .flat_map(|y| (0..20_u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| !is_white(pixel(frame, x, y)))
+            .count()
+    };
+    let open_count = menu_pixels(&h.frame(view(0.0)));
+    assert!(open_count > 0, "menu should paint at border_radius=0");
+
+    // Changing border_radius to 40 completely clips the corner pick list;
+    // OverlayCacheKey must invalidate and hide the menu + ignore clicks.
+    let clipped_count = menu_pixels(&h.frame(view(40.0)));
+    assert_eq!(
+        clipped_count, 0,
+        "menu must not paint once border_radius=40 clips its owner"
+    );
+    let click_at = Point::new(4.0, 18.0);
+    let (_, selected) = h.run(
+        view(40.0),
+        mouse::Cursor::Available(click_at),
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: click_at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+    );
+    assert_eq!(
+        selected,
+        Vec::<Message>::new(),
+        "clicking where the clipped menu used to be must not select an option"
+    );
+}
+
+#[test]
 fn a_native_menu_chooses_its_side_after_projecting_the_owner() {
     let owner = TextureCache::new();
     let mut h = Harness::new(headless_tiny_skia());

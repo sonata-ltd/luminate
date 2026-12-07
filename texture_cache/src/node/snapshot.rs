@@ -396,6 +396,45 @@ pub(crate) fn snapshot_budget_bytes() -> u64 {
         .unwrap_or(MAX_SNAPSHOT_BYTES)
 }
 
+/// Normalises a positive finite `f32` scale/ratio for deterministic bit
+/// equality in [`DemandRegion`], mapping non-positive or non-finite values to
+/// `+0.0`.
+fn normalize_positive(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Local Jacobian scale `max(‖∇u‖, ‖∇v‖)` of `map` at `at`, matching
+/// [`crate::snapshot::mip_level_for_read`].
+fn homography_jacobian_scale(map: Homography, at: Point) -> f32 {
+    let mat = map.to_array();
+    let px = f64::from(at.x);
+    let py = f64::from(at.y);
+    let num_u = f64::from(mat[0]) * px + f64::from(mat[1]) * py + f64::from(mat[2]);
+    let num_v = f64::from(mat[3]) * px + f64::from(mat[4]) * py + f64::from(mat[5]);
+    let denom = f64::from(mat[6]) * px + f64::from(mat[7]) * py + f64::from(mat[8]);
+    if !denom.is_finite() || denom.abs() <= 1e-12 {
+        return 0.0;
+    }
+    let inv_w2 = 1.0 / (denom * denom);
+    let ux = (f64::from(mat[0]) * denom - num_u * f64::from(mat[6])) * inv_w2;
+    let uy = (f64::from(mat[1]) * denom - num_u * f64::from(mat[7])) * inv_w2;
+    let vx = (f64::from(mat[3]) * denom - num_v * f64::from(mat[6])) * inv_w2;
+    let vy = (f64::from(mat[4]) * denom - num_v * f64::from(mat[7])) * inv_w2;
+    let scale = ux.hypot(uy).max(vx.hypot(vy));
+    if scale.is_finite() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            scale as f32
+        }
+    } else {
+        0.0
+    }
+}
+
 /// The region of a named source that a single reader requires, expressed in a
 /// coordinate space the publisher can map into source layout coordinates at
 /// its frame boundary.
@@ -406,14 +445,22 @@ pub(crate) enum DemandRegion {
     /// explicitly requires the full source.
     Whole,
     /// A rectangle in the publishing window's logical coordinates
-    /// (`SourceMapping::AsDrawn`).
-    WindowLogical(Rectangle),
+    /// (`SourceMapping::AsDrawn`), paired with the reader window's device scale
+    /// (`0.0` falls back to the publisher's `window_scale`).
+    WindowLogical {
+        rect: Rectangle,
+        reader_window_scale: f32,
+    },
     /// A rectangle in the publishing window's physical coordinates
     /// (`SourceMapping::Desktop`).
     WindowPhysical(Rectangle),
     /// A rectangle in the source's authored layout-origin-relative space `S`
-    /// (`SourceMapping::Explicit`).
-    SourceLocal(Rectangle),
+    /// (`SourceMapping::Explicit`), paired with the local reader-to-source
+    /// Jacobian scale in source layout units per reader device pixel.
+    SourceLocal {
+        rect: Rectangle,
+        units_per_pixel: f32,
+    },
 }
 
 impl PartialEq for DemandRegion {
@@ -428,9 +475,27 @@ impl PartialEq for DemandRegion {
         };
         match (*self, *other) {
             (Self::Whole, Self::Whole) => true,
-            (Self::WindowLogical(a), Self::WindowLogical(b))
-            | (Self::WindowPhysical(a), Self::WindowPhysical(b))
-            | (Self::SourceLocal(a), Self::SourceLocal(b)) => bits(a) == bits(b),
+            (
+                Self::WindowLogical {
+                    rect: a,
+                    reader_window_scale: sa,
+                },
+                Self::WindowLogical {
+                    rect: b,
+                    reader_window_scale: sb,
+                },
+            )
+            | (
+                Self::SourceLocal {
+                    rect: a,
+                    units_per_pixel: sa,
+                },
+                Self::SourceLocal {
+                    rect: b,
+                    units_per_pixel: sb,
+                },
+            ) => bits(a) == bits(b) && sa.to_bits() == sb.to_bits(),
+            (Self::WindowPhysical(a), Self::WindowPhysical(b)) => bits(a) == bits(b),
             _ => false,
         }
     }
@@ -439,9 +504,17 @@ impl PartialEq for DemandRegion {
 impl Eq for DemandRegion {}
 
 impl DemandRegion {
+    #[cfg(test)]
     pub(crate) fn window_logical(rect: Rectangle) -> Self {
+        Self::window_logical_scaled(rect, 0.0)
+    }
+
+    pub(crate) fn window_logical_scaled(rect: Rectangle, reader_window_scale: f32) -> Self {
         if crate::geometry::is_finite(rect) {
-            Self::WindowLogical(rect)
+            Self::WindowLogical {
+                rect,
+                reader_window_scale: normalize_positive(reader_window_scale),
+            }
         } else {
             Self::Whole
         }
@@ -455,11 +528,61 @@ impl DemandRegion {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn source_local(rect: Rectangle) -> Self {
+        Self::source_local_scaled(rect, 1.0)
+    }
+
+    pub(crate) fn source_local_scaled(rect: Rectangle, units_per_pixel: f32) -> Self {
         if crate::geometry::is_finite(rect) {
-            Self::SourceLocal(rect)
+            Self::SourceLocal {
+                rect,
+                units_per_pixel: normalize_positive(units_per_pixel),
+            }
         } else {
             Self::Whole
+        }
+    }
+
+    /// Computes the source-layout units per reader device pixel for an
+    /// explicit [`crate::effect::Mapping`].
+    fn explicit_units_per_pixel(
+        explicit: crate::effect::Mapping,
+        pane_bounds: Rectangle,
+        input_rect: Rectangle,
+        anchor_rect: Rectangle,
+        pane_to_window: Option<Homography>,
+        reader_window_scale: f32,
+    ) -> f32 {
+        use crate::effect::Anchor;
+        let reader_scale = normalize_positive(reader_window_scale);
+        let inv_reader_scale = if reader_scale > 0.0 {
+            1.0 / reader_scale
+        } else {
+            1.0
+        };
+        match explicit.anchor() {
+            Anchor::Pane => {
+                let anchor_to_source = explicit.reader_to_source();
+                let pane_to_source = anchor_to_source
+                    * Homography::from(iced_animate::transform::Affine::with_translation(
+                        Vector::new(-pane_bounds.x, -pane_bounds.y),
+                    ));
+                if let Some(to_window) = pane_to_window
+                    && let Some(from_window) = to_window.inverse()
+                    && let Some(win_center) = to_window.map_point(input_rect.center())
+                {
+                    homography_jacobian_scale(pane_to_source * from_window, win_center)
+                        * inv_reader_scale
+                } else {
+                    homography_jacobian_scale(anchor_to_source, anchor_rect.center())
+                        * inv_reader_scale
+                }
+            }
+            Anchor::Window => {
+                homography_jacobian_scale(explicit.reader_to_source(), anchor_rect.center())
+                    * inv_reader_scale
+            }
         }
     }
 
@@ -485,7 +608,10 @@ impl DemandRegion {
                 let Some(mapped) = ClipPolygon::mapped_rect(to_window, padded) else {
                     return Self::Whole;
                 };
-                Self::window_logical(mapped.bounds().expand(DEMAND_MARGIN))
+                Self::window_logical_scaled(
+                    mapped.bounds().expand(DEMAND_MARGIN),
+                    reader_window_scale,
+                )
             }
             SourceMapping::Desktop(origins) => {
                 let Some(to_window) = pane_to_window else {
@@ -551,7 +677,15 @@ impl DemandRegion {
                         .intersection(&padded_clip)
                         .unwrap_or(Rectangle::new(padded_clip.position(), Size::ZERO));
                 }
-                Self::source_local(source)
+                let units_per_pixel = Self::explicit_units_per_pixel(
+                    explicit,
+                    pane_bounds,
+                    input_rect,
+                    anchor_rect,
+                    pane_to_window,
+                    reader_window_scale,
+                );
+                Self::source_local_scaled(source, units_per_pixel)
             }
         }
     }
@@ -635,6 +769,86 @@ enum ResolvedDemand {
     Rect(Rectangle),
 }
 
+/// Expands `in_source` (in source layout coordinates) to the `2^level`-aligned
+/// mip-block boundaries plus [`crate::snapshot::MIP_WINDOW_HALO`] on every side
+/// whenever `texel_ratio` selects a minified mip level (`level > 0`), matching
+/// [`crate::snapshot::mip_level_for_read`] and
+/// [`crate::snapshot::mip_window_for_read`].
+fn expand_for_mip_level(
+    in_source: Rectangle,
+    extent: Rectangle,
+    scale: f32,
+    texel_ratio: f32,
+) -> Rectangle {
+    if !texel_ratio.is_finite()
+        || texel_ratio <= 1.5
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !crate::geometry::is_finite(extent)
+        || extent.width <= 0.0
+        || extent.height <= 0.0
+    {
+        return in_source;
+    }
+    let s = f64::from(scale);
+    let grid_w = (f64::from(extent.width) * s).ceil().max(1.0);
+    let grid_h = (f64::from(extent.height) * s).ceil().max(1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_dim = (grid_w.max(grid_h).min(f64::from(u32::MAX)) as u32).max(1);
+    let max_level = max_dim.ilog2();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let level = (texel_ratio.log2().floor().max(1.0) as u32).min(max_level);
+    if level == 0 {
+        return in_source;
+    }
+    let Some(step_u64) = 1_u64.checked_shl(level) else {
+        return in_source;
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let step = step_u64 as f64;
+    let halo = f64::from(crate::snapshot::MIP_WINDOW_HALO);
+    let level_w = (grid_w / step).ceil().max(1.0);
+    let level_h = (grid_h / step).ceil().max(1.0);
+    let sx = level_w / grid_w;
+    let sy = level_h / grid_h;
+
+    let tx0 = (f64::from(in_source.x) - f64::from(extent.x)) * s;
+    let ty0 = (f64::from(in_source.y) - f64::from(extent.y)) * s;
+    let tx1 = (f64::from(in_source.x + in_source.width) - f64::from(extent.x)) * s;
+    let ty1 = (f64::from(in_source.y + in_source.height) - f64::from(extent.y)) * s;
+
+    let mx0 = ((tx0 / step).floor().min((tx0 * sx).floor()) - halo).max(0.0);
+    let my0 = ((ty0 / step).floor().min((ty0 * sy).floor()) - halo).max(0.0);
+    let mx1 = ((tx1 / step).ceil().max((tx1 * sx).ceil()) + halo).min(level_w);
+    let my1 = ((ty1 / step).ceil().max((ty1 * sy).ceil()) + halo).min(level_h);
+    if !(mx1 > mx0 && my1 > my0) {
+        return in_source;
+    }
+
+    let sx0 = mx0 * step;
+    let sy0 = my0 * step;
+    let sx1 = (mx1 * step).min(grid_w);
+    let sy1 = (my1 * step).min(grid_h);
+
+    #[allow(clippy::cast_possible_truncation)]
+    let x0 = ((f64::from(extent.x) + sx0 / s) as f32).min(in_source.x);
+    #[allow(clippy::cast_possible_truncation)]
+    let y0 = ((f64::from(extent.y) + sy0 / s) as f32).min(in_source.y);
+    #[allow(clippy::cast_possible_truncation)]
+    let x1 = ((f64::from(extent.x) + sx1 / s) as f32).max(in_source.x + in_source.width);
+    #[allow(clippy::cast_possible_truncation)]
+    let y1 = ((f64::from(extent.y) + sy1 / s) as f32).max(in_source.y + in_source.height);
+    let expanded = Rectangle::new(
+        Point::new(x0, y0),
+        Size::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    );
+    if crate::geometry::is_finite(expanded) {
+        expanded
+    } else {
+        in_source
+    }
+}
+
 /// Maps one [`DemandRegion`] into stored snapshot layout coordinates clipped
 /// to `extent`.
 fn resolve_demand_rect_in_source(
@@ -646,22 +860,31 @@ fn resolve_demand_rect_in_source(
     scale: f32,
 ) -> ResolvedDemand {
     let margin = (SNAPSHOT_GUTTER as f32 + 2.0) / scale.max(f32::MIN_POSITIVE);
-    let in_source = match demand {
+    let (in_source, texel_ratio) = match demand {
         DemandRegion::Whole => return ResolvedDemand::Whole,
-        DemandRegion::SourceLocal(rect) => {
+        DemandRegion::SourceLocal {
+            rect,
+            units_per_pixel,
+        } => {
             if !crate::geometry::is_finite(rect) {
                 return ResolvedDemand::Whole;
             }
             if rect.width <= 0.0 || rect.height <= 0.0 {
                 return ResolvedDemand::Empty;
             }
-            Rectangle::new(
-                Point::new(rect.x + layout_origin.x, rect.y + layout_origin.y),
-                rect.size(),
+            (
+                Rectangle::new(
+                    Point::new(rect.x + layout_origin.x, rect.y + layout_origin.y),
+                    rect.size(),
+                )
+                .expand(margin),
+                units_per_pixel * scale,
             )
-            .expand(margin)
         }
-        DemandRegion::WindowLogical(rect) => {
+        DemandRegion::WindowLogical {
+            rect,
+            reader_window_scale,
+        } => {
             if !crate::geometry::is_finite(rect) {
                 return ResolvedDemand::Whole;
             }
@@ -678,7 +901,13 @@ fn resolve_demand_rect_in_source(
             if !crate::geometry::is_finite(bounds) {
                 return ResolvedDemand::Whole;
             }
-            bounds.expand(margin)
+            let denom = if reader_window_scale > 0.0 {
+                reader_window_scale
+            } else {
+                window_scale.max(f32::MIN_POSITIVE)
+            };
+            let texel_ratio = homography_jacobian_scale(from_root, rect.center()) * (scale / denom);
+            (bounds.expand(margin), texel_ratio)
         }
         DemandRegion::WindowPhysical(rect) => {
             if !crate::geometry::is_finite(rect) || !window_scale.is_finite() || window_scale <= 0.0
@@ -709,9 +938,12 @@ fn resolve_demand_rect_in_source(
             if !crate::geometry::is_finite(bounds) {
                 return ResolvedDemand::Whole;
             }
-            bounds.expand(margin)
+            let texel_ratio =
+                homography_jacobian_scale(from_root, logical.center()) * (scale / window_scale);
+            (bounds.expand(margin), texel_ratio)
         }
     };
+    let in_source = expand_for_mip_level(in_source, extent, scale, texel_ratio);
     in_source
         .intersection(&extent)
         .map_or(ResolvedDemand::Empty, ResolvedDemand::Rect)
@@ -788,11 +1020,44 @@ fn held_snapshot_is_clean(
         }
 }
 
+/// Coalesces grid-ordered snapshot `parts` into a compact set of axis-aligned
+/// source-layout rectangles matching their exact union of `part.rect`s.
+fn coalesce_part_rects(parts: &[Part]) -> Vec<Rectangle> {
+    let mut rows: Vec<Rectangle> = Vec::new();
+    for part in parts {
+        if let Some(last) = rows.last_mut()
+            && last.y.to_bits() == part.rect.y.to_bits()
+            && last.height.to_bits() == part.rect.height.to_bits()
+            && part.rect.x <= last.x + last.width
+        {
+            let right = (last.x + last.width).max(part.rect.x + part.rect.width);
+            last.width = right - last.x;
+        } else {
+            rows.push(part.rect);
+        }
+    }
+    let mut merged: Vec<Rectangle> = Vec::with_capacity(rows.len());
+    for rect in rows {
+        if let Some(last) = merged.last_mut()
+            && last.x.to_bits() == rect.x.to_bits()
+            && last.width.to_bits() == rect.width.to_bits()
+            && rect.y <= last.y + last.height
+        {
+            let bottom = (last.y + last.height).max(rect.y + rect.height);
+            last.height = bottom - last.y;
+        } else {
+            merged.push(rect);
+        }
+    }
+    merged
+}
+
 /// Bounded source-layout rectangles currently demanded by active snapshot
 /// readers of `node` that require tile preparation before the next snapshot
 /// boundary. When `node`'s published snapshot is completely clean relative to
-/// `node`'s current completed state and already covers every bounded demand,
+/// `node`'s current completed state and already covers every active demand,
 /// returns an empty list so idle offscreen tiles are not kept pinned.
+#[allow(clippy::too_many_lines)]
 pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
@@ -807,7 +1072,10 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
             .max(1)
     };
     let size = Size::new(texels(extent.width), texels(extent.height));
-    if renderer.fits(size) && !is_large_snapshot(size, snapshot_budget_bytes()) {
+    let budget = snapshot_budget_bytes();
+    let fits = renderer.fits(size);
+    let large = is_large_snapshot(size, budget);
+    if fits && !large {
         return Vec::new();
     }
     let (source_id, own_generation, own_invalidated, is_glass_source) = {
@@ -821,16 +1089,18 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
     };
     let frame = renderer.frame();
     let mut demands = Vec::new();
+    let mut has_whole_demand = false;
     let held = {
         let registry = registry_of(renderer);
         let registry = lock(&registry);
         if let Some(snapshot) = registry.snapshots.get(&source_id) {
             for &(last_frame, region) in snapshot.local_demands.values() {
-                if last_frame.saturating_add(1) >= frame
-                    && !matches!(region, DemandRegion::Whole)
-                    && !demands.contains(&region)
-                {
-                    demands.push(region);
+                if last_frame.saturating_add(1) >= frame {
+                    if matches!(region, DemandRegion::Whole) {
+                        has_whole_demand = true;
+                    } else if !demands.contains(&region) {
+                        demands.push(region);
+                    }
                 }
             }
             snapshot.holds.clone()
@@ -842,24 +1112,34 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
         for demand in renderer.demanded_source_publications() {
             if demand.source.id() == source_id {
                 for region in demand.regions {
-                    if !matches!(region, DemandRegion::Whole) && !demands.contains(&region) {
+                    if matches!(region, DemandRegion::Whole) {
+                        has_whole_demand = true;
+                    } else if !demands.contains(&region) {
                         demands.push(region);
                     }
                 }
             }
         }
     }
-    if demands.is_empty() {
+    if demands.is_empty() && !has_whole_demand {
         return Vec::new();
     }
     let window_scale = renderer.snapshots().window_scale();
-    let rects: Vec<Rectangle> = demands
-        .into_iter()
-        .filter_map(|region| {
+    let mut rects = Vec::new();
+    if !has_whole_demand {
+        for region in demands {
             let map = match region {
-                DemandRegion::SourceLocal(_) => Homography::IDENTITY,
-                DemandRegion::WindowLogical(_) | DemandRegion::WindowPhysical(_) => to_root?,
-                DemandRegion::Whole => return None,
+                DemandRegion::SourceLocal { .. } => Homography::IDENTITY,
+                DemandRegion::WindowLogical { .. } | DemandRegion::WindowPhysical(_) => {
+                    let Some(map) = to_root else {
+                        continue;
+                    };
+                    map
+                }
+                DemandRegion::Whole => {
+                    has_whole_demand = true;
+                    break;
+                }
             };
             match resolve_demand_rect_in_source(
                 region,
@@ -869,16 +1149,17 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
                 window_scale,
                 scale,
             ) {
-                ResolvedDemand::Rect(rect) => Some(rect),
-                ResolvedDemand::Whole | ResolvedDemand::Empty => None,
+                ResolvedDemand::Rect(rect) => rects.push(rect),
+                ResolvedDemand::Whole => {
+                    has_whole_demand = true;
+                    break;
+                }
+                ResolvedDemand::Empty => {}
             }
-        })
-        .collect();
-    if rects.is_empty() {
-        return rects;
+        }
     }
-    if let Some(held) = held.as_ref()
-        && held_snapshot_is_clean(
+    let clean = held.as_ref().is_some_and(|held| {
+        held_snapshot_is_clean(
             node,
             picture,
             held,
@@ -887,6 +1168,32 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
             own_generation,
             own_invalidated,
         )
+    });
+    if has_whole_demand {
+        let (tiles, _) = snapshot_layout(fits, large);
+        let (parts, _) = snapshot_parts_bounded(renderer, extent, scale, size, tiles, None, budget);
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        if clean
+            && let Some(held) = held.as_ref()
+            && (held.parts == parts
+                || parts.iter().all(|part| {
+                    let own = part.own.map_or(part.rect, |[x0, y0, x1, y1]| {
+                        Rectangle::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0))
+                    });
+                    parts_cover_rect(&held.parts, held.extent, own)
+                }))
+        {
+            return Vec::new();
+        }
+        return coalesce_part_rects(&parts);
+    }
+    if rects.is_empty() {
+        return rects;
+    }
+    if clean
+        && let Some(held) = held.as_ref()
         && rects
             .iter()
             .all(|&rect| parts_cover_rect(&held.parts, held.extent, rect))

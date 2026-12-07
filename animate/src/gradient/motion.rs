@@ -41,8 +41,7 @@ use super::{
 use crate::color::{ColorSpace, HueMethod, Interpolation, PolarSpace, RectangularSpace, StopColor};
 use crate::structured::{
     ColorAnimation, ColorPlan, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color,
-    color_of, components, instant, leaf_space, plan_color, plan_settled_color, premultiply,
-    timeline,
+    color_of, instant, leaf_space, plan_color, plan_settled_color, rest_leaves, timeline,
 };
 use crate::values::{LengthPercentage, Offset};
 use crate::{Anim, Curve, Motion, MotionKey, Target};
@@ -840,6 +839,7 @@ enum SizeState {
 struct StopColorState {
     color: [Leaf; 4],
     space: LeafSpace,
+    missing: [bool; 4],
 }
 
 /// An authored hint on its way to an implicit midpoint still needs an
@@ -921,18 +921,13 @@ impl Live {
         options: GradientAnimation,
         leaves: &mut Leaves<'_>,
     ) -> Option<Self> {
-        let colors: Vec<(LeafSpace, [f32; 4])> = form
+        let colors: Vec<(LeafSpace, [f32; 4], [bool; 4])> = form
             .colors
             .iter()
             .map(|color| {
                 let space = leaf_space(options.stops, color.is_legacy(), color.is_legacy());
-                let (c, alpha) = components(color, space.space);
-                let values = premultiply(
-                    space.space,
-                    c.map(|v| v.unwrap_or(0.0)),
-                    alpha.unwrap_or(0.0),
-                );
-                (space, values)
+                let (values, missing) = rest_leaves(color, space.space);
+                (space, values, missing)
             })
             .collect();
         let geometry_finite = match &form.geometry {
@@ -955,7 +950,7 @@ impl Live {
             && form.hints.iter().all(LengthPercentage::is_finite)
             && colors
                 .iter()
-                .all(|(_, values)| values.iter().all(|v| v.is_finite()));
+                .all(|(_, values, _)| values.iter().all(|v| v.is_finite()));
         if !representable {
             return None;
         }
@@ -985,9 +980,10 @@ impl Live {
         };
         let stops = colors
             .into_iter()
-            .map(|(space, values)| StopColorState {
+            .map(|(space, values, missing)| StopColorState {
                 color: values.map(|v| leaves.rest(v)),
                 space,
+                missing,
             })
             .collect();
         Some(Self {
@@ -1054,15 +1050,10 @@ impl Live {
                 continue;
             }
             let space = leaf_space(self.options.stops, color.is_legacy(), color.is_legacy());
-            if space == stop.space {
+            let (values, missing) = rest_leaves(color, space.space);
+            if space == stop.space && missing == stop.missing {
                 continue;
             }
-            let (c, alpha) = components(color, space.space);
-            let values = premultiply(
-                space.space,
-                c.map(|v| v.unwrap_or(0.0)),
-                alpha.unwrap_or(0.0),
-            );
             if !values.iter().all(|v| v.is_finite()) {
                 continue;
             }
@@ -1070,6 +1061,7 @@ impl Live {
                 leaves.reseat(leaf, value, 0.0, value);
             }
             stop.space = space;
+            stop.missing = missing;
             leaves.mutated = true;
         }
     }
@@ -1433,15 +1425,13 @@ impl Live {
                     .iter()
                     .all(|&leaf| leaves.rests_at_declaration(leaf)))
             .then(|| authored[k % authored.len()]);
-            let plan = if let Some(settled) = settled_authored
-                && source.space
-                    != leaf_space(self.options.stops, settled.is_legacy(), settled.is_legacy())
-            {
+            let plan = if let Some(settled) = settled_authored {
                 plan_settled_color(&settled, color, self.options.stops)?
             } else {
                 plan_color(
                     &source.color,
                     source.space,
+                    source.missing,
                     color,
                     self.options.stops,
                     leaves,
@@ -1543,7 +1533,13 @@ impl Live {
             to.retarget(at, leaves);
         }
         for (stop, plan) in self.stops.iter_mut().zip(plans) {
-            apply_color(&stop.color, &mut stop.space, plan, leaves);
+            apply_color(
+                &stop.color,
+                &mut stop.space,
+                &mut stop.missing,
+                plan,
+                leaves,
+            );
         }
         for (hint, to) in self.hints.iter_mut().zip(&hints) {
             to.retarget(hint, leaves);
@@ -1672,7 +1668,11 @@ impl Live {
             if aligned && at_declaration(&stop.color) {
                 authored[i]
             } else {
-                color_of(stop.space, stop.color.map(|leaf| reader.at(leaf)))
+                color_of(
+                    stop.space,
+                    stop.color.map(|leaf| reader.at(leaf)),
+                    stop.missing,
+                )
             }
         };
         let mut placement = Vec::new();

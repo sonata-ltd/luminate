@@ -362,6 +362,17 @@ fn coalesce_regions(
     }
 }
 
+/// Whether `demand` is already represented in the coalesced `regions` set
+/// (order-independent: `Whole` covers everything, and a bounded region is
+/// covered when present in `regions`).
+fn demand_covered_by(
+    regions: &[crate::node::DemandRegion],
+    demand: crate::node::DemandRegion,
+) -> bool {
+    matches!(regions, [crate::node::DemandRegion::Whole])
+        || (!matches!(demand, crate::node::DemandRegion::Whole) && regions.contains(&demand))
+}
+
 #[derive(Clone, Default)]
 struct FrozenState {
     idle: bool,
@@ -944,16 +955,27 @@ impl Domain {
                     .values()
                     .any(|reader| reader.reader_store != target),
             );
-            changed = entry.readers.remove(&serial).is_some();
-            let after = (
-                entry.readers.values().any(|reader| reader.uses_placement),
-                entry
-                    .readers
-                    .values()
-                    .any(|reader| reader.reader_store != target),
-            );
-            remove = entry.readers.is_empty();
-            changed &= remove || before != after;
+            if let Some(removed) = entry.readers.remove(&serial) {
+                let after = (
+                    entry.readers.values().any(|reader| reader.uses_placement),
+                    entry
+                        .readers
+                        .values()
+                        .any(|reader| reader.reader_store != target),
+                );
+                remove = entry.readers.is_empty();
+                let region_shrank = if !remove && removed.reader_store != target {
+                    let mut after_regions = Vec::new();
+                    coalesce_regions(
+                        &mut after_regions,
+                        entry.readers.values().map(|reader| reader.demand),
+                    );
+                    !demand_covered_by(&after_regions, removed.demand)
+                } else {
+                    false
+                };
+                changed = remove || before != after || region_shrank;
+            }
         }
         if remove {
             let _ = state.interests.remove(&key);
@@ -1537,19 +1559,74 @@ pub(crate) fn forget_reader(store: usize) {
         reader
     };
     for domain in domains.into_iter().filter_map(|weak| weak.upgrade()) {
-        let mut state = lock(&domain.state);
-        state.boundaries.remove(&store);
-        let keys = state.reader_keys.remove(&store).unwrap_or_default();
-        for key in keys {
-            if let Some(interest) = state.interests.get_mut(&key) {
-                interest
-                    .readers
-                    .retain(|_, reader| reader.reader_store != store);
-                if interest.readers.is_empty() {
-                    state.interests.remove(&key);
+        let mut changed = false;
+        {
+            let mut state = lock(&domain.state);
+            state.boundaries.remove(&store);
+            let keys = state.reader_keys.remove(&store).unwrap_or_default();
+            for key in keys {
+                let target = key.0;
+                if let Some(interest) = state.interests.get_mut(&key) {
+                    let before = (
+                        interest
+                            .readers
+                            .values()
+                            .any(|reader| reader.uses_placement),
+                        interest
+                            .readers
+                            .values()
+                            .any(|reader| reader.reader_store != target),
+                    );
+                    let mut removed_any = false;
+                    let mut removed_foreign_demands = Vec::new();
+                    interest.readers.retain(|_, reader| {
+                        if reader.reader_store == store {
+                            removed_any = true;
+                            if store != target {
+                                removed_foreign_demands.push(reader.demand);
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if removed_any {
+                        let after = (
+                            interest
+                                .readers
+                                .values()
+                                .any(|reader| reader.uses_placement),
+                            interest
+                                .readers
+                                .values()
+                                .any(|reader| reader.reader_store != target),
+                        );
+                        let empty = interest.readers.is_empty();
+                        let region_shrank = if !empty && !removed_foreign_demands.is_empty() {
+                            let mut after_regions = Vec::new();
+                            coalesce_regions(
+                                &mut after_regions,
+                                interest.readers.values().map(|reader| reader.demand),
+                            );
+                            removed_foreign_demands
+                                .iter()
+                                .any(|&demand| !demand_covered_by(&after_regions, demand))
+                        } else {
+                            false
+                        };
+                        if empty {
+                            state.interests.remove(&key);
+                        }
+                        if empty || before != after || region_shrank {
+                            changed = true;
+                        }
+                    }
                 }
+                state.prune(key);
             }
-            state.prune(key);
+        }
+        if changed {
+            domain.notify();
         }
     }
 }
@@ -4022,6 +4099,168 @@ mod tests {
             domain.finished(),
             before_local,
             "same-store reader acquisition should not trigger a cross-window wake"
+        );
+    }
+
+    #[test]
+    fn removing_foreign_reader_with_disjoint_demand_wakes_idle_publisher() {
+        let domain = Domain::new();
+        let source_store = 9501;
+        let foreign_reader = 9502;
+        let _source = domain.register_store(source_store);
+        let _reader = domain.register_store(foreign_reader);
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(source_store, publisher);
+        let source = crate::TextureCache::new();
+
+        let region_a = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 0.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+        let region_b = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 8_000.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+
+        let lease_a = domain.acquire_interest(
+            source_store,
+            &source,
+            1,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_a,
+        );
+        let lease_a_dup = domain.acquire_interest(
+            source_store,
+            &source,
+            2,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_a,
+        );
+        let lease_b = domain.acquire_interest(
+            source_store,
+            &source,
+            3,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_b,
+        );
+
+        // Removing a duplicate foreign reader over an identical region does
+        // not shrink demanded regions and must not emit a redundant wake.
+        let before_dup_drop = domain.finished();
+        drop(lease_a_dup);
+        assert_eq!(
+            domain.finished(),
+            before_dup_drop,
+            "dropping a duplicate foreign reader over the same region must not spuriously wake"
+        );
+
+        // Removing the only foreign reader over `region_b` while `lease_a`
+        // remains must immediately wake the idle publisher so it can shed
+        // `region_b`'s tile.
+        let before_disjoint_drop = domain.finished();
+        drop(lease_b);
+        assert_eq!(
+            domain.finished(),
+            before_disjoint_drop + 1,
+            "dropping a foreign reader holding a disjoint region must wake the publisher"
+        );
+
+        // Dropping a `Whole` foreign reader when only bounded `lease_a`
+        // remains must also wake the publisher.
+        let lease_whole = domain.acquire_interest(
+            source_store,
+            &source,
+            4,
+            foreign_reader,
+            Some(publisher),
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        let before_whole_drop = domain.finished();
+        drop(lease_whole);
+        assert_eq!(
+            domain.finished(),
+            before_whole_drop + 1,
+            "dropping a Whole foreign reader when only bounded readers remain must wake the publisher"
+        );
+
+        // Dropping the last reader wakes the publisher as well.
+        let before_last_drop = domain.finished();
+        drop(lease_a);
+        assert_eq!(
+            domain.finished(),
+            before_last_drop + 1,
+            "dropping the final foreign reader must wake the publisher"
+        );
+    }
+
+    #[test]
+    fn forgetting_foreign_reader_store_wakes_idle_publisher() {
+        let domain = Domain::new();
+        let source_store = 9601;
+        let reader_store_a = 9602;
+        let reader_store_b = 9603;
+        let _source = domain.register_store(source_store);
+        let _reader_a = domain.register_store(reader_store_a);
+        let _reader_b = domain.register_store(reader_store_b);
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(source_store, publisher);
+        let source = crate::TextureCache::new();
+
+        let region_a = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 0.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+        let region_b = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 8_000.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+
+        remember_reader(reader_store_a, &domain);
+        remember_reader(reader_store_b, &domain);
+        let _lease_a = domain.acquire_interest(
+            source_store,
+            &source,
+            1,
+            reader_store_a,
+            Some(publisher),
+            false,
+            region_a,
+        );
+        let _lease_b = domain.acquire_interest(
+            source_store,
+            &source,
+            2,
+            reader_store_b,
+            Some(publisher),
+            false,
+            region_b,
+        );
+
+        // Forgetting `reader_store_b` shrinks demanded regions from
+        // `{region_a, region_b}` to `{region_a}` and must wake the publisher.
+        let before_b = domain.finished();
+        forget_reader(reader_store_b);
+        assert_eq!(
+            domain.finished(),
+            before_b + 1,
+            "forgetting a foreign reader store holding a disjoint region must wake the publisher"
+        );
+
+        // Forgetting the remaining foreign reader store `reader_store_a` drops
+        // the interest completely and must also wake the publisher.
+        let before_a = domain.finished();
+        forget_reader(reader_store_a);
+        assert_eq!(
+            domain.finished(),
+            before_a + 1,
+            "forgetting the last foreign reader store must wake the publisher"
         );
     }
 }

@@ -79,7 +79,7 @@ fn trace_overflow_reduction(
     target_size: Size<u32>,
     scale: f32,
     pixmap: &tiny_skia::Pixmap,
-    reduced: &(Vec<u8>, Size<u32>),
+    reduced: (&[u8], Size<u32>),
 ) {
     eprintln!(
         "overflow-reduce source={source:?} target={target:?} levels={levels} source_size={:?} reduced_size={:?} offset={offset:?} target_size={target_size:?} scale={scale:?}",
@@ -543,7 +543,38 @@ impl TinySkiaCacheStore {
     }
 
     #[allow(clippy::cast_possible_wrap)] // texture sizes are at most 16 384
-    #[allow(clippy::too_many_arguments)]
+    fn copy_clipped_rows(
+        src_data: &[u8],
+        src_size: Size<u32>,
+        dst_pixels: &mut [u8],
+        dst_size: Size<u32>,
+        offset: (i32, i32),
+        clip: Option<[u32; 4]>,
+    ) {
+        let width = dst_size.width as usize;
+        // Clipped to the target and optional destination clip on every side.
+        let mut x0 = offset.0.max(0);
+        let mut y0 = offset.1.max(0);
+        let mut x1 = (offset.0 + src_size.width as i32).min(dst_size.width as i32);
+        let mut y1 = (offset.1 + src_size.height as i32).min(dst_size.height as i32);
+        if let Some([cx, cy, cw, ch]) = clip {
+            x0 = x0.max(cx as i32);
+            y0 = y0.max(cy as i32);
+            x1 = x1.min(cx.saturating_add(cw) as i32);
+            y1 = y1.min(cy.saturating_add(ch) as i32);
+        }
+        if x1 > x0 && y1 > y0 {
+            for y in y0..y1 {
+                let row = (y - offset.1) as usize;
+                let from = (row * src_size.width as usize + (x0 - offset.0) as usize) * 4;
+                let to = (y as usize * width + x0 as usize) * 4;
+                let len = (x1 - x0) as usize * 4;
+                dst_pixels[to..to + len].copy_from_slice(&src_data[from..from + len]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn reduce_clipped(
         &self,
         source: &TextureCache,
@@ -565,9 +596,18 @@ impl TinySkiaCacheStore {
             );
             return false;
         }
+
         self.entries.touch(source.id());
         let mut entries = self.entries.lock();
-        let reduced = {
+        let reduced = if levels == 0 && source.id() != target.id() {
+            let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
+                return false;
+            };
+            if texture.scratch.is_none() {
+                return false;
+            }
+            None
+        } else {
             let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
                 return false;
             };
@@ -584,10 +624,10 @@ impl TinySkiaCacheStore {
                     size,
                     scale_factor,
                     pixmap,
-                    &reduced,
+                    (&reduced.0, reduced.1),
                 );
             }
-            reduced
+            Some(reduced)
         };
         let entry = entries
             .entry(target.id())
@@ -616,38 +656,59 @@ impl TinySkiaCacheStore {
                 placement: UNPLACED,
             });
         }
-        let Entry::Recorded(texture) = entry else {
-            return false;
-        };
-        let (data, reduced_size) = reduced;
-        if let Some((pixmap, _)) = texture.scratch.as_mut() {
-            let width = size.width as usize;
-            let pixels = pixmap.data_mut();
-            // Clipped to the target and optional destination clip on every side.
-            let mut x0 = offset.0.max(0);
-            let mut y0 = offset.1.max(0);
-            let mut x1 = (offset.0 + reduced_size.width as i32).min(size.width as i32);
-            let mut y1 = (offset.1 + reduced_size.height as i32).min(size.height as i32);
-            if let Some([cx, cy, cw, ch]) = clip {
-                x0 = x0.max(cx as i32);
-                y0 = y0.max(cy as i32);
-                x1 = x1.min(cx.saturating_add(cw) as i32);
-                y1 = y1.min(cy.saturating_add(ch) as i32);
+        if let Some((data, reduced_size)) = reduced {
+            let Entry::Recorded(texture) = entry else {
+                return false;
+            };
+            if let Some((pixmap, _)) = texture.scratch.as_mut() {
+                Self::copy_clipped_rows(&data, reduced_size, pixmap.data_mut(), size, offset, clip);
             }
-            if x1 > x0 && y1 > y0 {
-                for y in y0..y1 {
-                    let row = (y - offset.1) as usize;
-                    let from = (row * reduced_size.width as usize + (x0 - offset.0) as usize) * 4;
-                    let to = (y as usize * width + x0 as usize) * 4;
-                    let len = (x1 - x0) as usize * 4;
-                    pixels[to..to + len].copy_from_slice(&data[from..from + len]);
+            texture.resampled = None;
+            texture.scale_factor = scale_factor;
+            texture.recorded_generation = 0;
+            texture.epoch = next_epoch();
+        } else {
+            // `levels == 0 && source.id() != target.id()`: move the target
+            // pixmap out momentarily so we copy directly from `source` with
+            // zero intermediate `Vec` clone.
+            let Entry::Recorded(texture) = entry else {
+                return false;
+            };
+            let Some(mut target_scratch) = texture.scratch.take() else {
+                return false;
+            };
+            if let Some(Entry::Recorded(src_tex)) = entries.get(&source.id())
+                && let Some((src_pixmap, _)) = &src_tex.scratch
+            {
+                if overflow_taps_trace_enabled() {
+                    trace_overflow_reduction(
+                        source.id(),
+                        target.id(),
+                        0,
+                        offset,
+                        size,
+                        scale_factor,
+                        src_pixmap,
+                        (src_pixmap.data(), src_tex.size),
+                    );
                 }
+                Self::copy_clipped_rows(
+                    src_pixmap.data(),
+                    src_tex.size,
+                    target_scratch.0.data_mut(),
+                    size,
+                    offset,
+                    clip,
+                );
+            }
+            if let Some(Entry::Recorded(texture)) = entries.get_mut(&target.id()) {
+                texture.scratch = Some(target_scratch);
+                texture.resampled = None;
+                texture.scale_factor = scale_factor;
+                texture.recorded_generation = 0;
+                texture.epoch = next_epoch();
             }
         }
-        texture.resampled = None;
-        texture.scale_factor = scale_factor;
-        texture.recorded_generation = 0;
-        texture.epoch = next_epoch();
         drop(entries);
         target.note_record();
         true

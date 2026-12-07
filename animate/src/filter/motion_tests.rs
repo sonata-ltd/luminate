@@ -717,3 +717,145 @@ fn settled_drop_shadow_does_not_leak_earlier_color_space_into_default_transition
         mid.color()
     );
 }
+
+/// Round 4 Issue #11: retargeting a moving red drop-shadow whose hue is
+/// crossing `0°/360°` into any polar space (`Hsl`, `Hwb`, `Lch`, `Oklch`)
+/// must unwrap the finite-difference hue delta rather than imparting a
+/// `~360_000°/s` velocity that flashes yellow.
+#[test]
+fn polar_space_switch_across_hue_wrap_stays_smooth() {
+    use crate::color::RectangularSpace;
+
+    // 1. Exact reproducer for HSL & HWB: red moving across `g == b` near
+    // `RGB(1.0, 0.106, 0.107)` (`~359.93° -> ~0.07°`) under a spring.
+    let red_below = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.05, 0.16))]);
+    let red_above = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.16, 0.05))]);
+    let red_goal = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.12, 0.10))]);
+
+    for polar in [PolarSpace::Hsl, PolarSpace::Hwb] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.2, 300);
+        let opts_srgb = FilterAnimation::default();
+        let opts_polar = FilterAnimation {
+            shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
+            ..FilterAnimation::default()
+        };
+
+        let _ = m.to_with(k, &curve, red_below.clone(), opts_srgb.clone());
+        let handle = m.to_with(k, &curve, red_above.clone(), opts_srgb);
+
+        let mut crossed = false;
+        for _ in 0..40 {
+            let _ = clock.run(1);
+            let Filter::DropShadow(cur) = handle.get().filters()[0] else {
+                panic!("expected drop-shadow");
+            };
+            let c = cur.color();
+            if c.g < c.b && (c.b - c.g) < 0.03 {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "{polar:?}: failed to reach hue wrap boundary");
+
+        let handle = m.to_with(k, &curve, red_goal.clone(), opts_polar);
+        for frame in 0..60 {
+            let _ = clock.run(1);
+            let Filter::DropShadow(cur) = handle.get().filters()[0] else {
+                panic!("expected drop-shadow");
+            };
+            let c = cur.color();
+            assert!(
+                c.r > 0.85 && c.g < 0.30 && c.b < 0.30,
+                "{polar:?} frame {frame}: yellow/hue flash detected: {c:?}"
+            );
+        }
+    }
+
+    // 2. LCH & Oklch hue wrap across 0°/360° (magenta-red crossing `b = 0`).
+    let pink_below = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.95, 0.15, 0.45))]);
+    let pink_above = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.95, 0.25, 0.20))]);
+    let pink_goal = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.95, 0.20, 0.30))]);
+
+    for polar in [PolarSpace::Lch, PolarSpace::Oklch] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.2, 300);
+        let opts_oklab = FilterAnimation {
+            shadow_colors: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
+            ..FilterAnimation::default()
+        };
+        let opts_polar = FilterAnimation {
+            shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
+            ..FilterAnimation::default()
+        };
+
+        let _ = m.to_with(k, &curve, pink_below.clone(), opts_oklab.clone());
+        let _ = m.to_with(k, &curve, pink_above.clone(), opts_oklab);
+        let _ = clock.run(5);
+
+        let handle = m.to_with(k, &curve, pink_goal.clone(), opts_polar);
+        for frame in 0..60 {
+            let _ = clock.run(1);
+            let Filter::DropShadow(cur) = handle.get().filters()[0] else {
+                panic!("expected drop-shadow");
+            };
+            let c = cur.color();
+            assert!(
+                c.r > 0.75 && c.g < 0.45,
+                "{polar:?} frame {frame}: hue flash detected: {c:?}"
+            );
+        }
+    }
+}
+
+/// Round 4 Issue #11: retargeting a moving achromatic (powerless-hue)
+/// drop-shadow into any polar space must transition smoothly without snapping
+/// on `NaN`.
+#[test]
+fn achromatic_drop_shadow_cross_space_switch_does_not_snap() {
+    let grey_a = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.3, 0.3, 0.3))]);
+    let grey_b = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.7, 0.7, 0.7))]);
+    let target_red = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.0, 0.0))]);
+
+    for polar in [
+        PolarSpace::Hsl,
+        PolarSpace::Hwb,
+        PolarSpace::Lch,
+        PolarSpace::Oklch,
+    ] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.0, 400);
+        let opts_polar = FilterAnimation {
+            shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
+            ..FilterAnimation::default()
+        };
+
+        let _ = m.to_with(k, &curve, grey_a.clone(), FilterAnimation::default());
+        let handle = m.to_with(k, &curve, grey_b.clone(), FilterAnimation::default());
+        let _ = clock.run(4);
+        let Filter::DropShadow(before) = handle.get().filters()[0] else {
+            panic!("expected drop-shadow");
+        };
+
+        let handle = m.to_with(k, &curve, target_red.clone(), opts_polar);
+        let Filter::DropShadow(immediately) = handle.get().filters()[0] else {
+            panic!("expected drop-shadow");
+        };
+        assert!(
+            (immediately.color().r - before.color().r).abs() < 0.05
+                && (immediately.color().g - before.color().g).abs() < 0.05
+                && (immediately.color().b - before.color().b).abs() < 0.05,
+            "{polar:?}: achromatic cross-space retarget snapped from {:?} to {:?}",
+            before.color(),
+            immediately.color()
+        );
+        let _ = clock.run_until_settled();
+        assert_eq!(handle.get(), target_red);
+    }
+}

@@ -20,9 +20,13 @@ use super::matrix::ColorMatrix;
 pub use super::matrix::MatrixPass;
 use super::{Filter, FilterList};
 
-/// The most rectangles a region keeps apart before it is replaced by
-/// their bounding box (conservatively larger).
+/// The most disjoint rectangles a region keeps apart before spatially
+/// closest pairs are clustered together (conservatively larger).
 pub(crate) const MAX_REGION_RECTS: usize = 64;
+
+/// Maximum rectangle count before [`simplify`] runs an O(n log n) spatial
+/// pre-clustering pass ahead of exact least-added-area greedy merging.
+const GREEDY_CLUSTER_THRESHOLD: usize = 256;
 
 /// A half-open rectangle of texels: columns `x0..x1`, rows `y0..y1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -846,22 +850,29 @@ impl Plan {
         };
         let (x, y) = (f64::from(bounds.x), f64::from(bounds.y));
         let (right, bottom) = (x + f64::from(bounds.width), y + f64::from(bounds.height));
-        // One texel more on each side for the grid's unknown phase.
+        if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+            return bounds;
+        }
+        // One texel more on each side for the grid's unknown phase, saturating
+        // at the `i64` bounds so extreme extents (such as `blur(1e19)`) never
+        // underflow or overflow.
         let texels = TexelRect::new(
-            (x * s).floor() as i64 - 1,
-            (y * s).floor() as i64 - 1,
-            (right * s).ceil() as i64 + 1,
-            (bottom * s).ceil() as i64 + 1,
+            ((x * s).floor() as i64).saturating_sub(1),
+            ((y * s).floor() as i64).saturating_sub(1),
+            ((right * s).ceil() as i64).saturating_add(1),
+            ((bottom * s).ceil() as i64).saturating_add(1),
         );
         let Some(out) = bounding(&region(self, &[texels])) else {
             return bounds;
         };
         let (x0, y0) = (out.x0 as f64 / s, out.y0 as f64 / s);
+        let (x1, y1) = (out.x1 as f64 / s, out.y1 as f64 / s);
+        let max = f64::from(f32::MAX);
         Rectangle {
-            x: x0 as f32,
-            y: y0 as f32,
-            width: (out.x1 as f64 / s - x0) as f32,
-            height: (out.y1 as f64 / s - y0) as f32,
+            x: x0.clamp(-max, max) as f32,
+            y: y0.clamp(-max, max) as f32,
+            width: (x1 - x0).clamp(0.0, max) as f32,
+            height: (y1 - y0).clamp(0.0, max) as f32,
         }
     }
 }
@@ -921,35 +932,135 @@ fn bounding(region: &[TexelRect]) -> Option<TexelRect> {
         })
 }
 
-/// A region with empty rectangles dropped and any two that meet (overlap
-/// or touch) replaced by their bounding box, conservatively; past
-/// [`MAX_REGION_RECTS`], one bounding box.
-pub(crate) fn simplify(mut region: Vec<TexelRect>) -> Vec<TexelRect> {
-    region.retain(|r| !r.is_empty());
-    let meet =
-        |a: &TexelRect, b: &TexelRect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
-    let mut merged = true;
-    while merged {
-        merged = false;
-        'outer: for i in 0..region.len() {
-            for j in i + 1..region.len() {
-                if meet(&region[i], &region[j]) {
-                    let b = region.swap_remove(j);
-                    let a = region[i];
-                    region[i] = TexelRect::new(
-                        a.x0.min(b.x0),
-                        a.y0.min(b.y0),
-                        a.x1.max(b.x1),
-                        a.y1.max(b.y1),
-                    );
+/// The bounding box of two rectangles.
+fn rect_union(a: TexelRect, b: TexelRect) -> TexelRect {
+    TexelRect::new(
+        a.x0.min(b.x0),
+        a.y0.min(b.y0),
+        a.x1.max(b.x1),
+        a.y1.max(b.y1),
+    )
+}
+
+/// Exact texel area of a non-empty [`TexelRect`] in `u128`. Never overflows:
+/// `(u64::MAX as u128)² < u128::MAX`.
+fn rect_area(r: TexelRect) -> u128 {
+    u128::from(r.x1.abs_diff(r.x0)) * u128::from(r.y1.abs_diff(r.y0))
+}
+
+/// Whether two rectangles overlap or share an edge or corner.
+fn rects_meet(a: &TexelRect, b: &TexelRect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Replaces any meeting rectangles in `region` by their bounding boxes so the
+/// result is pairwise disjoint, in O(n²) worst-case time.
+fn merge_meeting(region: &mut Vec<TexelRect>) {
+    let mut done: Vec<TexelRect> = Vec::with_capacity(region.len());
+    for mut cur in region.drain(..) {
+        loop {
+            let mut merged = false;
+            let mut k = 0;
+            while k < done.len() {
+                if rects_meet(&cur, &done[k]) {
+                    cur = rect_union(cur, done.swap_remove(k));
                     merged = true;
-                    break 'outer;
+                } else {
+                    k += 1;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        done.push(cur);
+    }
+    *region = done;
+}
+
+/// Absorbs any other rectangle in `region` that meets `region[idx]`, repeating
+/// until `region[idx]` is disjoint from all others.
+fn absorb_meeting(region: &mut Vec<TexelRect>, mut idx: usize) {
+    loop {
+        let mut changed = false;
+        let mut k = 0;
+        while k < region.len() {
+            if k != idx && rects_meet(&region[idx], &region[k]) {
+                let other = region.swap_remove(k);
+                if idx == region.len() {
+                    idx = k;
+                }
+                region[idx] = rect_union(region[idx], other);
+                changed = true;
+            } else {
+                k += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Pre-reduces a very large rectangle list down to at most `target` in
+/// O(n log n) by alternating spatial sorts and pairing neighbours.
+fn pre_cluster(region: &mut Vec<TexelRect>, target: usize) {
+    let mut by_x = true;
+    while region.len() > target {
+        if by_x {
+            region.sort_unstable_by_key(|r| (r.x0, r.y0));
+        } else {
+            region.sort_unstable_by_key(|r| (r.y0, r.x0));
+        }
+        by_x = !by_x;
+        let mut next = Vec::with_capacity(region.len().div_ceil(2));
+        {
+            let mut iter = region.drain(..);
+            while let Some(a) = iter.next() {
+                if let Some(b) = iter.next() {
+                    next.push(rect_union(a, b));
+                } else {
+                    next.push(a);
                 }
             }
         }
+        *region = next;
     }
-    if region.len() > MAX_REGION_RECTS {
-        return bounding(&region).into_iter().collect();
+}
+
+/// A region with empty rectangles dropped and any two that meet (overlap
+/// or touch) replaced by their bounding box, conservatively; past
+/// [`MAX_REGION_RECTS`], spatially closest pairs are clustered (minimising
+/// added area) down to at most [`MAX_REGION_RECTS`] disjoint boxes rather than
+/// collapsing the whole region into one bounding box.
+pub(crate) fn simplify(mut region: Vec<TexelRect>) -> Vec<TexelRect> {
+    region.retain(|r| !r.is_empty());
+    merge_meeting(&mut region);
+    if region.len() > GREEDY_CLUSTER_THRESHOLD {
+        pre_cluster(&mut region, GREEDY_CLUSTER_THRESHOLD);
+        merge_meeting(&mut region);
+    }
+    while region.len() > MAX_REGION_RECTS {
+        let mut best = (0, 1);
+        let mut best_added = u128::MAX;
+        let mut best_area = u128::MAX;
+        for i in 0..region.len() {
+            let area_i = rect_area(region[i]);
+            for j in i + 1..region.len() {
+                let u = rect_union(region[i], region[j]);
+                let u_area = rect_area(u);
+                let added = u_area.saturating_sub(area_i.saturating_add(rect_area(region[j])));
+                if added < best_added || (added == best_added && u_area < best_area) {
+                    best = (i, j);
+                    best_added = added;
+                    best_area = u_area;
+                }
+            }
+        }
+        let (i, j) = best;
+        let b = region.swap_remove(j);
+        region[i] = rect_union(region[i], b);
+        absorb_meeting(&mut region, i);
     }
     region
 }

@@ -16,8 +16,8 @@
 #![allow(clippy::many_single_char_names, clippy::neg_cmp_op_on_partial_ord)]
 
 use super::field::Field;
-use super::filter::find;
-use super::resolve::{Resolved, sample_in};
+use super::filter::{find, find_in_period};
+use super::resolve::{Resolved, sample_in, sample_in_f64, wrap_into_period};
 
 /// The largest difference of any channel between two colours.
 fn gap(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -117,17 +117,23 @@ impl Resolved {
         let Some(period) = self.period else {
             return self.left_of(u);
         };
-        let mut r = period.first + (u - period.first).rem_euclid(period.length);
-        if self.segments.last().is_some_and(|last| r >= last.end) {
-            r = period.first;
-        }
-        if r == period.first {
+        let r = wrap_into_period(
+            f64::from(u),
+            f64::from(period.first),
+            f64::from(period.length),
+        );
+        if r == f64::from(period.first) {
             match self.segments.last() {
                 Some(last) => self.left_of(last.end),
                 None => self.before,
             }
         } else {
-            self.left_of(r)
+            let segments = &self.segments;
+            let mut k = find_in_period(segments, r);
+            while k > 0 && f64::from(segments[k].start) >= r {
+                k -= 1;
+            }
+            sample_in_f64(&segments[k], r, &self.decoder)
         }
     }
 
@@ -135,11 +141,12 @@ impl Resolved {
     fn repeated_right(&self, u: f32) -> [f32; 4] {
         match self.period {
             Some(period) => {
-                let mut r = period.first + (u - period.first).rem_euclid(period.length);
-                if self.segments.last().is_some_and(|last| r >= last.end) {
-                    r = period.first;
-                }
-                self.right_of(r)
+                let r = wrap_into_period(
+                    f64::from(u),
+                    f64::from(period.first),
+                    f64::from(period.length),
+                );
+                self.sample_line_f64(r, true)
             }
             None => self.right_of(u),
         }

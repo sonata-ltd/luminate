@@ -103,6 +103,38 @@ pub(crate) fn linear() -> &'static [u32; 256] {
     })
 }
 
+/// Single 2×2 halving pass from `src` (`size.width × size.height` RGBA8
+/// texels) into a freshly allocated quarter-sized buffer, reading transparent
+/// `[0; 4]` past any odd right or bottom edge.
+#[cfg(any(feature = "tiny-skia", test))]
+fn halve_once(src: &[u8], size: iced_core::Size<u32>) -> (Vec<u8>, iced_core::Size<u32>) {
+    let next = iced_core::Size::new(
+        size.width.div_ceil(2).max(1),
+        size.height.div_ceil(2).max(1),
+    );
+    let mut out = vec![0_u8; next.width as usize * next.height as usize * 4];
+    let at = |x: u32, y: u32| -> [u8; 4] {
+        if x >= size.width || y >= size.height {
+            return [0; 4];
+        }
+        let i = (y as usize * size.width as usize + x as usize) * 4;
+        [src[i], src[i + 1], src[i + 2], src[i + 3]]
+    };
+    for y in 0..next.height {
+        for x in 0..next.width {
+            let texel = average([
+                at(2 * x, 2 * y),
+                at(2 * x + 1, 2 * y),
+                at(2 * x, 2 * y + 1),
+                at(2 * x + 1, 2 * y + 1),
+            ]);
+            let i = (y as usize * next.width as usize + x as usize) * 4;
+            out[i..i + 4].copy_from_slice(&texel);
+        }
+    }
+    (out, next)
+}
+
 /// `texels` (rows of `size.width`, premultiplied, four bytes each) halved
 /// `levels` times by [`average`]: each step's width and height the previous
 /// one's halved, rounded up, a texel past an odd edge taken as transparent.
@@ -113,35 +145,12 @@ pub(crate) fn halve(
     size: iced_core::Size<u32>,
     levels: u32,
 ) -> (Vec<u8>, iced_core::Size<u32>) {
-    let mut buffer = texels.to_vec();
-    let mut size = size;
-    for _ in 0..levels {
-        let next = iced_core::Size::new(
-            size.width.div_ceil(2).max(1),
-            size.height.div_ceil(2).max(1),
-        );
-        let mut out = vec![0_u8; next.width as usize * next.height as usize * 4];
-        let at = |x: u32, y: u32| -> [u8; 4] {
-            if x >= size.width || y >= size.height {
-                return [0; 4];
-            }
-            let i = (y as usize * size.width as usize + x as usize) * 4;
-            [buffer[i], buffer[i + 1], buffer[i + 2], buffer[i + 3]]
-        };
-        for y in 0..next.height {
-            for x in 0..next.width {
-                let texel = average([
-                    at(2 * x, 2 * y),
-                    at(2 * x + 1, 2 * y),
-                    at(2 * x, 2 * y + 1),
-                    at(2 * x + 1, 2 * y + 1),
-                ]);
-                let i = (y as usize * next.width as usize + x as usize) * 4;
-                out[i..i + 4].copy_from_slice(&texel);
-            }
-        }
-        buffer = out;
-        size = next;
+    if levels == 0 {
+        return (texels.to_vec(), size);
+    }
+    let (mut buffer, mut size) = halve_once(texels, size);
+    for _ in 1..levels {
+        (buffer, size) = halve_once(&buffer, size);
     }
     (buffer, size)
 }
@@ -195,5 +204,48 @@ mod tests {
         // Premultiplied white at half and at a quarter coverage.
         assert_eq!(&out[..4], &[128, 128, 128, 128], "two of four texels white");
         assert_eq!(&out[4..8], &[64, 64, 64, 64], "one of four");
+    }
+
+    #[test]
+    fn halve_matches_iterative_single_steps_across_even_and_odd_sizes() {
+        let sizes = [
+            iced_core::Size::new(8, 8),
+            iced_core::Size::new(16, 16),
+            iced_core::Size::new(3, 5),
+            iced_core::Size::new(13, 17),
+            iced_core::Size::new(1, 7),
+        ];
+        for size in sizes {
+            let mut texels = Vec::with_capacity((size.width * size.height * 4) as usize);
+            for y in 0..size.height {
+                for x in 0..size.width {
+                    let a = (((x * 37 + y * 53) % 256) as u8).max(1);
+                    let r = (((x * 19 + y * 11) % 256) * u32::from(a) / 255) as u8;
+                    let g = (((x * 7 + y * 29) % 256) * u32::from(a) / 255) as u8;
+                    let b = (((x * 41 + y * 3) % 256) * u32::from(a) / 255) as u8;
+                    texels.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            // level = 0 returns exact input.
+            let (out0, size0) = halve(&texels, size, 0);
+            assert_eq!(size0, size);
+            assert_eq!(out0, texels);
+
+            // levels 1..=4 match stepping one level at a time.
+            let mut expected_bytes = texels.clone();
+            let mut expected_size = size;
+            for levels in 1..=4_u32 {
+                (expected_bytes, expected_size) = halve(&expected_bytes, expected_size, 1);
+                let (actual_bytes, actual_size) = halve(&texels, size, levels);
+                assert_eq!(
+                    actual_size, expected_size,
+                    "size mismatch for {size:?} at level {levels}"
+                );
+                assert_eq!(
+                    actual_bytes, expected_bytes,
+                    "byte mismatch for {size:?} at level {levels}"
+                );
+            }
+        }
     }
 }

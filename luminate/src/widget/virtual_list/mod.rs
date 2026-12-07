@@ -76,15 +76,22 @@ pub struct VirtualList<'a, Message> {
     built: Vec<Built<'a, Message>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ItemKey {
+    Unique(u64),
+    Indexed(u64, usize),
+}
+
 struct Built<'a, Message> {
-    key: (u64, usize),
+    key: ItemKey,
     element: Element<'a, Message>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     wanted: Option<Range<usize>>,
-    trees: HashMap<(u64, usize), Tree>,
+    trees: HashMap<ItemKey, Tree>,
+    unique_indices: HashMap<u64, usize>,
     warned_duplicate_keys: bool,
 }
 
@@ -206,26 +213,39 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let item_limits = layout::Limits::new(item, item);
 
         self.built.clear();
-        let mut nodes = Vec::with_capacity(wanted.len());
-        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(wanted.len());
+        let keys: Vec<(usize, u64)> = wanted.map(|index| (index, self.key_of(index))).collect();
+        let mut freq: HashMap<u64, usize> = HashMap::with_capacity(keys.len());
+        for &(_, raw_key) in &keys {
+            *freq.entry(raw_key).or_insert(0) += 1;
+        }
 
-        for index in wanted {
+        let prev_unique = std::mem::take(&mut state.unique_indices);
+        let mut nodes = Vec::with_capacity(keys.len());
+
+        for (index, raw_key) in keys {
             let mut element = (self.view)(index);
-            let raw_key = self.key_of(index);
-            let occurrence = {
-                let count = seen.entry(raw_key).or_insert(0);
-                let current = *count;
-                *count += 1;
-                current
+            let key = if freq.get(&raw_key).copied().unwrap_or(0) > 1 {
+                if !state.warned_duplicate_keys {
+                    state.warned_duplicate_keys = true;
+                    log::warn!(
+                        "VirtualList received duplicate row key {raw_key}; \
+                         disambiguating by row index"
+                    );
+                }
+                let indexed = ItemKey::Indexed(raw_key, index);
+                if !state.trees.contains_key(&indexed)
+                    && prev_unique.get(&raw_key) == Some(&index)
+                    && let Some(existing) = state.trees.remove(&ItemKey::Unique(raw_key))
+                {
+                    state.trees.insert(indexed, existing);
+                }
+                indexed
+            } else if state.trees.contains_key(&ItemKey::Indexed(raw_key, index)) {
+                ItemKey::Indexed(raw_key, index)
+            } else {
+                state.unique_indices.insert(raw_key, index);
+                ItemKey::Unique(raw_key)
             };
-            if occurrence > 0 && !state.warned_duplicate_keys {
-                state.warned_duplicate_keys = true;
-                log::warn!(
-                    "VirtualList received duplicate row key {raw_key}; \
-                     disambiguating by occurrence index"
-                );
-            }
-            let key = (raw_key, occurrence);
 
             let child = state
                 .trees
@@ -242,7 +262,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
             self.built.push(Built { key, element });
         }
 
-        let alive: HashSet<(u64, usize)> = self.built.iter().map(|built| built.key).collect();
+        let alive: HashSet<ItemKey> = self.built.iter().map(|built| built.key).collect();
         state.trees.retain(|key, _| alive.contains(key));
 
         layout::Node::with_children(size, nodes)
@@ -378,7 +398,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let state = tree.state.downcast_mut::<State>();
 
         // One `&mut` into a `HashMap` per item: split it into independent ones.
-        let mut trees: HashMap<(u64, usize), &'b mut Tree> = state
+        let mut trees: HashMap<ItemKey, &'b mut Tree> = state
             .trees
             .iter_mut()
             .map(|(key, tree)| (*key, tree))

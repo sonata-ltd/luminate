@@ -140,22 +140,86 @@ pub(crate) fn unpremultiply(space: ColorSpace, leaves: [f32; 4]) -> ([f64; 3], f
     (c, alpha)
 }
 
-/// Converts premultiplied leaves between spaces (rectangular).
-fn convert_leaves(from: ColorSpace, to: ColorSpace, leaves: [f32; 4]) -> [f32; 4] {
-    if from == to {
-        return leaves;
-    }
-    let (c, alpha) = unpremultiply(from, leaves);
-    let converted = color::from_xyz(to, color::to_xyz(from, c));
-    premultiply(to, converted, alpha)
+/// Premultiplied leaves (unpremultiplied when alpha is missing) and
+/// missing-component flags for `color` resting in `space`.
+pub(crate) fn rest_leaves(color: &StopColor, space: ColorSpace) -> ([f32; 4], [bool; 4]) {
+    let (c, alpha) = components(color, space);
+    let missing = [
+        c[0].is_none(),
+        c[1].is_none(),
+        c[2].is_none(),
+        alpha.is_none(),
+    ];
+    let plain = c.map(|v| v.unwrap_or(0.0));
+    let values = match alpha {
+        Some(a) => premultiply(space, plain, a),
+        None => [plain[0] as f32, plain[1] as f32, plain[2] as f32, 0.0],
+    };
+    (values, missing)
 }
 
-/// Rebuilds a [`StopColor`] from its premultiplied `leaves` in `space`.
-pub(crate) fn color_of(space: LeafSpace, leaves: [f32; 4]) -> StopColor {
-    let (c, alpha) = unpremultiply(space.space, leaves);
-    let used = |v: f64| Component::Value(v as f32);
-    let comps = [used(c[0]), used(c[1]), used(c[2])];
-    let alpha = Component::Value((alpha as f32).clamp(0.0, 1.0));
+/// Unpremultiplies `leaves` in `space` in `f64`, leaving polar hue and
+/// alpha-missing states unscaled.
+fn unpremultiply_f64(space: ColorSpace, leaves: [f64; 4], alpha_missing: bool) -> ([f64; 3], f64) {
+    let hue = color::hue_index(space);
+    let alpha = leaves[3];
+    let mut c = [0.0; 3];
+    for i in 0..3 {
+        let v = leaves[i];
+        c[i] = if Some(i) == hue || alpha_missing {
+            v
+        } else if alpha == 0.0 {
+            0.0
+        } else {
+            v / alpha
+        };
+    }
+    (c, alpha)
+}
+
+/// Premultiplies `c` in `space` in `f64`, leaving polar hue and alpha-missing
+/// states unscaled.
+fn premultiply_f64(space: ColorSpace, c: [f64; 3], alpha: f64, alpha_missing: bool) -> [f64; 4] {
+    let hue = color::hue_index(space);
+    let mut out = [0.0; 4];
+    for i in 0..3 {
+        out[i] = if Some(i) == hue || alpha_missing {
+            c[i]
+        } else {
+            c[i] * alpha
+        };
+    }
+    out[3] = if alpha_missing { 0.0 } else { alpha };
+    out
+}
+
+/// Rebuilds a [`StopColor`] from its `leaves` in `space`, preserving channels
+/// marked missing (`missing[3]` means leaves `0..3` are stored unpremultiplied).
+pub(crate) fn color_of(space: LeafSpace, leaves: [f32; 4], missing: [bool; 4]) -> StopColor {
+    let (c, alpha) = if missing[3] {
+        (
+            [
+                f64::from(leaves[0]),
+                f64::from(leaves[1]),
+                f64::from(leaves[2]),
+            ],
+            None,
+        )
+    } else {
+        let (c, a) = unpremultiply(space.space, leaves);
+        (c, Some(a))
+    };
+    let comps = std::array::from_fn(|i| {
+        if missing[i] {
+            Component::Missing
+        } else {
+            Component::Value(c[i] as f32)
+        }
+    });
+    let alpha = match alpha {
+        Some(a) => Component::Value((a as f32).clamp(0.0, 1.0)),
+        None => Component::Missing,
+    };
     let made = if space.legacy {
         StopColor::legacy(space.space, comps, alpha)
     } else {
@@ -168,133 +232,400 @@ pub(crate) fn color_of(space: LeafSpace, leaves: [f32; 4]) -> StopColor {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColorPlan {
     space: LeafSpace,
-    /// The leaves converted into the new space: (position, velocity).
-    converted: Option<[(f32, f32); 4]>,
-    /// A powerless hue's jump: the hue leaf and where it rests.
-    jump: Option<(usize, f32)>,
+    /// Per-leaf reseats `(position, velocity)` applied before retargeting
+    /// (space conversion, missing-component carry-forward, alpha
+    /// re-premultiplication, or powerless-hue jump).
+    reseat: [Option<(f32, f32)>; 4],
     /// Turns taken off the hue leaf (renormalised), and which leaf.
     shift: Option<(usize, f32)>,
     goal: [f32; 4],
+    missing: [bool; 4],
 }
 
 /// Points a colour's leaves at `color` (R4.7): in the pair's space,
 /// converting the state's leaves — position and velocity — when the space
-/// changes; a missing target component keeps the leaf's position; polar
-/// hues unwrap against the current position.
+/// changes; missing components carry forward per CSS Color 4 §13.4–13.5;
+/// polar hues unwrap against the current position.
 ///
 /// `None` when a converted position or velocity, or the goal, is past
 /// `f32`: the pair is then not representable leaf by leaf.
 pub(crate) fn plan_color(
     stop_color: &[Leaf; 4],
     stop_space: LeafSpace,
+    stop_missing: [bool; 4],
     color: &StopColor,
     colors: ColorAnimation,
     leaves: &Leaves<'_>,
 ) -> Option<ColorPlan> {
     let space = leaf_space(colors, stop_space.legacy, color.is_legacy());
     let mut now = stop_color.map(|leaf| leaves.value(leaf));
-    let mut converted = None;
+    let mut vel = stop_color.map(|leaf| leaves.velocity(leaf));
+    let mut reseat: [Option<(f32, f32)>; 4] = [None; 4];
+    let mut cur_missing = stop_missing;
+    let mut converted_hue_powerless = false;
+
     if space.space != stop_space.space {
-        let velocity = stop_color.map(|leaf| leaves.velocity(leaf));
-        let to = convert_leaves(stop_space.space, space.space, now);
-        let h = 1e-3_f32;
-        let ahead: [f32; 4] = std::array::from_fn(|i| now[i] + velocity[i] * h);
-        let ahead = convert_leaves(stop_space.space, space.space, ahead);
-        let pairs: [(f32, f32); 4] = std::array::from_fn(|i| (to[i], (ahead[i] - to[i]) / h));
-        if !pairs.iter().all(|(p, v)| p.is_finite() && v.is_finite()) {
-            return None;
+        let h = 1e-3_f64;
+        let now_f64 = now.map(f64::from);
+        let vel_f64 = vel.map(f64::from);
+        let ahead_in: [f64; 4] = std::array::from_fn(|i| now_f64[i] + vel_f64[i] * h);
+
+        let alpha_missing = stop_missing[3];
+        let (mut to_src_c, to_alpha) = unpremultiply_f64(stop_space.space, now_f64, alpha_missing);
+        let (mut ahead_src_c, ahead_alpha) =
+            unpremultiply_f64(stop_space.space, ahead_in, alpha_missing);
+        for i in 0..3 {
+            if stop_missing[i] {
+                to_src_c[i] = 0.0;
+                ahead_src_c[i] = 0.0;
+            }
         }
-        now = to;
-        converted = Some(pairs);
+
+        let to_c = color::from_xyz(space.space, color::to_xyz(stop_space.space, to_src_c));
+        let ahead_c = color::from_xyz(space.space, color::to_xyz(stop_space.space, ahead_src_c));
+
+        let carried = color::carry_forward_missing(
+            stop_space.space,
+            [stop_missing[0], stop_missing[1], stop_missing[2]],
+            space.space,
+        );
+        cur_missing = [carried[0], carried[1], carried[2], alpha_missing];
+
+        let to_out = premultiply_f64(space.space, to_c, to_alpha, alpha_missing);
+        let ahead_out = premultiply_f64(space.space, ahead_c, ahead_alpha, alpha_missing);
+        let mut pos_f64 = to_out;
+        let mut out_vel_f64: [f64; 4] = std::array::from_fn(|i| (ahead_out[i] - to_out[i]) / h);
+
+        if let Some(h_idx) = color::hue_index(space.space) {
+            if cur_missing[h_idx] {
+                pos_f64[h_idx] = 0.0;
+                out_vel_f64[h_idx] = 0.0;
+            } else if to_c[h_idx].is_nan() || color::is_powerless(space.space, to_c) {
+                pos_f64[h_idx] = 0.0;
+                out_vel_f64[h_idx] = 0.0;
+                converted_hue_powerless = true;
+            } else if ahead_c[h_idx].is_nan() || color::is_powerless(space.space, ahead_c) {
+                pos_f64[h_idx] = to_c[h_idx];
+                out_vel_f64[h_idx] = 0.0;
+            } else {
+                // Unwrap the hue delta across 0°/360° so a colour moving past
+                // red does not receive a ~360,000°/s finite-difference velocity.
+                let dh = (ahead_c[h_idx] - to_c[h_idx] + 180.0).rem_euclid(360.0) - 180.0;
+                pos_f64[h_idx] = to_c[h_idx];
+                out_vel_f64[h_idx] = dh / h;
+            }
+        }
+
+        for i in 0..3 {
+            if cur_missing[i] {
+                pos_f64[i] = 0.0;
+                out_vel_f64[i] = 0.0;
+            }
+        }
+        if alpha_missing {
+            pos_f64[3] = 0.0;
+            out_vel_f64[3] = 0.0;
+        }
+
+        for i in 0..4 {
+            let p = pos_f64[i] as f32;
+            let v = out_vel_f64[i] as f32;
+            if !p.is_finite() || !v.is_finite() {
+                return None;
+            }
+            now[i] = p;
+            vel[i] = v;
+            reseat[i] = Some((p, v));
+        }
     }
-    finish_color_plan(space, now, converted, color)
+
+    finish_color_plan(
+        space,
+        now,
+        vel,
+        reseat,
+        cur_missing,
+        converted_hue_powerless,
+        color,
+    )
 }
 
 /// Plans a retarget from an authored colour that has settled at rest,
-/// re-seating the leaves in the pair's space directly from `settled` so no
-/// stale [`LeafSpace`] or cross-space round-trip drift carries over.
+/// re-seating the leaves in the pair's space directly from `settled` with
+/// CSS Color 4 §13.4–13.5 missing-component carry-forward applied before
+/// premultiplication, so no stale [`LeafSpace`], round-trip drift, or
+/// flattened `Component::Missing` carries over.
 pub(crate) fn plan_settled_color(
     settled: &StopColor,
     color: &StopColor,
     colors: ColorAnimation,
 ) -> Option<ColorPlan> {
     let space = leaf_space(colors, settled.is_legacy(), color.is_legacy());
-    let (c, alpha) = components(settled, space.space);
-    let now = premultiply(
-        space.space,
-        c.map(|v| v.unwrap_or(0.0)),
-        alpha.unwrap_or(0.0),
-    );
-    if !now.iter().all(|v| v.is_finite()) {
-        return None;
+    let (start_c, start_alpha) = components(settled, space.space);
+    let (target_c, target_alpha) = components(color, space.space);
+
+    let mut from_plain = [0.0_f64; 3];
+    let mut to_plain = [0.0_f64; 3];
+    let mut missing = [false; 4];
+    for i in 0..3 {
+        match (start_c[i], target_c[i]) {
+            (Some(a), Some(b)) => {
+                from_plain[i] = a;
+                to_plain[i] = b;
+            }
+            (Some(a), None) => {
+                from_plain[i] = a;
+                to_plain[i] = a;
+            }
+            (None, Some(b)) => {
+                from_plain[i] = b;
+                to_plain[i] = b;
+            }
+            (None, None) => {
+                missing[i] = true;
+            }
+        }
     }
-    let converted = Some(now.map(|position| (position, 0.0)));
-    finish_color_plan(space, now, converted, color)
+
+    let (from_alpha, to_alpha) = match (start_alpha, target_alpha) {
+        (Some(a), Some(b)) => (Some(a), Some(b)),
+        (Some(a), None) => (Some(a), Some(a)),
+        (None, Some(b)) => (Some(b), Some(b)),
+        (None, None) => {
+            missing[3] = true;
+            (None, None)
+        }
+    };
+
+    if let (Some(method), Some(h)) = (space.hue, color::hue_index(space.space)) {
+        if missing[h] {
+            // Both hues are missing: keep leaf at 0 and missing.
+        } else if start_c[h].is_none() {
+            let to = to_plain[h].rem_euclid(360.0);
+            from_plain[h] = to;
+            to_plain[h] = to;
+        } else if target_c[h].is_none() {
+            let from = from_plain[h].rem_euclid(360.0);
+            from_plain[h] = from;
+            to_plain[h] = from;
+        } else {
+            let start_powerless = color::is_powerless(space.space, from_plain);
+            let target_powerless = color::is_powerless(space.space, to_plain);
+            if target_powerless {
+                let from = from_plain[h].rem_euclid(360.0);
+                from_plain[h] = from;
+                to_plain[h] = from;
+            } else if start_powerless {
+                let to = to_plain[h].rem_euclid(360.0);
+                from_plain[h] = to;
+                to_plain[h] = to;
+            } else {
+                let base = from_plain[h].rem_euclid(360.0);
+                let (a, b) = color::fix_hues(base, to_plain[h].rem_euclid(360.0), method);
+                from_plain[h] = base;
+                to_plain[h] = base + (b - a);
+            }
+        }
+    }
+
+    let pack = |plain: [f64; 3], alpha: Option<f64>| -> [f32; 4] {
+        match alpha {
+            Some(a) => premultiply(space.space, plain, a),
+            None => [plain[0] as f32, plain[1] as f32, plain[2] as f32, 0.0],
+        }
+    };
+    let now = pack(from_plain, from_alpha);
+    let goal = pack(to_plain, to_alpha);
+    (now.iter().all(|v| v.is_finite()) && goal.iter().all(|v| v.is_finite())).then_some(ColorPlan {
+        space,
+        reseat: now.map(|position| Some((position, 0.0))),
+        shift: None,
+        goal,
+        missing,
+    })
 }
 
 fn finish_color_plan(
     space: LeafSpace,
     mut now: [f32; 4],
-    converted: Option<[(f32, f32); 4]>,
+    vel: [f32; 4],
+    mut reseat: [Option<(f32, f32)>; 4],
+    cur_missing: [bool; 4],
+    converted_hue_powerless: bool,
     color: &StopColor,
 ) -> Option<ColorPlan> {
-    let (current, current_alpha) = unpremultiply(space.space, now);
-    let (target, alpha) = components(color, space.space);
-    let alpha = alpha.unwrap_or(current_alpha);
-    let mut plain: [f64; 3] = std::array::from_fn(|i| target[i].unwrap_or(current[i]));
-    let (mut jump, mut shift) = (None, None);
-    if let (Some(method), Some(h)) = (space.hue, color::hue_index(space.space)) {
-        let target_powerless = target[h].is_none() || color::is_powerless(space.space, plain);
-        let current_powerless = color::is_powerless(space.space, current);
-        if target_powerless {
-            // The missing hue takes the current one's: carried forward.
-            plain[h] = current[h];
-        } else if current_powerless {
-            // A powerless hue jumps, invisibly: its chroma is within ε.
-            let to = target[h].unwrap_or(0.0).rem_euclid(360.0) as f32;
-            jump = Some((h, to));
-            now[h] = to;
-            plain[h] = f64::from(to);
-        } else {
-            let at = f64::from(now[h]);
-            let base = at.rem_euclid(360.0);
-            let (a, b) = color::fix_hues(base, target[h].unwrap_or(0.0).rem_euclid(360.0), method);
-            plain[h] = at + (b - a);
+    let (current, current_alpha) = if cur_missing[3] {
+        (
+            [f64::from(now[0]), f64::from(now[1]), f64::from(now[2])],
+            None,
+        )
+    } else {
+        let (c, a) = unpremultiply(space.space, now);
+        (c, Some(a))
+    };
+    let (target, target_alpha) = components(color, space.space);
+
+    let mut next_missing = [false; 4];
+    let goal_alpha = target_alpha.or(current_alpha);
+    next_missing[3] = goal_alpha.is_none();
+    let start_alpha = current_alpha.or(goal_alpha);
+    let hue_idx = color::hue_index(space.space);
+
+    // If current alpha was missing (leaves stored unpremultiplied) and target
+    // brings a present alpha, carry that alpha to the start and re-premultiply
+    // existing non-hue colour leaves while preserving their velocities.
+    if cur_missing[3]
+        && let Some(a) = goal_alpha
+    {
+        for i in 0..3 {
+            if !cur_missing[i] && Some(i) != hue_idx {
+                let p = (f64::from(now[i]) * a) as f32;
+                let v = (f64::from(vel[i]) * a) as f32;
+                if !p.is_finite() || !v.is_finite() {
+                    return None;
+                }
+                now[i] = p;
+                reseat[i] = Some((p, v));
+            }
         }
-        // Renormalised far from zero, the motion unchanged.
-        let position = f64::from(now[h]);
-        if position.abs() > 720.0 || plain[h].abs() > 720.0 {
-            let turns = (position / 360.0).trunc() * 360.0;
-            shift = Some((h, -(turns as f32)));
-            plain[h] -= turns;
+        let a_f32 = a as f32;
+        if !a_f32.is_finite() {
+            return None;
+        }
+        now[3] = a_f32;
+        reseat[3] = Some((a_f32, 0.0));
+    }
+
+    let mut start_plain = current;
+    let mut plain = [0.0_f64; 3];
+    for i in 0..3 {
+        match (cur_missing[i], target[i]) {
+            (false, Some(b)) => plain[i] = b,
+            (false, None) => plain[i] = current[i],
+            (true, Some(b)) => {
+                start_plain[i] = b;
+                plain[i] = b;
+                // Carry present target channel to the start pose (polar hue is
+                // handled below so it also gets normalised).
+                if Some(i) != hue_idx || space.hue.is_none() {
+                    let (p, v) = if Some(i) == hue_idx || next_missing[3] {
+                        (b as f32, 0.0)
+                    } else {
+                        let a0 = start_alpha.unwrap_or(0.0);
+                        let va = if cur_missing[3] {
+                            0.0
+                        } else {
+                            f64::from(vel[3])
+                        };
+                        ((b * a0) as f32, (b * va) as f32)
+                    };
+                    if !p.is_finite() || !v.is_finite() {
+                        return None;
+                    }
+                    now[i] = p;
+                    reseat[i] = Some((p, v));
+                }
+            }
+            (true, None) => {
+                next_missing[i] = true;
+            }
         }
     }
-    let goal = premultiply(space.space, plain, alpha);
+
+    let shift = adjust_polar_hue(
+        space,
+        &mut now,
+        &mut reseat,
+        &mut plain,
+        &current,
+        &start_plain,
+        &target,
+        cur_missing,
+        next_missing,
+        converted_hue_powerless,
+    );
+
+    let goal = match goal_alpha {
+        Some(a) => premultiply(space.space, plain, a),
+        None => [plain[0] as f32, plain[1] as f32, plain[2] as f32, 0.0],
+    };
     goal.iter().all(|v| v.is_finite()).then_some(ColorPlan {
         space,
-        converted,
-        jump,
+        reseat,
         shift,
         goal,
+        missing: next_missing,
     })
 }
 
-/// Carries out [`plan_color`]'s plan.
+#[allow(clippy::too_many_arguments)]
+fn adjust_polar_hue(
+    space: LeafSpace,
+    now: &mut [f32; 4],
+    reseat: &mut [Option<(f32, f32)>; 4],
+    plain: &mut [f64; 3],
+    current: &[f64; 3],
+    start_plain: &[f64; 3],
+    target: &[Option<f64>; 3],
+    cur_missing: [bool; 4],
+    next_missing: [bool; 4],
+    converted_hue_powerless: bool,
+) -> Option<(usize, f32)> {
+    let (Some(method), Some(h)) = (space.hue, color::hue_index(space.space)) else {
+        return None;
+    };
+    if next_missing[h] {
+        return None;
+    }
+    if cur_missing[h] {
+        let to = target[h].unwrap_or(0.0).rem_euclid(360.0) as f32;
+        reseat[h] = Some((to, 0.0));
+        plain[h] = f64::from(to);
+        return None;
+    }
+    let target_powerless = target[h].is_none() || color::is_powerless(space.space, *plain);
+    let current_powerless =
+        converted_hue_powerless || color::is_powerless(space.space, *start_plain);
+    if target_powerless {
+        // The missing/powerless target hue takes the current one's.
+        plain[h] = current[h];
+    } else if current_powerless {
+        // A powerless hue jumps, invisibly: its chroma is within ε.
+        let to = target[h].unwrap_or(0.0).rem_euclid(360.0) as f32;
+        reseat[h] = Some((to, 0.0));
+        now[h] = to;
+        plain[h] = f64::from(to);
+    } else {
+        let at = f64::from(now[h]);
+        let base = at.rem_euclid(360.0);
+        let (a, b) = color::fix_hues(base, target[h].unwrap_or(0.0).rem_euclid(360.0), method);
+        plain[h] = at + (b - a);
+    }
+    // Renormalised far from zero, the motion unchanged.
+    let position = f64::from(now[h]);
+    if position.abs() > 720.0 || plain[h].abs() > 720.0 {
+        let turns = (position / 360.0).trunc() * 360.0;
+        plain[h] -= turns;
+        return Some((h, -(turns as f32)));
+    }
+    None
+}
+
+/// Carries out [`plan_color`] or [`plan_settled_color`]'s plan.
 pub(crate) fn apply_color(
     stop_color: &[Leaf; 4],
     stop_space: &mut LeafSpace,
+    stop_missing: &mut [bool; 4],
     plan: ColorPlan,
     leaves: &mut Leaves<'_>,
 ) {
-    if let Some(pairs) = plan.converted {
-        for (leaf, (position, velocity)) in stop_color.iter().zip(pairs) {
+    for (leaf, reseat) in stop_color.iter().zip(plan.reseat) {
+        if let Some((position, velocity)) = reseat {
             leaves.reseat(*leaf, position, velocity, position);
         }
     }
     *stop_space = plan.space;
-    if let Some((h, to)) = plan.jump {
-        leaves.reseat(stop_color[h], to, 0.0, to);
-    }
+    *stop_missing = plan.missing;
     if let Some((h, delta)) = plan.shift
         && delta != 0.0
     {

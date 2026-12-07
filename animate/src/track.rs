@@ -1129,7 +1129,17 @@ impl Track {
         };
 
         self.publish(&initial);
-        if !same(&previous, &initial) {
+        // For an ended/progress track (`Motion::transition`, `Motion::transform_with`),
+        // `before` just re-anchored the new ends to the previous displayed pose at
+        // `start = [0.0]`, so the displayed value jumped out-of-tick iff `initial`
+        // moved away from `start` (e.g. zero-delay `STEP_START` or a reversed curve).
+        // Plain tracks (`Motion::play`, `Motion::enter`) compare against `previous`.
+        let baseline = if self.ends.is_some() {
+            &start
+        } else {
+            &previous
+        };
+        if !same(baseline, &initial) {
             self.dirty.store(true, Ordering::Release);
         }
         self.run.store(run, Ordering::Release);

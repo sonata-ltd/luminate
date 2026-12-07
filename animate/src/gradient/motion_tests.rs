@@ -3553,3 +3553,416 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
         "retargeting settled stop after options.stops reset must also match fresh legacy→legacy"
     );
 }
+
+/// Round 4 Issue #11 (gradient stop equivalent): switching a moving red stop
+/// near the `0°/360°` hue boundary into a polar space unwraps its hue velocity
+/// (no yellow flash, no cross-fade fallback).
+#[test]
+fn gradient_stop_polar_space_switch_unwraps_hue_velocity() {
+    let stop_grad = |c: Color| Gradient::linear(Degrees(90.0)).stop(c).stop(Color::WHITE);
+
+    for polar in [PolarSpace::Hsl, PolarSpace::Hwb] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.2, 300);
+        let opts_polar = GradientAnimation {
+            stops: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
+            ..GradientAnimation::default()
+        };
+
+        let _ = m.to_with(
+            k,
+            &curve,
+            stop_grad(rgb(1.0, 0.05, 0.16)),
+            GradientAnimation::default(),
+        );
+        let (handle, _) = m.structured(
+            k,
+            &curve,
+            Animated {
+                gradient: stop_grad(rgb(1.0, 0.16, 0.05)),
+                options: GradientAnimation::default(),
+            },
+        );
+
+        let mut reached = false;
+        for _ in 0..40 {
+            let _ = clock.run(1);
+            let c = stop_color(single(&handle.get()), 0);
+            let [
+                Component::Value(_),
+                Component::Value(g),
+                Component::Value(b),
+            ] = c.components()
+            else {
+                panic!("expected sRGB values");
+            };
+            if g < b && (b - g) < 0.03 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "{polar:?}: failed to reach hue wrap boundary");
+
+        let (handle, shared) = m.structured(
+            k,
+            &curve,
+            Animated {
+                gradient: stop_grad(rgb(1.0, 0.12, 0.10)),
+                options: opts_polar,
+            },
+        );
+        assert_eq!(
+            shared.published.load().state.term_count(),
+            1,
+            "{polar:?}: must stay live (1 term), not cross-fade"
+        );
+        let hue_leaf = shared.published.load().state.hue_leaf(0).unwrap();
+        let (_, hue_vel) = shared.leaf(hue_leaf);
+        assert!(
+            hue_vel.abs() < 1000.0,
+            "{polar:?}: hue velocity blew up across 0°/360° wrap: {hue_vel}°/s"
+        );
+        for frame in 0..40 {
+            let _ = clock.run(1);
+            let c = stop_color(single(&handle.get()), 0);
+            let [Component::Value(h), _, _] = c.components() else {
+                panic!("expected polar components");
+            };
+            let dist_from_red = (h.rem_euclid(360.0)).min(360.0 - h.rem_euclid(360.0));
+            assert!(
+                dist_from_red < 30.0,
+                "{polar:?} frame {frame}: hue flashed away from red: {h}°"
+            );
+        }
+    }
+}
+
+/// Round 4 Issue #11 (gradient stop equivalent): switching a moving achromatic
+/// stop into any polar space keeps one live term without `NaN` cross-fade
+/// fallback.
+#[test]
+fn gradient_stop_achromatic_polar_space_switch_stays_live() {
+    let stop_grad = |c: Color| Gradient::linear(Degrees(90.0)).stop(c).stop(Color::WHITE);
+
+    for polar in [
+        PolarSpace::Hsl,
+        PolarSpace::Hwb,
+        PolarSpace::Lch,
+        PolarSpace::Oklch,
+    ] {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let curve = spring(0.0, 400);
+        let opts_polar = GradientAnimation {
+            stops: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
+            ..GradientAnimation::default()
+        };
+
+        let _ = m.to_with(
+            k,
+            &curve,
+            stop_grad(rgb(0.3, 0.3, 0.3)),
+            GradientAnimation::default(),
+        );
+        let _ = m.to_with(
+            k,
+            &curve,
+            stop_grad(rgb(0.7, 0.7, 0.7)),
+            GradientAnimation::default(),
+        );
+        let _ = clock.run(4);
+
+        let (_, shared) = m.structured(
+            k,
+            &curve,
+            Animated {
+                gradient: stop_grad(rgb(1.0, 0.0, 0.0)),
+                options: opts_polar,
+            },
+        );
+        assert_eq!(
+            shared.published.load().state.term_count(),
+            1,
+            "{polar:?}: moving achromatic stop must not bail out into cross-fade"
+        );
+        assert_finite_leaves(&shared, "achromatic cross-space switch");
+    }
+}
+
+/// Helper for Issue #12: animates stop 0 linearly over 100ms from `from` to
+/// `to` and returns stop 0's colour at exact `t = 0.5`.
+fn linear_midpoint_stop_color(from: StopColor, to: StopColor) -> StopColor {
+    let grad = |c: StopColor| {
+        Gradient::linear(Degrees(90.0))
+            .stop(c)
+            .stop(StopColor::oklab(1.0, 0.0, 0.0))
+    };
+    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let m = Motion::new();
+    let k = key!();
+    let _ = animate(&m, k, &ease, &grad(from));
+    let (h, _) = animate(&m, k, &ease, &grad(to));
+    let t0 = Instant::now();
+    let _ = m.tick(t0);
+    let _ = m.tick(t0 + Duration::from_millis(50));
+    stop_color(single(&h.get()), 0)
+}
+
+/// Round 4 Issue #12: missing gradient-stop components and missing alpha on a
+/// settled stop must carry forward per CSS Color 4 §13.4–13.5 for same-space,
+/// missing-alpha, and cross-space analogous missing transitions.
+#[test]
+fn missing_gradient_stop_components_and_alpha_carry_forward() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let lab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Lab, [l, a, b], alpha).expect("valid Lab");
+
+    // 1. Exact reproducer: `Oklab(0.5, none, 0) -> Oklab(0.6, 0.2, 0)` gives
+    // `(0.55, 0.20, 0)` at t = 0.5, NOT `(0.55, 0.10, 0)`.
+    let mid = linear_midpoint_stop_color(
+        oklab_c(
+            Component::Value(0.5),
+            Component::Missing,
+            Component::Value(0.0),
+            Component::Value(1.0),
+        ),
+        oklab_c(
+            Component::Value(0.6),
+            Component::Value(0.2),
+            Component::Value(0.0),
+            Component::Value(1.0),
+        ),
+    );
+    assert_eq!(mid.space(), ColorSpace::Oklab);
+    let [
+        Component::Value(l),
+        Component::Value(a),
+        Component::Value(b),
+    ] = mid.components()
+    else {
+        panic!("expected present midpoint components, got {mid:?}");
+    };
+    assert!((l - 0.55).abs() < 1e-4, "expected L = 0.55, got {l}");
+    assert!((a - 0.20).abs() < 1e-4, "expected a = 0.20, got {a}");
+    assert!(b.abs() < 1e-4, "expected b = 0.0, got {b}");
+    assert_eq!(mid.alpha(), Component::Value(1.0));
+
+    // 2. Missing alpha carry-forward: `alpha: none -> 0.8` keeps colour intact
+    // at alpha `0.8` instead of darkening via zero premultiplication.
+    let mid = linear_midpoint_stop_color(
+        oklab_c(
+            Component::Value(0.5),
+            Component::Value(0.1),
+            Component::Value(0.0),
+            Component::Missing,
+        ),
+        oklab_c(
+            Component::Value(0.6),
+            Component::Value(0.2),
+            Component::Value(0.0),
+            Component::Value(0.8),
+        ),
+    );
+    let [
+        Component::Value(l),
+        Component::Value(a),
+        Component::Value(b),
+    ] = mid.components()
+    else {
+        panic!("expected present components, got {mid:?}");
+    };
+    let Component::Value(alpha) = mid.alpha() else {
+        panic!("expected carried alpha 0.8, got {:?}", mid.alpha());
+    };
+    assert!((l - 0.55).abs() < 1e-4, "expected L = 0.55, got {l}");
+    assert!((a - 0.15).abs() < 1e-4, "expected a = 0.15, got {a}");
+    assert!(b.abs() < 1e-4, "expected b = 0.0, got {b}");
+    assert!(
+        (alpha - 0.8).abs() < 1e-4,
+        "expected alpha = 0.8, got {alpha}"
+    );
+
+    // 3. Cross-space analogous missing: `Lab(50, none, 0) -> Oklab(0.6, 0.2, 0)`.
+    let mid = linear_midpoint_stop_color(
+        lab_c(
+            Component::Value(50.0),
+            Component::Missing,
+            Component::Value(0.0),
+            Component::Value(1.0),
+        ),
+        oklab_c(
+            Component::Value(0.6),
+            Component::Value(0.2),
+            Component::Value(0.0),
+            Component::Value(1.0),
+        ),
+    );
+    assert_eq!(mid.space(), ColorSpace::Oklab);
+    let [_, Component::Value(a), _] = mid.components() else {
+        panic!("expected present midpoint components, got {mid:?}");
+    };
+    assert!(
+        (a - 0.20).abs() < 1e-4,
+        "Lab(50, none, 0) -> Oklab(0.6, 0.2, 0) must carry a = 0.20, got {a}"
+    );
+}
+
+/// Round 4 Issue #12: mid-flight doubly-missing colour channel `a` stays
+/// `Component::Missing` on read and carries forward cleanly when retargeted to
+/// a present target.
+#[test]
+fn mid_flight_doubly_missing_gradient_stop_channel_carries_forward() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let grad_of = |c: StopColor| {
+        Gradient::linear(Degrees(90.0))
+            .stop(c)
+            .stop(StopColor::oklab(1.0, 0.0, 0.0))
+    };
+    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+    let m = Motion::new();
+    let k = key!();
+    let _ = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.5),
+            Component::Missing,
+            Component::Value(0.0),
+            Component::Value(1.0),
+        )),
+    );
+    let (h, _) = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.6),
+            Component::Missing,
+            Component::Value(0.0),
+            Component::Value(1.0),
+        )),
+    );
+    let mut t = Instant::now();
+    let _ = m.tick(t);
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+
+    let mid1 = stop_color(single(&h.get()), 0);
+    assert_eq!(mid1.components()[1], Component::Missing);
+    let Component::Value(l1) = mid1.components()[0] else {
+        panic!("expected present L");
+    };
+    assert!((l1 - 0.55).abs() < 1e-4, "expected L = 0.55, got {l1}");
+
+    let (h, _) = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.7),
+            Component::Value(0.2),
+            Component::Value(0.0),
+            Component::Value(1.0),
+        )),
+    );
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    let mid2 = stop_color(single(&h.get()), 0);
+    let [
+        Component::Value(l2),
+        Component::Value(a2),
+        Component::Value(b2),
+    ] = mid2.components()
+    else {
+        panic!("expected present components after retarget, got {mid2:?}");
+    };
+    assert!((l2 - 0.625).abs() < 1e-4, "expected L = 0.625, got {l2}");
+    assert!((a2 - 0.20).abs() < 1e-4, "expected a = 0.20, got {a2}");
+    assert!(b2.abs() < 1e-4);
+}
+
+/// Round 4 Issue #12: mid-flight doubly-missing alpha stays `Component::Missing`
+/// (unpremultiplied) on read, then carries forward and re-premultiplies cleanly
+/// when retargeted to a present alpha.
+#[test]
+fn mid_flight_doubly_missing_gradient_stop_alpha_carries_forward() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let grad_of = |c: StopColor| {
+        Gradient::linear(Degrees(90.0))
+            .stop(c)
+            .stop(StopColor::oklab(1.0, 0.0, 0.0))
+    };
+    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+    let m = Motion::new();
+    let k = key!();
+    let _ = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.5),
+            Component::Value(0.1),
+            Component::Value(0.0),
+            Component::Missing,
+        )),
+    );
+    let (h, _) = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.6),
+            Component::Value(0.1),
+            Component::Value(0.0),
+            Component::Missing,
+        )),
+    );
+    let mut t = Instant::now();
+    let _ = m.tick(t);
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+
+    let mid1 = stop_color(single(&h.get()), 0);
+    assert_eq!(mid1.alpha(), Component::Missing);
+    let [Component::Value(l1), Component::Value(a1), _] = mid1.components() else {
+        panic!("expected present components, got {mid1:?}");
+    };
+    assert!((l1 - 0.55).abs() < 1e-4, "expected L = 0.55, got {l1}");
+    assert!((a1 - 0.10).abs() < 1e-4, "expected a = 0.10, got {a1}");
+
+    let (h, _) = animate(
+        &m,
+        k,
+        &ease,
+        &grad_of(oklab_c(
+            Component::Value(0.7),
+            Component::Value(0.2),
+            Component::Value(0.0),
+            Component::Value(0.8),
+        )),
+    );
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    let mid2 = stop_color(single(&h.get()), 0);
+    let [Component::Value(l2), Component::Value(a2), _] = mid2.components() else {
+        panic!("expected present components, got {mid2:?}");
+    };
+    let Component::Value(alpha2) = mid2.alpha() else {
+        panic!("expected carried alpha 0.8, got {:?}", mid2.alpha());
+    };
+    assert!((l2 - 0.625).abs() < 1e-4, "expected L = 0.625, got {l2}");
+    assert!((a2 - 0.15).abs() < 1e-4, "expected a = 0.15, got {a2}");
+    assert!(
+        (alpha2 - 0.8).abs() < 1e-4,
+        "expected alpha = 0.8, got {alpha2}"
+    );
+}

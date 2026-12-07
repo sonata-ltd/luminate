@@ -354,7 +354,9 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         .reduce(|whole, window| whole.union(&window))?;
     let output_content = picture.content;
     let scale = picture.geometry.texture_scale;
-    let drawn = plane_composite(plane).warp(plane.warp.map_or(crate::warp::Warp::None, |w| w.warp));
+    let mut drawn =
+        plane_composite(plane).warp(plane.warp.map_or(crate::warp::Warp::None, |w| w.warp));
+    drawn.warp_frame = plane.warp.map(|w| w.content);
     let demand = output_demand(&drawn, viewport, source_bounds, scale);
     let planned =
         match bounded_group_filter(picture, renderer, source_bounds, output_content, demand) {

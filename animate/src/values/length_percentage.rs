@@ -107,7 +107,32 @@ struct Calc {
     /// Saturating upper bound on expanded tree units (`terms + affine operands`).
     /// When `<= MAX_CALC_NODES`, unique DAG unit counting is skipped in O(1).
     tree_units_upper: u32,
+    /// Cached bottom-up structural hash (bound [`Node::Prefix`] tables hashed
+    /// by binding pointer + index; all other nodes hashed structurally).
+    struct_hash: u64,
     terms: Vec<(f32, Node)>,
+}
+
+const HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
+const TAG_AFFINE: u64 = 0x1001;
+const TAG_CALC: u64 = 0x2002;
+const TAG_MIN: u64 = 0x3003;
+const TAG_MAX: u64 = 0x4004;
+const TAG_CLAMP: u64 = 0x5005;
+const TAG_BOUND_PREFIX: u64 = 0x6006;
+const TAG_UNBOUND_PREFIX: u64 = 0x7007;
+
+#[inline]
+pub(crate) const fn mix_u64(acc: u64, value: u64) -> u64 {
+    let mut x = acc.rotate_left(5) ^ value;
+    x = x.wrapping_mul(HASH_MUL);
+    x ^ (x >> 32)
+}
+
+#[inline]
+fn offset_bits(offset: Offset) -> u64 {
+    (u64::from(canonical_f32_bits(offset.px)) << 32)
+        | u64::from(canonical_f32_bits(offset.fraction))
 }
 
 #[inline]
@@ -129,9 +154,37 @@ enum NodeKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum OperandKey {
+enum OperandBucket {
     Affine(u32, u32),
-    Calc(usize),
+    CalcHash(u64),
+}
+
+enum BucketIndices {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl BucketIndices {
+    fn contains_match(
+        &self,
+        out: &[LengthPercentage],
+        item: &LengthPercentage,
+        memo: &mut Option<HashSet<(usize, usize)>>,
+    ) -> bool {
+        match self {
+            Self::One(idx) => lp_eq::<true>(&out[*idx], item, memo),
+            Self::Many(indices) => indices
+                .iter()
+                .any(|&idx| lp_eq::<true>(&out[idx], item, memo)),
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(existing) => *self = Self::Many(vec![*existing, index]),
+            Self::Many(indices) => indices.push(index),
+        }
+    }
 }
 
 #[inline]
@@ -143,42 +196,56 @@ fn canonical_f32_bits(value: f32) -> u32 {
     }
 }
 
-fn operand_key(value: &LengthPercentage) -> OperandKey {
+fn operand_bucket(value: &LengthPercentage) -> OperandBucket {
     match &value.0 {
-        Repr::Affine(offset) => OperandKey::Affine(
+        Repr::Affine(offset) => OperandBucket::Affine(
             canonical_f32_bits(offset.px),
             canonical_f32_bits(offset.fraction),
         ),
-        Repr::Calc(calc) => OperandKey::Calc(calc_ptr(calc)),
+        Repr::Calc(calc) => OperandBucket::CalcHash(calc.struct_hash),
     }
 }
 
 fn same_operand(a: &LengthPercentage, b: &LengthPercentage) -> bool {
-    operand_key(a) == operand_key(b)
+    lp_eq::<true>(a, b, &mut None)
 }
 
-/// Deduplicates identical operands in `min()` / `max()` while preserving
-/// first-occurrence order and `NaN` propagation.
+/// Deduplicates structurally identical operands in `min()` / `max()` while
+/// preserving first-occurrence order, keeping distinct bound [`Node::Prefix`]
+/// tables separate, and propagating `NaN`.
 ///
 /// Returns `None` if the list is empty or any operand contains `NaN`.
 fn dedup_operands(
     items: impl IntoIterator<Item = LengthPercentage>,
 ) -> Option<Vec<LengthPercentage>> {
+    use std::collections::hash_map::Entry;
+
     let mut out: Vec<LengthPercentage> = Vec::new();
-    let mut seen: Option<HashSet<OperandKey>> = None;
+    let mut buckets: Option<HashMap<OperandBucket, BucketIndices>> = None;
+    let mut memo: Option<HashSet<(usize, usize)>> = None;
+
     for item in items {
         if item.has_nan() {
             return None;
         }
-        let key = operand_key(&item);
-        let is_new = if let Some(set) = &mut seen {
-            set.insert(key)
+        let is_new = if let Some(map) = &mut buckets {
+            insert_bucket(map, &out, &item, &mut memo)
         } else if out.len() < 8 {
-            !out.iter().any(|existing| operand_key(existing) == key)
+            !out.iter()
+                .any(|existing| lp_eq::<true>(existing, &item, &mut memo))
         } else {
-            let mut set: HashSet<OperandKey> = out.iter().map(operand_key).collect();
-            let inserted = set.insert(key);
-            seen = Some(set);
+            let mut map: HashMap<OperandBucket, BucketIndices> =
+                HashMap::with_capacity(out.len() + 1);
+            for (idx, existing) in out.iter().enumerate() {
+                match map.entry(operand_bucket(existing)) {
+                    Entry::Vacant(slot) => {
+                        let _ = slot.insert(BucketIndices::One(idx));
+                    }
+                    Entry::Occupied(mut slot) => slot.get_mut().push(idx),
+                }
+            }
+            let inserted = insert_bucket(&mut map, &out, &item, &mut memo);
+            buckets = Some(map);
             inserted
         };
         if is_new {
@@ -186,6 +253,33 @@ fn dedup_operands(
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn insert_bucket(
+    map: &mut HashMap<OperandBucket, BucketIndices>,
+    out: &[LengthPercentage],
+    item: &LengthPercentage,
+    memo: &mut Option<HashSet<(usize, usize)>>,
+) -> bool {
+    use std::collections::hash_map::Entry;
+
+    let key = operand_bucket(item);
+    match map.entry(key) {
+        Entry::Vacant(slot) => {
+            let _ = slot.insert(BucketIndices::One(out.len()));
+            true
+        }
+        Entry::Occupied(mut slot) => {
+            if matches!(key, OperandBucket::Affine(_, _))
+                || slot.get().contains_match(out, item, memo)
+            {
+                false
+            } else {
+                slot.get_mut().push(out.len());
+                true
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +290,7 @@ struct CalcSummary {
     has_px: bool,
     has_pct: bool,
     tree_units_upper: u32,
+    struct_hash: u64,
 }
 
 impl CalcSummary {
@@ -207,6 +302,7 @@ impl CalcSummary {
             has_px: affine.px != 0.0,
             has_pct: affine.fraction != 0.0,
             tree_units_upper: 0,
+            struct_hash: mix_u64(TAG_CALC, offset_bits(affine)),
         }
     }
 
@@ -217,6 +313,8 @@ impl CalcSummary {
         self.has_px |= node.has_px;
         self.has_pct |= node.has_pct;
         self.tree_units_upper = self.tree_units_upper.saturating_add(node.tree_units_upper);
+        self.struct_hash = mix_u64(self.struct_hash, u64::from(canonical_f32_bits(weight)));
+        self.struct_hash = mix_u64(self.struct_hash, node.struct_hash);
     }
 }
 
@@ -226,6 +324,7 @@ impl Calc {
         for (weight, node) in &terms {
             summary.add_term(*weight, node.summary());
         }
+        let struct_hash = mix_u64(summary.struct_hash, terms.len() as u64);
         Self {
             affine,
             depth,
@@ -234,11 +333,13 @@ impl Calc {
             has_px: summary.has_px,
             has_pct: summary.has_pct,
             tree_units_upper: summary.tree_units_upper,
+            struct_hash,
             terms,
         }
     }
 
     fn from_summary(affine: Offset, summary: CalcSummary, terms: Vec<(f32, Node)>) -> Self {
+        let struct_hash = mix_u64(summary.struct_hash, terms.len() as u64);
         Self {
             affine,
             depth: summary.depth,
@@ -247,6 +348,7 @@ impl Calc {
             has_px: summary.has_px,
             has_pct: summary.has_pct,
             tree_units_upper: summary.tree_units_upper,
+            struct_hash,
             terms,
         }
     }
@@ -300,28 +402,35 @@ fn dag_units_exceeds_limit(terms: &[(f32, Node)], limit: usize) -> bool {
 
 impl PartialEq for LengthPercentage {
     fn eq(&self, other: &Self) -> bool {
-        lp_eq(self, other, &mut None)
+        lp_eq::<false>(self, other, &mut None)
     }
 }
 
-fn lp_eq(
+fn lp_eq<const BOUND_IDENTITY: bool>(
     a: &LengthPercentage,
     b: &LengthPercentage,
     memo: &mut Option<HashSet<(usize, usize)>>,
 ) -> bool {
     match (&a.0, &b.0) {
         (Repr::Affine(a), Repr::Affine(b)) => a == b,
-        (Repr::Calc(a), Repr::Calc(b)) => calc_eq(a, b, memo),
+        (Repr::Calc(a), Repr::Calc(b)) => calc_eq::<BOUND_IDENTITY>(a, b, memo),
         _ => false,
     }
 }
 
-fn calc_eq(a: &Arc<Calc>, b: &Arc<Calc>, memo: &mut Option<HashSet<(usize, usize)>>) -> bool {
+fn calc_eq<const BOUND_IDENTITY: bool>(
+    a: &Arc<Calc>,
+    b: &Arc<Calc>,
+    memo: &mut Option<HashSet<(usize, usize)>>,
+) -> bool {
     if a.has_nan || b.has_nan {
         return false;
     }
     if Arc::ptr_eq(a, b) {
         return true;
+    }
+    if BOUND_IDENTITY && a.struct_hash != b.struct_hash {
+        return false;
     }
     if a.depth != b.depth || a.affine != b.affine || a.terms.len() != b.terms.len() {
         return false;
@@ -334,16 +443,61 @@ fn calc_eq(a: &Arc<Calc>, b: &Arc<Calc>, memo: &mut Option<HashSet<(usize, usize
         .terms
         .iter()
         .zip(&b.terms)
-        .all(|((wa, na), (wb, nb))| wa == wb && node_eq(na, nb, memo));
+        .all(|((wa, na), (wb, nb))| wa == wb && node_eq::<BOUND_IDENTITY>(na, nb, memo));
     if matched && a.depth > 1 {
         let _ = memo.get_or_insert_with(HashSet::new).insert(pair);
     }
     matched
 }
 
-fn node_eq(a: &Node, b: &Node, memo: &mut Option<HashSet<(usize, usize)>>) -> bool {
+fn prefix_eq<const BOUND_IDENTITY: bool>(
+    a: &Prefix,
+    b: &Prefix,
+    memo: &mut Option<HashSet<(usize, usize)>>,
+) -> bool {
+    if a.index != b.index {
+        return false;
+    }
+    let (Some(sa), Some(sb)) = (a.values.summary(a.index), b.values.summary(b.index)) else {
+        return false;
+    };
+    if sa.has_nan || sb.has_nan {
+        return false;
+    }
+    if BOUND_IDENTITY && sa.operands_hash != sb.operands_hash {
+        return false;
+    }
+    if Arc::ptr_eq(&a.values, &b.values) {
+        return true;
+    }
+    let (Some(ops_a), Some(ops_b)) = (
+        a.values.operands.get(..=a.index),
+        b.values.operands.get(..=b.index),
+    ) else {
+        return false;
+    };
+    ops_a
+        .iter()
+        .zip(ops_b.iter())
+        .all(|(x, y)| lp_eq::<BOUND_IDENTITY>(x, y, memo))
+}
+
+fn node_eq<const BOUND_IDENTITY: bool>(
+    a: &Node,
+    b: &Node,
+    memo: &mut Option<HashSet<(usize, usize)>>,
+) -> bool {
     match (a, b) {
-        (Node::Prefix(pa), Node::Prefix(pb)) => pa == pb,
+        (Node::Prefix(pa), Node::Prefix(pb)) => {
+            if BOUND_IDENTITY && (pa.values.bound || pb.values.bound) {
+                pa.values.bound
+                    && pb.values.bound
+                    && pa.same_binding(pb)
+                    && pa.values.summary(pa.index).is_some_and(|s| !s.has_nan)
+            } else {
+                prefix_eq::<BOUND_IDENTITY>(pa, pb, memo)
+            }
+        }
         (Node::Min(a), Node::Min(b)) | (Node::Max(a), Node::Max(b)) => {
             if a.len() != b.len() {
                 return false;
@@ -351,13 +505,17 @@ fn node_eq(a: &Node, b: &Node, memo: &mut Option<HashSet<(usize, usize)>>) -> bo
             if Arc::ptr_eq(a, b) && !a.iter().any(LengthPercentage::has_nan) {
                 return true;
             }
-            a.iter().zip(b.iter()).all(|(x, y)| lp_eq(x, y, memo))
+            a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| lp_eq::<BOUND_IDENTITY>(x, y, memo))
         }
         (Node::Clamp(a), Node::Clamp(b)) => {
             if Arc::ptr_eq(a, b) && !a.iter().any(LengthPercentage::has_nan) {
                 return true;
             }
-            a.iter().zip(b.iter()).all(|(x, y)| lp_eq(x, y, memo))
+            a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| lp_eq::<BOUND_IDENTITY>(x, y, memo))
         }
         _ => false,
     }
@@ -414,6 +572,7 @@ struct NodeSummary {
     has_px: bool,
     has_pct: bool,
     tree_units_upper: u32,
+    struct_hash: u64,
 }
 
 impl NodeSummary {
@@ -424,6 +583,7 @@ impl NodeSummary {
         let mut has_px = false;
         let mut has_pct = false;
         let mut tree_units_upper = 1_u32;
+        let mut children_hash = mix_u64(0, children.len() as u64);
         for child in children {
             max_child_depth = max_child_depth.max(child.depth());
             finite &= child.is_finite();
@@ -436,6 +596,7 @@ impl NodeSummary {
                 Repr::Calc(calc) => calc.tree_units_upper,
             };
             tree_units_upper = tree_units_upper.saturating_add(child_units);
+            children_hash = mix_u64(children_hash, child.struct_hash());
         }
         Self {
             depth: max_child_depth.saturating_add(1),
@@ -444,7 +605,13 @@ impl NodeSummary {
             has_px,
             has_pct,
             tree_units_upper,
+            struct_hash: children_hash,
         }
+    }
+
+    const fn with_tag(mut self, tag: u64) -> Self {
+        self.struct_hash = mix_u64(tag, self.struct_hash);
+        self
     }
 }
 
@@ -458,7 +625,7 @@ pub(crate) enum Node {
 
 impl PartialEq for Node {
     fn eq(&self, other: &Self) -> bool {
-        node_eq(self, other, &mut None)
+        node_eq::<false>(self, other, &mut None)
     }
 }
 
@@ -537,6 +704,15 @@ impl Node {
         match self {
             Self::Prefix(p) => {
                 let summary = p.values.summary(p.index);
+                let struct_hash = if p.values.bound {
+                    mix_u64(
+                        mix_u64(TAG_BOUND_PREFIX, Arc::as_ptr(&p.values).addr() as u64),
+                        p.index as u64,
+                    )
+                } else {
+                    let operands_hash = summary.map_or(0, |s| s.operands_hash);
+                    mix_u64(mix_u64(TAG_UNBOUND_PREFIX, p.index as u64), operands_hash)
+                };
                 NodeSummary {
                     depth: summary.map_or(0, |s| s.max_depth).saturating_add(1),
                     finite: summary.is_some_and(|s| s.finite),
@@ -544,9 +720,12 @@ impl Node {
                     has_px: summary.is_some_and(|s| s.has_px),
                     has_pct: summary.is_some_and(|s| s.has_pct),
                     tree_units_upper: self.tree_units_upper(),
+                    struct_hash,
                 }
             }
-            _ => NodeSummary::from_children(self.children()),
+            Self::Min(items) => NodeSummary::from_children(items).with_tag(TAG_MIN),
+            Self::Max(items) => NodeSummary::from_children(items).with_tag(TAG_MAX),
+            Self::Clamp(items) => NodeSummary::from_children(&**items).with_tag(TAG_CLAMP),
         }
     }
 
@@ -554,12 +733,7 @@ impl Node {
     /// gradient prefix tables remain separate even if their initial operands
     /// coincide; all other nodes merge by value equality.
     pub(crate) fn same_for_combine(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Prefix(a), Self::Prefix(b)) if a.values.bound || b.values.bound => {
-                a.values.bound && b.values.bound && a.same_binding(b)
-            }
-            _ => self == other,
-        }
+        node_eq::<true>(self, other, &mut None)
     }
 
     fn operator(&self) -> Operator {
@@ -790,6 +964,13 @@ impl LengthPercentage {
         match &self.0 {
             Repr::Affine(_) => None,
             Repr::Calc(calc) => Some(calc_ptr(calc)),
+        }
+    }
+
+    pub(crate) fn struct_hash(&self) -> u64 {
+        match &self.0 {
+            Repr::Affine(offset) => mix_u64(TAG_AFFINE, offset_bits(*offset)),
+            Repr::Calc(calc) => calc.struct_hash,
         }
     }
 
@@ -1226,15 +1407,15 @@ impl<'a> ReadDag<'a> {
             }
             Operator::Min => {
                 let (items, summary) = self.read_slice(node.operands);
-                (Node::Min(items), summary)
+                (Node::Min(items), summary.with_tag(TAG_MIN))
             }
             Operator::Max => {
                 let (items, summary) = self.read_slice(node.operands);
-                (Node::Max(items), summary)
+                (Node::Max(items), summary.with_tag(TAG_MAX))
             }
             Operator::Clamp => {
                 let (items, summary) = self.read_clamp(node.operands);
-                (Node::Clamp(items), summary)
+                (Node::Clamp(items), summary.with_tag(TAG_CLAMP))
             }
         }
     }
@@ -3249,6 +3430,92 @@ mod tests {
                     let _ = clock_u.run(1);
                 }
             }
+        }
+
+        /// Round 4 Issue #10: `min`, `max`, and `clamp` must deduplicate
+        /// operands by structural equality rather than `Arc` pointer identity,
+        /// so cloning vs independently constructing an expression produces
+        /// equal values and identical animations (`min(s(10), s(10)) -> s(90)`
+        /// at `ref = 40px` gives midpoint `40px`, not `25px`).
+        #[test]
+        fn structural_operand_deduplication_is_referentially_transparent() {
+            let s = |x: f32| LengthPercentage::min([lp(x, 0.0), lp(0.0, 1.0)]);
+
+            let a = s(10.0);
+            let min_cloned = LengthPercentage::min([a.clone(), a.clone()]);
+            let min_fresh = LengthPercentage::min([s(10.0), s(10.0)]);
+            assert_eq!(min_cloned, min_fresh);
+            assert_eq!(min_fresh, s(10.0));
+            assert_eq!(min_fresh.depth(), 1);
+
+            let max_cloned = LengthPercentage::max([a.clone(), a.clone()]);
+            let max_fresh = LengthPercentage::max([s(10.0), s(10.0)]);
+            assert_eq!(max_cloned, max_fresh);
+            assert_eq!(max_fresh, s(10.0));
+            assert_eq!(max_fresh.depth(), 1);
+
+            let clamp_cloned = LengthPercentage::clamp(a.clone(), a.clone(), a);
+            let clamp_fresh = LengthPercentage::clamp(s(10.0), s(10.0), s(10.0));
+            assert_eq!(clamp_cloned, clamp_fresh);
+            assert_eq!(clamp_fresh, s(10.0));
+            assert_eq!(clamp_fresh.depth(), 1);
+
+            // Wide list (>8 operands, triggering HashMap bucketing) deduplicates
+            // structurally equal independently-constructed expressions while
+            // preserving first-occurrence order.
+            let wide_fresh = LengthPercentage::max((0..16).map(|i| s((i % 10) as f32 * 5.0)));
+            let wide_unique = LengthPercentage::max((0..10).map(|i| s(i as f32 * 5.0)));
+            assert_eq!(wide_fresh, wide_unique);
+
+            // Exact animation reproducer: `min(s(10), s(10))` -> `s(90)` at ref 40px.
+            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let m_cloned = Motion::new();
+            let m_fresh = Motion::new();
+            let (kc, kf) = (key!(), key!());
+            let mut now = std::time::Instant::now();
+
+            let _ = m_cloned.to(kc, &curve, min_cloned);
+            let _ = m_fresh.to(kf, &curve, min_fresh);
+            let _ = m_cloned.tick(now);
+            let _ = m_fresh.tick(now);
+
+            let hc = m_cloned.to(kc, &curve, s(90.0));
+            let hf = m_fresh.to(kf, &curve, s(90.0));
+            now += Duration::from_millis(1);
+            let _ = m_cloned.tick(now);
+            let _ = m_fresh.tick(now);
+
+            // Advance 500ms in 25ms steps -> exact midpoint t = 0.5.
+            for _ in 0..20 {
+                now += Duration::from_millis(25);
+                let _ = m_cloned.tick(now);
+                let _ = m_fresh.tick(now);
+            }
+            let mid_cloned = hc.get().resolve(40.0);
+            let mid_fresh = hf.get().resolve(40.0);
+            assert_eq!(mid_cloned, mid_fresh);
+            assert!(
+                (mid_fresh - 40.0).abs() < 1e-4,
+                "expected midpoint 40.0px at ref 40px, got {mid_fresh}"
+            );
+
+            // Distinct bound gradient prefix tables must remain separate during
+            // dedup (just like `same_for_combine`), whereas unbound snapshot
+            // prefixes with equal operands deduplicate structurally.
+            let ops = vec![lp(10.0, 0.0), lp(0.0, 0.5)];
+            let bound_a = crate::gradient::prefix::PrefixValues::bound(ops.clone()).maximum(1);
+            let bound_b = crate::gradient::prefix::PrefixValues::bound(ops.clone()).maximum(1);
+            let min_bound = LengthPercentage::min([bound_a, bound_b]);
+            assert_eq!(
+                min_bound.depth(),
+                2,
+                "distinct bound prefix tables must not collapse in min()"
+            );
+            let snap_a = crate::gradient::prefix::PrefixValues::snapshot(ops.clone()).maximum(1);
+            let snap_b = crate::gradient::prefix::PrefixValues::snapshot(ops).maximum(1);
+            let min_snap = LengthPercentage::min([snap_a.clone(), snap_b]);
+            assert_eq!(min_snap, snap_a);
+            assert_eq!(min_snap.depth(), 1);
         }
     }
 }

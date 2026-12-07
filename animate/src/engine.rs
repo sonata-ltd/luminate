@@ -4100,4 +4100,193 @@ mod tests {
             "narrow early cubic-bezier crossing must switch discrete filter by 50ms"
         );
     }
+
+    /// Round 4 Issue #9: `Motion::transition` must invalidate layout when an
+    /// ended/progress track jumps out-of-tick (`STEP_START`, mid-flight
+    /// `steps(2, jump-start)`, reversed spring) on both `dt == 0` and direct
+    /// `dt > 0` ticks, and report `layout_invalid: false` on subsequent
+    /// constant frames.
+    #[test]
+    fn transition_step_start_and_reversed_spring_invalidate_layout() {
+        use crate::Repeat;
+        use crate::timing::{StepPosition, TimingFunction};
+        use crate::values::LengthPercentage;
+
+        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+
+        // 1. `Motion::transition`: STEP_START (10px -> 100px), `dt == 0` and `dt > 0`.
+        let m = Motion::new();
+        let k = key!();
+        let h = m.transition(k, &step_start, LengthPercentage::px(10.0));
+        h.mark_tier(Tier::Layout);
+        let h = m.transition(k, &step_start, LengthPercentage::px(100.0));
+        assert_eq!(h.get().resolve(100.0), 100.0);
+
+        let mut now = Instant::now();
+        let s0 = m.tick(now);
+        assert!(s0.animating);
+        assert!(
+            s0.layout_invalid,
+            "STEP_START transition jump must invalidate layout on dt == 0 tick"
+        );
+
+        now += Duration::from_millis(16);
+        let s1 = m.tick(now);
+        assert!(s1.animating);
+        assert!(
+            !s1.layout_invalid,
+            "holding 100px after STEP_START must not relayout again"
+        );
+
+        // Engine is already moving (`dt > 0` path): retarget again to 200px.
+        let h = m.transition(k, &step_start, LengthPercentage::px(200.0));
+        assert_eq!(h.get().resolve(100.0), 200.0);
+        now += Duration::from_millis(16);
+        let s2 = m.tick(now);
+        assert!(s2.animating);
+        assert!(
+            s2.layout_invalid,
+            "STEP_START transition jump must invalidate layout on dt > 0 tick"
+        );
+
+        now += Duration::from_millis(16);
+        let s3 = m.tick(now);
+        assert!(!s3.layout_invalid);
+
+        // 2. Mid-flight `steps(2, jump-start)`: progress already 0.5 -> new
+        // initial 0.5 still represents a jump from `start = 0.0` (old pose).
+        let jump_start_2 = Curve::timing(
+            TimingFunction::Steps {
+                count: 2,
+                position: StepPosition::JumpStart,
+            },
+            Duration::from_secs(1),
+        );
+        let m_mid = Motion::new();
+        let k_mid = key!();
+        let hm = m_mid.transition(k_mid, &jump_start_2, LengthPercentage::px(0.0));
+        hm.mark_tier(Tier::Layout);
+        let hm = m_mid.transition(k_mid, &jump_start_2, LengthPercentage::px(100.0));
+        assert_eq!(hm.get().resolve(100.0), 50.0);
+        let mut t_mid = Instant::now();
+        assert!(m_mid.tick(t_mid).layout_invalid);
+        t_mid += Duration::from_millis(16);
+        assert!(!m_mid.tick(t_mid).layout_invalid);
+        let hm = m_mid.transition(k_mid, &jump_start_2, LengthPercentage::px(200.0));
+        assert_eq!(hm.get().resolve(100.0), 125.0);
+        t_mid += Duration::from_millis(16);
+        assert!(
+            m_mid.tick(t_mid).layout_invalid,
+            "mid-flight steps(2, jump-start) jump must invalidate layout"
+        );
+
+        // 3. Reversed spring via `Motion::transition`: jumps to target immediately.
+        let rev_spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)))
+            .repeat(Repeat::ONCE.reverse());
+        let m_rev = Motion::new();
+        let k_rev = key!();
+        let h_rev = m_rev.transition(k_rev, &rev_spring, LengthPercentage::px(10.0));
+        h_rev.mark_tier(Tier::Layout);
+        let h_rev = m_rev.transition(k_rev, &rev_spring, LengthPercentage::px(100.0));
+        assert_eq!(h_rev.get().resolve(100.0), 100.0);
+        let st_rev = m_rev.tick(Instant::now());
+        assert!(st_rev.animating);
+        assert!(
+            st_rev.layout_invalid,
+            "reversed spring transition jump must invalidate layout"
+        );
+    }
+
+    /// Round 4 Issue #9: `Motion::transform_with` (`Motion::to` on
+    /// `TransformList`) must invalidate layout on `STEP_START` jumps (`dt == 0`
+    /// and direct `dt > 0`), and a delayed transition holding its pose at
+    /// `start = 0.0` must NOT spuriously set `layout_invalid: true`.
+    #[test]
+    fn transform_with_step_start_and_delayed_transition_layout_invalidation() {
+        use crate::Easing;
+        use crate::timing::TimingFunction;
+        use crate::transform::TransformList;
+        use crate::values::LengthPercentage;
+        use iced_core::Size;
+
+        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+
+        // 1. `Motion::transform_with`: STEP_START (`dt == 0` and direct `dt > 0`).
+        let m_tf = Motion::new();
+        let k_tf = key!();
+        let tf_a = TransformList::default().translate_x(LengthPercentage::px(10.0));
+        let tf_b = TransformList::default().translate_x(LengthPercentage::px(100.0));
+        let tf_c = TransformList::default().translate_x(LengthPercentage::px(200.0));
+        let h_tf = m_tf.to(k_tf, &step_start, tf_a);
+        h_tf.mark_tier(Tier::Layout);
+        let h_tf = m_tf.to(k_tf, &step_start, tf_b.clone());
+        assert_eq!(h_tf.get().resolve(Size::new(100.0, 100.0)), tf_b);
+
+        let mut t_tf = Instant::now();
+        let st0 = m_tf.tick(t_tf);
+        assert!(st0.animating);
+        assert!(
+            st0.layout_invalid,
+            "STEP_START transform_with jump must invalidate layout on dt == 0 tick"
+        );
+        t_tf += Duration::from_millis(16);
+        let st1 = m_tf.tick(t_tf);
+        assert!(st1.animating);
+        assert!(!st1.layout_invalid);
+
+        let h_tf = m_tf.to(k_tf, &step_start, tf_c.clone());
+        assert_eq!(h_tf.get().resolve(Size::new(100.0, 100.0)), tf_c);
+        t_tf += Duration::from_millis(16);
+        let st2 = m_tf.tick(t_tf);
+        assert!(st2.animating);
+        assert!(
+            st2.layout_invalid,
+            "STEP_START transform_with jump must invalidate layout on dt > 0 tick"
+        );
+        t_tf += Duration::from_millis(16);
+        assert!(!m_tf.tick(t_tf).layout_invalid);
+
+        // 2. Delayed transition (linear ease and STEP_START): holds old pose at
+        // `start = 0.0`, so `dt == 0` and delay frames must NOT spuriously set
+        // `layout_invalid: true`.
+        for curve in [
+            Curve::ease(Easing::Linear, Duration::from_millis(300))
+                .delayed(Duration::from_millis(200)),
+            step_start.delayed(Duration::from_millis(200)),
+        ] {
+            let m_del = Motion::new();
+            let k_del = key!();
+            let h_del = m_del.transition(k_del, &curve, LengthPercentage::px(10.0));
+            h_del.mark_tier(Tier::Layout);
+            let h_del = m_del.transition(k_del, &curve, LengthPercentage::px(100.0));
+            assert_eq!(h_del.get().resolve(100.0), 10.0);
+
+            let mut t_del = Instant::now();
+            let sd0 = m_del.tick(t_del);
+            assert!(sd0.animating);
+            assert!(
+                !sd0.layout_invalid,
+                "delayed transition holding pose must not spuriously invalidate layout on dt == 0"
+            );
+
+            for _ in 0..3 {
+                t_del += Duration::from_millis(50);
+                let sd = m_del.tick(t_del);
+                assert!(sd.animating);
+                assert!(
+                    !sd.layout_invalid,
+                    "delayed transition holding pose must not invalidate layout during delay"
+                );
+                assert_eq!(h_del.get().resolve(100.0), 10.0);
+            }
+
+            t_del += Duration::from_millis(66);
+            let sd_after = m_del.tick(t_del);
+            assert!(
+                sd_after.layout_invalid,
+                "transition must invalidate layout once delay finishes and value moves"
+            );
+            assert!(h_del.get().resolve(100.0) > 10.0);
+        }
+    }
 }

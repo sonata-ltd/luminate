@@ -2647,6 +2647,114 @@ mod gpu {
     fn opaque_gradient_with_extreme_leading_stop_stays_opaque_on_gpu() {
         assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(&mut headless_wgpu());
     }
+
+    /// Issue #4: an opaque repeating gradient with period `1e8` whose stops
+    /// sit at `52, 56, 60, 52 + 1e8` over a white background on `96×4` and
+    /// `128×4` widgets must render every pixel before `52` (including `48..52`
+    /// right before the seam) and past `60` (including pixel `67`) as solid
+    /// opaque blue with zero white bleed-through and zero red glitch (under
+    /// both default linear and `iced_wgpu/web-colors`).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn repeating_large_period_gradient_stays_opaque_near_seam_on_gpu() {
+        assert_repeating_large_period_gradient_stays_opaque_near_seam(&mut headless_wgpu());
+    }
+}
+
+fn assert_repeating_large_period_gradient_stays_opaque_near_seam(renderer: &mut Renderer) {
+    let red = Color::from_rgb(1.0, 0.0, 0.0);
+    let green = Color::from_rgb(0.0, 1.0, 0.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+    let grad = Gradient::linear(Side::Right)
+        .stop_at(red, LineOffset::amount(52.0))
+        .stop_at(green, LineOffset::amount(56.0))
+        .stop_at(blue, LineOffset::amount(60.0))
+        .stop_at(blue, LineOffset::amount(52.0 + 1e8))
+        .with_repeating(true);
+
+    for width in [96_usize, 128_usize] {
+        let size = Size::new(width as f32, 4.0);
+        let el: El<'static> = gradient(grad.clone())
+            .dither(false)
+            .width(width as f32)
+            .height(4)
+            .into();
+        let pixels = shot(renderer, el, size, 1.0, Color::WHITE);
+        for y in 0..4_usize {
+            for x in 0..width {
+                let idx = (y * width + x) * 4;
+                let px = [
+                    pixels[idx],
+                    pixels[idx + 1],
+                    pixels[idx + 2],
+                    pixels[idx + 3],
+                ];
+                assert_eq!(
+                    px[3], 255,
+                    "width={width} ({x}, {y}) must be fully opaque: {px:?}"
+                );
+                if !(52..60).contains(&x) {
+                    assert!(
+                        px[0] <= 2 && px[1] <= 2 && px[2] >= 253,
+                        "width={width} ({x}, {y}) expected solid opaque blue, got {px:?}"
+                    );
+                } else if x < 56 {
+                    assert!(
+                        px[2] <= 2,
+                        "width={width} ({x}, {y}) expected red->green transition, got {px:?}"
+                    );
+                } else {
+                    assert!(
+                        px[0] <= 2,
+                        "width={width} ({x}, {y}) expected green->blue transition, got {px:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Seam-straddling (half-pixel shifted stops at 52.5, 56.5, 60.5) over white
+    // must keep every pixel opaque with zero white bleed-through.
+    let shifted = Gradient::linear(Side::Right)
+        .stop_at(red, LineOffset::amount(52.5))
+        .stop_at(green, LineOffset::amount(56.5))
+        .stop_at(blue, LineOffset::amount(60.5))
+        .stop_at(blue, LineOffset::amount(52.5 + 1e8))
+        .with_repeating(true);
+    let el_shifted: El<'static> = gradient(shifted).dither(false).width(96).height(4).into();
+    let shifted_px = shot(
+        renderer,
+        el_shifted,
+        Size::new(96.0, 4.0),
+        1.0,
+        Color::WHITE,
+    );
+    for y in 0..4_usize {
+        for x in 0..96_usize {
+            let idx = (y * 96 + x) * 4;
+            let px = [
+                shifted_px[idx],
+                shifted_px[idx + 1],
+                shifted_px[idx + 2],
+                shifted_px[idx + 3],
+            ];
+            assert_eq!(px[3], 255, "shifted ({x}, {y}) alpha: {px:?}");
+            // At the seam pixel x=52 ([52.0, 53.0]), half is blue and half is
+            // the first 0.5px of the 4px red->green ramp (avg green = 1/32), so
+            // green stays small (~8 in sRGB, ~50 in linear) — never white bleed.
+            if x == 52 {
+                assert!(
+                    px[1] <= 60 && px[0] >= 100 && px[2] >= 100,
+                    "seam-straddling pixel (52, {y}) must blend blue+red without white bleed: {px:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn repeating_large_period_gradient_stays_opaque_near_seam_on_cpu() {
+    assert_repeating_large_period_gradient_stays_opaque_near_seam(&mut headless_tiny_skia());
 }
 
 fn assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(renderer: &mut Renderer) {

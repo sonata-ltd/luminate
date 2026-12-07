@@ -2239,6 +2239,12 @@ mod gpu {
     fn minifying_sparse_snapshot_stays_bounded_and_matches_full_reference() {
         super::assert_minifying_sparse_snapshot_bounded(headless_wgpu, true);
     }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn high_ratio_minifying_reader_stays_under_4mib_and_matches_reference() {
+        super::assert_high_ratio_minifying_reader_bounded(headless_wgpu);
+    }
 }
 
 fn snapshot_read_cases() -> impl Iterator<Item = (FilterQuality, BackdropEdge, f32)> {
@@ -3052,4 +3058,443 @@ fn assert_minifying_sparse_snapshot_bounded(renderer: fn() -> Renderer, scale_re
 fn minifying_sparse_snapshot_stays_bounded_and_matches_full_reference() {
     assert_minifying_sparse_snapshot_bounded(headless_tiny_skia, false);
     assert_minifying_sparse_snapshot_bounded(headless_tiny_skia, true);
+}
+
+/// Round 4 Issue #2 reproducer: a nearly open genie reader (`DemandRegion::Whole`)
+/// sampling a `64×20,000` tiled source with a red patch at `y = 0` and an
+/// offscreen blue patch at `y = 8,000` must prepare the offscreen own-plane
+/// tiles before `take_layer` captures them, rendering opaque red at `y = 0` and
+/// opaque blue (never white/transparent!) over `y = 8,000` across 6 redraws,
+/// while idle redraws stop re-recording offscreen tiles once settled.
+#[test]
+fn warped_reader_over_offscreen_patch_renders_opaque_and_settles() {
+    let _runs = CompositionRuns::new(true);
+    snapshot_tiling(SnapshotTiling::Auto);
+
+    let source_cache = TextureCache::new();
+    let reader_top_cache = TextureCache::new();
+    let reader_offscreen_cache = TextureCache::new();
+    let mut window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(100.0, 80.0));
+
+    let make_scene = || -> El<'static> {
+        let tall_source: El<'static> = unbounded(
+            Layer::with_cache(
+                source_cache.clone(),
+                iced::widget::Stack::with_children(vec![
+                    block(64.0, 20_000.0, rgb(30, 30, 30)),
+                    at(0.0, 0.0, block(64.0, 200.0, rgb(220, 40, 40))),
+                    at(0.0, 8_000.0, block(64.0, 200.0, rgb(40, 80, 230))),
+                ]),
+            )
+            .opacity(FAINT),
+        );
+
+        let reader_top: El<'static> = at(
+            10.0,
+            10.0,
+            Layer::with_cache(
+                reader_top_cache.clone(),
+                block(20.0, 20.0, Color::TRANSPARENT),
+            )
+            .genie(0.99, iced_texture_cache::GenieShape::default())
+            .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+            .backdrop(
+                Backdrop::of(source_cache.clone())
+                    .edge(BackdropEdge::Mirror)
+                    .mapping(iced_texture_cache::effect::Mapping::at_origin()),
+            ),
+        );
+
+        let reader_offscreen: El<'static> = at(
+            45.0,
+            10.0,
+            Layer::with_cache(
+                reader_offscreen_cache.clone(),
+                block(20.0, 20.0, Color::TRANSPARENT),
+            )
+            .genie(0.99, iced_texture_cache::GenieShape::default())
+            .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+            .backdrop(
+                Backdrop::of(source_cache.clone())
+                    .edge(BackdropEdge::Mirror)
+                    .mapping(iced_texture_cache::effect::Mapping::with_translation(
+                        Vector::new(0.0, -8_000.0),
+                    )),
+            ),
+        );
+
+        iced::widget::Stack::with_children(vec![
+            tall_source,
+            block(100.0, 80.0, Color::WHITE),
+            reader_top,
+            reader_offscreen,
+        ])
+        .into()
+    };
+
+    // Frame 0 plans/records; frame 1 publishes the complete snapshot; frames
+    // 2..8 verify every redraw stays opaque red & blue (never white!).
+    let _ = window.frame(make_scene());
+    let _ = window.frame(make_scene());
+    for frame_idx in 0..6 {
+        let shot = window.frame(make_scene());
+        let px_top = pixel_at(&shot, 100, 20, 20);
+        let px_off = pixel_at(&shot, 100, 55, 20);
+        assert!(
+            px_top[0] > 200 && px_top[1] < 60 && px_top[2] < 60 && px_top[3] > 240,
+            "frame {frame_idx}: warped reader at y=0 must show opaque red, got {px_top:?}"
+        );
+        assert!(
+            px_off[0] < 60 && px_off[1] < 110 && px_off[2] > 200 && px_off[3] > 240,
+            "frame {frame_idx}: warped reader at y=8000 must show opaque blue (not white/transparent), got {px_off:?}"
+        );
+    }
+
+    // Idle redraws must stop re-recording offscreen tiles once cleanly captured.
+    let tile_records_before = iced_texture_cache::testing::tile_work().1;
+    let _ = window.frame(make_scene());
+    let _ = window.frame(make_scene());
+    assert_eq!(
+        iced_texture_cache::testing::tile_work().1,
+        tile_records_before,
+        "idle redraws under warped Whole demand must not re-record offscreen tiles once clean"
+    );
+}
+
+/// Round 4 Issue #3 reproducer: an `8×8` reader sampling an opaque `[180, 40, 35]`
+/// source at `(100, 488)` with nonuniform `(64, 1)` scale over white on `TinySkia`
+/// must capture the neighboring mip row across the `y = 512` tile seam so every
+/// center-row pixel stays opaque `[180, 40, 35, 255]` (exact match with the
+/// whole-source reference, never translucent `[210, 124, 121]`).
+#[test]
+fn nonuniform_minification_keeps_solid_source_opaque_on_tiny_skia() {
+    use iced_animate::transform::{Affine, Homography};
+
+    let _runs = CompositionRuns::new(true);
+
+    let make_scene = |source_cache: &TextureCache, reader_cache: &TextureCache| -> El<'static> {
+        let source: El<'static> = unbounded(
+            Layer::with_cache(
+                source_cache.clone(),
+                block(3_200.0, 1_024.0, rgb(180, 40, 35)),
+            )
+            .opacity(FAINT),
+        );
+        let mapping = iced_texture_cache::effect::Mapping::new(Homography::from(
+            Affine::with_translation(Vector::new(100.0, 488.0)) * Affine::with_scale(64.0, 1.0),
+        ))
+        .expect("invertible nonuniform (64, 1) mapping");
+        let reader: El<'static> = at(
+            10.0,
+            10.0,
+            Layer::with_cache(reader_cache.clone(), block(8.0, 8.0, Color::TRANSPARENT))
+                .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                .backdrop(
+                    Backdrop::of(source_cache.clone())
+                        .edge(BackdropEdge::Mirror)
+                        .mapping(mapping),
+                )
+                .filter_quality(FilterQuality::Bilinear),
+        );
+        iced::widget::Stack::with_children(vec![source, block(64.0, 64.0, Color::WHITE), reader])
+            .into()
+    };
+
+    // 1. Whole-source reference on TinySkia.
+    snapshot_tiling(SnapshotTiling::Whole);
+    let ref_source = TextureCache::new();
+    let ref_reader = TextureCache::new();
+    let mut ref_window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(64.0, 64.0));
+    let _ = ref_window.frame(make_scene(&ref_source, &ref_reader));
+    let ref_shot = ref_window.frame(make_scene(&ref_source, &ref_reader));
+
+    // 2. Sparse Auto snapshot on TinySkia.
+    snapshot_tiling(SnapshotTiling::Auto);
+    let sparse_source = TextureCache::new();
+    let sparse_reader = TextureCache::new();
+    let mut sparse_window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(64.0, 64.0));
+    let _ = sparse_window.frame(make_scene(&sparse_source, &sparse_reader));
+    let sparse_shot = sparse_window.frame(make_scene(&sparse_source, &sparse_reader));
+
+    for x in 10..18 {
+        let actual = pixel_at(&sparse_shot, 64, x, 14);
+        let expected = pixel_at(&ref_shot, 64, x, 14);
+        assert_eq!(
+            actual,
+            [180, 40, 35, 255],
+            "nonuniform (64, 1) center-row pixel at ({x}, 14) must be opaque [180, 40, 35, 255], got {actual:?}"
+        );
+        assert_eq!(
+            actual, expected,
+            "sparse nonuniform minification must match whole-source TinySkia reference at ({x}, 14)"
+        );
+    }
+}
+
+/// Round 4 Issue #7 reproducer: when two cross-window readers hold disjoint
+/// tiles of an idle publisher and one reader is removed, the publisher must
+/// immediately receive a wake and shed the removed reader's tile (dropping
+/// retained snapshot tiles from 2 to 1).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn removing_cross_window_reader_wakes_idle_publisher_and_sheds_tile() {
+    use iced_test::futures::futures::StreamExt as _;
+    use iced_test::futures::futures::executor::block_on;
+    use iced_test::runtime::task;
+    use std::task::{Context, Waker};
+
+    let _runs = CompositionRuns::new(true);
+    snapshot_tiling(SnapshotTiling::Auto);
+
+    let scope = iced_texture_cache::PublicationScope::new();
+    let pub_window_id = window::Id::unique();
+    let publisher = scope.publisher(pub_window_id);
+    let mut wake_stream = task::into_stream(scope.wake_task::<()>()).expect("wake stream");
+
+    let drain_wakes = |stream: &mut std::pin::Pin<
+        Box<dyn iced_test::futures::futures::Stream<Item = iced_test::runtime::Action<()>> + Send>,
+    >|
+     -> usize {
+        let mut count = 0;
+        let mut cx = Context::from_waker(Waker::noop());
+        while let std::task::Poll::Ready(Some(_)) = stream.as_mut().poll_next(&mut cx) {
+            count += 1;
+        }
+        count
+    };
+
+    let source_cache = TextureCache::new();
+    let reader_a_cache = TextureCache::new();
+    let reader_b_cache = TextureCache::new();
+    let mut pub_window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(100.0, 80.0));
+    let mut reader_window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(100.0, 80.0));
+
+    let pub_scene = || -> El<'static> {
+        iced_texture_cache::publishing(
+            publisher,
+            unbounded(
+                Layer::with_cache(
+                    source_cache.clone(),
+                    iced::widget::Stack::with_children(vec![
+                        block(64.0, 20_000.0, rgb(25, 25, 25)),
+                        at(0.0, 0.0, block(64.0, 200.0, rgb(220, 40, 40))),
+                        at(0.0, 8_000.0, block(64.0, 200.0, rgb(40, 80, 230))),
+                    ]),
+                )
+                .opacity(FAINT),
+            ),
+        )
+        .into()
+    };
+
+    let reader_scene = |with_second_pane: bool| -> El<'static> {
+        let pane_1 = at(
+            10.0,
+            10.0,
+            Layer::with_cache(
+                reader_a_cache.clone(),
+                block(12.0, 12.0, Color::TRANSPARENT),
+            )
+            .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+            .backdrop(
+                Backdrop::of(source_cache.clone())
+                    .publisher(publisher)
+                    .edge(BackdropEdge::Mirror)
+                    .mapping(iced_texture_cache::effect::Mapping::at_origin()),
+            ),
+        );
+        let mut children = vec![space().width(100.0).height(80.0).into(), pane_1];
+        if with_second_pane {
+            let pane_2 = at(
+                40.0,
+                10.0,
+                Layer::with_cache(
+                    reader_b_cache.clone(),
+                    block(12.0, 12.0, Color::TRANSPARENT),
+                )
+                .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                .backdrop(
+                    Backdrop::of(source_cache.clone())
+                        .publisher(publisher)
+                        .edge(BackdropEdge::Mirror)
+                        .mapping(iced_texture_cache::effect::Mapping::with_translation(
+                            Vector::new(0.0, -8_000.0),
+                        )),
+                ),
+            );
+            children.push(pane_2);
+        }
+        iced::widget::Stack::with_children(children).into()
+    };
+
+    // Establish publisher + BOTH panes over disjoint tiles and let publisher settle.
+    let _ = pub_window.frame(pub_scene());
+    let _ = reader_window.frame(reader_scene(true));
+    let _ = pub_window.frame(pub_scene());
+    let _ = pub_window.frame(pub_scene());
+    let shot_both = reader_window.frame(reader_scene(true));
+    let px_1 = pixel_at(&shot_both, 100, 16, 16);
+    let px_2 = pixel_at(&shot_both, 100, 46, 16);
+    assert!(
+        px_1[0] > 200 && px_1[1] < 60 && px_1[2] < 60 && px_1[3] > 240,
+        "pane 1 must show red before removal, got {px_1:?}"
+    );
+    assert!(
+        px_2[0] < 60 && px_2[1] < 110 && px_2[2] > 200 && px_2[3] > 240,
+        "pane 2 must show blue before removal, got {px_2:?}"
+    );
+    let parts_before =
+        iced_texture_cache::testing::hold_snapshot(&pub_window.renderer, &source_cache);
+    assert_eq!(
+        parts_before.len(),
+        2,
+        "publisher must retain 2 disjoint tiles while both cross-window readers exist, got {}",
+        parts_before.len()
+    );
+
+    // Drain any earlier wakes while both windows are settled.
+    let _ = drain_wakes(&mut wake_stream);
+
+    // Remove pane 2 while publisher is idle; publisher must immediately wake.
+    let _ = reader_window.frame(reader_scene(false));
+    assert!(
+        matches!(
+            block_on(wake_stream.next()),
+            Some(iced_test::runtime::Action::Window(
+                window::Action::RedrawAll
+            ))
+        ),
+        "removing one of two disjoint cross-window readers must immediately wake the idle publisher"
+    );
+
+    // Publisher services wake -> retained snapshot tile count drops from 2 to 1.
+    let _ = pub_window.frame(pub_scene());
+    let parts_after =
+        iced_texture_cache::testing::hold_snapshot(&pub_window.renderer, &source_cache);
+    assert_eq!(
+        parts_after.len(),
+        1,
+        "publisher must shed removed reader's tile (2 -> 1), got {}",
+        parts_after.len()
+    );
+}
+
+/// Round 4 Issue #8 reproducer: an `8×8` reader at `(2048, 1)` (`level = 11`)
+/// over a large tiled source (`3,000×1,504` and odd `4,099×2,051`) must keep
+/// peak single mip scratch allocation strictly `<= 4 MiB` (far below the old
+/// `12,320,768`-byte spike) while matching the whole-source reference.
+#[allow(clippy::too_many_lines)]
+fn assert_high_ratio_minifying_reader_bounded(renderer: fn() -> Renderer) {
+    use iced_animate::transform::{Affine, Homography};
+
+    let _runs = CompositionRuns::new(true);
+
+    let make_scene = |source_cache: &TextureCache,
+                      reader_cache: &TextureCache,
+                      width: f32,
+                      height: f32|
+     -> El<'static> {
+        let source: El<'static> = unbounded(
+            Layer::with_cache(
+                source_cache.clone(),
+                iced::widget::Stack::with_children(vec![
+                    block(width, height, rgb(40, 80, 200)),
+                    at(0.0, 0.0, block(1_536.0, 1_024.0, rgb(220, 40, 40))),
+                    at(
+                        2_048.0,
+                        0.0,
+                        block(width - 2_048.0, height, rgb(40, 190, 70)),
+                    ),
+                ]),
+            )
+            .opacity(FAINT),
+        );
+        let mapping = iced_texture_cache::effect::Mapping::new(Homography::from(
+            Affine::with_scale(2_048.0, 1.0),
+        ))
+        .expect("invertible (2048, 1) mapping");
+        let reader: El<'static> = at(
+            10.0,
+            10.0,
+            Layer::with_cache(reader_cache.clone(), block(8.0, 8.0, Color::TRANSPARENT))
+                .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                .backdrop(
+                    Backdrop::of(source_cache.clone())
+                        .edge(BackdropEdge::Mirror)
+                        .mapping(mapping),
+                )
+                .filter_quality(FilterQuality::Bilinear),
+        );
+        iced::widget::Stack::with_children(vec![source, block(64.0, 64.0, Color::WHITE), reader])
+            .into()
+    };
+
+    for &(width, height, interior_cols) in
+        &[(3_000.0_f32, 1_504.0_f32, 1_usize), (4_099.0, 2_051.0, 2)]
+    {
+        snapshot_tiling(SnapshotTiling::Whole);
+        let ref_source = TextureCache::new();
+        let ref_reader = TextureCache::new();
+        let mut ref_window = Window::with_size(renderer(), 1.0, Size::new(64.0, 64.0));
+        let _ = ref_window.frame(make_scene(&ref_source, &ref_reader, width, height));
+        let ref_shot = ref_window.frame(make_scene(&ref_source, &ref_reader, width, height));
+
+        snapshot_tiling(SnapshotTiling::Auto);
+        let sparse_source = TextureCache::new();
+        let sparse_reader = TextureCache::new();
+        let mut sparse_window = Window::with_size(renderer(), 1.0, Size::new(64.0, 64.0));
+        let _ = sparse_window.frame(make_scene(&sparse_source, &sparse_reader, width, height));
+        let _ = iced_texture_cache::testing::take_snapshot_mip_alloc_bytes();
+        let sparse_shot =
+            sparse_window.frame(make_scene(&sparse_source, &sparse_reader, width, height));
+        let (alloc_bytes, peak_bytes) =
+            iced_texture_cache::testing::take_snapshot_mip_alloc_bytes();
+
+        let is_cpu = sparse_window.renderer.backend() == iced_texture_cache::Backend::TinySkia;
+        assert!(
+            (!is_cpu || alloc_bytes > 0) && peak_bytes <= 4 * 1024 * 1024,
+            "level-11 mip reduction for {width}x{height} must keep peak single scratch <= 4 MiB, got alloc={alloc_bytes} peak={peak_bytes}"
+        );
+        for y in 11..17 {
+            for x in 10..(10 + interior_cols) {
+                let actual = pixel_at(&sparse_shot, 64, x, y);
+                let expected = pixel_at(&ref_shot, 64, x, y);
+                assert_eq!(
+                    actual, expected,
+                    "level-11 minified pixel mismatch for {width}x{height} at ({x}, {y}): sparse={actual:?} ref={expected:?}"
+                );
+            }
+        }
+    }
+
+    // Also verify a wide 20,000x1,504 tiled source where all 8 reader columns
+    // [0..16,384) fall strictly inside the source and mip scratch stays <= 4 MiB.
+    snapshot_tiling(SnapshotTiling::Auto);
+    let wide_source = TextureCache::new();
+    let wide_reader = TextureCache::new();
+    let mut wide_window = Window::with_size(renderer(), 1.0, Size::new(64.0, 64.0));
+    let _ = wide_window.frame(make_scene(&wide_source, &wide_reader, 20_000.0, 1_504.0));
+    let _ = wide_window.frame(make_scene(&wide_source, &wide_reader, 20_000.0, 1_504.0));
+    let _ = iced_texture_cache::testing::take_snapshot_mip_alloc_bytes();
+    let wide_shot = wide_window.frame(make_scene(&wide_source, &wide_reader, 20_000.0, 1_504.0));
+    let (_wide_alloc, wide_peak) = iced_texture_cache::testing::take_snapshot_mip_alloc_bytes();
+    assert!(
+        wide_peak <= 4 * 1024 * 1024,
+        "level-11 mip reduction for 20,000x1,504 must keep peak single scratch <= 4 MiB, got peak={wide_peak}"
+    );
+    // Column x = 10 samples [0..2048) (red+blue); columns x = 11..17 sample
+    // [2048..16,384) (green) — none may be white/transparent.
+    for x in 10..17 {
+        let px = pixel_at(&wide_shot, 64, x, 14);
+        assert_ne!(
+            px,
+            [255, 255, 255, 255],
+            "wide 20,000x1,504 level-11 pixel at ({x}, 14) must not be white/transparent"
+        );
+    }
+}
+
+#[test]
+fn high_ratio_minifying_reader_stays_under_4mib_and_matches_reference() {
+    assert_high_ratio_minifying_reader_bounded(headless_tiny_skia);
 }

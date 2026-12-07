@@ -504,7 +504,6 @@ impl Genie {
 
     /// Whether destination point `point` (in `bounds` space) survives the GPU
     /// genie shader's destination-space rounded-corner mask (`warp.wgsl`).
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_destination_corners(
         self,
@@ -514,6 +513,214 @@ impl Genie {
     ) -> bool {
         self.source_point_with_corners(bounds, corners, point)
             .is_some()
+    }
+
+    /// The live row width fraction at normalised anchor-space row `py`,
+    /// matching `sample_warp_geometry` in `shader/warp.wgsl`.
+    #[must_use]
+    pub(crate) fn row_width(self, py: f32) -> f32 {
+        let (k, _) = self.phases();
+        width(py, k, self.shape)
+    }
+
+    /// Conservative source-space bounding rectangle `[x0, y0, x1, y1]` (in
+    /// `warp_frame` logical units) covering every source pixel reachable from
+    /// destination rectangle `dest_rect` under *either* the exact GPU genie
+    /// shader (`shader/warp.wgsl`) or `TinySkia`'s affine fallback
+    /// (`scale(progress)` about the anchor corner).
+    #[must_use]
+    pub(crate) fn inverse_demand_bounds(
+        self,
+        warp_frame: Rectangle,
+        dest_rect: Rectangle,
+    ) -> InverseDemand {
+        if !self.is_live() {
+            let x0 = f64::from(dest_rect.x);
+            let y0 = f64::from(dest_rect.y);
+            let x1 = x0 + f64::from(dest_rect.width);
+            let y1 = y0 + f64::from(dest_rect.height);
+            return if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                InverseDemand::Bounds([x0, y0, x1, y1])
+            } else {
+                InverseDemand::Unbounded
+            };
+        }
+        let (_, s) = self.phases();
+        if self.progress <= CLOSED || s >= 1.0 {
+            return InverseDemand::Empty;
+        }
+
+        // (1) `TinySkia` affine fallback inverse: `scale(1 / progress)` about
+        // the anchor corner of `warp_frame`.
+        let (fixed_x, fixed_y) = self.shape.anchor.fixed_point(warp_frame);
+        let fx = f64::from(fixed_x);
+        let fy = f64::from(fixed_y);
+        let inv_progress = 1.0 / f64::from(self.progress);
+        let dx0 = f64::from(dest_rect.x);
+        let dy0 = f64::from(dest_rect.y);
+        let dx1 = dx0 + f64::from(dest_rect.width);
+        let dy1 = dy0 + f64::from(dest_rect.height);
+        let mut x0 = fx + (dx0 - fx) * inv_progress;
+        let mut y0 = fy + (dy0 - fy) * inv_progress;
+        let mut x1 = fx + (dx1 - fx) * inv_progress;
+        let mut y1 = fy + (dy1 - fy) * inv_progress;
+        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+            return InverseDemand::Unbounded;
+        }
+
+        // (2) Exact GPU genie inverse (`shader/warp.wgsl:95-183`) over
+        // `dest_rect` in `warp_frame` coordinates (where `layer` cancels out).
+        if warp_frame.width > 0.0 && warp_frame.height > 0.0 {
+            match self.gpu_inverse_demand_bounds(warp_frame, [dx0, dy0, dx1, dy1]) {
+                InverseDemand::Empty => {}
+                InverseDemand::Unbounded => return InverseDemand::Unbounded,
+                InverseDemand::Bounds([gx0, gy0, gx1, gy1]) => {
+                    x0 = x0.min(gx0);
+                    y0 = y0.min(gy0);
+                    x1 = x1.max(gx1);
+                    y1 = y1.max(gy1);
+                }
+            }
+        }
+
+        InverseDemand::Bounds([x0, y0, x1, y1])
+    }
+
+    /// Exact conservative source-space bounding box of `sample_warp_geometry`
+    /// (`shader/warp.wgsl`) over destination rectangle `[dx0, dy0, dx1, dy1]`.
+    #[allow(clippy::many_single_char_names)]
+    fn gpu_inverse_demand_bounds(
+        self,
+        warp_frame: Rectangle,
+        [dx0, dy0, dx1, dy1]: [f64; 4],
+    ) -> InverseDemand {
+        let (k, _) = self.phases();
+        let wf_x = f64::from(warp_frame.x);
+        let wf_y = f64::from(warp_frame.y);
+        let wf_w = f64::from(warp_frame.width);
+        let wf_h = f64::from(warp_frame.height);
+        let nx0 = (dx0 - wf_x) / wf_w;
+        let nx1 = (dx1 - wf_x) / wf_w;
+        let ny0 = (dy0 - wf_y) / wf_h;
+        let ny1 = (dy1 - wf_y) / wf_h;
+        let (flip_x, flip_y) = self.flips();
+        let (px_min, px_max) = if flip_x {
+            (1.0 - nx1, 1.0 - nx0)
+        } else {
+            (nx0, nx1)
+        };
+        let (py_min, py_max) = if flip_y {
+            (1.0 - ny1, 1.0 - ny0)
+        } else {
+            (ny0, ny1)
+        };
+
+        let k = f64::from(k);
+        let target_width = f64::from(self.shape.target_width);
+        let curve_in = f64::from(self.shape.curve_in);
+        let curve_out = f64::from(self.shape.curve_out);
+
+        // `bend(along)` is monotonically non-decreasing in `along` for all
+        // `curve_in, curve_out in [0, 1]`, so `w(py)` is monotonically
+        // non-decreasing in `py`.
+        let width_at = |py: f64| -> f64 {
+            let along = (1.0 - py).clamp(0.0, 1.0);
+            let u_along = 1.0 - along;
+            let bend = 3.0 * u_along * u_along * along * curve_in
+                + 3.0 * u_along * along * along * curve_out
+                + along * along * along;
+            1.0 - k * bend * (1.0 - target_width)
+        };
+        let w_min = width_at(py_min);
+        let w_max = width_at(py_max);
+        if w_max <= f64::from(CLOSED) {
+            return InverseDemand::Empty;
+        }
+        let w_lo = w_min.max(f64::from(CLOSED));
+        let w_hi = w_max.max(w_lo);
+        let u_min = (px_min / w_lo).min(px_min / w_hi);
+        let u_max = (px_max / w_lo).max(px_max / w_hi);
+
+        let Some((v_min, v_max)) = self.gpu_inverse_row_range(py_min, py_max) else {
+            return InverseDemand::Empty;
+        };
+        let (src_u0, src_u1) = if flip_x {
+            (1.0 - u_max, 1.0 - u_min)
+        } else {
+            (u_min, u_max)
+        };
+        let (src_v0, src_v1) = if flip_y {
+            (1.0 - v_max, 1.0 - v_min)
+        } else {
+            (v_min, v_max)
+        };
+        let gpu = [
+            wf_x + src_u0 * wf_w,
+            wf_y + src_v0 * wf_h,
+            wf_x + src_u1 * wf_w,
+            wf_y + src_v1 * wf_h,
+        ];
+        if gpu.iter().all(|v| v.is_finite()) {
+            InverseDemand::Bounds(gpu)
+        } else {
+            InverseDemand::Unbounded
+        }
+    }
+
+    /// Exact range of unconsumed source rows `v(py) = py + s^(1 + a * py)` over
+    /// anchor-space rows `[py_min, py_max]`.
+    fn gpu_inverse_row_range(self, py_min: f64, py_max: f64) -> Option<(f64, f64)> {
+        let (k, s) = self.phases();
+        let a = f64::from(self.shape.stretch_power) * f64::from(k);
+        let s = f64::from(s);
+        let row_at = |py: f64| -> f64 {
+            if s <= 0.0 {
+                py
+            } else {
+                py + s.powf(1.0 + a * py)
+            }
+        };
+        let mut v_range: Option<(f64, f64)> = None;
+        let mut include_v = |lo: f64, hi: f64| {
+            if lo.is_finite() && hi.is_finite() && lo <= hi {
+                v_range = Some(match v_range {
+                    Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+        };
+
+        // For `py < 0`, `warp.wgsl` discards any pixel with `v >= 0` (`consumed`),
+        // so surviving pixels satisfy `v < 0`, and `v` is convex on `(-inf, 0]`
+        // when `a > 0 && s > 0`.
+        if py_min < 0.0 {
+            let neg_hi = py_max.min(0.0);
+            if s <= 0.0 || a <= 0.0 {
+                let lo = py_min + s;
+                if lo < 0.0 {
+                    include_v(lo, (neg_hi + s).min(0.0));
+                }
+            } else {
+                let ln_s = s.ln();
+                let py_star = (((-1.0 / (a * ln_s)).ln() / ln_s) - 1.0) / a;
+                let py_best = if py_star.is_finite() {
+                    py_star.clamp(py_min, neg_hi)
+                } else {
+                    py_min
+                };
+                let v_min_neg = row_at(py_best);
+                if v_min_neg < 0.0 {
+                    let v_end = row_at(py_min).max(row_at(neg_hi));
+                    include_v(v_min_neg.max(py_min), v_end.min(0.0));
+                }
+            }
+        }
+        // For `py >= 0`, `v` is strictly increasing (since `a <= 2.7 < e`).
+        if py_max >= 0.0 {
+            let pos_lo = py_min.max(0.0);
+            include_v(row_at(pos_lo), row_at(py_max));
+        }
+        v_range
     }
 
     /// Continuous unconstrained inverse mapping for an active drag capture
@@ -547,6 +754,18 @@ impl Genie {
         let (u, v) = (flip(u, flip_x), flip(v, flip_y));
         (u.is_finite() && v.is_finite()).then_some((u, v))
     }
+}
+
+/// Conservative source-space inverse demand box for a [`Warp`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InverseDemand {
+    /// The warp has collapsed and draws nothing.
+    Empty,
+    /// Non-finite inverse bounds; callers must treat demand as unbounded.
+    Unbounded,
+    /// `[x0, y0, x1, y1]` in `warp_frame` logical units covering every source
+    /// pixel reachable by either the GPU shader or `TinySkia`'s affine fallback.
+    Bounds([f64; 4]),
 }
 
 /// What a warp is, if it is anything.
@@ -671,6 +890,31 @@ impl Warp {
         match self {
             Self::None => None,
             Self::Genie(genie) => Some((genie.progress(), genie.anchor())),
+        }
+    }
+
+    /// Conservative source-space bounding box covering every source pixel
+    /// reachable from `dest_rect` under this warp (both GPU shader and
+    /// `TinySkia`'s affine fallback).
+    #[must_use]
+    pub(crate) fn inverse_demand_bounds(
+        self,
+        warp_frame: Rectangle,
+        dest_rect: Rectangle,
+    ) -> InverseDemand {
+        match self {
+            Self::None => {
+                let x0 = f64::from(dest_rect.x);
+                let y0 = f64::from(dest_rect.y);
+                let x1 = x0 + f64::from(dest_rect.width);
+                let y1 = y0 + f64::from(dest_rect.height);
+                if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                    InverseDemand::Bounds([x0, y0, x1, y1])
+                } else {
+                    InverseDemand::Unbounded
+                }
+            }
+            Self::Genie(genie) => genie.inverse_demand_bounds(warp_frame, dest_rect),
         }
     }
 }
@@ -1688,6 +1932,110 @@ mod tests {
                             alpha >= 0.5,
                             "anchor {anchor:?} at ({norm_x}, {norm_y}): got {got}, alpha {alpha}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_demand_bounds_covers_gpu_shader_and_affine_fallback_across_all_anchors() {
+        let warp_frame = Rectangle::new(Point::new(10.0, 20.0), Size::new(8.0, 8.0));
+        let dest_rects = [
+            Rectangle::new(Point::new(0.0, 0.0), Size::new(32.0, 32.0)),
+            Rectangle::new(Point::new(10.0, 20.0), Size::new(8.0, 8.0)),
+            Rectangle::new(Point::new(-12.0, -4.0), Size::new(20.0, 20.0)),
+            Rectangle::new(Point::new(14.0, 24.0), Size::new(24.0, 24.0)),
+        ];
+        for anchor in [
+            Corner::TopLeft,
+            Corner::TopRight,
+            Corner::BottomLeft,
+            Corner::BottomRight,
+        ] {
+            // Closed genie produces Empty demand.
+            let closed = Genie::new(
+                0.0,
+                GenieShape {
+                    anchor,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                closed.inverse_demand_bounds(warp_frame, dest_rects[0]),
+                InverseDemand::Empty
+            );
+
+            for progress in [0.2, 0.5, 0.85, 0.95] {
+                let genie = Genie::new(
+                    progress,
+                    GenieShape {
+                        anchor,
+                        ..Default::default()
+                    },
+                );
+                let (stretch, squash) = genie.phases();
+                let (flip_x, flip_y) = genie.flips();
+                let (fx, fy) = anchor.fixed_point(warp_frame);
+
+                for dest in dest_rects {
+                    let InverseDemand::Bounds([bx0, by0, bx1, by1]) =
+                        genie.inverse_demand_bounds(warp_frame, dest)
+                    else {
+                        panic!("expected bounded demand for anchor={anchor:?} progress={progress}");
+                    };
+                    assert!(bx0 <= bx1 && by0 <= by1);
+
+                    // Sample dense grid over `dest` and verify BOTH TinySkia's
+                    // affine inverse and every unconsumed GPU shader sample sit
+                    // inside `[bx0, bx1] × [by0, by1]`.
+                    for iy in 0..=20 {
+                        let dy = dest.y + dest.height * (iy as f32 / 20.0);
+                        for ix in 0..=20 {
+                            let dx = dest.x + dest.width * (ix as f32 / 20.0);
+
+                            // (1) TinySkia affine inverse.
+                            let aff_x = f64::from(fx)
+                                + (f64::from(dx) - f64::from(fx)) / f64::from(progress);
+                            let aff_y = f64::from(fy)
+                                + (f64::from(dy) - f64::from(fy)) / f64::from(progress);
+                            assert!(
+                                aff_x >= bx0 - 1e-4
+                                    && aff_x <= bx1 + 1e-4
+                                    && aff_y >= by0 - 1e-4
+                                    && aff_y <= by1 + 1e-4,
+                                "affine miss anchor={anchor:?} progress={progress} ({aff_x}, {aff_y}) outside [{bx0}..{bx1}, {by0}..{by1}]"
+                            );
+
+                            // (2) Exact GPU `sample_warp_geometry` inverse.
+                            let nx = (dx - warp_frame.x) / warp_frame.width;
+                            let ny = (dy - warp_frame.y) / warp_frame.height;
+                            let (px, py) = (flip(nx, flip_x), flip(ny, flip_y));
+                            let row_w = width(py, stretch, genie.shape());
+                            if row_w <= CLOSED {
+                                continue;
+                            }
+                            let src_u = px / row_w;
+                            let src_v = if squash <= 0.0 {
+                                py
+                            } else {
+                                py + squash.powf(1.0 + genie.shape().stretch_power * stretch * py)
+                            };
+                            if !src_v.is_finite() || (py < 0.0 && src_v >= 0.0) {
+                                continue;
+                            }
+                            let src_x = f64::from(warp_frame.x)
+                                + f64::from(flip(src_u, flip_x)) * f64::from(warp_frame.width);
+                            let src_y = f64::from(warp_frame.y)
+                                + f64::from(flip(src_v, flip_y)) * f64::from(warp_frame.height);
+                            assert!(
+                                src_x >= bx0 - 1e-3
+                                    && src_x <= bx1 + 1e-3
+                                    && src_y >= by0 - 1e-3
+                                    && src_y <= by1 + 1e-3,
+                                "gpu miss anchor={anchor:?} progress={progress} dest=({dx},{dy}) src=({src_x},{src_y}) outside [{bx0}..{bx1}, {by0}..{by1}]"
+                            );
+                        }
                     }
                 }
             }

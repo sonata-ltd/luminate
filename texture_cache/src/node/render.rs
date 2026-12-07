@@ -2497,6 +2497,7 @@ pub(super) fn filter_picture<R: SnapshotRenderer>(
 pub(super) struct Planned {
     pub(super) filtered: TextureCache,
     pub(super) bounds: Rectangle,
+    pub(super) extent: iced_animate::filter::chain::TexelRect,
     pub(super) size: Size<u32>,
     pub(super) stamp: u64,
     pub(super) job: crate::effect::FilterJob,
@@ -2557,6 +2558,7 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
             width: w as f32 / scale,
             height: h as f32 / scale,
         },
+        extent,
         size,
         stamp,
         job,
@@ -2760,6 +2762,10 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
     } else {
         picture.content
     };
+    let demand = output_demand(drawn, viewport, region, scale);
+    if demand == OutputDemand::Empty {
+        return true;
+    }
     if is_sparse_disconnected(picture, region) {
         return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
     }
@@ -2771,15 +2777,35 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         }
         Err(Filtered::Failed | Filtered::Done { .. }) => return false,
     };
-    let (filtered, bounds, size, stamp) = (
+    let (filtered, bounds, extent, size, stamp) = (
         planned.filtered.clone(),
         planned.bounds,
+        planned.extent,
         planned.size,
         planned.stamp,
     );
     // Glass over it reads what it shows: the filtered picture. Noted before
     // it is made: whether glass read it lately decides whether it is kept.
     let glass = renderer.note_flattened(&own, Some(&filtered));
+    if !glass
+        && !renderer.reader_derived(&filtered)
+        && !planned.is_current(node, renderer)
+        && let OutputDemand::Rect(demand_rect) = demand
+    {
+        let extent_area = u128::from(size.width) * u128::from(size.height);
+        if extent_area > 65_536 {
+            let visible_area = meet(extent, demand_rect).map_or(0_u128, |vis| {
+                u128::from(vis.x1.abs_diff(vis.x0))
+                    .saturating_mul(u128::from(vis.y1.abs_diff(vis.y0)))
+            });
+            if visible_area == 0 {
+                return true;
+            }
+            if extent_area > visible_area.saturating_mul(4) {
+                return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
+            }
+        }
+    }
     let composite = drawn.clone().corners(iced_core::border::Radius::default());
     // The filtered picture at full resolution is needed to draw it
     // unminified, to reduce it to a level not kept, and while glass reads
@@ -2922,6 +2948,105 @@ fn with_gutter(
     .unwrap_or(owned)
 }
 
+/// Safety ceiling on planned windowed filter chunks so an astronomical
+/// unbounded filter extent (e.g. non-finite projective back-projection with an
+/// extreme blur radius) never hangs or exhausts memory.
+const MAX_FILTER_CHUNKS: u128 = 65_536;
+
+/// One grid cell `[cx * side, (cx + 1) * side] × [cy * side, (cy + 1) * side]`,
+/// saturating at `i64` bounds so extreme coordinates never overflow.
+fn chunk_cell(cx: i64, cy: i64, side: i64) -> iced_animate::filter::chain::TexelRect {
+    let x0 = cx.saturating_mul(side);
+    let y0 = cy.saturating_mul(side);
+    iced_animate::filter::chain::TexelRect::new(
+        x0,
+        y0,
+        x0.saturating_add(side),
+        y0.saturating_add(side),
+    )
+}
+
+/// Number of grid cells spanning `[v0, v1)` at stride `side`, computed in
+/// `u128` without overflow.
+fn chunk_axis_count(v0: i64, v1: i64, side: i64) -> u128 {
+    if v1 <= v0 {
+        return 0;
+    }
+    let c_lo = v0.div_euclid(side);
+    let c_hi = (v1 - 1).div_euclid(side);
+    u128::from(c_hi.abs_diff(c_lo)) + 1
+}
+
+/// Exact guttered 1D span of grid cell `c` intersected with `[b0, b1]` and
+/// expanded by [`CHUNK_GUTTER`] within `[r0, r1]`.
+fn guttered_span_1d(r0: i64, r1: i64, b0: i64, b1: i64, c: i64, side: i64) -> i128 {
+    let cell_lo = i128::from(c) * i128::from(side);
+    let cell_hi = cell_lo + i128::from(side);
+    let part_lo = cell_lo.max(i128::from(b0));
+    let part_hi = cell_hi.min(i128::from(b1));
+    if part_hi <= part_lo {
+        return 0;
+    }
+    let g = i128::from(CHUNK_GUTTER);
+    let out_lo = (part_lo - g).max(i128::from(r0));
+    let out_hi = (part_hi + g).min(i128::from(r1));
+    (out_hi - out_lo).max(0)
+}
+
+/// Exact worst-case guttered 1D span across all cells `c` overlapping
+/// `[v0, v1)` (where `r0 <= b0 <= v0 < v1 <= b1 <= r1`), evaluated in O(1).
+fn max_guttered_span_1d(r0: i64, r1: i64, b0: i64, b1: i64, v0: i64, v1: i64, side: i64) -> i128 {
+    if v1 <= v0 {
+        return 0;
+    }
+    let c_lo = v0.div_euclid(side);
+    let c_hi = (v1 - 1).div_euclid(side);
+    let mut best = guttered_span_1d(r0, r1, b0, b1, c_lo, side);
+    if c_hi > c_lo {
+        best = best.max(guttered_span_1d(r0, r1, b0, b1, c_hi, side));
+    }
+    if c_hi >= c_lo + 2 {
+        let i_lo = c_lo + 1;
+        let i_hi = c_hi - 1;
+        best = best.max(guttered_span_1d(r0, r1, b0, b1, i_lo, side));
+        best = best.max(guttered_span_1d(r0, r1, b0, b1, i_hi, side));
+        // For interior cells, `guttered_span_1d` is concave in `c`, peaking
+        // where left and right distances to `[r0, r1]` balance.
+        let peak =
+            (i128::from(r0) + i128::from(r1) - i128::from(side)).div_euclid(2 * i128::from(side));
+        let peak_clamped = peak.clamp(i128::from(i_lo), i128::from(i_hi)) as i64;
+        best = best.max(guttered_span_1d(r0, r1, b0, b1, peak_clamped, side));
+        if peak_clamped < i_hi {
+            best = best.max(guttered_span_1d(r0, r1, b0, b1, peak_clamped + 1, side));
+        }
+    }
+    best
+}
+
+/// Whether the worst-case guttered chunk across all cells overlapping `visible`
+/// (intersected with `bound`, guttered within `region`) fits `fits`, in O(1).
+fn worst_chunk_fits(
+    region: iced_animate::filter::chain::TexelRect,
+    bound: iced_animate::filter::chain::TexelRect,
+    visible: iced_animate::filter::chain::TexelRect,
+    side: i64,
+    fits: &impl Fn(iced_animate::filter::chain::TexelRect) -> bool,
+) -> bool {
+    let max_w = max_guttered_span_1d(
+        region.x0, region.x1, bound.x0, bound.x1, visible.x0, visible.x1, side,
+    );
+    let max_h = max_guttered_span_1d(
+        region.y0, region.y1, bound.y0, bound.y1, visible.y0, visible.y1, side,
+    );
+    if max_w == 0 || max_h == 0 {
+        return true;
+    }
+    let (Ok(w), Ok(h)) = (i64::try_from(max_w), i64::try_from(max_h)) else {
+        return false;
+    };
+    fits(iced_animate::filter::chain::TexelRect::new(0, 0, w, h))
+}
+
 /// Partitions `visible` (a subset of one disconnected output `region`) into
 /// non-overlapping owned windows whose guttered storage fits the backend.
 pub(super) fn bounded_group_windows(
@@ -2929,27 +3054,24 @@ pub(super) fn bounded_group_windows(
     visible: iced_animate::filter::chain::TexelRect,
     fits: impl Fn(iced_animate::filter::chain::TexelRect) -> bool,
 ) -> Result<Vec<iced_animate::filter::chain::TexelRect>, Filtered> {
-    use iced_animate::filter::chain::TexelRect;
     if fits(with_gutter(visible, region)) {
         return Ok(vec![visible]);
     }
     let mut side = CHUNK_TEXELS;
     loop {
-        let cells = || {
-            (visible.y0.div_euclid(side)..=(visible.y1 - 1).div_euclid(side)).flat_map(|cy| {
-                (visible.x0.div_euclid(side)..=(visible.x1 - 1).div_euclid(side)).filter_map(
-                    move |cx| {
-                        meet(
-                            TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side),
-                            visible,
-                        )
-                    },
-                )
-            })
-        };
-        let valid = cells().all(|part| fits(with_gutter(part, region)));
-        if valid {
-            return Ok(cells().collect());
+        if worst_chunk_fits(region, visible, visible, side, &fits) {
+            let count = chunk_axis_count(visible.x0, visible.x1, side)
+                .saturating_mul(chunk_axis_count(visible.y0, visible.y1, side));
+            if count > MAX_FILTER_CHUNKS {
+                return Err(Filtered::Nothing);
+            }
+            let cells = (visible.y0.div_euclid(side)..=(visible.y1 - 1).div_euclid(side))
+                .flat_map(|cy| {
+                    (visible.x0.div_euclid(side)..=(visible.x1 - 1).div_euclid(side))
+                        .filter_map(move |cx| meet(chunk_cell(cx, cy, side), visible))
+                })
+                .collect();
+            return Ok(cells);
         }
         if side == 1 {
             return Err(Filtered::PastOneTexture);
@@ -3357,31 +3479,14 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         )
     };
     // The chunk side: the largest whose filtered storage (with gutter) fits
-    // one texture across all surviving disconnected regions. A filter's
-    // mathematical reach may be arbitrarily wider than C without requiring
-    // that transparent area to be allocated.
+    // one texture across all surviving disconnected regions. Evaluated in O(1)
+    // per region per halving so wide filter extents never iterate every cell
+    // just to check texture fit.
     let mut side = CHUNK_TEXELS;
     loop {
-        let mut valid = true;
-        'regions: for &(ext_region, vis) in &visible_regions {
-            for cy in vis.y0.div_euclid(side)..=(vis.y1 - 1).div_euclid(side) {
-                for cx in vis.x0.div_euclid(side)..=(vis.x1 - 1).div_euclid(side) {
-                    let cell =
-                        TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
-                    let Some(part) = meet(cell, ext_region) else {
-                        continue;
-                    };
-                    let output = with_gutter(part, ext_region);
-                    // G storage must fit. Its finite C read may be wider than a
-                    // texture; that is consumed through bounded recorded windows
-                    // below rather than drawing the picture unfiltered.
-                    if !fits(output) {
-                        valid = false;
-                        break 'regions;
-                    }
-                }
-            }
-        }
+        let valid = visible_regions
+            .iter()
+            .all(|&(ext_region, vis)| worst_chunk_fits(ext_region, ext_region, vis, side, &fits));
         if valid {
             break;
         }
@@ -3392,6 +3497,18 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         );
         side = (side / 2).max(1);
     }
+    let total_cells = visible_regions.iter().fold(0_u128, |acc, &(_, vis)| {
+        acc.saturating_add(
+            chunk_axis_count(vis.x0, vis.x1, side)
+                .saturating_mul(chunk_axis_count(vis.y0, vis.y1, side)),
+        )
+    });
+    if total_cells > MAX_FILTER_CHUNKS {
+        return Err(refuse(
+            node,
+            "filtered output exceeds the bounded chunk ceiling",
+        ));
+    }
     // On a grid of whole chunks from the picture's corner, per surviving
     // disconnected region so empty transparent gaps are never tiled and a
     // chunk keeps its texels (and its cache) as the view moves.
@@ -3399,8 +3516,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     for &(ext_region, vis) in &visible_regions {
         for cy in vis.y0.div_euclid(side)..=(vis.y1 - 1).div_euclid(side) {
             for cx in vis.x0.div_euclid(side)..=(vis.x1 - 1).div_euclid(side) {
-                let cell = TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
-                let Some(part) = meet(cell, ext_region) else {
+                let Some(part) = meet(chunk_cell(cx, cy, side), ext_region) else {
                     continue;
                 };
                 let out = with_gutter(part, ext_region);
