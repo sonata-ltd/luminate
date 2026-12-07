@@ -100,6 +100,7 @@ fn outside_affine_clip(plane: &crate::ContextPlane) -> bool {
         || plane.piece.is_some()
         || plane.shape.is_some()
         || plane.window.is_some()
+        || plane.mip_window.is_some()
         || plane.sample_owned.is_some()
         || plane.bounds != plane.content
     {

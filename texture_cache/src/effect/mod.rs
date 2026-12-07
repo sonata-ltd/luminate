@@ -243,9 +243,9 @@ impl FrostPlan {
         let reach = input.iter().fold(0, |reach, rect| {
             reach
                 .max(rect.x0.saturating_neg())
-                .max(rect.x1 - 1)
+                .max(rect.x1.saturating_sub(1))
                 .max(rect.y0.saturating_neg())
-                .max(rect.y1 - 1)
+                .max(rect.y1.saturating_sub(1))
         });
         #[cfg(test)]
         let block = {
@@ -299,8 +299,14 @@ impl FrostPlan {
     /// derivatives over different rects agree texel for texel where both draw.
     pub(crate) fn job_over(&self, rect: TexelRect, scale: f32, anchor: (i64, i64)) -> FilterJob {
         let size = Size::new(
-            u32::try_from(rect.x1 - rect.x0).unwrap_or(0),
-            u32::try_from(rect.y1 - rect.y0).unwrap_or(0),
+            rect.x1
+                .checked_sub(rect.x0)
+                .and_then(|w| u32::try_from(w).ok())
+                .unwrap_or(0),
+            rect.y1
+                .checked_sub(rect.y0)
+                .and_then(|h| u32::try_from(h).ok())
+                .unwrap_or(0),
         );
         FilterJob::new(
             Arc::clone(&self.plan),
@@ -764,8 +770,12 @@ impl FilterJob {
             plan: Arc::clone(&self.plan),
             offset: (rect.x0, rect.y0),
             size: Size::new(
-                u32::try_from(rect.x1 - rect.x0).ok()?,
-                u32::try_from(rect.y1 - rect.y0).ok()?,
+                rect.x1
+                    .checked_sub(rect.x0)
+                    .and_then(|w| u32::try_from(w).ok())?,
+                rect.y1
+                    .checked_sub(rect.y0)
+                    .and_then(|h| u32::try_from(h).ok())?,
             ),
             scale: self.scale,
             corners: self.corners,

@@ -10,10 +10,40 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use iced_core::Size;
+use iced_core::{Rectangle, Size};
 
 use crate::node::SourceHeld;
 use crate::{SnapshotRenderer, TextureCache};
+
+/// Maximum RGBA8 bytes for a single temporary level-zero scratch texture
+/// during windowed mip reduction (4 MiB = 1,024×1,024 texels).
+const MIP_SCRATCH_MAX_BYTES: u64 = 4 << 20;
+/// Maximum side length in level-zero texels for a single temporary scratch
+/// chunk during windowed mip reduction.
+const MIP_SCRATCH_MAX_SIDE: u32 = 1024;
+/// Maximum entries retained in [`Pixels::mip_windows`].
+const MIP_WINDOW_CACHE_MAX_ENTRIES: usize = 16;
+/// Maximum total RGBA8 bytes retained in [`Pixels::mip_windows`] (8 MiB).
+const MIP_WINDOW_CACHE_MAX_BYTES: u64 = 8 << 20;
+/// Default mip-texel halo around the visible sample bounds (covers bilinear
+/// and Catmull-Rom's ±2 texel footprint plus sub-pixel rounding margin).
+pub(crate) const MIP_WINDOW_HALO: u32 = 3;
+
+#[cfg(any(test, feature = "internal-testing"))]
+fn note_mip_alloc(size: Size<u32>) {
+    let bytes = crate::node::rgba_bytes(size);
+    crate::diagnostics::local(|local| {
+        local
+            .snapshot_mip_alloc_bytes
+            .set(local.snapshot_mip_alloc_bytes.get().saturating_add(bytes));
+        local
+            .snapshot_mip_peak_bytes
+            .set(local.snapshot_mip_peak_bytes.get().max(bytes));
+    });
+}
+
+#[cfg(not(any(test, feature = "internal-testing")))]
+fn note_mip_alloc(_size: Size<u32>) {}
 
 /// Diagnostic tuple describing one level-zero snapshot window.
 #[cfg(any(test, feature = "internal-testing"))]
@@ -155,15 +185,29 @@ pub(crate) struct Level0Window {
     pub(crate) cache: TextureCache,
     pub(crate) origin: (i32, i32),
     pub(crate) size: Size<u32>,
-    #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
     pub(crate) owned: [u32; 4],
 }
 
-/// One readable texture window returned by [`Pixels::read_window`].
+/// One readable texture window returned by [`Pixels::read_window`] or
+/// [`Pixels::read_mip_window`].
 #[derive(Debug, Clone)]
 pub(crate) struct Window {
     pub(crate) cache: TextureCache,
+    /// Origin of `cache`'s texel `(0, 0)` in the logical mip level grid.
+    pub(crate) origin: (u32, u32),
+    /// Physical texel dimensions of `cache`.
     pub(crate) size: Size<u32>,
+    /// Full logical dimensions of the mip level grid.
+    pub(crate) level_size: Size<u32>,
+}
+
+/// Cached bounded mip-level window retained for a sparse/tiled snapshot.
+#[derive(Debug, Clone)]
+struct CachedMipWindow {
+    level: u32,
+    rect: [u32; 4],
+    cache: TextureCache,
+    size: Size<u32>,
 }
 
 /// Level zero and lazily built standard mip levels of one immutable snapshot
@@ -175,9 +219,14 @@ pub(crate) struct Pixels {
     pub(crate) level0: Vec<TextureCache>,
     level0_windows: Vec<Level0Window>,
     pub(crate) grid: Grid,
-    /// Lazily materialised mip levels (`level >= 1`). Built on demand via
-    /// standard [`SnapshotRenderer::snapshot_reduce`] (`reduce` / `reduce_gpu`).
+    /// Lazily materialised whole mip levels (`level >= 1`) for single-texture
+    /// whole snapshots. Built on demand via standard
+    /// [`SnapshotRenderer::snapshot_reduce`] (`reduce` / `reduce_gpu`).
     mips: Mutex<BTreeMap<u32, (TextureCache, Size<u32>)>>,
+    /// Bounded cache of lazily materialised mip windows for sparse/tiled
+    /// snapshots so repeated draws never stitch or allocate full-source
+    /// level-zero or mip textures.
+    mip_windows: Mutex<Vec<CachedMipWindow>>,
 }
 
 impl Pixels {
@@ -224,6 +273,7 @@ impl Pixels {
             level0_windows,
             grid,
             mips: Mutex::new(BTreeMap::new()),
+            mip_windows: Mutex::new(Vec::new()),
         }
     }
 
@@ -249,6 +299,15 @@ impl Pixels {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             *next.mips.lock().unwrap_or_else(PoisonError::into_inner) = kept;
+            let kept_windows = previous
+                .mip_windows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            *next
+                .mip_windows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = kept_windows;
         }
         next
     }
@@ -278,11 +337,19 @@ impl Pixels {
             level0_windows,
             grid: Grid::filtered(logical),
             mips: Mutex::new(BTreeMap::new()),
+            mip_windows: Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn level_size(&self, level: u32) -> Size<u32> {
         self.grid.level_size(level)
+    }
+
+    fn is_whole_level0(&self) -> bool {
+        let full = self.level_size(0);
+        self.level0_windows.len() == 1
+            && self.level0_windows[0].origin == (0, 0)
+            && self.level0_windows[0].size == full
     }
 
     #[cfg(any(test, feature = "internal-testing"))]
@@ -299,64 +366,251 @@ impl Pixels {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+            + self
+                .mip_windows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
     }
 
-    /// Lazily ensures mip `level` (`level >= 1`) exists using standard
-    /// [`SnapshotRenderer::snapshot_reduce`] (`reduce` / batched `reduce_gpu`).
-    pub(crate) fn ensure_level<R: SnapshotRenderer>(
+    /// Reads a bounded mip-`level` window `[mx0, my0, mx1, my1]` (half-open in
+    /// mip-`level` texel coordinates) without ever stitching or allocating the
+    /// full level-zero image for sparse/tiled snapshots.
+    ///
+    /// For single-texture whole snapshots whose mip level fits the backend and
+    /// snapshot budget, reduces directly from the single already-allocated
+    /// level-zero texture and caches the level in `self.mips`.
+    ///
+    /// For sparse or multipart snapshots, maps `[mx0, my0, mx1, my1]` to exact
+    /// `2^level`-aligned level-zero chunks, stitches only intersecting
+    /// `level0_windows` clipped to their `owned` bounds, and halves each chunk
+    /// `level` times into the bounded target window.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn read_mip_window<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
+        mip_rect: [u32; 4],
     ) -> Option<Window> {
-        if level == 0 {
-            let full = self.level_size(0);
-            return self.read_window(renderer, 0, (0, 0), full);
-        }
-        if let Some((cache, size)) = self
-            .mips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&level)
-            .cloned()
-        {
-            return Some(Window { cache, size });
-        }
-        let target_size = self.level_size(level);
-        if !renderer.fits(target_size) {
+        let level_size = self.level_size(level);
+        let mx0 = mip_rect[0].min(level_size.width);
+        let my0 = mip_rect[1].min(level_size.height);
+        let mx1 = mip_rect[2].min(level_size.width);
+        let my1 = mip_rect[3].min(level_size.height);
+        if mx0 >= mx1 || my0 >= my1 {
             return None;
         }
+        let out_size = Size::new(mx1 - mx0, my1 - my0);
+        if level == 0 {
+            return self.read_window(renderer, 0, (mx0, my0), out_size);
+        }
+
         let scale = self.grid.scale();
-        // Fast path: single whole level-0 texture can reduce directly in one
-        // batched multi-level command encoder without stitching.
-        let source = if self.level0_windows.len() == 1
-            && self.level0_windows[0].origin == (0, 0)
-            && self.level0_windows[0].size == self.level_size(0)
+        let budget = crate::node::snapshot_budget_bytes();
+
+        // Fast path: single whole level-0 texture can reduce directly without
+        // stitching when the whole target mip level fits the backend and budget.
+        if self.is_whole_level0()
+            && renderer.fits(level_size)
+            && crate::node::rgba_bytes(level_size) <= budget
         {
-            self.level0_windows[0].cache.clone()
-        } else {
-            let full = self.level_size(0);
-            if !renderer.fits(full) {
+            if let Some((cache, size)) = self
+                .mips
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&level)
+                .cloned()
+            {
+                return Some(Window {
+                    cache,
+                    origin: (0, 0),
+                    size,
+                    level_size,
+                });
+            }
+            let target = TextureCache::new();
+            note_mip_alloc(level_size);
+            if !renderer.snapshot_reduce(
+                &self.level0_windows[0].cache,
+                &target,
+                level,
+                (0, 0),
+                level_size,
+                scale,
+            ) {
                 return None;
             }
-            let stitched = TextureCache::new();
-            for part in &self.level0_windows {
-                if !renderer.snapshot_reduce(&part.cache, &stitched, 0, part.origin, full, scale) {
-                    return None;
-                }
+            self.mips
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(level, (target.clone(), level_size));
+            return Some(Window {
+                cache: target,
+                origin: (0, 0),
+                size: level_size,
+                level_size,
+            });
+        }
+
+        // Sparse / tiled path: check cached mip windows for a containing entry.
+        {
+            let cached = self
+                .mip_windows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = cached.iter().find(|entry| {
+                entry.level == level
+                    && entry.rect[0] <= mx0
+                    && entry.rect[1] <= my0
+                    && entry.rect[2] >= mx1
+                    && entry.rect[3] >= my1
+            }) {
+                return Some(Window {
+                    cache: entry.cache.clone(),
+                    origin: (entry.rect[0], entry.rect[1]),
+                    size: entry.size,
+                    level_size,
+                });
             }
-            stitched
-        };
-        let target = TextureCache::new();
-        if !renderer.snapshot_reduce(&source, &target, level, (0, 0), target_size, scale) {
+        }
+
+        if !renderer.fits(out_size) || crate::node::rgba_bytes(out_size) > budget {
             return None;
         }
-        self.mips
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(level, (target.clone(), target_size));
+        let step = 1_u64.checked_shl(level)?;
+        let full = self.level_size(0);
+
+        // Choose a chunk size in mip texels whose level-0 footprint fits both
+        // the backend texture limit and `MIP_SCRATCH_MAX_BYTES`.
+        let mut chunk_w = (u64::from(MIP_SCRATCH_MAX_SIDE) / step)
+            .max(1)
+            .min(u64::from(out_size.width)) as u32;
+        let mut chunk_h = (u64::from(MIP_SCRATCH_MAX_SIDE) / step)
+            .max(1)
+            .min(u64::from(out_size.height)) as u32;
+        let scratch_fits = |cw: u32, ch: u32| -> bool {
+            let sw = (u64::from(cw).saturating_mul(step)).min(u64::from(full.width));
+            let sh = (u64::from(ch).saturating_mul(step)).min(u64::from(full.height));
+            let (Ok(sw), Ok(sh)) = (u32::try_from(sw), u32::try_from(sh)) else {
+                return false;
+            };
+            let s = Size::new(sw.max(1), sh.max(1));
+            let limit = if cw == 1 && ch == 1 {
+                budget
+            } else {
+                MIP_SCRATCH_MAX_BYTES.min(budget)
+            };
+            renderer.fits(s) && crate::node::rgba_bytes(s) <= limit
+        };
+        while !scratch_fits(chunk_w, chunk_h) {
+            if chunk_w == 1 && chunk_h == 1 {
+                return None;
+            }
+            if chunk_w >= chunk_h && chunk_w > 1 {
+                chunk_w = (chunk_w / 2).max(1);
+            } else {
+                chunk_h = (chunk_h / 2).max(1);
+            }
+        }
+
+        let target = TextureCache::new();
+        let mut wrote_any = false;
+        let mut cy = my0;
+        while cy < my1 {
+            let cmy1 = cy.saturating_add(chunk_h).min(my1);
+            let sy0 = (u64::from(cy).saturating_mul(step)).min(u64::from(full.height)) as u32;
+            let sy1 = (u64::from(cmy1).saturating_mul(step)).min(u64::from(full.height)) as u32;
+            let mut cx = mx0;
+            while cx < mx1 {
+                let cmx1 = cx.saturating_add(chunk_w).min(mx1);
+                let sx0 = (u64::from(cx).saturating_mul(step)).min(u64::from(full.width)) as u32;
+                let sx1 = (u64::from(cmx1).saturating_mul(step)).min(u64::from(full.width)) as u32;
+                if sx1 > sx0 && sy1 > sy0 {
+                    let has_overlap = self.level0_windows.iter().any(|part| {
+                        part.owned[0] < sx1
+                            && part.owned[2] > sx0
+                            && part.owned[1] < sy1
+                            && part.owned[3] > sy0
+                    });
+                    if has_overlap {
+                        let scratch_size = Size::new(sx1 - sx0, sy1 - sy0);
+                        let stitched = TextureCache::new();
+                        note_mip_alloc(scratch_size);
+                        for part in &self.level0_windows {
+                            let ix0 = part.owned[0].max(sx0);
+                            let iy0 = part.owned[1].max(sy0);
+                            let ix1 = part.owned[2].min(sx1);
+                            let iy1 = part.owned[3].min(sy1);
+                            if ix0 >= ix1 || iy0 >= iy1 {
+                                continue;
+                            }
+                            let ox =
+                                i32::try_from(i64::from(part.origin.0) - i64::from(sx0)).ok()?;
+                            let oy =
+                                i32::try_from(i64::from(part.origin.1) - i64::from(sy0)).ok()?;
+                            let clip = [ix0 - sx0, iy0 - sy0, ix1 - ix0, iy1 - iy0];
+                            if !renderer.snapshot_reduce_clipped(
+                                &part.cache,
+                                &stitched,
+                                0,
+                                (ox, oy),
+                                scratch_size,
+                                scale,
+                                Some(clip),
+                            ) {
+                                return None;
+                            }
+                        }
+                        if !wrote_any {
+                            note_mip_alloc(out_size);
+                            wrote_any = true;
+                        }
+                        let dst_offset =
+                            (i32::try_from(cx - mx0).ok()?, i32::try_from(cy - my0).ok()?);
+                        if !renderer
+                            .snapshot_reduce(&stitched, &target, level, dst_offset, out_size, scale)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                cx = cmx1;
+            }
+            cy = cmy1;
+        }
+
+        if !wrote_any {
+            return None;
+        }
+
+        let target_bytes = crate::node::rgba_bytes(out_size);
+        if target_bytes <= MIP_WINDOW_CACHE_MAX_BYTES {
+            let mut cached = self
+                .mip_windows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cached.push(CachedMipWindow {
+                level,
+                rect: [mx0, my0, mx1, my1],
+                cache: target.clone(),
+                size: out_size,
+            });
+            let mut total: u64 = cached
+                .iter()
+                .map(|entry| crate::node::rgba_bytes(entry.size))
+                .sum();
+            while cached.len() > MIP_WINDOW_CACHE_MAX_ENTRIES || total > MIP_WINDOW_CACHE_MAX_BYTES
+            {
+                let evicted = cached.remove(0);
+                total = total.saturating_sub(crate::node::rgba_bytes(evicted.size));
+            }
+        }
+
         Some(Window {
             cache: target,
-            size: target_size,
+            origin: (mx0, my0),
+            size: out_size,
+            level_size,
         })
     }
 
@@ -374,16 +628,24 @@ impl Pixels {
             return None;
         }
         if level > 0 {
-            let built = self.ensure_level(renderer, level)?;
-            if origin == (0, 0) && size == built.size {
+            let req = [
+                origin.0,
+                origin.1,
+                origin.0.saturating_add(size.width),
+                origin.1.saturating_add(size.height),
+            ];
+            let built = self.read_mip_window(renderer, level, req)?;
+            if built.origin == origin && built.size == size {
                 return Some(built);
             }
             let cropped = TextureCache::new();
+            let ox = i32::try_from(i64::from(built.origin.0) - i64::from(origin.0)).ok()?;
+            let oy = i32::try_from(i64::from(built.origin.1) - i64::from(origin.1)).ok()?;
             if !renderer.snapshot_reduce(
                 &built.cache,
                 &cropped,
                 0,
-                (-origin.0.cast_signed(), -origin.1.cast_signed()),
+                (ox, oy),
                 size,
                 self.grid.scale(),
             ) {
@@ -391,38 +653,121 @@ impl Pixels {
             }
             return Some(Window {
                 cache: cropped,
+                origin,
                 size,
+                level_size: full,
             });
         }
         // Level 0: return directly if a single window matches exactly, else
-        // stitch intersecting level-zero windows via levels=0 copy.
-        if origin == (0, 0)
-            && size == full
-            && self.level0_windows.len() == 1
-            && self.level0_windows[0].origin == (0, 0)
-            && self.level0_windows[0].size == full
-        {
+        // stitch intersecting level-zero windows clipped to their owned bounds.
+        if origin == (0, 0) && size == full && self.is_whole_level0() {
             return Some(Window {
                 cache: self.level0_windows[0].cache.clone(),
+                origin: (0, 0),
                 size: full,
+                level_size: full,
             });
         }
         let target = TextureCache::new();
         let scale = self.grid.scale();
+        let sx0 = origin.0;
+        let sy0 = origin.1;
+        let sx1 = sx0.saturating_add(size.width);
+        let sy1 = sy0.saturating_add(size.height);
         for part in &self.level0_windows {
-            let offset = (
-                part.origin.0 - origin.0.cast_signed(),
-                part.origin.1 - origin.1.cast_signed(),
-            );
-            if !renderer.snapshot_reduce(&part.cache, &target, 0, offset, size, scale) {
+            let ix0 = part.owned[0].max(sx0);
+            let iy0 = part.owned[1].max(sy0);
+            let ix1 = part.owned[2].min(sx1);
+            let iy1 = part.owned[3].min(sy1);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                continue;
+            }
+            let ox = i32::try_from(i64::from(part.origin.0) - i64::from(sx0)).ok()?;
+            let oy = i32::try_from(i64::from(part.origin.1) - i64::from(sy0)).ok()?;
+            let clip = [ix0 - sx0, iy0 - sy0, ix1 - ix0, iy1 - iy0];
+            if !renderer.snapshot_reduce_clipped(
+                &part.cache,
+                &target,
+                0,
+                (ox, oy),
+                size,
+                scale,
+                Some(clip),
+            ) {
                 return None;
             }
         }
         Some(Window {
             cache: target,
+            origin,
             size,
+            level_size: full,
         })
     }
+}
+
+/// Maps device rectangle `device_rect` through `read` (whose coordinates sit in
+/// `domain..domain + grid`) into a clamped half-open mip-level rectangle
+/// `[mx0, my0, mx1, my1]` expanded by `halo` mip texels on each side.
+pub(crate) fn mip_window_for_read(
+    read: &crate::read::ReadMap,
+    device_rect: Rectangle,
+    domain: (i64, i64),
+    grid: (f32, f32),
+    level_size: Size<u32>,
+    halo: u32,
+) -> Option<[u32; 4]> {
+    if !(grid.0.is_finite()
+        && grid.1.is_finite()
+        && grid.0 > 0.0
+        && grid.1 > 0.0
+        && device_rect.width.is_finite()
+        && device_rect.height.is_finite()
+        && device_rect.width > 0.0
+        && device_rect.height > 0.0)
+    {
+        return None;
+    }
+    let px0 = device_rect.x.floor() as i64;
+    let py0 = device_rect.y.floor() as i64;
+    let px1 = (device_rect.x + device_rect.width).ceil() as i64;
+    let py1 = (device_rect.y + device_rect.height).ceil() as i64;
+    let corners = [
+        (px0, py0),
+        (px1.max(px0), py0),
+        (px0, py1.max(py0)),
+        (px1.max(px0), py1.max(py0)),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for corner in corners {
+        let (x, y) = read.eval(corner)?;
+        let (x, y) = (f64::from(x), f64::from(y));
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let sx = f64::from(level_size.width) / f64::from(grid.0);
+    let sy = f64::from(level_size.height) / f64::from(grid.1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mx0 = (((min_x - domain.0 as f64) * sx).floor() - f64::from(halo))
+        .clamp(0.0, f64::from(level_size.width)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let my0 = (((min_y - domain.1 as f64) * sy).floor() - f64::from(halo))
+        .clamp(0.0, f64::from(level_size.height)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mx1 = (((max_x - domain.0 as f64) * sx).ceil() + f64::from(halo))
+        .clamp(0.0, f64::from(level_size.width)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let my1 = (((max_y - domain.1 as f64) * sy).ceil() + f64::from(halo))
+        .clamp(0.0, f64::from(level_size.height)) as u32;
+    (mx1 > mx0 && my1 > my0).then_some([mx0, my0, mx1, my1])
 }
 
 /// Computes the mip level for a [`crate::read::ReadMap`] based on its local
@@ -516,5 +861,166 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mip_level_for_read(&tiny, (0.0, 0.0), grid), 6);
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn windowed_mip_reduction_matches_full_image_across_seams_and_odd_edges() {
+        assert_windowed_mip_reduction_matches_full(crate::renderer::headless_tiny_skia());
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_windowed_mip_reduction_matches_full_image_across_seams_and_odd_edges() {
+        let renderer = crate::testing::gpu_permit::weighted(&[], 128, || {
+            iced_test::futures::futures::executor::block_on(
+                <crate::Renderer as iced_core::renderer::Headless>::new(
+                    iced_core::Font::DEFAULT,
+                    iced_core::Pixels(16.0),
+                    Some("wgpu"),
+                ),
+            )
+        })
+        .expect("a GPU adapter is available");
+        assert_windowed_mip_reduction_matches_full(renderer);
+    }
+
+    #[cfg(any(feature = "tiny-skia", feature = "wgpu"))]
+    #[allow(clippy::too_many_lines)]
+    fn assert_windowed_mip_reduction_matches_full(mut renderer: crate::Renderer) {
+        use crate::node::{Part, SNAPSHOT_GUTTER, SourceHeld};
+        use crate::record::{InternalRenderer as _, TextureRenderer as _};
+        use iced_animate::transform::Homography;
+        use iced_core::{Color, Renderer as _};
+
+        // Logical source size with odd dimensions (not divisible by 4) spanning
+        // two tiled parts horizontally: [0..512] and [512..1027].
+        let full_w = 1027_u32;
+        let full_h = 515_u32;
+        let gutter = SNAPSHOT_GUTTER;
+        let extent = Rectangle::new(Point::ORIGIN, Size::new(full_w as f32, full_h as f32));
+
+        let draw_pattern = |r: &mut crate::Renderer| {
+            // Left half red, right half blue, bottom strip green.
+            r.fill_quad(
+                iced_core::renderer::Quad {
+                    bounds: Rectangle::new(Point::ORIGIN, Size::new(512.0, full_h as f32)),
+                    ..iced_core::renderer::Quad::default()
+                },
+                Color::from_rgb8(220, 40, 40),
+            );
+            r.fill_quad(
+                iced_core::renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(512.0, 0.0),
+                        Size::new((full_w - 512) as f32, full_h as f32),
+                    ),
+                    ..iced_core::renderer::Quad::default()
+                },
+                Color::from_rgb8(40, 80, 220),
+            );
+            r.fill_quad(
+                iced_core::renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(0.0, 500.0),
+                        Size::new(full_w as f32, (full_h - 500) as f32),
+                    ),
+                    ..iced_core::renderer::Quad::default()
+                },
+                Color::from_rgb8(40, 200, 60),
+            );
+        };
+
+        // Record full reference image and halve level=2 with the backend's own
+        // `snapshot_reduce` so the test checks exact backend bit-for-bit parity.
+        let full_cache = TextureCache::new();
+        let _ = renderer.record(&full_cache, Size::new(full_w, full_h), 1.0, draw_pattern);
+        let ref_size = Size::new(full_w.div_ceil(4), full_h.div_ceil(4));
+        let ref_cache = TextureCache::new();
+        assert!(renderer.snapshot_reduce(&full_cache, &ref_cache, 2, (0, 0), ref_size, 1.0));
+        let (actual_ref_size, ref_mip) =
+            crate::renderer::texture_bytes(&renderer, ref_cache.id()).unwrap();
+        assert_eq!(actual_ref_size, ref_size);
+
+        let g_signed = gutter.cast_signed();
+        // Record two guttered tiles: [0..512] and [512..1027].
+        let part0 = Part {
+            rect: Rectangle::new(
+                Point::new(-(gutter as f32), -(gutter as f32)),
+                Size::new((512 + 2 * gutter) as f32, (full_h + 2 * gutter) as f32),
+            ),
+            size: Size::new(512 + 2 * gutter, full_h + 2 * gutter),
+            own: Some([0.0, 0.0, 512.0, full_h as f32]),
+            grid: (-g_signed, -g_signed),
+        };
+        let part1 = Part {
+            rect: Rectangle::new(
+                Point::new(512.0 - gutter as f32, -(gutter as f32)),
+                Size::new(
+                    (full_w - 512 + 2 * gutter) as f32,
+                    (full_h + 2 * gutter) as f32,
+                ),
+            ),
+            size: Size::new(full_w - 512 + 2 * gutter, full_h + 2 * gutter),
+            own: Some([512.0, 0.0, full_w as f32, full_h as f32]),
+            grid: (512 - g_signed, -g_signed),
+        };
+        let t0 = TextureCache::new();
+        let t1 = TextureCache::new();
+        let _ = renderer.record_in_grid(&t0, part0.size, 1.0, part0.grid, draw_pattern);
+        let _ = renderer.record_in_grid(&t1, part1.size, 1.0, part1.grid, draw_pattern);
+
+        let held = SourceHeld {
+            extent,
+            layout_origin: Point::ORIGIN,
+            scale: 1.0,
+            window_scale: 1.0,
+            parts: vec![part0, part1],
+            to_root: Homography::IDENTITY,
+            placed: false,
+            source_frame: 0,
+        };
+        let pixels = Pixels::new(1, vec![t0, t1], &held);
+
+        // Request a mip window straddling the tile seam (mx=128) AND touching
+        // the odd right/bottom edges (mx=257, my=129).
+        let _ = crate::testing::take_snapshot_mip_alloc_bytes();
+        let win = pixels
+            .read_mip_window(
+                &mut renderer,
+                2,
+                [120, 120, ref_size.width, ref_size.height],
+            )
+            .expect("windowed mip reduction");
+        let (alloc_bytes, peak_bytes) = crate::testing::take_snapshot_mip_alloc_bytes();
+        assert_eq!(win.origin, (120, 120));
+        assert_eq!(win.level_size, ref_size);
+        assert_eq!(
+            win.size,
+            Size::new(ref_size.width - 120, ref_size.height - 120)
+        );
+        // Must allocate far less than full level-0 (1027*515*4 = 2,115,620 bytes).
+        assert!(
+            peak_bytes < 512 * 1024 && alloc_bytes < 512 * 1024,
+            "expected bounded mip window allocation, got alloc={alloc_bytes} peak={peak_bytes}"
+        );
+
+        let (actual_size, actual_bytes) =
+            crate::renderer::texture_bytes(&renderer, win.cache.id()).unwrap();
+        assert_eq!(actual_size, win.size);
+        for y in 0..win.size.height {
+            for x in 0..win.size.width {
+                let ref_at = (((120 + y) * ref_size.width + (120 + x)) * 4) as usize;
+                let act_at = ((y * win.size.width + x) * 4) as usize;
+                assert_eq!(
+                    &actual_bytes[act_at..act_at + 4],
+                    &ref_mip[ref_at..ref_at + 4],
+                    "mip mismatch at ({}, {})",
+                    120 + x,
+                    120 + y
+                );
+            }
+        }
     }
 }

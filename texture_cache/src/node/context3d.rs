@@ -14,14 +14,15 @@ use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::TextureCacheId;
 
 use super::{
-    BoundedGroupFilter, ContextPart, ContextSource, Filtered, Node, PLANNING, Picture, Strategy,
-    addressed, authored_scope, backdrop_path, backdrop_rect, bounded_group_filter, contains,
-    empty_group_reader, filter_picture, filtered_chunks, forget_context, forget_for_glass,
-    grouped_backdrops, grouped_frost, in_own_pixels, isolates_backdrop_reads, matrix_of,
-    note_for_glass, note_reader, overflowing, own_depth, owned_rect, pane_from_root,
-    prepare_grouped_glass_read, reader_tile_sampling, record_at, record_list, recorded_grid,
-    refuse, render_members, render_prefix, surface_evidence, surface_minified, surface_tiles, then,
-    tiles, with_plan_scale, with_store_runtime_mut,
+    BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, Filtered, Node, PLANNING,
+    Picture, Strategy, addressed, authored_scope, backdrop_path, backdrop_rect,
+    bounded_group_filter, contains, empty_group_reader, filter_picture, filtered_chunks,
+    forget_context, forget_for_glass, grouped_backdrops, grouped_frost, in_own_pixels,
+    is_sparse_disconnected, isolates_backdrop_reads, matrix_of, note_for_glass, note_reader,
+    output_demand, overflowing, own_depth, owned_rect, pane_from_root, prepare_grouped_glass_read,
+    reader_tile_sampling, record_at, record_list, recorded_grid, refuse, render_members,
+    render_prefix, surface_evidence, surface_minified, surface_tiles, then, tiles, to_window,
+    with_plan_scale, with_store_runtime_mut,
 };
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
@@ -60,7 +61,7 @@ pub(super) fn render_context<R: SnapshotRenderer>(
     // lost the reverse dependency of crossing planes). Named inputs are
     // resolved here through the same immutable SourceRead boundary as flat
     // grouped glass.
-    context_grouped_backdrops(node, renderer, &mut planes, &mut ids);
+    context_grouped_backdrops(node, renderer, &mut planes, &mut ids, viewport);
     let placing = crate::record::placing();
     if placing {
         let frame = renderer.frame();
@@ -141,6 +142,7 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
     renderer: &mut R,
     planes: &mut Vec<ContextPlane>,
     ids: &mut Vec<TextureCacheId>,
+    viewport: Rectangle,
 ) {
     let mut handled = std::collections::HashSet::new();
     for (first, pane) in backdrop_planes(context, ids) {
@@ -176,7 +178,8 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             .enumerate()
             .filter_map(|(index, id)| (*id == pane.own.borrow().id()).then_some(index))
             .collect();
-        let post_filter = context_group_filter(&picture, renderer, planes, &indices, &indices);
+        let post_filter =
+            context_group_filter(&picture, renderer, planes, &indices, &indices, viewport);
         let opacity = picture.composite.opacity.clamp(0.0, 1.0);
         let frost = grouped_frost(&picture, list);
         let authored_scope = authored_scope(&pane, &backdrops[0]);
@@ -259,37 +262,66 @@ pub(super) fn context_filter_outputs(
     let local = |rect: iced_animate::filter::chain::TexelRect| Rectangle {
         x: (f64::from(source_bounds.x) + rect.x0 as f64 / f64::from(scale)) as f32,
         y: (f64::from(source_bounds.y) + rect.y0 as f64 / f64::from(scale)) as f32,
-        width: ((rect.x1 - rect.x0) as f64 / f64::from(scale)) as f32,
-        height: ((rect.y1 - rect.y0) as f64 / f64::from(scale)) as f32,
+        width: ((rect.x1 as f64 - rect.x0 as f64) / f64::from(scale)) as f32,
+        height: ((rect.y1 as f64 - rect.y0 as f64) / f64::from(scale)) as f32,
     };
     let output_bounds = planned.output_bounds;
-    let output_family = crate::sampling::fresh_family();
-    let multipart = planned.parts.len() > 1;
+    let warped = plane.warp.is_some();
+    let shared_family = crate::sampling::fresh_family();
+    let shared_multipart = planned.parts.len() > 1;
+    let region_count = planned
+        .parts
+        .iter()
+        .map(|part| part.region_index)
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut region_counts = vec![0usize; region_count];
+    for part in &planned.parts {
+        region_counts[part.region_index] += 1;
+    }
+    let region_families: Vec<u64> = (0..region_count)
+        .map(|_| crate::sampling::fresh_family())
+        .collect();
     planned
         .parts
         .iter()
         .map(|part| {
             let mut output = plane.clone();
             output.bounds = local(part.output);
-            // G covers the filter's complete output extent, including spill.
-            // The retained destination clip still cuts G later.
-            output.content = output_bounds;
-            output.shape = Some(output_bounds);
             output.corners = iced_core::border::Radius::default();
             output.opacity = 1.0;
             output.op = crate::glass_graph::RunOp::Over;
             output.glass = None;
-            output.window = multipart.then_some((output_bounds, scale));
             output.sample_grid = None;
-            let owned = local(part.owned);
-            output.sample_owned = multipart.then_some([
-                owned.x,
-                owned.y,
-                owned.x + owned.width,
-                owned.y + owned.height,
-            ]);
             output.sample_only = false;
-            output.sample_family = output_family;
+            let owned = local(part.owned);
+            if warped {
+                output.content = output_bounds;
+                output.shape = Some(output_bounds);
+                output.window = shared_multipart.then_some((output_bounds, scale));
+                output.sample_owned = shared_multipart.then_some([
+                    owned.x,
+                    owned.y,
+                    owned.x + owned.width,
+                    owned.y + owned.height,
+                ]);
+                output.sample_family = shared_family;
+            } else {
+                // Keep disconnected filter output regions independent so empty
+                // transparent gaps between source and distant shadows never
+                // overdraw or share a giant bounding box.
+                let region_multipart = region_counts[part.region_index] > 1;
+                output.content = owned;
+                output.shape = Some(part.region_bounds);
+                output.window = region_multipart.then_some((part.region_bounds, scale));
+                output.sample_owned = region_multipart.then_some([
+                    owned.x,
+                    owned.y,
+                    owned.x + owned.width,
+                    owned.y + owned.height,
+                ]);
+                output.sample_family = region_families[part.region_index];
+            }
             output
         })
         .collect()
@@ -305,6 +337,7 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
     planes: &[ContextPlane],
     role_indices: &[usize],
     source_indices: &[usize],
+    viewport: Rectangle,
 ) -> Option<std::sync::Arc<crate::glass_graph::GroupFilter>> {
     if picture.effects.filter.is_identity() {
         return None;
@@ -321,33 +354,34 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         .reduce(|whole, window| whole.union(&window))?;
     let output_content = picture.content;
     let scale = picture.geometry.texture_scale;
-    let planned = match bounded_group_filter(picture, renderer, source_bounds, output_content) {
-        Ok(planned) => planned,
-        Err(Filtered::Nothing) => {
-            return Some(std::sync::Arc::new(crate::glass_graph::GroupFilter {
-                filter: picture.effects.filter.clone(),
-                source_bounds,
-                output_bounds: Rectangle::new(source_bounds.position(), Size::ZERO),
-                output_content,
-                local_to_run: plane.transform,
-                local_reader: plane.clone(),
-                local_pictures: Vec::new(),
-                output_planes: Vec::new(),
-                parts: Vec::new(),
-            }));
-        }
-        Err(Filtered::PastOneTexture) => {
-            panic!(
-                "the device limit cannot hold one post-C output texel plus its exact \
+    let drawn = plane_composite(plane).warp(plane.warp.map_or(crate::warp::Warp::None, |w| w.warp));
+    let demand = output_demand(&drawn, viewport, source_bounds, scale);
+    let planned =
+        match bounded_group_filter(picture, renderer, source_bounds, output_content, demand) {
+            Ok(planned) => planned,
+            Err(Filtered::Nothing) => {
+                return Some(std::sync::Arc::new(crate::glass_graph::GroupFilter {
+                    filter: picture.effects.filter.clone(),
+                    source_bounds,
+                    output_bounds: Rectangle::new(source_bounds.position(), Size::ZERO),
+                    output_content,
+                    local_to_run: plane.transform,
+                    local_reader: plane.clone(),
+                    local_pictures: Vec::new(),
+                    output_planes: Vec::new(),
+                    parts: Vec::new(),
+                }));
+            }
+            Err(Filtered::PastOneTexture) => {
+                panic!(
+                    "the device limit cannot hold one post-C output texel plus its exact \
                  reconstruction gutter"
-            )
-        }
-        Err(
-            Filtered::Done { .. } | Filtered::Failed | Filtered::Unprepared | Filtered::Refused(_),
-        ) => {
-            panic!("unexpected post-C planning result")
-        }
-    };
+                )
+            }
+            Err(Filtered::Done { .. } | Filtered::Failed | Filtered::Unprepared) => {
+                panic!("unexpected post-C planning result")
+            }
+        };
     let output_bounds = planned.output_bounds;
     let localise = |mut plane: ContextPlane| {
         plane.transform = Matrix3d::IDENTITY;
@@ -453,10 +487,10 @@ pub(super) fn plane_composite(plane: &ContextPlane) -> Composite {
 pub(super) fn plan_backdrops_3d<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
-    _planes: &[ContextPlane],
+    planes: &[ContextPlane],
     ids: &[TextureCacheId],
 ) {
-    for (_index, pane) in backdrop_planes(context, ids) {
+    for (index, pane) in backdrop_planes(context, ids) {
         if Rc::ptr_eq(&pane, context) {
             continue;
         }
@@ -467,7 +501,19 @@ pub(super) fn plan_backdrops_3d<R: SnapshotRenderer>(
             continue;
         };
         if let Some(named) = backdrop.source() {
-            note_reader(&pane, named, renderer);
+            let drawn_to_window = planes
+                .get(index)
+                .and_then(|plane| to_window(renderer, plane.transform.flatten()));
+            let region = DemandRegion::for_node(
+                &pane,
+                &picture,
+                list,
+                backdrop,
+                drawn_to_window,
+                None,
+                renderer,
+            );
+            note_reader(&pane, named, renderer, region);
             continue;
         }
         let Some(path) = backdrop_path(&pane) else {
@@ -671,7 +717,11 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // filter of P followed by another grouped filter.
     let context_run_group = picture.effects.backdrop.is_some() && !root;
     let filtered = !picture.effects.filter.is_identity() && !root && !context_run_group;
-    let (shown, bounds, content) = if filtered && in_tiles {
+    let run_chunks = |renderer: &mut R,
+                      hit: &mut Option<Rectangle>,
+                      corners_cut: &mut bool,
+                      empty: &mut bool,
+                      chunked: &mut Option<Chunks>| {
         match filtered_chunks(
             node,
             &picture,
@@ -681,22 +731,40 @@ pub(super) fn collect<R: SnapshotRenderer>(
             &members,
         ) {
             Ok(chunks) => {
-                hit = Some(content);
-                corners_cut = true;
-                chunked = Some(chunks);
+                *hit = Some(content);
+                *corners_cut = true;
+                *chunked = Some(chunks);
                 note_for_glass(node, renderer, to_plane, &own);
             }
             // Planned, or nothing of it in view.
-            Err(true) => empty = true,
-            // Not representable (logged): its tiles, unfiltered.
+            Err(true) => *empty = true,
+            // Not representable (logged): unfiltered fallback.
             Err(false) => {}
         }
+    };
+    let (shown, bounds, content) = if filtered && in_tiles {
+        run_chunks(
+            renderer,
+            &mut hit,
+            &mut corners_cut,
+            &mut empty,
+            &mut chunked,
+        );
         (shown, bounds, content)
     } else if !filtered || PLANNING.with(Cell::get) {
         (shown, bounds, content)
     } else if node.lifecycle_state.strategy.get() == Strategy::Live {
         // (A filter forces a texture: not reached.)
         let _ = refuse(node, "a filtered plane of a 3D context drawn live");
+        (shown, bounds, content)
+    } else if is_sparse_disconnected(&picture, bounds) {
+        run_chunks(
+            renderer,
+            &mut hit,
+            &mut corners_cut,
+            &mut empty,
+            &mut chunked,
+        );
         (shown, bounds, content)
     } else {
         // The plane's picture is already recorded: nothing to prepare.
@@ -721,25 +789,24 @@ pub(super) fn collect<R: SnapshotRenderer>(
                 empty = true;
                 (shown, bounds, content)
             }
-            Filtered::Failed | Filtered::Unprepared => (shown, bounds, content),
-            Filtered::PastOneTexture => {
-                let _ = refuse(
-                    node,
-                    "a filtered plane of a 3D context whose filter's extent is past a texture (D9)",
+            Filtered::PastOneTexture | Filtered::Unprepared => {
+                run_chunks(
+                    renderer,
+                    &mut hit,
+                    &mut corners_cut,
+                    &mut empty,
+                    &mut chunked,
                 );
                 (shown, bounds, content)
             }
-            Filtered::Refused(why) => {
-                let _ = refuse(node, why);
-                (shown, bounds, content)
-            }
+            Filtered::Failed => (shown, bounds, content),
         }
     };
     let shows_own = shown.id() == own.id();
     // A context's planes are composited by `draw_context`, which notes no
     // placement: what glass over this layer reads, and where it lies, are
     // noted here (else a placement from an earlier, 2D frame would stand).
-    if !tiled && !PLANNING.with(Cell::get) {
+    if !tiled && chunked.is_none() && !PLANNING.with(Cell::get) {
         let _ = renderer.note_flattened(&own, (!shows_own).then_some(&shown));
         renderer.note_placed(&shown, bounds, Transform::from(to_plane));
     }
@@ -1214,13 +1281,23 @@ pub(super) fn collect_hit_planes(
         (picture.geometry.cache_bounds, picture.content)
     };
 
+    let filtered = !picture.effects.filter.is_identity();
     let warp_content = picture.composite.warp_frame(picture.content);
     let mut transform = to_plane;
-    let mut corners = picture.composite.corners;
+    let mut corners = if filtered {
+        iced_core::border::Radius::default()
+    } else {
+        picture.composite.corners
+    };
     let mut shape = <[f32; 4]>::from(corners)
         .iter()
         .any(|r| *r > 0.0)
         .then_some(content);
+    let hit_radii = if filtered {
+        crate::geometry::clamp_radii(content.size(), picture.composite.corners.into())
+    } else {
+        [0.0; 4]
+    };
     let mut warp = None;
     let mut valid_warp = true;
     if warped {
@@ -1272,7 +1349,7 @@ pub(super) fn collect_hit_planes(
             shape,
             warp,
             hit: Some(content),
-            hit_radii: [0.0; 4],
+            hit_radii,
             support: supports.first().map(|(_, support)| *support),
             nested_order: supports.iter().skip(1).copied().collect(),
             block: 0,

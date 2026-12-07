@@ -40,8 +40,9 @@ use super::{
 };
 use crate::color::{ColorSpace, HueMethod, Interpolation, PolarSpace, RectangularSpace, StopColor};
 use crate::structured::{
-    ColorAnimation, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, color_of,
-    components, instant, leaf_space, plan_color, premultiply, timeline,
+    ColorAnimation, ColorPlan, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color,
+    color_of, components, instant, leaf_space, plan_color, plan_settled_color, premultiply,
+    timeline,
 };
 use crate::values::{LengthPercentage, Offset};
 use crate::{Anim, Curve, Motion, MotionKey, Target};
@@ -1023,11 +1024,62 @@ impl Live {
         }
     }
 
+    /// The target's authored stop colours, in stop order.
+    fn authored_colors(&self) -> Vec<StopColor> {
+        self.target
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stop { color, .. } => Some(*color),
+                Item::Hint(_) => None,
+            })
+            .collect()
+    }
+
+    /// Refreshes any settled stop whose [`LeafSpace`] came from an earlier
+    /// transition (e.g. Display-P3 → legacy sRGB leaving Oklab behind) back
+    /// to its authored colour's own space, re-seating its leaves there so a
+    /// subsequent transition behaves identically to a fresh key.
+    fn refresh_settled_stops(&mut self, leaves: &mut Leaves<'_>) {
+        let authored = self.authored_colors();
+        if authored.len() != self.stops.len() {
+            return;
+        }
+        for (stop, color) in self.stops.iter_mut().zip(&authored) {
+            if !stop
+                .color
+                .iter()
+                .all(|&leaf| leaves.rests_at_declaration(leaf))
+            {
+                continue;
+            }
+            let space = leaf_space(self.options.stops, color.is_legacy(), color.is_legacy());
+            if space == stop.space {
+                continue;
+            }
+            let (c, alpha) = components(color, space.space);
+            let values = premultiply(
+                space.space,
+                c.map(|v| v.unwrap_or(0.0)),
+                alpha.unwrap_or(0.0),
+            );
+            if !values.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for (&leaf, value) in stop.color.iter().zip(values) {
+                leaves.reseat(leaf, value, 0.0, value);
+            }
+            stop.space = space;
+            leaves.mutated = true;
+        }
+    }
+
     /// Every leaf it holds (the LP states' included).
     /// Every length's retired expression nodes (coefficient at rest at
     /// exactly 0) go, as a length animated alone prunes them: geometry,
     /// stop positions and hints alike.
     fn prune_expressions(&mut self, leaves: &mut Leaves<'_>) {
+        self.refresh_settled_stops(leaves);
         let prune = |state: &mut LpState, leaves: &mut Leaves<'_>| {
             <LengthPercentage as Structure>::prune(state, leaves);
         };
@@ -1362,6 +1414,44 @@ impl Live {
         }
     }
 
+    /// Plans every stop's colour retarget across `count` stops, refreshing any
+    /// stop that rests on its authored colour in a stale leaf space.
+    fn plan_stop_colors(
+        &self,
+        colors: &[StopColor],
+        count: usize,
+        leaves: &Leaves<'_>,
+    ) -> Option<Vec<ColorPlan>> {
+        let n = self.stops.len();
+        let authored = self.authored_colors();
+        let mut plans = Vec::with_capacity(count);
+        for (k, color) in colors.iter().cycle().take(count).enumerate() {
+            let source = &self.stops[k % n];
+            let settled_authored = (!authored.is_empty()
+                && source
+                    .color
+                    .iter()
+                    .all(|&leaf| leaves.rests_at_declaration(leaf)))
+            .then(|| authored[k % authored.len()]);
+            let plan = if let Some(settled) = settled_authored
+                && source.space
+                    != leaf_space(self.options.stops, settled.is_legacy(), settled.is_legacy())
+            {
+                plan_settled_color(&settled, color, self.options.stops)?
+            } else {
+                plan_color(
+                    &source.color,
+                    source.space,
+                    color,
+                    self.options.stops,
+                    leaves,
+                )?
+            };
+            plans.push(plan);
+        }
+        Some(plans)
+    }
+
     /// Points the leaves at `form` (which corresponds). `false`, nothing
     /// changed, when a repeating pair's common cycle is not representable
     /// ([`cycle`], [`expand`](Self::expand)): the pair then cross-fades.
@@ -1387,22 +1477,9 @@ impl Live {
         } else {
             (form.positions.clone(), form.hints.clone())
         };
-        // Each colour's retarget, against the stop it will be: a copy is
-        // its source's leaves, moving as they do.
-        let mut plans = Vec::with_capacity(count);
-        for (k, color) in form.colors.iter().cycle().take(count).enumerate() {
-            let source = &self.stops[k % n];
-            match plan_color(
-                &source.color,
-                source.space,
-                color,
-                self.options.stops,
-                leaves,
-            ) {
-                Some(plan) => plans.push(plan),
-                None => return false,
-            }
-        }
+        let Some(plans) = self.plan_stop_colors(&form.colors, count, leaves) else {
+            return false;
+        };
         if !self.expand(count, &hint_items, leaves) {
             return false;
         }
@@ -1589,15 +1666,7 @@ impl Live {
         };
         // The target's own stops, when the state's are them (not a
         // materialised common cycle).
-        let authored: Vec<StopColor> = self
-            .target
-            .items()
-            .iter()
-            .filter_map(|item| match item {
-                Item::Stop { color, .. } => Some(*color),
-                Item::Hint(_) => None,
-            })
-            .collect();
+        let authored = self.authored_colors();
         let aligned = authored.len() == self.stops.len();
         let color = |i: usize, stop: &StopColorState| {
             if aligned && at_declaration(&stop.color) {

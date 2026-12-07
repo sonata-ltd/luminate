@@ -113,6 +113,11 @@ pub(crate) struct GroupedGlassFilterPart {
     pub(crate) output_bounds: Rectangle,
     /// The half-open portion of the logical G lattice this window owns.
     pub(crate) owned: Rectangle,
+    /// Bounds of the disconnected output region this window belongs to.
+    pub(crate) region_bounds: Rectangle,
+    /// Disconnected output region index so separate regions keep independent
+    /// sampling families and avoid empty-gap overdraw.
+    pub(crate) region_index: usize,
 }
 
 /// One immutable part of a source-owned snapshot used by
@@ -211,7 +216,7 @@ impl Default for GroupedGlassInput {
 /// The chain runs on the shared kernel of
 /// [`iced_animate::filter`]: a true Gaussian (Filter Effects 1's
 /// `feGaussianBlur`), reduced where it is wide within a measured bound,
-/// identical on both backends (item 4, Q4/Q5).
+/// shared by both backends (item 4, Q4/Q5).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Frost {
@@ -494,6 +499,19 @@ pub trait TextureRenderer: iced_core::Renderer {
     #[must_use]
     fn backend(&self) -> Backend;
 
+    /// The intermediate buffer precision this renderer uses when executing CSS
+    /// filter chains.
+    ///
+    /// Defaults to [`Backend::filter_precision`] for
+    /// [`backend`](Self::backend). Pass the result to
+    /// [`Plan::error_bound_for`](iced_animate::filter::Plan::error_bound_for)
+    /// or [`Plan::meets_budget_for`](iced_animate::filter::Plan::meets_budget_for)
+    /// for the active backend's accuracy guarantee.
+    #[must_use]
+    fn filter_precision(&self) -> iced_animate::filter::IntermediatePrecision {
+        self.backend().filter_precision()
+    }
+
     /// The scale factor this renderer records at.
     ///
     /// After [`begin_frame`](Self::begin_frame) it is that frame's target
@@ -738,14 +756,18 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// Draws `planes` as a 3D context in the current space, clipped to
     /// `clip`. Projected footprints include rounded corners and the near
     /// cut. Hidden back faces and planes without a recorded texture contribute
-    /// nothing. Within the context, planes blend back to front by depth at
-    /// each point, with painting order breaking coplanar ties.
+    /// nothing. Within the context, planes are ordered and blended back to
+    /// front by depth — splitting intersecting planes along their line of
+    /// intersection — with painting order breaking coplanar ties.
     ///
-    /// Each plane is shaded once per device pixel through its inverse map.
-    /// The pixel combines the resulting blends in proportion to the area
-    /// over which each applies, including where intersecting planes change
-    /// order. Both built-in backends estimate these areas for dense overlaps
-    /// of curved edges using 1,024 shared visibility samples per pixel.
+    /// Each fragment is sampled through its plane's inverse map with
+    /// anti-aliased coverage along outer, near-clipped, rounded, and clip
+    /// edges, and seamless complementary binary ownership along internal
+    /// split and tile edges so adjacent pieces neither leave seams nor
+    /// double-blend. Both built-in backends evaluate analytic 1-device-pixel
+    /// edge ramps and canonical top-left split ownership; custom renderer
+    /// backends may use any equivalent coverage technique (such as analytic
+    /// coverage or MSAA) that preserves this observable contract.
     ///
     /// When every plane carries a [`piece`](crate::ContextPlane::piece),
     /// the planes are pieces already ordered: each is drawn cut to its
@@ -1099,6 +1121,22 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         scale_factor: f32,
     ) -> bool;
 
+    /// Like [`snapshot_reduce`](Self::snapshot_reduce), with an optional
+    /// destination clip rectangle (`[x, y, width, height]`) in `target`
+    /// texels so level-zero tile stitching never writes gutter texels past a
+    /// part's owned bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_reduce_clipped(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool;
+
     /// The source snapshots (D19) this renderer's frame boundaries take and
     /// its snapshot reads sample, kept with its texture store (D22).
     fn snapshots(&self) -> &crate::SnapshotStore;
@@ -1109,6 +1147,7 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         source: &TextureCache,
         publisher: Option<crate::effect::Publisher>,
         uses_placement: bool,
+        demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     );
 

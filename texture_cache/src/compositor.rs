@@ -1202,9 +1202,14 @@ mod gpu {
         ];
 
         #[test]
-        fn an_srgb_format_is_taken_first() {
-            assert_eq!(choose_format(&NVIDIA), Some(F::Bgra8UnormSrgb));
-            assert_eq!(choose_format(&INTEL), Some(F::Bgra8UnormSrgb));
+        fn format_matches_gamma_correction() {
+            if iced_graphics::color::GAMMA_CORRECTION {
+                assert_eq!(choose_format(&NVIDIA), Some(F::Bgra8UnormSrgb));
+                assert_eq!(choose_format(&INTEL), Some(F::Bgra8UnormSrgb));
+            } else {
+                assert_eq!(choose_format(&NVIDIA), Some(F::Rgba16Float));
+                assert_eq!(choose_format(&INTEL), Some(F::Rgb10a2Unorm));
+            }
         }
 
         #[test]

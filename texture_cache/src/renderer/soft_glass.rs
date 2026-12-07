@@ -189,6 +189,13 @@ impl TinySkiaRenderer {
                     );
                     let mut read = crate::sampling::WindowRead::new(&plane, to_device, named.size);
                     if let (Some(sampling), Some(current_read)) = (plane.snapshot.clone(), read) {
+                        let device_rect = Rectangle::new(
+                            Point::new(region.x0 as f32, region.y0 as f32),
+                            Size::new(
+                                region.x0.abs_diff(region.x1) as f32,
+                                region.y0.abs_diff(region.y1) as f32,
+                            ),
+                        );
                         let centre = (
                             (region.x0 + region.x1) as f32 * 0.5,
                             (region.y0 + region.y1) as f32 * 0.5,
@@ -200,11 +207,21 @@ impl TinySkiaRenderer {
                             logical,
                         );
                         if level > 0
-                            && let Some(mip) = sampling.pixels.ensure_level(self, level)
+                            && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
+                                &current_read.read,
+                                device_rect,
+                                current_read.domain,
+                                current_read.grid,
+                                sampling.pixels.level_size(level),
+                                crate::snapshot::MIP_WINDOW_HALO,
+                            )
+                            && let Some(mip) =
+                                sampling.pixels.read_mip_window(self, level, mip_rect)
                         {
                             plane.bounds = plane.layer();
                             plane.window = None;
                             plane.sample_grid = None;
+                            plane.mip_window = Some((mip.origin, mip.level_size));
                             plane.cache = mip.cache;
                             read = crate::sampling::WindowRead::new(&plane, to_device, mip.size);
                         }
@@ -431,7 +448,7 @@ impl TinySkiaRenderer {
                     let mut backdrops = Vec::with_capacity(windows.len());
                     for (&window, inputs) in glass.inputs.iter().zip(windows) {
                         let backdrop = soft::picture(window, &|px, py| {
-                            let Some(owner) = crate::sampling::owner(
+                            let Some(owner) = crate::sampling::owner_if_retained(
                                 0,
                                 (i64::from(px), i64::from(py)),
                                 |index| inputs[index].2.sample_family,
@@ -1794,8 +1811,8 @@ impl TinySkiaRenderer {
                 let Some(texture_size) = self.store.texture_size(plane.cache.id()) else {
                     continue;
                 };
-                let Some(read) = crate::sampling::WindowRead::new(plane, to_device, texture_size)
-                    .map(|read| read.read)
+                let Some(current_read) =
+                    crate::sampling::WindowRead::new(plane, to_device, texture_size)
                 else {
                     continue;
                 };
@@ -1810,13 +1827,23 @@ impl TinySkiaRenderer {
                     raster.y + raster.height * 0.5,
                 );
                 let logical = sampling.pixels.level_size(0);
-                let level = crate::snapshot::mip_level_for_read(&read, centre, logical);
+                let level =
+                    crate::snapshot::mip_level_for_read(&current_read.read, centre, logical);
                 if level > 0
-                    && let Some(mip) = sampling.pixels.ensure_level(self, level)
+                    && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
+                        &current_read.read,
+                        raster,
+                        current_read.domain,
+                        current_read.grid,
+                        sampling.pixels.level_size(level),
+                        crate::snapshot::MIP_WINDOW_HALO,
+                    )
+                    && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
                 {
                     plane.bounds = plane.layer();
                     plane.window = None;
                     plane.sample_grid = None;
+                    plane.mip_window = Some((mip.origin, mip.level_size));
                     plane.cache = mip.cache;
                 }
             }

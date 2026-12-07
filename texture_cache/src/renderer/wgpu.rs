@@ -334,8 +334,8 @@ impl WgpuRenderer {
             let Some((_, texture_size)) = self.store.read_view_and_size(plane.cache.id()) else {
                 continue;
             };
-            let Some(read) = crate::sampling::WindowRead::new(plane, to_device, texture_size)
-                .map(|read| read.read)
+            let Some(current_read) =
+                crate::sampling::WindowRead::new(plane, to_device, texture_size)
             else {
                 continue;
             };
@@ -350,13 +350,22 @@ impl WgpuRenderer {
                 raster.y + raster.height * 0.5,
             );
             let logical = sampling.pixels.level_size(0);
-            let level = crate::snapshot::mip_level_for_read(&read, centre, logical);
+            let level = crate::snapshot::mip_level_for_read(&current_read.read, centre, logical);
             if level > 0
-                && let Some(mip) = sampling.pixels.ensure_level(self, level)
+                && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
+                    &current_read.read,
+                    raster,
+                    current_read.domain,
+                    current_read.grid,
+                    sampling.pixels.level_size(level),
+                    crate::snapshot::MIP_WINDOW_HALO,
+                )
+                && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
             {
                 plane.bounds = plane.layer();
                 plane.window = None;
                 plane.sample_grid = None;
+                plane.mip_window = Some((mip.origin, mip.level_size));
                 plane.cache = mip.cache;
             }
         }
@@ -1378,23 +1387,40 @@ impl TextureRenderer for WgpuRenderer {
                     ]
                 });
         if let (Some(sampling), Some(source_read)) = (composite.snapshot.clone(), read) {
+            let device_rect = Rectangle::new(
+                Point::new(device.x + self.core.grid.x, device.y + self.core.grid.y),
+                device.size(),
+            );
             let centre = (
-                device.x + self.core.grid.x + device.width * 0.5,
-                device.y + self.core.grid.y + device.height * 0.5,
+                device_rect.x + device_rect.width * 0.5,
+                device_rect.y + device_rect.height * 0.5,
             );
             let logical = sampling.pixels.level_size(0);
             let level = crate::snapshot::mip_level_for_read(&source_read, centre, logical);
             if level > 0
-                && let Some(mip) = sampling.pixels.ensure_level(self, level)
-                && let Some((mip_view, mip_size)) = self.store.view_and_size(mip.cache.id())
+                && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
+                    &source_read,
+                    device_rect,
+                    (0, 0),
+                    texels,
+                    sampling.pixels.level_size(level),
+                    crate::snapshot::MIP_WINDOW_HALO,
+                )
+                && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
+                && let Some((mip_view, _)) = self.store.view_and_size(mip.cache.id())
             {
                 view = mip_view;
                 read = crate::read::ReadMap::new(
                     placed.to_device,
                     layer,
-                    (mip_size.width as f32, mip_size.height as f32),
+                    (mip.level_size.width as f32, mip.level_size.height as f32),
                 );
-                owned[1] = [0.0, 0.0, mip_size.width as f32, mip_size.height as f32];
+                owned[1] = [
+                    mip.origin.0 as f32,
+                    mip.origin.1 as f32,
+                    mip.level_size.width as f32,
+                    mip.level_size.height as f32,
+                ];
             }
         }
 
@@ -1596,6 +1622,20 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             .snapshot_reduce(source, target, levels, offset, size, scale_factor)
     }
 
+    fn snapshot_reduce_clipped(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
+        self.store
+            .snapshot_reduce_clipped(source, target, levels, offset, size, scale_factor, clip)
+    }
+
     fn draw_grouped_glass(
         &mut self,
         identity: crate::TextureCacheId,
@@ -1778,6 +1818,7 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         source: &TextureCache,
         publisher: Option<crate::effect::Publisher>,
         uses_placement: bool,
+        demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     ) {
         crate::publication::interest(
@@ -1786,6 +1827,7 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             source,
             publisher,
             uses_placement,
+            demand,
             interest,
         );
     }

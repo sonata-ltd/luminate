@@ -6,7 +6,7 @@
 
 use iced_core::{Color, Degrees, Rectangle, Vector};
 
-use super::chain::{Pass, TexelRect};
+use super::chain::{IntermediatePrecision, Pass, TexelRect};
 use super::kernel::{self, Accuracy, Axis};
 use super::matrix::{self, ColorMatrix, FUSION_SLACK, MatrixPass};
 use super::{DropShadow, Filter, FilterKind, FilterList};
@@ -905,7 +905,7 @@ fn matrix_rounding_grows_with_row_magnitudes() {
     let exact = filters.map(|f| ColorMatrix::of(&f).expect("pointwise"));
     let unit = 2f64.powi(-24);
     let old = (5.0 * 3.0 + 4.0) * unit * 3.0;
-    let new = super::chain::matrix_error(matrix.stages(), 0.0, 0.0);
+    let new = super::chain::matrix_error(matrix.stages(), 0.0, 0.0, IntermediatePrecision::Float32);
     let mut rng = Rng::new(0x3c);
     let mut worst = 0.0_f64;
     for _ in 0..4000 {
@@ -1787,6 +1787,69 @@ fn blur_free_high_gain_emits_no_blur_warning_and_extents_match() {
     }
 }
 
+/// Disconnected distant-shadow stages keep their per-stage supports separate
+/// in `Plan::run`: an empty-gap target evaluates zero texels, and a pane or
+/// shadow tile in a multi-pass distant-shadow chain evaluates only the tight
+/// non-empty regions while matching `run_recursive` bit for bit.
+#[test]
+fn distant_shadow_chain_keeps_disconnected_stage_supports_tight() {
+    let source_rect = TexelRect::new(0, 0, 8, 8);
+    let mut input = super::Image::new(source_rect);
+    for y in 0..8 {
+        for x in 0..8 {
+            let a = ((x * 29 + y * 53 + 17) % 255) as f32 / 255.0;
+            input.set(x, y, [0.9 * a, 0.2 * a, 0.1 * a, a]);
+        }
+    }
+    let chain = FilterList::new([
+        shadow(
+            16_384.0,
+            16_384.0,
+            0.0,
+            Color::from_rgba(0.0, 1.0, 0.0, 1.0),
+        ),
+        shadow(
+            -8_192.0,
+            -8_192.0,
+            0.0,
+            Color::from_rgba(0.0, 0.0, 1.0, 0.5),
+        ),
+    ])
+    .plan(1.0);
+
+    // Empty gap: zero evaluated texels!
+    super::run::EVALUATED.with(|e| e.set(0));
+    let gap = chain.run(&input, TexelRect::new(500, 500, 520, 520));
+    assert_eq!(super::run::EVALUATED.with(std::cell::Cell::get), 0);
+    assert!(gap.texels().iter().all(|&t| t == [0.0; 4]));
+
+    // Pane tile: only 8x8 at each stage (64 + 64 = 128 texels), never inflating
+    // across the 8,192-texel empty gap!
+    super::run::EVALUATED.with(|e| e.set(0));
+    let pane = chain.run(&input, source_rect);
+    let evaluated = super::run::EVALUATED.with(std::cell::Cell::get);
+    assert_eq!(evaluated, 128, "evaluated {evaluated} texels for 8x8 pane");
+    assert_eq!(pane, super::run::run_recursive(&chain, &input, source_rect));
+
+    // Distant shadow followed by blur: exact on both pane and shadow tiles.
+    let blurred_shadow = FilterList::new([
+        shadow(192.0, 192.0, 0.0, Color::from_rgba(0.0, 0.8, 0.2, 0.75)),
+        blur(4.0),
+    ])
+    .plan(1.0);
+    for target in [
+        TexelRect::new(0, 0, 8, 8),
+        TexelRect::new(192, 192, 200, 200),
+        TexelRect::new(80, 80, 96, 96),
+    ] {
+        assert_eq!(
+            blurred_shadow.run(&input, target),
+            super::run::run_recursive(&blurred_shadow, &input, target),
+            "target {target:?}"
+        );
+    }
+}
+
 fn bounding(region: &[TexelRect]) -> Option<TexelRect> {
     region
         .iter()
@@ -1800,4 +1863,897 @@ fn bounding(region: &[TexelRect]) -> Option<TexelRect> {
                 a.y1.max(b.y1),
             )
         })
+}
+
+/// IEEE-754 binary16 round-to-nearest-even roundtrip, optionally flushing
+/// subnormals (`|v| < 2⁻¹⁴`) to zero to model FTZ GPU hardware.
+fn round_f16(value: f32, flush_subnormals: bool) -> f32 {
+    if flush_subnormals && value.abs() < 2.0_f32.powi(-14) {
+        return 0.0;
+    }
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff).cast_signed();
+    let frac = bits & 0x007f_ffff;
+    let half = if exp == 255 {
+        if frac == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((frac >> 13) as u16)
+        }
+    } else {
+        let unbiased = exp - 127;
+        if unbiased > 15 {
+            sign | 0x7c00
+        } else if unbiased >= -14 {
+            let h_exp = ((unbiased + 15) as u32) << 10;
+            let h_frac = frac >> 13;
+            let rem = frac & 0x1fff;
+            let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0));
+            sign | ((h_exp + h_frac + round) as u16)
+        } else if unbiased < -25 {
+            sign
+        } else {
+            let mant = frac | 0x0080_0000;
+            let shift = (-14 - unbiased) as u32 + 13;
+            let h_frac = mant >> shift;
+            let mid = 1_u32 << (shift - 1);
+            let rem = mant & ((1_u32 << shift) - 1);
+            let round = u32::from(rem > mid || (rem == mid && (h_frac & 1) != 0));
+            sign | ((h_frac + round) as u16)
+        }
+    };
+    let h_sign = u32::from(half & 0x8000) << 16;
+    let h_exp = u32::from((half >> 10) & 0x1f);
+    let h_frac = u32::from(half & 0x03ff);
+    if h_exp == 0 {
+        if h_frac == 0 {
+            return f32::from_bits(h_sign);
+        }
+        let mut m = h_frac;
+        let mut e = 127_u32 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03ff;
+        f32::from_bits(h_sign | (e << 23) | (m << 13))
+    } else if h_exp == 31 {
+        let f_frac = if h_frac == 0 {
+            0
+        } else {
+            (h_frac << 13) | 0x0040_0000
+        };
+        f32::from_bits(h_sign | 0x7f80_0000 | f_frac)
+    } else {
+        f32::from_bits(h_sign | ((h_exp + 112) << 23) | (h_frac << 13))
+    }
+}
+
+fn round_texel_f16(texel: [f32; 4], flush_subnormals: bool) -> [f32; 4] {
+    texel.map(|c| round_f16(c, flush_subnormals))
+}
+
+/// Issue #8: `brightness(0.625).contrast(200)` on opaque gray `204/255 = 0.8`.
+/// On `Float32` intermediates the result is `0.5` within `error_bound()`; on
+/// `Float16` intermediates `fs_load` rounds `0.8` to `1638/2048 = 0.7998046875`,
+/// giving `0.4755859375` (error `0.0244140625`, > 6 8-bit steps).
+#[test]
+fn high_gain_matrix_float16_bound_captures_half_float_quantisation() {
+    let plan = FilterList::none()
+        .brightness(0.625)
+        .contrast(200.0)
+        .plan(1.0);
+
+    // Float32 bound matches `error_bound()` and meets ERROR_BUDGET.
+    assert_eq!(
+        plan.error_bound_for(IntermediatePrecision::Float32),
+        plan.error_bound()
+    );
+    assert!(plan.meets_budget());
+    assert!(plan.meets_budget_for(IntermediatePrecision::Float32));
+    assert!(
+        (plan.error_bound() - 0.000_265_3).abs() < 1e-5,
+        "unexpected f32 bound: {}",
+        plan.error_bound()
+    );
+
+    // Exact measured half-float GPU error on gray 204/255 = 0.8.
+    let loaded_f16 = round_f16(204.0 / 255.0, false);
+    assert_eq!(loaded_f16, 1638.0 / 2048.0);
+    let [Pass::Matrix(matrix)] = plan.passes() else {
+        panic!("expected a single fused matrix pass: {:?}", plan.passes());
+    };
+    let cpu = matrix.apply([204.0 / 255.0, 204.0 / 255.0, 204.0 / 255.0, 1.0]);
+    let gpu_sim = round_texel_f16(
+        matrix.apply([loaded_f16, loaded_f16, loaded_f16, 1.0]),
+        false,
+    );
+    assert!((f64::from(cpu[0]) - 0.5).abs() < 1e-6, "cpu={cpu:?}");
+    let measured = (f64::from(gpu_sim[0]) - 0.5).abs();
+    assert!(
+        (measured - 0.024_414_062_5).abs() < 1e-9,
+        "measured={measured}"
+    );
+
+    // Float16 bound strictly bounds the measured error and honestly rejects
+    // `ERROR_BUDGET`.
+    let f16_bound = plan.error_bound_for(IntermediatePrecision::Float16);
+    assert!(
+        f16_bound >= measured,
+        "Float16 bound {f16_bound} must cover measured GPU error {measured}"
+    );
+    assert!(!plan.meets_budget_for(IntermediatePrecision::Float16));
+
+    // Identity / default plans match and meet budget on both precisions.
+    let identity = FilterList::none().plan(1.0);
+    assert_eq!(super::Plan::default(), identity);
+    assert!(identity.meets_budget_for(IntermediatePrecision::Float32));
+    assert!(identity.meets_budget_for(IntermediatePrecision::Float16));
+    assert!(
+        identity.error_bound_for(IntermediatePrecision::Float16)
+            > identity.error_bound_for(IntermediatePrecision::Float32)
+    );
+}
+
+/// Simulates the `wgpu` `Rgba16Float` / `R16Float` pipeline (`effect/gpu.rs`
+/// and `shader/effect.wgsl`) on a small finite image over `0..w` × `0..h`:
+/// half-float quantisation at `fs_load` and after every intermediate write
+/// (matrix, halving, sequential taps, analytic B-spline reconstruction,
+/// sequential line mean, R16 shadow blur, and shadow merge).
+#[allow(clippy::too_many_lines)]
+fn simulate_gpu_f16(
+    plan: &super::Plan,
+    input: &super::Image,
+    output: TexelRect,
+    mirrored: bool,
+    flush_subnormals: bool,
+) -> super::Image {
+    let quant = |v: f32| round_f16(v, flush_subnormals);
+    let quant4 = |texel: [f32; 4]| round_texel_f16(texel, flush_subnormals);
+    let to_i64 = |index: usize| i64::try_from(index).unwrap();
+
+    // `fs_load` writes decoded working values into Rgba16Float.
+    let mut current = super::Image::new(input.rect());
+    for y in input.rect().y0..input.rect().y1 {
+        for x in input.rect().x0..input.rect().x1 {
+            current.set(x, y, quant4(input.at(x, y)));
+        }
+    }
+
+    let blur_axis_rgba = |src: &super::Image,
+                          along: u32,
+                          axis: &Axis,
+                          out: TexelRect,
+                          clamp: bool|
+     -> super::Image {
+        let get = |img: &super::Image, x: i64, y: i64| -> [f32; 4] { img.at(x, y) };
+        let finish = |texel: [f32; 4]| {
+            let clamped = if clamp {
+                texel.map(|c| c.clamp(0.0, 1.0))
+            } else {
+                texel
+            };
+            quant4(clamped)
+        };
+        let bounds = src.rect();
+        if mirrored {
+            let len = if along == 0 {
+                bounds.x1 - bounds.x0
+            } else {
+                bounds.y1 - bounds.y0
+            };
+            if axis.mirrored_mean(len.unsigned_abs()) {
+                let mut dst = super::Image::new(bounds);
+                let inv_len = (1.0 / len as f64) as f32;
+                if along == 0 {
+                    for y in bounds.y0..bounds.y1 {
+                        let mut sum = [0.0_f32; 4];
+                        for x in bounds.x0..bounds.x1 {
+                            let texel = get(src, x, y);
+                            for ch in 0..4 {
+                                sum[ch] += texel[ch];
+                            }
+                        }
+                        let val = finish(sum.map(|s| s * inv_len));
+                        for x in bounds.x0..bounds.x1 {
+                            dst.set(x, y, val);
+                        }
+                    }
+                } else {
+                    for x in bounds.x0..bounds.x1 {
+                        let mut sum = [0.0_f32; 4];
+                        for y in bounds.y0..bounds.y1 {
+                            let texel = get(src, x, y);
+                            for ch in 0..4 {
+                                sum[ch] += texel[ch];
+                            }
+                        }
+                        let val = finish(sum.map(|s| s * inv_len));
+                        for y in bounds.y0..bounds.y1 {
+                            dst.set(x, y, val);
+                        }
+                    }
+                }
+                return dst;
+            }
+        }
+
+        let mirror_idx = |pos: i64, lo: i64, hi: i64| -> i64 {
+            let span = hi - lo;
+            let rem = (pos - lo).rem_euclid(2 * span);
+            if rem < span {
+                lo + rem
+            } else {
+                lo + 2 * span - 1 - rem
+            }
+        };
+        let sample_src = |img: &super::Image, x: i64, y: i64| -> [f32; 4] {
+            if mirrored {
+                let rect = img.rect();
+                let sx = if along == 0 {
+                    mirror_idx(x, rect.x0, rect.x1)
+                } else {
+                    x
+                };
+                let sy = if along == 1 {
+                    mirror_idx(y, rect.y0, rect.y1)
+                } else {
+                    y
+                };
+                img.at(sx, sy)
+            } else {
+                img.at(x, y)
+            }
+        };
+
+        let taps = axis.taps();
+        if axis.halvings() == 0 {
+            let mut dst = super::Image::new(out);
+            for y in out.y0..out.y1 {
+                for x in out.x0..out.x1 {
+                    let mut sum = [0.0_f32; 4];
+                    for (tap_idx, &weight) in taps.weights().iter().enumerate() {
+                        let off = taps.first() + to_i64(tap_idx);
+                        let texel = if along == 0 {
+                            sample_src(src, x + off, y)
+                        } else {
+                            sample_src(src, x, y + off)
+                        };
+                        for ch in 0..4 {
+                            sum[ch] += weight * texel[ch];
+                        }
+                    }
+                    dst.set(x, y, finish(sum));
+                }
+            }
+            return dst;
+        }
+
+        // Reduced axis: halvings -> taps -> analytic B-spline reconstruction.
+        let span = |rect: TexelRect| {
+            if along == 0 {
+                (rect.x0, rect.x1)
+            } else {
+                (rect.y0, rect.y1)
+            }
+        };
+        let with = |rect: TexelRect, lo: i64, hi: i64| {
+            if along == 0 {
+                TexelRect::new(lo, rect.y0, hi, rect.y1)
+            } else {
+                TexelRect::new(rect.x0, lo, rect.x1, hi)
+            }
+        };
+        let mut level = src.clone();
+        let (mut start, mut end) = span(level.rect());
+        let mut periodic = false;
+        let mut period = end - start;
+        for step in 0..axis.halvings() {
+            let (next_lo, next_hi, next_period) = if mirrored {
+                let next_p = if step == 0 {
+                    period
+                } else if period % 2 == 0 {
+                    period / 2
+                } else {
+                    period
+                };
+                (0, next_p, next_p)
+            } else {
+                let last = end - 1;
+                let lo = (start - 2).div_euclid(2) + i64::from((start - 2).rem_euclid(2) != 0);
+                let hi = (last + 1).div_euclid(2) + 1;
+                (lo, hi, 0)
+            };
+            let rect = with(level.rect(), next_lo, next_hi);
+            let mut next = super::Image::new(rect);
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let idx = if along == 0 { x } else { y };
+                    let mut sum = [0.0_f32; 4];
+                    for (tap_idx, &weight) in kernel::HALVING.iter().enumerate() {
+                        let s_idx = 2 * idx - 1 + to_i64(tap_idx);
+                        let resolved = if !mirrored {
+                            s_idx
+                        } else if !periodic {
+                            mirror_idx(s_idx, start, end)
+                        } else {
+                            s_idx.rem_euclid(period)
+                        };
+                        let texel = if along == 0 {
+                            level.at(resolved, y)
+                        } else {
+                            level.at(x, resolved)
+                        };
+                        for ch in 0..4 {
+                            sum[ch] += weight * texel[ch];
+                        }
+                    }
+                    next.set(x, y, quant4(sum));
+                }
+            }
+            level = next;
+            start = next_lo;
+            end = next_hi;
+            if mirrored {
+                periodic = true;
+                period = next_period;
+            }
+        }
+        let (out_lo, out_hi) = span(out);
+        let (m_lo, _) = axis.reconstruction(out_lo).expect("reduced");
+        let (m_hi, _) = axis.reconstruction(out_hi - 1).expect("reduced");
+        let b_rect = with(level.rect(), m_lo, m_hi + 4);
+        let mut blurred = super::Image::new(b_rect);
+        for y in b_rect.y0..b_rect.y1 {
+            for x in b_rect.x0..b_rect.x1 {
+                let idx = if along == 0 { x } else { y };
+                let mut sum = [0.0_f32; 4];
+                for (tap_idx, &weight) in taps.weights().iter().enumerate() {
+                    let raw = idx + taps.first() + to_i64(tap_idx);
+                    let s_idx = if mirrored {
+                        raw.rem_euclid(period)
+                    } else {
+                        raw
+                    };
+                    let texel = if along == 0 {
+                        level.at(s_idx, y)
+                    } else {
+                        level.at(x, s_idx)
+                    };
+                    for ch in 0..4 {
+                        sum[ch] += weight * texel[ch];
+                    }
+                }
+                blurred.set(x, y, quant4(sum));
+            }
+        }
+        let mut dst = super::Image::new(out);
+        for y in out.y0..out.y1 {
+            for x in out.x0..out.x1 {
+                let idx = if along == 0 { x } else { y };
+                let (base, weights) = axis.reconstruction(idx).expect("reduced");
+                let mut sum = [0.0_f32; 4];
+                for (tap_idx, &weight) in weights.iter().enumerate() {
+                    let texel = if along == 0 {
+                        blurred.at(base + to_i64(tap_idx), y)
+                    } else {
+                        blurred.at(x, base + to_i64(tap_idx))
+                    };
+                    for ch in 0..4 {
+                        sum[ch] += weight * texel[ch];
+                    }
+                }
+                dst.set(x, y, finish(sum));
+            }
+        }
+        dst
+    };
+
+    let blur_axis_r16 = |src: &super::AlphaImage,
+                         along: u32,
+                         axis: &Axis,
+                         out: TexelRect,
+                         clamp: bool|
+     -> super::AlphaImage {
+        let finish = |val: f32| quant(if clamp { val.clamp(0.0, 1.0) } else { val });
+        let taps = axis.taps();
+        if axis.halvings() == 0 {
+            let mut dst = super::AlphaImage::new(out);
+            for y in out.y0..out.y1 {
+                for x in out.x0..out.x1 {
+                    let mut sum = 0.0_f32;
+                    for (tap_idx, &weight) in taps.weights().iter().enumerate() {
+                        let off = taps.first() + to_i64(tap_idx);
+                        let sample = if along == 0 {
+                            src.at(x + off, y)
+                        } else {
+                            src.at(x, y + off)
+                        };
+                        sum += weight * sample;
+                    }
+                    dst.set(x, y, finish(sum));
+                }
+            }
+            return dst;
+        }
+        let span = |rect: TexelRect| {
+            if along == 0 {
+                (rect.x0, rect.x1)
+            } else {
+                (rect.y0, rect.y1)
+            }
+        };
+        let with = |rect: TexelRect, lo: i64, hi: i64| {
+            if along == 0 {
+                TexelRect::new(lo, rect.y0, hi, rect.y1)
+            } else {
+                TexelRect::new(rect.x0, lo, rect.x1, hi)
+            }
+        };
+        let mut level = src.clone();
+        let (mut start, mut end) = span(level.rect());
+        for _ in 0..axis.halvings() {
+            let last = end - 1;
+            let lo = (start - 2).div_euclid(2) + i64::from((start - 2).rem_euclid(2) != 0);
+            let hi = (last + 1).div_euclid(2) + 1;
+            let rect = with(level.rect(), lo, hi);
+            let mut next = super::AlphaImage::new(rect);
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let idx = if along == 0 { x } else { y };
+                    let mut sum = 0.0_f32;
+                    for (tap_idx, &weight) in kernel::HALVING.iter().enumerate() {
+                        let sample = if along == 0 {
+                            level.at(2 * idx - 1 + to_i64(tap_idx), y)
+                        } else {
+                            level.at(x, 2 * idx - 1 + to_i64(tap_idx))
+                        };
+                        sum += weight * sample;
+                    }
+                    next.set(x, y, quant(sum));
+                }
+            }
+            level = next;
+            start = lo;
+            end = hi;
+        }
+        let (out_lo, out_hi) = span(out);
+        let (m_lo, _) = axis.reconstruction(out_lo).expect("reduced");
+        let (m_hi, _) = axis.reconstruction(out_hi - 1).expect("reduced");
+        let b_rect = with(level.rect(), m_lo, m_hi + 4);
+        let mut blurred = super::AlphaImage::new(b_rect);
+        for y in b_rect.y0..b_rect.y1 {
+            for x in b_rect.x0..b_rect.x1 {
+                let idx = if along == 0 { x } else { y };
+                let mut sum = 0.0_f32;
+                for (tap_idx, &weight) in taps.weights().iter().enumerate() {
+                    let sample = if along == 0 {
+                        level.at(idx + taps.first() + to_i64(tap_idx), y)
+                    } else {
+                        level.at(x, idx + taps.first() + to_i64(tap_idx))
+                    };
+                    sum += weight * sample;
+                }
+                blurred.set(x, y, quant(sum));
+            }
+        }
+        let mut dst = super::AlphaImage::new(out);
+        for y in out.y0..out.y1 {
+            for x in out.x0..out.x1 {
+                let idx = if along == 0 { x } else { y };
+                let (base, weights) = axis.reconstruction(idx).expect("reduced");
+                let mut sum = 0.0_f32;
+                for (tap_idx, &weight) in weights.iter().enumerate() {
+                    let sample = if along == 0 {
+                        blurred.at(base + to_i64(tap_idx), y)
+                    } else {
+                        blurred.at(x, base + to_i64(tap_idx))
+                    };
+                    sum += weight * sample;
+                }
+                dst.set(x, y, finish(sum));
+            }
+        }
+        dst
+    };
+
+    let stage_rects = if mirrored {
+        vec![input.rect(); plan.passes().len() + 1]
+    } else {
+        let mut rects = Vec::with_capacity(plan.passes().len() + 1);
+        rects.push(input.rect());
+        for pass_idx in 1..=plan.passes().len() {
+            let ext = bounding(&plan.extent_after(pass_idx, &[input.rect()]))
+                .unwrap_or(TexelRect::new(0, 0, 0, 0));
+            rects.push(TexelRect::new(
+                ext.x0.max(output.x0 - 40),
+                ext.y0.max(output.y0 - 40),
+                ext.x1.min(output.x1 + 40),
+                ext.y1.min(output.y1 + 40),
+            ));
+        }
+        let last = rects.len() - 1;
+        rects[last] = output;
+        rects
+    };
+
+    for (pass_idx, pass) in plan.passes().iter().enumerate() {
+        let rect = stage_rects[pass_idx + 1];
+        current = match pass {
+            Pass::Matrix(matrix) => {
+                let mut out = super::Image::new(rect);
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        out.set(x, y, quant4(matrix.apply(current.at(x, y))));
+                    }
+                }
+                out
+            }
+            Pass::Blur(blur) => {
+                let src_rect = current.rect();
+                let h_rect = if mirrored {
+                    src_rect
+                } else {
+                    TexelRect::new(rect.x0, src_rect.y0, rect.x1, src_rect.y1)
+                };
+                let horiz = blur_axis_rgba(&current, 0, blur.x(), h_rect, false);
+                blur_axis_rgba(&horiz, 1, blur.y(), rect, true)
+            }
+            Pass::Shadow(shadow) => {
+                let alpha = super::AlphaImage::from_alpha(&current);
+                let src_rect = alpha.rect();
+                let h_rect = TexelRect::new(rect.x0, src_rect.y0, rect.x1, src_rect.y1);
+                let horiz = blur_axis_r16(&alpha, 0, shadow.x(), h_rect, false);
+                let blurred = blur_axis_r16(&horiz, 1, shadow.y(), rect, true);
+                let mut out = super::Image::new(rect);
+                let col = shadow.color();
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        let content = current.at(x, y);
+                        let sh = blurred.at(x, y);
+                        let merged = std::array::from_fn(|ch| {
+                            (content[ch] + col[ch] * (sh * (1.0 - content[3]))).clamp(0.0, 1.0)
+                        });
+                        out.set(x, y, quant4(merged));
+                    }
+                }
+                out
+            }
+        };
+    }
+
+    let mut out = super::Image::new(output);
+    for y in output.y0..output.y1 {
+        for x in output.x0..output.x1 {
+            out.set(x, y, current.at(x, y));
+        }
+    }
+    out
+}
+
+/// Exact `f64` reference evaluator for finite test images (untruncated
+/// box-texel Gaussian via `kernel::weight`, unclamped intermediates only where
+/// CSS does not clamp, clamped after every filter function).
+#[allow(clippy::too_many_lines)]
+fn run_exact_f64(
+    filters: &[Filter],
+    input: &super::Image,
+    output: TexelRect,
+    mirrored: bool,
+) -> Vec<[f64; 4]> {
+    let rect = if mirrored {
+        input.rect()
+    } else {
+        TexelRect::new(
+            input.rect().x0.min(output.x0) - 32,
+            input.rect().y0.min(output.y0) - 32,
+            input.rect().x1.max(output.x1) + 32,
+            input.rect().y1.max(output.y1) + 32,
+        )
+    };
+    let w = usize::try_from(rect.x1 - rect.x0).unwrap();
+    let h = usize::try_from(rect.y1 - rect.y0).unwrap();
+    let idx = |x: i64, y: i64| -> usize {
+        usize::try_from(y - rect.y0).unwrap() * w + usize::try_from(x - rect.x0).unwrap()
+    };
+    let mut cur = vec![[0.0_f64; 4]; w * h];
+    for y in input.rect().y0..input.rect().y1 {
+        for x in input.rect().x0..input.rect().x1 {
+            cur[idx(x, y)] = input.at(x, y).map(f64::from);
+        }
+    }
+
+    let blur_f64 =
+        |src: &[[f64; 4]], sigma: f64, dx: f64, dy: f64, mirror: bool| -> Vec<[f64; 4]> {
+            let mut horiz = vec![[0.0_f64; 4]; w * h];
+            let reach = if sigma > 0.0 {
+                (10.0 * sigma + 4.0).ceil() as i64
+            } else {
+                2
+            };
+            let mirror_i = |i: i64, lo: i64, hi: i64| -> i64 {
+                let n = hi - lo;
+                let m = (i - lo).rem_euclid(2 * n);
+                if m < n { lo + m } else { lo + 2 * n - 1 - m }
+            };
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let mut sum = [0.0_f64; 4];
+                    if mirror && sigma >= 200.0 {
+                        let n = (rect.x1 - rect.x0) as f64;
+                        for sx in rect.x0..rect.x1 {
+                            let p = src[idx(sx, y)];
+                            for c in 0..4 {
+                                sum[c] += p[c] / n;
+                            }
+                        }
+                    } else {
+                        let centre = (x as f64 - dx).round() as i64;
+                        for sx in (centre - reach)..=(centre + reach) {
+                            let weight = kernel::weight(sigma, sx as f64 - (x as f64 - dx));
+                            if weight == 0.0 {
+                                continue;
+                            }
+                            let p = if mirror {
+                                src[idx(mirror_i(sx, rect.x0, rect.x1), y)]
+                            } else if sx >= rect.x0 && sx < rect.x1 {
+                                src[idx(sx, y)]
+                            } else {
+                                [0.0; 4]
+                            };
+                            for c in 0..4 {
+                                sum[c] += weight * p[c];
+                            }
+                        }
+                    }
+                    horiz[idx(x, y)] = sum;
+                }
+            }
+            let mut out = vec![[0.0_f64; 4]; w * h];
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let mut sum = [0.0_f64; 4];
+                    if mirror && sigma >= 200.0 {
+                        let n = (rect.y1 - rect.y0) as f64;
+                        for sy in rect.y0..rect.y1 {
+                            let p = horiz[idx(x, sy)];
+                            for c in 0..4 {
+                                sum[c] += p[c] / n;
+                            }
+                        }
+                    } else {
+                        let centre = (y as f64 - dy).round() as i64;
+                        for sy in (centre - reach)..=(centre + reach) {
+                            let weight = kernel::weight(sigma, sy as f64 - (y as f64 - dy));
+                            if weight == 0.0 {
+                                continue;
+                            }
+                            let p = if mirror {
+                                horiz[idx(x, mirror_i(sy, rect.y0, rect.y1))]
+                            } else if sy >= rect.y0 && sy < rect.y1 {
+                                horiz[idx(x, sy)]
+                            } else {
+                                [0.0; 4]
+                            };
+                            for c in 0..4 {
+                                sum[c] += weight * p[c];
+                            }
+                        }
+                    }
+                    out[idx(x, y)] = sum.map(|v| v.clamp(0.0, 1.0));
+                }
+            }
+            out
+        };
+
+    for filter in filters {
+        if filter.is_identity() {
+            continue;
+        }
+        cur = match filter {
+            Filter::Blur(len) => blur_f64(&cur, f64::from(len.to_px()), 0.0, 0.0, mirrored),
+            Filter::DropShadow(sh) => {
+                let off = sh.offset();
+                let blurred = blur_f64(
+                    &cur,
+                    f64::from(sh.blur().to_px()),
+                    f64::from(off.x),
+                    f64::from(off.y),
+                    false,
+                );
+                let col = sh.color();
+                let premul = [
+                    f64::from(col.r) * f64::from(col.a),
+                    f64::from(col.g) * f64::from(col.a),
+                    f64::from(col.b) * f64::from(col.a),
+                    f64::from(col.a),
+                ];
+                cur.iter()
+                    .zip(&blurred)
+                    .map(|(p, b)| {
+                        std::array::from_fn(|c| {
+                            (p[c] + premul[c] * b[3] * (1.0 - p[3])).clamp(0.0, 1.0)
+                        })
+                    })
+                    .collect()
+            }
+            pointwise => {
+                let m = ColorMatrix::of(pointwise).expect("pointwise");
+                cur.iter()
+                    .map(|p| {
+                        let a = p[3].clamp(0.0, 1.0);
+                        let unpremul = if a > 0.0 {
+                            [
+                                (p[0] / a).clamp(0.0, 1.0),
+                                (p[1] / a).clamp(0.0, 1.0),
+                                (p[2] / a).clamp(0.0, 1.0),
+                                a,
+                            ]
+                        } else {
+                            [0.0; 4]
+                        };
+                        let next = m.apply(unpremul).map(|v| v.clamp(0.0, 1.0));
+                        [
+                            next[0] * next[3],
+                            next[1] * next[3],
+                            next[2] * next[3],
+                            next[3],
+                        ]
+                    })
+                    .collect()
+            }
+        };
+    }
+
+    let out_w = usize::try_from(output.x1 - output.x0).unwrap();
+    let out_h = usize::try_from(output.y1 - output.y0).unwrap();
+    let mut out = Vec::with_capacity(out_w * out_h);
+    for y in output.y0..output.y1 {
+        for x in output.x0..output.x1 {
+            out.push(cur[idx(x, y)]);
+        }
+    }
+    out
+}
+
+/// Issue #8: Across matrix, blur (unreduced, reduced, mirrored, mean), shadow,
+/// and multi-pass chains, `Plan::error_bound_for(IntermediatePrecision::Float16)`
+/// strictly bounds simulated half-float GPU execution against exact `f64`
+/// reference values (under both IEEE-754 subnormals and flush-to-zero).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn float16_bound_holds_across_simulated_f16_chains() {
+    let rect = TexelRect::new(0, 0, 12, 10);
+    let mut input = super::Image::new(rect);
+    let mut rng = Rng::new(0xF16_0008);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            if x == 0 && y == 0 {
+                // Exact reproducer pixel: opaque 204/255 = 0.8.
+                input.set(x, y, [204.0 / 255.0, 204.0 / 255.0, 204.0 / 255.0, 1.0]);
+            } else if x == 1 && y == 0 {
+                // Near-subnormal pixel to stress FTZ.
+                input.set(x, y, [3e-5, 5e-5, 1e-5, 1.0 / 255.0]);
+            } else {
+                let a = (rng.below(255) as f32 + 1.0) / 255.0;
+                let r = (rng.below(256) as f32 / 255.0) * a;
+                let g = (rng.below(256) as f32 / 255.0) * a;
+                let b = (rng.below(256) as f32 / 255.0) * a;
+                input.set(x, y, [r, g, b, a]);
+            }
+        }
+    }
+
+    let cases: [(&str, Vec<Filter>, bool); 14] = [
+        (
+            "brightness 0.625, contrast 200",
+            vec![Filter::Brightness(0.625), Filter::Contrast(200.0)],
+            false,
+        ),
+        (
+            "contrast 10 x3",
+            vec![
+                Filter::Contrast(10.0),
+                Filter::Contrast(10.0),
+                Filter::Contrast(10.0),
+            ],
+            false,
+        ),
+        (
+            "hue-rotate 90, saturate 3",
+            vec![Filter::HueRotate(Degrees(90.0)), Filter::Saturate(3.0)],
+            false,
+        ),
+        (
+            "sepia 1, brightness 0.5",
+            vec![Filter::Sepia(1.0), Filter::Brightness(0.5)],
+            false,
+        ),
+        (
+            "invert 1, opacity 0.5",
+            vec![Filter::Invert(1.0), Filter::Opacity(0.5)],
+            false,
+        ),
+        ("blur 1.5 (unreduced)", vec![blur(1.5)], false),
+        ("blur 7.0 (reduced 1)", vec![blur(7.0)], false),
+        ("blur 15.0 (reduced 2)", vec![blur(15.0)], false),
+        ("mirrored blur 2.5", vec![blur(2.5)], true),
+        ("mirrored blur 8.0 (reduced)", vec![blur(8.0)], true),
+        ("mirrored blur 300.0 (mean)", vec![blur(300.0)], true),
+        (
+            "shadow sharp",
+            vec![shadow(2.5, -1.5, 0.0, Color::from_rgba(0.1, 0.2, 0.9, 0.7))],
+            false,
+        ),
+        (
+            "shadow blurred + contrast",
+            vec![
+                shadow(3.0, 2.0, 6.5, Color::from_rgba(0.8, 0.1, 0.2, 0.6)),
+                Filter::Contrast(4.0),
+            ],
+            false,
+        ),
+        (
+            "multi-pass blur + shadow + matrix",
+            vec![
+                Filter::Brightness(0.8),
+                blur(2.0),
+                shadow(-2.0, 1.0, 2.5, Color::from_rgba(0.0, 0.5, 1.0, 0.8)),
+                Filter::Saturate(2.5),
+            ],
+            false,
+        ),
+    ];
+
+    for (name, filters, mirrored) in cases {
+        let plan = FilterList::new(filters.clone()).plan(1.0);
+        let f32_bound = plan.error_bound_for(IntermediatePrecision::Float32);
+        let f16_bound = plan.error_bound_for(IntermediatePrecision::Float16);
+        assert_eq!(f32_bound, plan.error_bound(), "{name}");
+        assert!(
+            f16_bound >= f32_bound,
+            "{name}: Float16 bound {f16_bound} < Float32 bound {f32_bound}"
+        );
+        assert_eq!(
+            plan.meets_budget_for(IntermediatePrecision::Float16),
+            f16_bound <= super::chain::ERROR_BUDGET,
+            "{name}"
+        );
+
+        let output = if mirrored {
+            rect
+        } else {
+            TexelRect::new(-4, -4, 16, 14)
+        };
+        let exact = run_exact_f64(&filters, &input, output, mirrored);
+
+        for flush in [false, true] {
+            let sim = simulate_gpu_f16(&plan, &input, output, mirrored, flush);
+            let mut worst = 0.0_f64;
+            let mut i = 0;
+            for y in output.y0..output.y1 {
+                for x in output.x0..output.x1 {
+                    let got = sim.at(x, y);
+                    let want = exact[i];
+                    i += 1;
+                    for c in 0..4 {
+                        worst = worst.max((f64::from(got[c]) - want[c]).abs());
+                    }
+                }
+            }
+            assert!(
+                worst <= f16_bound,
+                "{name} (flush={flush}): measured f16 error {worst:e} ({:.4} steps) > Float16 bound {f16_bound:e} ({:.4} steps)",
+                worst * 255.0,
+                f16_bound * 255.0
+            );
+        }
+    }
+
+    // Extreme blur + gain keeps a finite Float16 bound that rejects budget.
+    let extreme = FilterList::new([blur(1e20), Filter::Brightness(1000.0)]).plan(1.0);
+    let extreme_f16 = extreme.error_bound_for(IntermediatePrecision::Float16);
+    assert!(extreme_f16.is_finite(), "extreme_f16={extreme_f16}");
+    assert!(!extreme.meets_budget_for(IntermediatePrecision::Float16));
 }

@@ -634,3 +634,86 @@ fn filter_motion_has_zero_dependency_on_gradient() {
         "filter/motion.rs must not import from crate::gradient"
     );
 }
+
+/// Round 3 Issue #17: a settled `Filter::DropShadow` must not retain a stale
+/// `LeafSpace` (`legacy = false`) from an earlier `ColorAnimation::In(...)`
+/// transition. Once settled at legacy red, retargeting to legacy blue under
+/// `ColorAnimation::Default` must blend in gamma-encoded sRGB (`g == 0.0`),
+/// NOT Oklab (`g ≈ 0.326`) — both before and after `prune` runs.
+#[test]
+fn settled_drop_shadow_does_not_leak_earlier_color_space_into_default_transition() {
+    use crate::color::RectangularSpace;
+
+    let red = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.0, 0.0))]);
+    let green = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.0, 1.0, 0.0))]);
+    let blue = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.0, 0.0, 1.0))]);
+
+    let earlier_spaces = [
+        ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
+        ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Srgb)),
+        ColorAnimation::In(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Shorter)),
+    ];
+
+    for earlier in earlier_spaces {
+        // Case 1: settle under `earlier`, then retarget immediately to blue under Default.
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let k = key!();
+        let opts_in = FilterAnimation {
+            shadow_colors: earlier,
+            ..FilterAnimation::default()
+        };
+        let opts_default = FilterAnimation::default();
+
+        let _ = m.to_with(k, linear(100), green.clone(), opts_in.clone());
+        let _ = m.to_with(k, linear(100), red.clone(), opts_in);
+        let _ = clock.run_until_settled();
+
+        // Retarget red -> blue under `ColorAnimation::Default` over 1000ms.
+        let handle = m.to_with(k, linear(1000), blue.clone(), opts_default);
+        let _ = clock.run(31); // ~500ms -> midpoint
+        let Filter::DropShadow(mid) = handle.get().filters()[0] else {
+            panic!("expected drop-shadow");
+        };
+        assert!(
+            mid.color().g < 1e-5,
+            "{earlier:?} leaked into Default sRGB blend: midpoint color = {:?}",
+            mid.color()
+        );
+        assert!(
+            (mid.color().r - 0.5).abs() < 0.05 && (mid.color().b - 0.5).abs() < 0.05,
+            "{earlier:?}: unexpected midpoint = {:?}",
+            mid.color()
+        );
+        let _ = clock.run_until_settled();
+        assert_eq!(handle.get(), blue);
+    }
+
+    // Case 2: mid-flight switch from Oklab to Default, settle (so `Live::prune`
+    // refreshes the settled shadow's `LeafSpace`), then retarget to blue under Default.
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let opts_oklab = FilterAnimation {
+        shadow_colors: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
+        ..FilterAnimation::default()
+    };
+    let opts_default = FilterAnimation::default();
+
+    let _ = m.to_with(k, linear(200), green, opts_oklab.clone());
+    let _ = m.to_with(k, linear(200), blue.clone(), opts_oklab);
+    let _ = clock.run(4); // mid-flight in Oklab (`legacy = false`)
+    let _ = m.to_with(k, linear(100), red, opts_default.clone());
+    let _ = clock.run_until_settled(); // `Live::prune` runs on settle
+
+    let handle = m.to_with(k, linear(1000), blue, opts_default);
+    let _ = clock.run(31); // ~500ms
+    let Filter::DropShadow(mid) = handle.get().filters()[0] else {
+        panic!("expected drop-shadow");
+    };
+    assert!(
+        mid.color().g < 1e-5,
+        "after prune, Default blend must be gamma-encoded sRGB (g == 0), got {:?}",
+        mid.color()
+    );
+}

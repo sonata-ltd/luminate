@@ -331,14 +331,28 @@ pub(super) fn grouped_glass_elements(
         let mut output = final_composite.clone();
         output.opacity = 1.0;
         output.corners = iced_core::border::Radius::default();
-        let multipart = filter.parts.len() > 1;
+        let warped = output.warp.is_live();
+        let shared_multipart = filter.parts.len() > 1;
         let output_bounds = filter
             .parts
             .iter()
             .map(|part| part.output_bounds)
             .reduce(|whole, part| whole.union(&part))
             .unwrap_or(filter.output_bounds);
-        let output_family = crate::sampling::fresh_family();
+        let shared_family = crate::sampling::fresh_family();
+        let region_count = filter
+            .parts
+            .iter()
+            .map(|part| part.region_index)
+            .max()
+            .map_or(0, |max| max + 1);
+        let mut region_counts = vec![0usize; region_count];
+        for part in &filter.parts {
+            region_counts[part.region_index] += 1;
+        }
+        let region_families: Vec<u64> = (0..region_count)
+            .map(|_| crate::sampling::fresh_family())
+            .collect();
         let mut output_planes = Vec::with_capacity(filter.parts.len());
         let mut parts = Vec::with_capacity(filter.parts.len());
         for part in &filter.parts {
@@ -358,22 +372,36 @@ pub(super) fn grouped_glass_elements(
             let Some(mut plane) = planes.pop() else {
                 continue;
             };
-            // G's semantic coverage is the complete filter output support,
-            // not the original C/P content box. Restricting it to C makes a
-            // valid spill sample transparent even though the retained G
-            // bytes and allocation are correct.
-            plane.content = output_bounds;
-            plane.shape = Some(output_bounds);
-            plane.window = multipart.then_some((output_bounds, part.job.scale()));
             plane.sample_grid = None;
-            plane.sample_owned = multipart.then_some([
-                part.owned.x,
-                part.owned.y,
-                part.owned.x + part.owned.width,
-                part.owned.y + part.owned.height,
-            ]);
             plane.sample_only = false;
-            plane.sample_family = output_family;
+            if warped {
+                // Live genie warps index into one unified warp layer.
+                plane.content = output_bounds;
+                plane.shape = Some(output_bounds);
+                plane.window = shared_multipart.then_some((output_bounds, part.job.scale()));
+                plane.sample_owned = shared_multipart.then_some([
+                    part.owned.x,
+                    part.owned.y,
+                    part.owned.x + part.owned.width,
+                    part.owned.y + part.owned.height,
+                ]);
+                plane.sample_family = shared_family;
+            } else {
+                // Each disconnected output region keeps its own tight coverage
+                // and sampling family so empty transparent gaps between source
+                // and distant shadows never overdraw or share a giant box.
+                let region_multipart = region_counts[part.region_index] > 1;
+                plane.content = part.owned;
+                plane.shape = Some(part.region_bounds);
+                plane.window = region_multipart.then_some((part.region_bounds, part.job.scale()));
+                plane.sample_owned = region_multipart.then_some([
+                    part.owned.x,
+                    part.owned.y,
+                    part.owned.x + part.owned.width,
+                    part.owned.y + part.owned.height,
+                ]);
+                plane.sample_family = region_families[part.region_index];
+            }
             parts.push(crate::glass_graph::GroupFilterPart {
                 job: part.job.clone(),
                 source_bounds: part.source_bounds,

@@ -39,7 +39,9 @@ mod motion_tests;
 #[cfg(test)]
 mod tests;
 
-pub use chain::{GaussianPass, MatrixPass, Pass, Plan, ShadowPass, TexelRect};
+pub use chain::{
+    GaussianPass, IntermediatePrecision, MatrixPass, Pass, Plan, ShadowPass, TexelRect,
+};
 pub use kernel::{Accuracy, Axis, Taps};
 pub use matrix::ColorMatrix;
 pub use motion::FilterAnimation;

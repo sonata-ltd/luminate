@@ -15,8 +15,8 @@ use crate::record::SnapshotRenderer;
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 use super::{
-    Held, Node, NodeId, Part, Previous, SNAPSHOT_GUTTER, Snapshot, context_extent, demand_snapshot,
-    glass, in_own_pixels,
+    DemandRegion, Held, Node, NodeId, Part, Previous, SNAPSHOT_GUTTER, Snapshot, context_extent,
+    demand_snapshot, glass, in_own_pixels, parts_cover_demand,
 };
 
 /// The snapshots of one renderer texture store and the state of its frame
@@ -145,7 +145,7 @@ impl SnapshotStore {
             .store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(super) fn window_scale(&self) -> f32 {
+    pub(crate) fn window_scale(&self) -> f32 {
         f32::from_bits(self.window_scale.load(std::sync::atomic::Ordering::Relaxed))
     }
 
@@ -306,6 +306,7 @@ pub(super) struct Reader {
     pub(super) store: std::sync::Weak<std::sync::Mutex<Registry>>,
     pub(super) source: TextureCacheId,
     pub(super) feedback: bool,
+    pub(super) last_demand: DemandRegion,
 }
 
 /// One named source read shared by `Backdrop::of` and `Frosted` (D19/D20).
@@ -316,6 +317,7 @@ pub(crate) struct SourceRead {
     pub(super) source: TextureCache,
     pub(super) publisher: Option<crate::effect::Publisher>,
     pub(super) mapping: crate::effect::SourceMapping,
+    pub(super) demand: DemandRegion,
 }
 
 /// Planning evidence from the nearest Cached layout, independent of whether
@@ -404,7 +406,13 @@ impl SourceRead {
             source,
             publisher,
             mapping,
+            demand: DemandRegion::Whole,
         }
+    }
+
+    pub(crate) fn with_demand(mut self, demand: DemandRegion) -> Self {
+        self.demand = demand;
+        self
     }
 
     pub(super) fn register_interest<R: SnapshotRenderer>(
@@ -442,6 +450,7 @@ impl SourceRead {
             &self.source,
             self.publisher,
             uses_placement,
+            self.demand,
             &mut instance.interest,
         );
         true
@@ -526,7 +535,7 @@ impl SourceRead {
                 (textures, pixels)
             } else if transfer.store == renderer.frames_of() {
                 let Some((textures, local, version, pixels)) =
-                    demand_snapshot(renderer, &self.source)
+                    demand_snapshot(renderer, &self.source, None)
                 else {
                     instance.binding = None;
                     return None;
@@ -932,6 +941,19 @@ pub(crate) struct SnapshotVersion {
 }
 
 impl SourceSnapshot {
+    /// Whether this snapshot's captured parts already cover `demand`.
+    pub(crate) fn covers_demand(&self, demand: DemandRegion) -> bool {
+        parts_cover_demand(
+            &self.held.parts,
+            self.held.extent,
+            self.held.layout_origin,
+            self.held.to_root,
+            self.held.window_scale,
+            self.held.scale,
+            demand,
+        )
+    }
+
     /// Retains every immutable snapshot part for one logical Frosted read.
     /// The concrete backend resolves the current recording target when it
     /// enqueues the graph operation; allocation identities are never used as

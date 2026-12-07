@@ -166,9 +166,9 @@ impl From<TransformOrigin> for crate::Anim<TransformOrigin> {
 /// Interpolation follows CSS Transforms 2 §14: functions of one name blend
 /// numerically; functions sharing a primitive (`translate*`, `scale*`,
 /// `rotate*`) blend through it — the 2D primitive when both are 2D, the 3D
-/// one otherwise; `matrix`, `matrix3d` and `perspective` blend as matrices,
-/// as does a `rotate3d` pair about two different axes with both angles
-/// non-zero.
+/// one otherwise; matching pairs of `matrix()`, `matrix3d()`, or
+/// `perspective()` blend as matrices, as does a `rotate3d` pair about two
+/// different axes with both angles non-zero.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TransformFunction {
@@ -399,13 +399,6 @@ impl TransformFunction {
         })
     }
 
-    fn is_matrix(&self) -> bool {
-        matches!(
-            self,
-            Self::Matrix(_) | Self::Matrix3d(_) | Self::Perspective(_)
-        )
-    }
-
     /// How the pair interpolates the CSS way (Transforms 1 §9, §10;
     /// Transforms 2 §14), and the function `t` of the way when it does so
     /// as one.
@@ -438,7 +431,9 @@ impl TransformFunction {
         };
 
         Pairing::Function(match (self, to) {
-            _ if self.is_matrix() && to.is_matrix() => return Pairing::Matrices,
+            (Self::Matrix(_), Self::Matrix(_))
+            | (Self::Matrix3d(_), Self::Matrix3d(_))
+            | (Self::Perspective(_), Self::Perspective(_)) => return Pairing::Matrices,
             (Self::TranslateX(a), Self::TranslateX(b)) => Self::TranslateX(mix(a, b)),
             (Self::TranslateY(a), Self::TranslateY(b)) => Self::TranslateY(mix(a, b)),
             (Self::TranslateZ(a), Self::TranslateZ(b)) => Self::TranslateZ(depth(*a, *b)),
@@ -685,12 +680,22 @@ mod tests {
         // skewX and skew share no primitive in CSS Transforms 1.
         let skew_both = TransformFunction::Skew(Radians(1.0), Radians(0.0));
         assert_eq!(skew.pair(&skew_both, 0.5), Pairing::Mismatch);
-        // Matrices, matrix3d and perspective pair as matrices.
+        // `matrix()`, `matrix3d()`, and `perspective()` each pair only with
+        // the same function name (Transforms 1 §10, Transforms 2 §14).
         let matrix = TransformFunction::Matrix(Affine::IDENTITY);
-        assert_eq!(matrix.pair(&matrix, 0.5), Pairing::Matrices);
-        let perspective = TransformFunction::Perspective(Some(Length::px(400.0)));
         let matrix3d = TransformFunction::Matrix3d(Matrix3d::IDENTITY);
-        assert_eq!(perspective.pair(&matrix3d, 0.5), Pairing::Matrices);
+        let perspective = TransformFunction::Perspective(Some(Length::px(400.0)));
+        let no_perspective = TransformFunction::Perspective(None);
+        assert_eq!(matrix.pair(&matrix, 0.5), Pairing::Matrices);
+        assert_eq!(matrix3d.pair(&matrix3d, 0.5), Pairing::Matrices);
+        assert_eq!(matrix.pair(&matrix3d, 0.5), Pairing::Mismatch);
+        assert_eq!(matrix3d.pair(&matrix, 0.5), Pairing::Mismatch);
+        assert_eq!(perspective.pair(&perspective, 0.5), Pairing::Matrices);
+        assert_eq!(perspective.pair(&no_perspective, 0.5), Pairing::Matrices);
+        assert_eq!(perspective.pair(&matrix, 0.5), Pairing::Mismatch);
+        assert_eq!(perspective.pair(&matrix3d, 0.5), Pairing::Mismatch);
+        assert_eq!(matrix.pair(&perspective, 0.5), Pairing::Mismatch);
+        assert_eq!(matrix3d.pair(&perspective, 0.5), Pairing::Mismatch);
     }
 
     /// CSS Transforms 2 §14's own example: translateX(100px) to

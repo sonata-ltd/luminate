@@ -1234,10 +1234,25 @@ pub(crate) fn has_spatial_pass(plan: &iced_animate::filter::Plan) -> bool {
         .any(|pass| !matches!(pass, Pass::Matrix(_)))
 }
 
+/// Pairwise non-empty intersections of two region lists.
+fn intersect_regions(a: &[TexelRect], b: &[TexelRect]) -> Vec<TexelRect> {
+    let mut out = Vec::new();
+    for &ra in a {
+        for &rb in b {
+            let hit = intersect(ra, rb);
+            if !hit.is_empty() {
+                out.push(hit);
+            }
+        }
+    }
+    out
+}
+
 /// Each pass's domain for a plan drawing `target` from input within `source`:
 /// index `i` is what pass `i` reads (the last, what the plan draws), cut to
-/// where its input can be non-zero. Uses `Plan::stage_extents` for O(n) domain
-/// computation.
+/// where its input can be non-zero. Uses `Plan::stage_extents` without
+/// collapsing disconnected regions prematurely so empty gaps between source
+/// and distant shadows never inflate intermediate domains.
 fn domains(
     plan: &iced_animate::filter::Plan,
     source: TexelRect,
@@ -1251,20 +1266,20 @@ fn domains(
         }
         return vec![mirror; n + 1];
     }
-    let supports: Vec<TexelRect> = plan
-        .stage_extents(&[source])
+    let supports = plan.stage_extents(&[source]);
+    let mut needed_sets: Vec<Vec<TexelRect>> = vec![Vec::new(); n + 1];
+    needed_sets[n] = intersect_regions(&[target], &supports[n]);
+    for i in (0..n).rev() {
+        if needed_sets[i + 1].is_empty() {
+            continue;
+        }
+        let inputs = plan.pass_input_for(i, &needed_sets[i + 1]);
+        needed_sets[i] = intersect_regions(&inputs, &supports[i]);
+    }
+    needed_sets
         .into_iter()
         .map(|stage| bounds(&stage))
-        .collect();
-    let mut needed = vec![TexelRect::new(0, 0, 0, 0); n + 1];
-    needed[n] = intersect(target, supports[n]);
-    for i in (0..n).rev() {
-        needed[i] = intersect(
-            bounds(&plan.pass_input_for(i, &[needed[i + 1]])),
-            supports[i],
-        );
-    }
-    needed
+        .collect()
 }
 
 impl Run<'_> {
@@ -1310,8 +1325,12 @@ impl Run<'_> {
                     let blurred =
                         self.separable_r16(current.clone(), true, shadow.x(), shadow.y(), rect);
                     let out = self.tex(rect, INTERMEDIATE);
-                    if let (Some(r1), Some(r2)) = (rel(rect, current.rect), rel(rect, blurred.rect))
-                    {
+                    if let Some(r2) = rel(rect, blurred.rect) {
+                        let r1 = if current.rect.is_empty() {
+                            [i32::MAX / 2; 2]
+                        } else {
+                            rel(rect, current.rect).unwrap_or([i32::MAX / 2; 2])
+                        };
                         self.draw(
                             PASS_SHADOW,
                             &out,
@@ -1389,7 +1408,10 @@ impl Run<'_> {
 
 /// Output texel -> input texel offset between two index rectangles.
 fn rel(out: TexelRect, input: TexelRect) -> Option<[i32; 2]> {
-    Some([offset(out.x0 - input.x0)?, offset(out.y0 - input.y0)?])
+    Some([
+        offset(out.x0.checked_sub(input.x0)?)?,
+        offset(out.y0.checked_sub(input.y0)?)?,
+    ])
 }
 
 #[cfg(test)]

@@ -202,15 +202,29 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
     }
 
     /// Text matched against the query for an option. Defaults to its `Display`.
+    ///
+    /// Without an explicit [`options_revision`](Self::options_revision), search
+    /// keys are refreshed whenever the widget is rebuilt so option and callback
+    /// changes take effect immediately. Supply [`options_revision`](Self::options_revision)
+    /// to cache and reuse computed keys across rebuilds until the revision changes.
     #[must_use]
     pub fn search_key(mut self, key: impl Fn(&'a T) -> String + 'a) -> Self {
         self.search_key = Some(Box::new(key));
         self
     }
 
-    /// Revision counter for the options slice, so in-place mutations while the
-    /// menu is open invalidate the cached search matchers. Replacing the slice
-    /// or changing its length invalidates the cache automatically.
+    /// Revision counter covering both the options slice and any custom
+    /// [`search_key`](Self::search_key) mapping, enabling cached search
+    /// matchers to be reused across rebuilds until the revision changes.
+    ///
+    /// Without an explicit revision, search keys are refreshed on rebuild so
+    /// stale matches cannot arise from slice address reuse, in-place option
+    /// mutations, or updated [`search_key`](Self::search_key) callbacks.
+    /// Callers with large option lists should pass an `options_revision` and
+    /// bump it whenever the options or search-key mapping change so computed
+    /// keys are cached across rebuilds. Replacing the slice at a different
+    /// address or changing its length still invalidates the cache
+    /// automatically.
     #[must_use]
     pub fn options_revision(mut self, revision: u64) -> Self {
         self.options_revision = Some(revision);
@@ -654,6 +668,7 @@ where
             }),
             menu: None,
             indices: None,
+            keys_fresh: false,
         })
     }
 }

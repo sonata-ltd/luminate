@@ -1505,3 +1505,98 @@ fn named_gpu_work() -> (u64, u64, u64) {
         iced_texture_cache::testing::named_gpu_filter_stores(),
     )
 }
+
+/// Issue #2 on WGPU: distant drop shadow on a backdrop-filtered pane keeps
+/// disconnected regions separate, respects viewport demand, avoids empty-gap
+/// GPU passes/intermediates, and renders Scenarios A, B, and C cleanly.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_distant_drop_shadow_respects_demand_and_avoids_empty_gap() {
+    use iced::Vector;
+    use iced_animate::filter::DropShadow;
+    use iced_animate::values::Length;
+
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.0);
+        }
+    }
+    let previous = iced_texture_cache::testing::simulated_max_texture_size();
+    let _restore = RestoreLimit(previous);
+
+    let green = Color::from_rgb8(0, 255, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+
+    // Scenario A: 8×8 pane in 32×32 viewport with (192, 192) shadow & 64-px cap.
+    let scene_a = || {
+        stack![
+            shape().width(32.0).height(32.0).fill(blue),
+            layer(shape().width(8.0).height(8.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    let expected_a = Harness::new(Size::new(32.0, 32.0)).frame(scene_a());
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let before_a = iced_texture_cache::testing::planned_group_filter_parts();
+    let actual_a = Harness::new(Size::new(32.0, 32.0)).frame(scene_a());
+    let planned_a = iced_texture_cache::testing::planned_group_filter_parts() - before_a;
+    assert_eq!(planned_a, 1, "GPU scenario A must plan 1 tile");
+    assert_eq!(actual_a, expected_a, "GPU scenario A pixels");
+
+    // Scenario B: 220×220 viewport where both pane and distant shadow are visible.
+    let scene_b = || {
+        stack![
+            shape().width(220.0).height(220.0).fill(blue),
+            layer(shape().width(8.0).height(8.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    iced_texture_cache::testing::simulate_max_texture_size(None);
+    let expected_b = Harness::new(Size::new(220.0, 220.0)).frame(scene_b());
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let before_b = iced_texture_cache::testing::planned_group_filter_parts();
+    let actual_b = Harness::new(Size::new(220.0, 220.0)).frame(scene_b());
+    let planned_b = iced_texture_cache::testing::planned_group_filter_parts() - before_b;
+    assert_eq!(planned_b, 2, "GPU scenario B must plan 2 tiles");
+    assert_eq!(actual_b, expected_b, "GPU scenario B pixels");
+    assert_eq!(pixel(&actual_b, 220, 100, 100), [0, 0, 255, 255]);
+    assert!(
+        pixel(&actual_b, 220, 196, 196)[1] > 100,
+        "GPU scenario B must render the distant green shadow at (196, 196), got {:?}",
+        pixel(&actual_b, 220, 196, 196)
+    );
+
+    // Scenario C: extreme diagonal offset (16_384, 16_384) on 32×32 pane.
+    let scene_c = || {
+        stack![
+            shape().width(64.0).height(64.0).fill(blue),
+            layer(shape().width(32.0).height(32.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(16_384.0, 16_384.0), green)
+                        .with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    let before_c = iced_texture_cache::testing::planned_group_filter_parts();
+    let actual_c = Harness::new(Size::new(64.0, 64.0)).frame(scene_c());
+    let planned_c = iced_texture_cache::testing::planned_group_filter_parts() - before_c;
+    assert_eq!(planned_c, 1, "GPU scenario C must plan 1 tile");
+    assert_eq!(pixel(&actual_c, 64, 48, 48), [0, 0, 255, 255]);
+    assert_ne!(pixel(&actual_c, 64, 16, 16), [0, 0, 255, 255]);
+}

@@ -1,10 +1,13 @@
 //! Gradient-specific `<length-percentage>` helpers: shared CSS fix-up prefix
 //! maxima, symbolic stop ordering, and cycle-expansion motion transfer.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::structured::{Leaf, Leaves, Reader};
-use crate::values::length_percentage::{Node, NodeState, Operator, State as LpState, max_nan, mix};
+use crate::values::length_percentage::{
+    Node, NodeState, Operator, State as LpState, StateRef, max_nan, mix,
+};
 use crate::values::{LengthPercentage, Offset};
 
 /// Cached per-prefix properties of [`PrefixValues`] up to and including an
@@ -12,6 +15,7 @@ use crate::values::{LengthPercentage, Offset};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PrefixSummary {
     pub(crate) finite: bool,
+    pub(crate) has_nan: bool,
     pub(crate) has_px: bool,
     pub(crate) has_pct: bool,
     pub(crate) node_count: usize,
@@ -43,6 +47,7 @@ impl PrefixValues {
     fn new(operands: Vec<LengthPercentage>, bound: bool) -> Arc<Self> {
         let mut summary = PrefixSummary {
             finite: true,
+            has_nan: false,
             has_px: false,
             has_pct: false,
             node_count: 0,
@@ -53,6 +58,7 @@ impl PrefixValues {
             .map(|value| {
                 let (px, pct) = value.parts();
                 summary.finite &= value.is_finite();
+                summary.has_nan |= value.has_nan();
                 summary.has_px |= px;
                 summary.has_pct |= pct;
                 summary.node_count = summary.node_count.saturating_add(value.node_count());
@@ -133,12 +139,16 @@ impl PartialEq for Prefix {
         if self.index != other.index {
             return false;
         }
-        if Arc::ptr_eq(&self.values, &other.values)
-            && self
-                .values
-                .summary(self.index)
-                .is_some_and(|summary| summary.finite)
-        {
+        let (Some(sa), Some(sb)) = (
+            self.values.summary(self.index),
+            other.values.summary(other.index),
+        ) else {
+            return false;
+        };
+        if sa.has_nan || sb.has_nan {
+            return false;
+        }
+        if Arc::ptr_eq(&self.values, &other.values) {
             return true;
         }
         let (Some(a), Some(b)) = (
@@ -171,24 +181,57 @@ pub(super) fn small_position(value: &LengthPercentage) -> bool {
 /// its comparisons can be decided symbolically. Used only to order gradient
 /// stops: the authored operands themselves still animate.
 pub(super) fn ordering_offset(value: &LengthPercentage) -> Option<Offset> {
+    if value.depth() <= 1 {
+        ordering_offset_inner(value, &mut None)
+    } else {
+        ordering_offset_inner(value, &mut Some(HashMap::new()))
+    }
+}
+
+fn ordering_offset_inner(
+    value: &LengthPercentage,
+    memo: &mut Option<HashMap<usize, Option<Offset>>>,
+) -> Option<Offset> {
     if let Some(offset) = value.as_offset() {
         return offset.is_finite().then_some(offset);
     }
-    let (affine, terms) = value.split();
-    let [(1.0, node)] = terms else { return None };
-    if affine != Offset::ZERO {
-        return None;
+    if let Some(id) = value.dag_id()
+        && let Some(cache) = memo.as_ref()
+        && let Some(&cached) = cache.get(&id)
+    {
+        return cached;
     }
-    let max = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_ge() { a } else { b });
-    let min = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_le() { a } else { b });
-    let mut operands = node.children().iter().map(ordering_offset);
-    let first = operands.next()??;
-    match node {
-        Node::Prefix(_) => None,
-        Node::Min(_) => operands.try_fold(first, |a, b| min(a, b?)),
-        Node::Max(_) => operands.try_fold(first, |a, b| max(a, b?)),
-        Node::Clamp(_) => max(first, min(operands.next()??, operands.next()??)?),
+    let result = (|| {
+        let (affine, terms) = value.split();
+        let [(1.0, node)] = terms else { return None };
+        if affine != Offset::ZERO {
+            return None;
+        }
+        let max = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_ge() { a } else { b });
+        let min = |a: Offset, b| Some(if a.cmp_on_line(b)?.is_le() { a } else { b });
+        let children = node.children();
+        let first = ordering_offset_inner(children.first()?, memo)?;
+        match node {
+            Node::Prefix(_) => None,
+            Node::Min(_) => children[1..].iter().try_fold(first, |a, child| {
+                min(a, ordering_offset_inner(child, memo)?)
+            }),
+            Node::Max(_) => children[1..].iter().try_fold(first, |a, child| {
+                max(a, ordering_offset_inner(child, memo)?)
+            }),
+            Node::Clamp(_) => {
+                let mid = ordering_offset_inner(children.get(1)?, memo)?;
+                let high = ordering_offset_inner(children.get(2)?, memo)?;
+                max(first, min(mid, high)?)
+            }
+        }
+    })();
+    if let Some(id) = value.dag_id()
+        && let Some(cache) = memo.as_mut()
+    {
+        let _ = cache.insert(id, result);
     }
+    result
 }
 
 /// Replaces the gradient's generated prefix operand table on `value`.
@@ -216,14 +259,14 @@ pub(super) fn map_prefixes(
     }
     updated.map_or_else(
         || value.clone(),
-        |terms| LengthPercentage::from_parts(affine, terms),
+        |terms| LengthPercentage::from_parts_unchecked(affine, terms),
     )
 }
 
 /// Highest operand index referenced from `bank` in `state`, if any.
 pub(super) fn last_prefix_operand(state: &LpState, bank: &Arc<PrefixValues>) -> Option<usize> {
     state
-        .nodes
+        .root_nodes()
         .iter()
         .filter_map(|node| match &node.operator {
             Operator::Prefix(p) if Arc::ptr_eq(&p.values, bank) => Some(p.index),
@@ -258,8 +301,9 @@ pub(super) fn copy_motion(
     first: &LpState,
     last: &LpState,
 ) -> bool {
-    let period = Moving::of(last, leaves).combine(1.0, &Moving::of(first, leaves), -1.0);
-    let shifted = Moving::of(source, leaves).combine(1.0, &period, turns);
+    let period =
+        Moving::of(last.as_ref(), leaves).combine(1.0, &Moving::of(first.as_ref(), leaves), -1.0);
+    let shifted = Moving::of(source.as_ref(), leaves).combine(1.0, &period, turns);
     shifted.apply(copy, leaves)
 }
 
@@ -274,8 +318,8 @@ pub(super) fn mean_motion(
     mid: &LpState,
     leaves: &mut Leaves<'_>,
 ) -> bool {
-    let a = Moving::of(a, leaves);
-    let b = Moving::of(b, leaves);
+    let a = Moving::of(a.as_ref(), leaves);
+    let b = Moving::of(b.as_ref(), leaves);
     a.combine(0.5, &b, 0.5).apply(mid, leaves)
 }
 
@@ -296,30 +340,37 @@ impl Reader for Now<'_, '_> {
     }
 }
 
+/// Reference to a [`NodeState`] inside a specific [`LpState`].
+#[derive(Debug, Clone, Copy)]
+struct NodeSource<'a> {
+    owner: StateRef<'a>,
+    node: &'a NodeState,
+}
+
 /// A length's value with its motion, in [`LengthPercentage`]'s canonical
 /// shape: what `combine` does to values, done to `(value, velocity)` pairs,
 /// so a state made from the combined value can be given the combined
 /// motion leaf by leaf.
 #[derive(Debug, Clone)]
-struct Moving {
+struct Moving<'a> {
     /// Pixels and fraction, each `(value, velocity)`.
     px: (f32, f32),
     fraction: (f32, f32),
-    terms: Vec<MovingTerm>,
+    terms: Vec<MovingTerm<'a>>,
 }
 
 #[derive(Debug, Clone)]
-struct MovingTerm {
+struct MovingTerm<'a> {
     /// The node's value (what `combine` compares).
     node: Node,
     /// Its weight and the weight's velocity.
     weight: (f32, f32),
     /// The operand states it came from, each with the weight it brought:
     /// a merged node's operands move as their weighted mean.
-    sources: Vec<(f32, NodeState)>,
+    sources: Vec<(f32, NodeSource<'a>)>,
 }
 
-impl Moving {
+impl<'a> Moving<'a> {
     fn zero() -> Self {
         Self {
             px: (0.0, 0.0),
@@ -328,21 +379,29 @@ impl Moving {
         }
     }
 
-    fn of(state: &LpState, leaves: &Leaves<'_>) -> Self {
+    fn of(state: StateRef<'a>, leaves: &Leaves<'_>) -> Self {
         let pair = |leaf| (leaves.value(leaf), leaves.velocity(leaf));
-        let reader = Now(leaves);
-        let terms = state
-            .nodes
-            .iter()
-            .map(|node| MovingTerm {
-                node: node.read_node(&reader),
-                weight: pair(node.coefficient),
-                sources: vec![(leaves.value(node.coefficient), node.clone())],
-            })
-            .collect();
+        let nodes = state.nodes();
+        let terms = if nodes.is_empty() {
+            Vec::new()
+        } else {
+            let reader = Now(leaves);
+            let mut read = state.read_dag(&reader);
+            nodes
+                .iter()
+                .map(|node| MovingTerm {
+                    node: read.read_node(node),
+                    weight: pair(node.coefficient),
+                    sources: vec![(
+                        leaves.value(node.coefficient),
+                        NodeSource { owner: state, node },
+                    )],
+                })
+                .collect()
+        };
         Self {
-            px: pair(state.px),
-            fraction: pair(state.fraction),
+            px: pair(state.px()),
+            fraction: pair(state.fraction()),
             terms,
         }
     }
@@ -351,12 +410,12 @@ impl Moving {
     /// `f64`, rounded once, so the value's nodes and these match).
     fn combine(&self, a: f32, other: &Self, b: f32) -> Self {
         let pair = |x: (f32, f32), y: (f32, f32)| (mix(x.0, a, y.0, b), mix(x.1, a, y.1, b));
-        let mut terms: Vec<(MovingTerm, [f64; 2])> = Vec::new();
-        let mut add = |k: f32, term: &MovingTerm| {
+        let mut terms: Vec<(MovingTerm<'a>, [f64; 2])> = Vec::new();
+        let mut add = |k: f32, term: &MovingTerm<'a>| {
             let k = f64::from(k);
             let scaled = |w: f32| (f64::from(w) * k) as f32;
             let weight = [f64::from(term.weight.0) * k, f64::from(term.weight.1) * k];
-            let sources = term.sources.iter().map(|(w, s)| (scaled(*w), s.clone()));
+            let sources = term.sources.iter().map(|&(w, s)| (scaled(w), s));
             if let Some((existing, sum)) = terms
                 .iter_mut()
                 .find(|(t, _)| t.node.same_for_combine(&term.node))
@@ -404,7 +463,8 @@ impl Moving {
     /// number), nothing is reseated and `false` is returned.
     fn apply(&self, state: &LpState, leaves: &mut Leaves<'_>) -> bool {
         let mut plan = Vec::new();
-        self.plan(state, leaves, &mut plan);
+        let mut visited = vec![false; state.entry_count()];
+        self.plan(state.as_ref(), leaves, &mut plan, &mut visited);
         if !plan.iter().all(|(_, velocity)| velocity.is_finite()) {
             return false;
         }
@@ -416,28 +476,44 @@ impl Moving {
     }
 
     /// The velocity each leaf of `state` takes, into `out`.
-    fn plan(&self, state: &LpState, leaves: &Leaves<'_>, out: &mut Vec<(Leaf, f32)>) {
-        out.push((state.px, self.px.1));
-        out.push((state.fraction, self.fraction.1));
-        if state.nodes.len() != self.terms.len() {
+    fn plan(
+        &self,
+        state: StateRef<'_>,
+        leaves: &Leaves<'_>,
+        out: &mut Vec<(Leaf, f32)>,
+        visited: &mut [bool],
+    ) {
+        if let Some(idx) = state.entry_index() {
+            if visited[idx as usize] {
+                return;
+            }
+            visited[idx as usize] = true;
+        }
+        out.push((state.px(), self.px.1));
+        out.push((state.fraction(), self.fraction.1));
+        let nodes = state.nodes();
+        if nodes.len() != self.terms.len() {
             return;
         }
-        for (node, term) in state.nodes.iter().zip(&self.terms) {
+        for (node, term) in nodes.iter().zip(&self.terms) {
             out.push((node.coefficient, term.weight.1));
             let total: f64 = term.sources.iter().map(|(w, _)| f64::from(*w)).sum();
-            for (o, operand) in node.operands.iter().enumerate() {
+            for (o, &operand_idx) in state.operands(node).iter().enumerate() {
+                if visited[operand_idx as usize] {
+                    continue;
+                }
                 let mut mean = Moving::zero();
                 let mut first = true;
-                for (w, source) in &term.sources {
+                for &(w, source) in &term.sources {
                     let share = if total == 0.0 {
                         1.0 / term.sources.len() as f32
                     } else {
-                        (f64::from(*w) / total) as f32
+                        (f64::from(w) / total) as f32
                     };
-                    let Some(theirs) = source.operands.get(o) else {
+                    let Some(&their_idx) = source.owner.operands(source.node).get(o) else {
                         continue;
                     };
-                    let moving = Moving::of(theirs, leaves);
+                    let moving = Moving::of(source.owner.operand(their_idx), leaves);
                     mean = if first {
                         first = false;
                         Moving::zero().combine(0.0, &moving, share)
@@ -445,7 +521,7 @@ impl Moving {
                         mean.combine(1.0, &moving, share)
                     };
                 }
-                mean.plan(operand, leaves, out);
+                mean.plan(state.operand(operand_idx), leaves, out, visited);
             }
         }
     }

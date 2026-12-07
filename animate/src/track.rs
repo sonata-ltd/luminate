@@ -208,6 +208,7 @@ impl Phase {
 
 /// Solver state. The curve that produced it is stored alongside, so the two
 /// can never disagree.
+#[derive(Clone)]
 enum Solver {
     Spring {
         params: SpringParams,
@@ -261,6 +262,7 @@ impl Solver {
     }
 }
 
+#[derive(Clone)]
 struct State {
     solver: Solver,
     delay: Duration,
@@ -328,6 +330,37 @@ fn saturating_add(a: f32, b: f32) -> f32 {
     saturate(f64::from(a) + f64::from(b))
 }
 
+/// Evaluates an eased run at `progress ∈ [0, 1]`, applying CSS's reversed-time
+/// and `before`-flag rules (Web Animations §4.8.4 & §4.9.1) and replacing any
+/// non-finite component with `fallback`.
+fn ease_at(
+    timing: &crate::timing::TimingFunction,
+    from: &[f32],
+    to: &[f32],
+    progress: f32,
+    reversed: bool,
+    fallback: &[f32],
+) -> Slots {
+    let mut out = Slots::from_slice(fallback);
+    if reversed {
+        let eased = timing.value(1.0 - progress, true);
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = lerp(to[i], from[i], eased);
+        }
+    } else {
+        let eased = timing.value(progress, false);
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = lerp(from[i], to[i], eased);
+        }
+    }
+    // An easing that returns `NaN` holds the fallback value, as a non-finite
+    // target does (round 7, decision 1: intended, see `CurveKind::Ease`); an
+    // infinite one saturates in `lerp`, or between equal ends is `0·∞`, `NaN`,
+    // and held.
+    let _ = sanitise(&mut out, fallback);
+    out
+}
+
 /// Advances the run in progress by `dt`: the new value, whether the run is
 /// over, and the time the frame ran past its end — always zero for a
 /// spring, whose end is a tolerance rather than an instant.
@@ -364,25 +397,7 @@ fn solve(state: &mut State, dt: f32, current: &[f32]) -> (Slots, bool, f32) {
 
             let total = duration.as_secs_f32().max(f32::EPSILON);
             let progress = (*elapsed / total).clamp(0.0, 1.0);
-            // Backwards is reversed time (Web Animations §4.8.4 & §4.9.1):
-            // directed progress is `1 − progress` with the CSS `before` flag
-            // set, so `steps()` reverses cleanly as well as continuous curves.
-            if *reversed {
-                let eased = timing.value(1.0 - progress, true);
-                for (i, value) in next.iter_mut().enumerate() {
-                    *value = lerp(goals[i], from[i], eased);
-                }
-            } else {
-                let eased = timing.value(progress, false);
-                for (i, value) in next.iter_mut().enumerate() {
-                    *value = lerp(from[i], goals[i], eased);
-                }
-            }
-            // An easing that returns `NaN` holds the value shown, as a
-            // non-finite target does (round 7, decision 1: intended, see
-            // `CurveKind::Ease`); an infinite one saturates in `lerp`, or
-            // between equal ends is `0·∞`, `NaN`, and held.
-            let _ = sanitise(&mut next, current);
+            next = ease_at(timing, from, &goals, progress, *reversed, current);
 
             (next, progress >= 1.0, (*elapsed - total).max(0.0))
         }
@@ -513,6 +528,10 @@ pub(crate) struct Track {
     /// cycle with distinct ends instead publishes its origin).
     ends_at_declaration: AtomicBool,
     settled: AtomicBool,
+    /// Set when an out-of-tick publication (`retarget_with`, `restart_with`,
+    /// `reseat`, `shift`) changes the published value; consumed on the next
+    /// tick or `pending_status` check so layout invalidation is never missed.
+    dirty: AtomicBool,
     tier: AtomicU8,
     /// Set by every read or write since the last [`stamp`](Self::stamp).
     touched: AtomicBool,
@@ -562,6 +581,7 @@ impl Track {
             components,
             ends_at_declaration: AtomicBool::new(true),
             settled: AtomicBool::new(true),
+            dirty: AtomicBool::new(false),
             tier: AtomicU8::new(UNMARKED),
             touched: AtomicBool::new(true),
             last_touched: AtomicU64::new(build),
@@ -581,6 +601,39 @@ impl Track {
                 declared: start,
                 run: 1,
             }),
+        }
+    }
+
+    /// Duplicates this track's live state (published value, target, solver,
+    /// delay, and cycle progress) into a new independent track.
+    pub(crate) fn fork(&self, build: u64) -> Self {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let value = self.value();
+        let mut target = Slots::zeroed(self.components);
+        self.target_into(&mut target);
+
+        Self {
+            value: AtomicSlots::new(&value),
+            target: AtomicSlots::new(&target),
+            run: AtomicU64::new(self.run.load(Ordering::Acquire)),
+            ends: self.ends,
+            components: self.components,
+            ends_at_declaration: AtomicBool::new(self.ends_at_declaration.load(Ordering::Relaxed)),
+            settled: AtomicBool::new(self.settled.load(Ordering::Acquire)),
+            dirty: AtomicBool::new(self.dirty.load(Ordering::Acquire)),
+            tier: AtomicU8::new(self.tier.load(Ordering::Relaxed)),
+            touched: AtomicBool::new(true),
+            last_touched: AtomicU64::new(build),
+            phase: AtomicU8::new(self.phase.load(Ordering::Relaxed)),
+            warned_non_finite: AtomicBool::new(self.warned_non_finite.load(Ordering::Relaxed)),
+            forever: AtomicBool::new(self.forever.load(Ordering::Relaxed)),
+            warned_ignored_repeat: AtomicBool::new(
+                self.warned_ignored_repeat.load(Ordering::Relaxed),
+            ),
+            warned_forever_layout: AtomicBool::new(
+                self.warned_forever_layout.load(Ordering::Relaxed),
+            ),
+            state: Mutex::new(state.clone()),
         }
     }
 
@@ -634,6 +687,12 @@ impl Track {
     /// Returns `true` once the track has reached its target and stopped.
     pub(crate) fn is_settled(&self) -> bool {
         self.settled.load(Ordering::Relaxed)
+    }
+
+    /// Consumes whether an out-of-tick publication changed this track's
+    /// published value since the last tick.
+    pub(crate) fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Records that something read or wrote this track since the last build
@@ -811,6 +870,7 @@ impl Track {
         // exclusive.
         let goals = state.target.clone();
         let at_goal = same(&state.origin, &state.declared);
+        let no_delay = state.delay_left <= 0.0;
 
         let already_there = match &mut state.solver {
             Solver::Spring { params, springs } => {
@@ -827,6 +887,10 @@ impl Track {
                     for (i, spring) in springs.iter_mut().enumerate() {
                         *spring = Spring::new(*params, run_from[i]);
                         spring.set_target(goals[i]);
+                    }
+                    if !at_goal && no_delay && !same(&run_from, &current) {
+                        self.publish(&run_from);
+                        self.dirty.store(true, Ordering::Release);
                     }
                 } else {
                     for (spring, goal) in springs.iter_mut().zip(goals.iter()) {
@@ -866,6 +930,14 @@ impl Track {
                 *from = run_from;
                 *elapsed = 0.0;
                 *reversed = run_reversed;
+
+                if !at_goal && no_delay {
+                    let initial = ease_at(timing, from, &goals, 0.0, *reversed, from);
+                    if !same(&initial, &current) {
+                        self.publish(&initial);
+                        self.dirty.store(true, Ordering::Release);
+                    }
+                }
 
                 // An ease asked to go where it already is has nothing to
                 // interpolate: holding for the full delay and duration would
@@ -907,6 +979,7 @@ impl Track {
     pub(crate) fn reseat(&self, curve: &Curve, position: &[f32], velocity: &[f32], target: &[f32]) {
         debug_assert!(position.len() == self.components && target.len() == self.components);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = self.value();
         let start = Slots::from_slice(position);
         let goal = Slots::from_slice(target);
         state.solver = Solver::new(curve, &start);
@@ -923,6 +996,9 @@ impl Track {
             }
         }
         self.publish(&start);
+        if !same(&before, &start) {
+            self.dirty.store(true, Ordering::Release);
+        }
         self.settled.store(!moving, Ordering::Release);
     }
 
@@ -949,7 +1025,8 @@ impl Track {
             }
             Solver::Ease { from, .. } => add(from),
         }
-        let mut value = self.value();
+        let before = self.value();
+        let mut value = before.clone();
         add(&mut value);
         let mut target = Slots::zeroed(self.components);
         self.target_into(&mut target);
@@ -958,6 +1035,9 @@ impl Track {
             slot.store(component.to_bits(), Ordering::Relaxed);
         }
         self.publish(&value);
+        if !same(&before, &value) {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     /// Restarts the track from an explicit pose.
@@ -1005,11 +1085,12 @@ impl Track {
         }
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = self.value();
 
         // Only the lock holder stores the run, so this cannot race.
         let run = self.run.load(Ordering::Relaxed) + 1;
         let (_, rest) = cycle(curve.repeat, &start, &goal);
-        before(&self.value(), run, &rest);
+        before(&previous, run, &rest);
 
         state.delay = curve.delay;
         state.delay_left = curve.delay.as_secs_f32();
@@ -1027,18 +1108,30 @@ impl Track {
         state.target = run_to.clone();
         state.solver = Solver::new(curve, &run_from);
 
-        match &mut state.solver {
+        let no_delay = state.delay_left <= 0.0;
+        let initial = match &mut state.solver {
             Solver::Spring { springs, .. } => {
                 for (spring, goal) in springs.iter_mut().zip(run_to.iter()) {
                     spring.set_target(*goal);
                 }
+                run_from
             }
-            Solver::Ease { reversed, .. } => {
+            Solver::Ease {
+                timing, reversed, ..
+            } => {
                 *reversed = run_reversed;
+                if no_delay && !same(&run_from, &run_to) {
+                    ease_at(timing, &run_from, &run_to, 0.0, *reversed, &run_from)
+                } else {
+                    run_from
+                }
             }
-        }
+        };
 
-        self.publish(&run_from);
+        self.publish(&initial);
+        if !same(&previous, &initial) {
+            self.dirty.store(true, Ordering::Release);
+        }
         self.run.store(run, Ordering::Release);
         self.settled.store(false, Ordering::Release);
     }
@@ -1050,12 +1143,13 @@ impl Track {
         if self.settled.load(Ordering::Acquire) {
             return Step {
                 animating: false,
-                changed: false,
+                changed: self.take_dirty(),
                 settled: false,
             };
         }
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let dirty = self.take_dirty();
 
         // Burn the lead-in delay first; a delayed curve holds its pose rather
         // than easing toward the target early.
@@ -1065,7 +1159,7 @@ impl Track {
             if state.delay_left > 0.0 {
                 return Step {
                     animating: true,
-                    changed: false,
+                    changed: dirty,
                     settled: false,
                 };
             }
@@ -1074,10 +1168,14 @@ impl Track {
             let overshoot = -state.delay_left;
             state.delay_left = 0.0;
 
-            return self.advance(&mut state, overshoot);
+            let mut step = self.advance(&mut state, overshoot);
+            step.changed |= dirty;
+            return step;
         }
 
-        self.advance(&mut state, dt)
+        let mut step = self.advance(&mut state, dt);
+        step.changed |= dirty;
+        step
     }
 
     fn advance(&self, state: &mut State, dt: f32) -> Step {

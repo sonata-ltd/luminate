@@ -3468,3 +3468,88 @@ fn non_positive_reference_keeps_corner_as_keyword() {
         Geometry::Linear { keyword: true, .. }
     ));
 }
+
+/// Issue #11: settling on a legacy colour after a Display-P3 transition must
+/// refresh `LeafSpace` back to legacy sRGB so a subsequent legacy→legacy
+/// transition matches a fresh key bit-for-bit.
+#[test]
+fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() {
+    let p3_green = StopColor::new(
+        ColorSpace::DisplayP3,
+        [
+            Component::Value(0.0),
+            Component::Value(1.0),
+            Component::Value(0.0),
+        ],
+        Component::Value(1.0),
+    )
+    .expect("valid Display-P3 colour");
+    let legacy_red = StopColor::from(rgb(1.0, 0.0, 0.0));
+    let legacy_blue = StopColor::from(rgb(0.0, 0.0, 1.0));
+
+    let g_p3 = Gradient::linear(Degrees(90.0))
+        .stop(p3_green)
+        .stop(Color::WHITE);
+    let g_red = Gradient::linear(Degrees(90.0))
+        .stop(legacy_red)
+        .stop(Color::WHITE);
+    let g_blue = Gradient::linear(Degrees(90.0))
+        .stop(legacy_blue)
+        .stop(Color::WHITE);
+
+    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+
+    let m = Motion::new();
+    let k_reused = key!();
+    let k_fresh = key!();
+
+    // 1. Transition Display-P3 green → legacy red, then settle completely.
+    let _ = animate(&m, k_reused, &ease, &g_p3);
+    let _ = animate(&m, k_reused, &ease, &g_red);
+    let mut t = Instant::now();
+    let _ = m.tick(t); // establish clock
+    for _ in 0..4 {
+        t += Duration::from_millis(40);
+        let _ = m.tick(t);
+    }
+
+    // 2. Now seed a fresh key at legacy red, and retarget both to legacy blue.
+    let _ = animate(&m, k_fresh, &ease, &g_red);
+    let (h_reused, _) = animate(&m, k_reused, &ease, &g_blue);
+    let (h_fresh, _) = animate(&m, k_fresh, &ease, &g_blue);
+
+    // 3. Advance to exact t = 0.5 (50ms).
+    t += Duration::from_millis(1);
+    let _ = m.tick(t); // wake from idle (dt = 0)
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+
+    let reused_mid = stop_color(single(&h_reused.get()), 0);
+    let fresh_mid = stop_color(single(&h_fresh.get()), 0);
+    assert_eq!(reused_mid.space(), ColorSpace::Srgb);
+    assert!(reused_mid.is_legacy());
+    assert_eq!(
+        reused_mid, fresh_mid,
+        "midpoint after settled P3→legacy transition must match fresh legacy→legacy bit-for-bit"
+    );
+
+    // 4. Defensive retarget path: a key settled on legacy red under explicit
+    // Oklab that switches back to `ColorAnimation::Default` on retarget to
+    // legacy blue must also interpolate in sRGB identically to `fresh_mid`.
+    let m_opt = Motion::new();
+    let k_opt = key!();
+    let oklab_opts = GradientAnimation {
+        stops: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
+        ..GradientAnimation::default()
+    };
+    let _ = m_opt.to_with(k_opt, &ease, g_red, oklab_opts);
+    let h_opt = m_opt.to_with(k_opt, &ease, g_blue, GradientAnimation::default());
+    let t_opt = Instant::now();
+    let _ = m_opt.tick(t_opt);
+    let _ = m_opt.tick(t_opt + Duration::from_millis(50));
+    assert_eq!(
+        stop_color(single(&h_opt.get()), 0),
+        fresh_mid,
+        "retargeting settled stop after options.stops reset must also match fresh legacy→legacy"
+    );
+}

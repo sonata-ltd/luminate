@@ -232,12 +232,33 @@ impl VisualEffects {
 
     /// Local-space hit-test predicate evaluated in the layer's layout space.
     ///
-    /// Hook for future geometric clipping effects (`clip-path`, `mask`):
-    /// returning `false` rejects pointer hits outside the clipped/masked area
-    /// for both flat and 3D layers from one place.
-    #[allow(clippy::unused_self)] // extension hook for clip-path / mask
-    pub(crate) fn hit_test_local(&self, _bounds: Rectangle, _point: Point) -> bool {
-        true
+    /// Rejects pointer hits outside rounded corners (normalised per CSS
+    /// Backgrounds 3, matching rendering and 3D context hit-testing) and
+    /// serves as the hook for future geometric clipping effects (`clip-path`,
+    /// `mask`) across both flat and 3D layers.
+    pub(crate) fn hit_test_local(&self, bounds: Rectangle, point: Point) -> bool {
+        if !self.has_corners() {
+            return true;
+        }
+        crate::geometry::point_in_rounded_rect(point, bounds, self.corners.into())
+    }
+
+    /// Whether rounded corners are clipped in destination space by the GPU
+    /// genie shader (`warp.wgsl`) rather than in source space.
+    ///
+    /// On `Backend::Wgpu`, an unfiltered live genie skips the source-space
+    /// `coverage()` mask and rounds in destination space inside
+    /// `sample_warp_geometry`. When a non-identity CSS filter runs, corners
+    /// are cut in source space before filtering and zeroed before warping; on
+    /// `Backend::TinySkia`, genie falls back to an affine scale with
+    /// source-space `rounded_coverage`.
+    pub(crate) fn clips_corners_in_warp_destination(
+        &self,
+        backend: crate::renderer::Backend,
+    ) -> bool {
+        backend == crate::renderer::Backend::Wgpu
+            && self.warp.is_live()
+            && self.filter.is_identity()
     }
 }
 
@@ -470,5 +491,107 @@ mod tests {
             u.expand_rect(rect),
             Rectangle::new(Point::new(5.0, 16.0), Size::new(111.0, 64.0))
         );
+    }
+
+    #[test]
+    fn hit_test_local_respects_rounded_corners_and_css_normalisation() {
+        let bounds = Rectangle::with_size(Size::new(40.0, 40.0));
+
+        // Zero radii leave flat hit-testing unclipped (including overflow).
+        let square = VisualEffects::default();
+        assert!(square.hit_test_local(bounds, Point::new(2.0, 2.0)));
+        assert!(square.hit_test_local(bounds, Point::new(-5.0, 20.0)));
+
+        // Circle of radius 20 on a 40×40 box: corners at (2, 2) are clipped,
+        // centre at (20, 20) and interior points within radius 20 hit.
+        let circle = VisualEffects {
+            corners: border::Radius::from(20.0),
+            ..VisualEffects::default()
+        };
+        assert!(!circle.hit_test_local(bounds, Point::new(2.0, 2.0)));
+        assert!(!circle.hit_test_local(bounds, Point::new(38.0, 2.0)));
+        assert!(!circle.hit_test_local(bounds, Point::new(2.0, 38.0)));
+        assert!(!circle.hit_test_local(bounds, Point::new(38.0, 38.0)));
+        assert!(!circle.hit_test_local(bounds, Point::new(-1.0, 20.0)));
+        assert!(circle.hit_test_local(bounds, Point::new(20.0, 20.0)));
+        assert!(circle.hit_test_local(bounds, Point::new(20.0, 0.0)));
+        // Distance from (20, 20) to (6, 6) is 14*sqrt(2) ≈ 19.80 <= 20.
+        assert!(circle.hit_test_local(bounds, Point::new(6.0, 6.0)));
+
+        // Oversized radii are normalised per CSS Backgrounds 3 (clamped to 20).
+        let oversized = VisualEffects {
+            corners: border::Radius::from(100.0),
+            ..VisualEffects::default()
+        };
+        assert!(!oversized.hit_test_local(bounds, Point::new(2.0, 2.0)));
+        assert!(oversized.hit_test_local(bounds, Point::new(6.0, 6.0)));
+        assert!(oversized.hit_test_local(bounds, Point::new(20.0, 20.0)));
+
+        // Infinite radius normalises to a circle/capsule rather than NaN.
+        let infinite = VisualEffects {
+            corners: border::Radius::from(f32::INFINITY),
+            ..VisualEffects::default()
+        };
+        assert!(!infinite.hit_test_local(bounds, Point::new(2.0, 2.0)));
+        assert!(infinite.hit_test_local(bounds, Point::new(20.0, 20.0)));
+
+        // Asymmetric radii: only top-left is rounded (radius 40 covers whole box).
+        let top_left_only = VisualEffects {
+            corners: border::Radius {
+                top_left: 40.0,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+            ..VisualEffects::default()
+        };
+        assert!(!top_left_only.hit_test_local(bounds, Point::new(2.0, 2.0)));
+        assert!(top_left_only.hit_test_local(bounds, Point::new(38.0, 2.0)));
+        assert!(top_left_only.hit_test_local(bounds, Point::new(2.0, 38.0)));
+        assert!(top_left_only.hit_test_local(bounds, Point::new(38.0, 38.0)));
+    }
+
+    #[test]
+    fn clips_corners_in_warp_destination_matches_backend_and_filter_state() {
+        use crate::renderer::Backend;
+        use crate::warp::{Genie, GenieShape};
+
+        let live_genie = Warp::Genie(Genie::new(0.5, GenieShape::default()));
+        let open_genie = Warp::Genie(Genie::new(1.0, GenieShape::default()));
+
+        let unfiltered_live = VisualEffects {
+            corners: border::Radius::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(unfiltered_live.clips_corners_in_warp_destination(Backend::Wgpu));
+        assert!(!unfiltered_live.clips_corners_in_warp_destination(Backend::TinySkia));
+
+        // Non-identity CSS filter bakes corners in source space before warping.
+        let filtered_live = VisualEffects {
+            filter: FilterList::new([Filter::Blur(Length::px(4.0))]),
+            corners: border::Radius::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(!filtered_live.clips_corners_in_warp_destination(Backend::Wgpu));
+        assert!(!filtered_live.clips_corners_in_warp_destination(Backend::TinySkia));
+
+        // Identity filter still warps unfiltered corners in destination space on Wgpu.
+        let identity_filtered_live = VisualEffects {
+            filter: FilterList::new([Filter::Invert(0.0)]),
+            corners: border::Radius::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(identity_filtered_live.clips_corners_in_warp_destination(Backend::Wgpu));
+
+        // Open genie is not live -> source space.
+        let open = VisualEffects {
+            corners: border::Radius::from(40.0),
+            warp: open_genie,
+            ..VisualEffects::default()
+        };
+        assert!(!open.clips_corners_in_warp_destination(Backend::Wgpu));
     }
 }

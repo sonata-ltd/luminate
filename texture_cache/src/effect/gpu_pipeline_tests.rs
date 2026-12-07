@@ -14,6 +14,27 @@ fn to_half_bytes(texels: &[[f32; 4]]) -> Vec<u8> {
 }
 
 #[test]
+fn backend_filter_precision_matches_intermediate_storage() {
+    use iced_animate::filter::{FilterList, IntermediatePrecision};
+
+    assert_eq!(
+        crate::Backend::Wgpu.filter_precision(),
+        IntermediatePrecision::Float16
+    );
+    assert_eq!(
+        crate::Backend::TinySkia.filter_precision(),
+        IntermediatePrecision::Float32
+    );
+
+    let plan = FilterList::none()
+        .brightness(0.625)
+        .contrast(200.0)
+        .plan(1.0);
+    assert!(plan.meets_budget_for(crate::Backend::TinySkia.filter_precision()));
+    assert!(!plan.meets_budget_for(crate::Backend::Wgpu.filter_precision()));
+}
+
+#[test]
 fn mirrored_matrix_plans_one_full_bounded_input_per_output_window() {
     use iced_animate::filter::{Filter, FilterList};
 
@@ -860,4 +881,80 @@ fn filter_pressure_batches_preserve_other_runs_and_retry() {
     }
     let (actual, _) = parked.0.read_back(&parked.1);
     assert_eq!(&actual[..32], &[[0.75; 4]; 32]);
+}
+
+#[test]
+fn domains_keep_disconnected_distant_shadow_stages_tight() {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Vector};
+
+    let source = TexelRect::new(0, 0, 32, 32);
+
+    // Multi-pass distant shadow chain: a pane tile at [0..32, 0..32] must NOT
+    // inflate stage 1 across the 8,192-texel empty gap to [0..8224, 0..8224].
+    let double_shadow = FilterList::new([
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(16_384.0, 16_384.0), Color::BLACK)
+                .with_blur(Length::px(0.0)),
+        ),
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(-8_192.0, -8_192.0), Color::BLACK)
+                .with_blur(Length::px(0.0)),
+        ),
+    ])
+    .plan(1.0);
+    let pane_domains = domains(&double_shadow, source, source, None);
+    assert_eq!(pane_domains, vec![source, source, source]);
+
+    // Empty gap between source and distant shadow yields completely empty domains.
+    let gap = TexelRect::new(1_000, 1_000, 1_032, 1_032);
+    let gap_domains = domains(&double_shadow, source, gap, None);
+    assert!(
+        gap_domains.iter().all(TexelRect::is_empty),
+        "expected empty domains in gap, got {gap_domains:?}"
+    );
+
+    // `drop-shadow(192px 192px) blur(4px)`: pane tile only needs [0..32, 0..32]
+    // from stage 1 (not [0..44] bleeding into the empty gap), and shadow tile
+    // only needs [192..224, 192..224] from stage 1 and [0..32, 0..32] from stage 0.
+    let shadow_then_blur = FilterList::new([
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(192.0, 192.0), Color::BLACK).with_blur(Length::px(0.0)),
+        ),
+        Filter::Blur(Length::px(4.0)),
+    ])
+    .plan(1.0);
+    let pane_d = domains(&shadow_then_blur, source, source, None);
+    assert_eq!(pane_d, vec![source, source, source]);
+
+    let shadow_tile = TexelRect::new(192, 192, 224, 224);
+    let shadow_d = domains(&shadow_then_blur, source, shadow_tile, None);
+    assert_eq!(shadow_d, vec![source, shadow_tile, shadow_tile]);
+
+    let mid_gap = TexelRect::new(80, 80, 112, 112);
+    let mid_gap_d = domains(&shadow_then_blur, source, mid_gap, None);
+    assert!(
+        mid_gap_d.iter().all(TexelRect::is_empty),
+        "expected empty domains in shadow+blur gap, got {mid_gap_d:?}"
+    );
+
+    // `blur(4px) drop-shadow(192px 192px)`: both pane and shadow tiles keep
+    // tight input/intermediate domains without bridging the gap.
+    let blur_then_shadow = FilterList::new([
+        Filter::Blur(Length::px(4.0)),
+        Filter::DropShadow(
+            DropShadow::new(Vector::new(192.0, 192.0), Color::BLACK).with_blur(Length::px(0.0)),
+        ),
+    ])
+    .plan(1.0);
+    let bts_pane = domains(&blur_then_shadow, source, source, None);
+    assert_eq!(bts_pane[0], source);
+    assert_eq!(bts_pane[1], source);
+    assert_eq!(bts_pane[2], source);
+
+    let bts_shadow = domains(&blur_then_shadow, source, shadow_tile, None);
+    assert_eq!(bts_shadow[0], source);
+    assert_eq!(bts_shadow[1], source);
+    assert_eq!(bts_shadow[2], shadow_tile);
 }

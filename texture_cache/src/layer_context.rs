@@ -197,6 +197,10 @@ impl PointerHits {
         crate::node::context_capture_plane(&self.root, id)
     }
 
+    pub(crate) fn is_captured(&self, id: TextureCacheId) -> bool {
+        self.captured == Some(id)
+    }
+
     pub(crate) fn event_for(&self, id: TextureCacheId, origin: Point) -> Option<Event> {
         if let Some(button) = self.release {
             let target = self.captured.or_else(|| self.cursor.map(|(t, _)| t));

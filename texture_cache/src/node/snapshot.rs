@@ -350,6 +350,634 @@ pub(super) fn is_feedback(pane: &Node, source: TextureCacheId) -> bool {
     false
 }
 
+/// Logical margin added around a reader's filter input rectangle so
+/// reconstruction kernels (Catmull-Rom's 2-texel radius, bilinear rounding,
+/// and fractional pixel snap) never read past captured snapshot parts.
+const DEMAND_MARGIN: f32 = 4.0;
+
+/// Maximum side (in texels) for capturing a snapshot as a single whole texture
+/// under [`crate::diagnostics::SnapshotTiling::Auto`]. Larger sources are
+/// partitioned into [`SNAPSHOT_TILE`] tiles and culled to active readers'
+/// required regions.
+pub(super) const SNAPSHOT_WHOLE_MAX_SIDE: u32 = 2064;
+
+/// Maximum RGBA8 bytes for capturing a snapshot as a single whole texture
+/// under [`crate::diagnostics::SnapshotTiling::Auto`] (fits `2052 × 2052 × 4`
+/// ≈ 16.06 MiB while partitioning larger/scrolling sources).
+pub(super) const SNAPSHOT_WHOLE_MAX_BYTES: u64 = 18 * 1024 * 1024;
+
+/// Default hard aggregate RGBA8 byte budget across all retained snapshot parts
+/// in one [`crate::SnapshotStore`] (128 MiB).
+pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// RGBA8 byte size of a texture of `size` texels.
+pub(crate) fn rgba_bytes(size: Size<u32>) -> u64 {
+    u64::from(size.width)
+        .saturating_mul(u64::from(size.height))
+        .saturating_mul(4)
+}
+
+/// RGBA8 byte size of a single snapshot [`Part`].
+pub(super) fn part_bytes(part: &Part) -> u64 {
+    rgba_bytes(part.size)
+}
+
+/// Total RGBA8 bytes across all parts of a published snapshot [`Held`].
+pub(super) fn held_bytes(held: &Held) -> u64 {
+    held.parts
+        .iter()
+        .fold(0_u64, |acc, part| acc.saturating_add(part_bytes(part)))
+}
+
+/// Active aggregate RGBA8 snapshot byte budget for this thread.
+pub(crate) fn snapshot_budget_bytes() -> u64 {
+    crate::diagnostics::settings()
+        .max_snapshot_bytes
+        .unwrap_or(MAX_SNAPSHOT_BYTES)
+}
+
+/// The region of a named source that a single reader requires, expressed in a
+/// coordinate space the publisher can map into source layout coordinates at
+/// its frame boundary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DemandRegion {
+    /// Whole source (unbounded): used when a reader has no bounded placement
+    /// yet, uses a warp, has a projective transform crossing the eye plane, or
+    /// explicitly requires the full source.
+    Whole,
+    /// A rectangle in the publishing window's logical coordinates
+    /// (`SourceMapping::AsDrawn`).
+    WindowLogical(Rectangle),
+    /// A rectangle in the publishing window's physical coordinates
+    /// (`SourceMapping::Desktop`).
+    WindowPhysical(Rectangle),
+    /// A rectangle in the source's authored layout-origin-relative space `S`
+    /// (`SourceMapping::Explicit`).
+    SourceLocal(Rectangle),
+}
+
+impl PartialEq for DemandRegion {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |rect: Rectangle| {
+            [
+                rect.x.to_bits(),
+                rect.y.to_bits(),
+                rect.width.to_bits(),
+                rect.height.to_bits(),
+            ]
+        };
+        match (*self, *other) {
+            (Self::Whole, Self::Whole) => true,
+            (Self::WindowLogical(a), Self::WindowLogical(b))
+            | (Self::WindowPhysical(a), Self::WindowPhysical(b))
+            | (Self::SourceLocal(a), Self::SourceLocal(b)) => bits(a) == bits(b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DemandRegion {}
+
+impl DemandRegion {
+    pub(crate) fn window_logical(rect: Rectangle) -> Self {
+        if crate::geometry::is_finite(rect) {
+            Self::WindowLogical(rect)
+        } else {
+            Self::Whole
+        }
+    }
+
+    pub(crate) fn window_physical(rect: Rectangle) -> Self {
+        if crate::geometry::is_finite(rect) {
+            Self::WindowPhysical(rect)
+        } else {
+            Self::Whole
+        }
+    }
+
+    pub(crate) fn source_local(rect: Rectangle) -> Self {
+        if crate::geometry::is_finite(rect) {
+            Self::SourceLocal(rect)
+        } else {
+            Self::Whole
+        }
+    }
+
+    /// Computes the bounded source demand of a reader pane whose filter reads
+    /// `input_rect` in the pane's layout space.
+    pub(crate) fn for_reader(
+        mapping: crate::effect::SourceMapping,
+        pane_bounds: Rectangle,
+        input_rect: Rectangle,
+        pane_to_window: Option<Homography>,
+        reader_window_scale: f32,
+    ) -> Self {
+        use crate::effect::{Anchor, SourceMapping};
+        if !crate::geometry::is_finite(pane_bounds) || !crate::geometry::is_finite(input_rect) {
+            return Self::Whole;
+        }
+        let padded = input_rect.expand(DEMAND_MARGIN);
+        match mapping {
+            SourceMapping::AsDrawn => {
+                let Some(to_window) = pane_to_window else {
+                    return Self::Whole;
+                };
+                let Some(mapped) = ClipPolygon::mapped_rect(to_window, padded) else {
+                    return Self::Whole;
+                };
+                Self::window_logical(mapped.bounds().expand(DEMAND_MARGIN))
+            }
+            SourceMapping::Desktop(origins) => {
+                let Some(to_window) = pane_to_window else {
+                    return Self::Whole;
+                };
+                if !reader_window_scale.is_finite()
+                    || reader_window_scale <= 0.0
+                    || ![
+                        origins.source.x,
+                        origins.source.y,
+                        origins.reader.x,
+                        origins.reader.y,
+                    ]
+                    .iter()
+                    .all(|value| value.is_finite())
+                {
+                    return Self::Whole;
+                }
+                let Some(mapped) = ClipPolygon::mapped_rect(to_window, padded) else {
+                    return Self::Whole;
+                };
+                let win = mapped.bounds().expand(DEMAND_MARGIN);
+                let scale = f64::from(reader_window_scale);
+                #[allow(clippy::cast_possible_truncation)]
+                let phys = Rectangle {
+                    x: (f64::from(win.x) * scale + f64::from(origins.reader.x)
+                        - f64::from(origins.source.x)) as f32,
+                    y: (f64::from(win.y) * scale + f64::from(origins.reader.y)
+                        - f64::from(origins.source.y)) as f32,
+                    width: (f64::from(win.width) * scale) as f32,
+                    height: (f64::from(win.height) * scale) as f32,
+                };
+                Self::window_physical(phys)
+            }
+            SourceMapping::Explicit(explicit) => {
+                if !explicit.is_valid() {
+                    return Self::Whole;
+                }
+                let anchor_rect = match explicit.anchor() {
+                    Anchor::Pane => Rectangle::new(
+                        Point::new(padded.x - pane_bounds.x, padded.y - pane_bounds.y),
+                        padded.size(),
+                    ),
+                    Anchor::Window => {
+                        let Some(to_window) = pane_to_window else {
+                            return Self::Whole;
+                        };
+                        let Some(mapped) = ClipPolygon::mapped_rect(to_window, padded) else {
+                            return Self::Whole;
+                        };
+                        mapped.bounds().expand(DEMAND_MARGIN)
+                    }
+                };
+                let Some(mapped) =
+                    ClipPolygon::mapped_rect(explicit.reader_to_source(), anchor_rect)
+                else {
+                    return Self::Whole;
+                };
+                let mut source = mapped.bounds().expand(DEMAND_MARGIN);
+                if let Some(clip) = explicit.source_clip() {
+                    let padded_clip = clip.expand(DEMAND_MARGIN);
+                    source = source
+                        .intersection(&padded_clip)
+                        .unwrap_or(Rectangle::new(padded_clip.position(), Size::ZERO));
+                }
+                Self::source_local(source)
+            }
+        }
+    }
+
+    /// Computes the bounded source demand of a [`crate::Frosted`] pane.
+    pub(crate) fn for_frosted(
+        mapping: crate::effect::SourceMapping,
+        bounds: Rectangle,
+        clip: Rectangle,
+        frost: &crate::Frost,
+        scale: f32,
+        pane_to_window: Option<Homography>,
+        reader_window_scale: f32,
+    ) -> Self {
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::values::Length;
+        let mut functions = Vec::new();
+        if frost.radius.is_finite() && frost.radius > 0.0 {
+            functions.push(Filter::Blur(Length::px(frost.radius)));
+        }
+        functions.extend(frost.filter.filters().iter().copied());
+        let list = FilterList::new(functions);
+        let filter_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let input_rect = list.input_for(clip, filter_scale);
+        Self::for_reader(
+            mapping,
+            bounds,
+            input_rect,
+            pane_to_window,
+            reader_window_scale,
+        )
+    }
+
+    /// Computes the bounded source demand of a [`Node`] with a named backdrop.
+    pub(super) fn for_node<R: SnapshotRenderer>(
+        node: &Node,
+        picture: &Picture,
+        list: &iced_animate::filter::FilterList,
+        backdrop: &crate::effect::Backdrop,
+        drawn_to_window: Option<Homography>,
+        viewport: Option<Rectangle>,
+        renderer: &R,
+    ) -> Self {
+        if !matches!(picture.composite.warp, crate::warp::Warp::None) {
+            return Self::Whole;
+        }
+        let (input_rect, _) = backdrop_rect(picture, list, backdrop);
+        let pane_to_window = drawn_to_window.or_else(|| {
+            node.glass_state
+                .parent_to_window
+                .get()
+                .map(|parent| parent * picture.composite.transform.flatten())
+                .or_else(|| {
+                    let top_level = node.parent.borrow().upgrade().is_none()
+                        && crate::ancestors::enclosing_layer().is_none();
+                    let at_origin = viewport.is_some_and(|v| v.x == 0.0 && v.y == 0.0);
+                    (top_level && at_origin).then(|| picture.composite.transform.flatten())
+                })
+        });
+        Self::for_reader(
+            backdrop.mapping().unwrap_or_default(),
+            picture.content,
+            input_rect,
+            pane_to_window,
+            renderer.snapshots().window_scale(),
+        )
+    }
+}
+
+/// Outcome of projecting one [`DemandRegion`] into source layout coordinates.
+enum ResolvedDemand {
+    /// Reader requires the whole source.
+    Whole,
+    /// Reader's bounded demand does not intersect the source's extent.
+    Empty,
+    /// Reader's bounded demand intersects the source's extent at this rectangle.
+    Rect(Rectangle),
+}
+
+/// Maps one [`DemandRegion`] into stored snapshot layout coordinates clipped
+/// to `extent`.
+fn resolve_demand_rect_in_source(
+    demand: DemandRegion,
+    extent: Rectangle,
+    layout_origin: Point,
+    to_root: Homography,
+    window_scale: f32,
+    scale: f32,
+) -> ResolvedDemand {
+    let margin = (SNAPSHOT_GUTTER as f32 + 2.0) / scale.max(f32::MIN_POSITIVE);
+    let in_source = match demand {
+        DemandRegion::Whole => return ResolvedDemand::Whole,
+        DemandRegion::SourceLocal(rect) => {
+            if !crate::geometry::is_finite(rect) {
+                return ResolvedDemand::Whole;
+            }
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return ResolvedDemand::Empty;
+            }
+            Rectangle::new(
+                Point::new(rect.x + layout_origin.x, rect.y + layout_origin.y),
+                rect.size(),
+            )
+            .expand(margin)
+        }
+        DemandRegion::WindowLogical(rect) => {
+            if !crate::geometry::is_finite(rect) {
+                return ResolvedDemand::Whole;
+            }
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return ResolvedDemand::Empty;
+            }
+            let Some(from_root) = to_root.inverse() else {
+                return ResolvedDemand::Whole;
+            };
+            let Some(mapped) = ClipPolygon::mapped_rect(from_root, rect) else {
+                return ResolvedDemand::Whole;
+            };
+            let bounds = mapped.bounds();
+            if !crate::geometry::is_finite(bounds) {
+                return ResolvedDemand::Whole;
+            }
+            bounds.expand(margin)
+        }
+        DemandRegion::WindowPhysical(rect) => {
+            if !crate::geometry::is_finite(rect) || !window_scale.is_finite() || window_scale <= 0.0
+            {
+                return ResolvedDemand::Whole;
+            }
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                return ResolvedDemand::Empty;
+            }
+            let inv = 1.0 / f64::from(window_scale);
+            #[allow(clippy::cast_possible_truncation)]
+            let logical = Rectangle {
+                x: (f64::from(rect.x) * inv) as f32,
+                y: (f64::from(rect.y) * inv) as f32,
+                width: (f64::from(rect.width) * inv) as f32,
+                height: (f64::from(rect.height) * inv) as f32,
+            };
+            if !crate::geometry::is_finite(logical) {
+                return ResolvedDemand::Whole;
+            }
+            let Some(from_root) = to_root.inverse() else {
+                return ResolvedDemand::Whole;
+            };
+            let Some(mapped) = ClipPolygon::mapped_rect(from_root, logical) else {
+                return ResolvedDemand::Whole;
+            };
+            let bounds = mapped.bounds();
+            if !crate::geometry::is_finite(bounds) {
+                return ResolvedDemand::Whole;
+            }
+            bounds.expand(margin)
+        }
+    };
+    in_source
+        .intersection(&extent)
+        .map_or(ResolvedDemand::Empty, ResolvedDemand::Rect)
+}
+
+/// Resolves all active reader demands into source-layout rectangles clipped to
+/// `extent`. Returns `None` if any reader requires the whole source (or if no
+/// bounded demand was recorded).
+pub(super) fn resolve_demanded_rects(
+    demands: &[DemandRegion],
+    extent: Rectangle,
+    layout_origin: Point,
+    to_root: Homography,
+    window_scale: f32,
+    scale: f32,
+) -> Option<Vec<Rectangle>> {
+    if demands.is_empty() {
+        return None;
+    }
+    let mut rects = Vec::with_capacity(demands.len());
+    for &demand in demands {
+        match resolve_demand_rect_in_source(
+            demand,
+            extent,
+            layout_origin,
+            to_root,
+            window_scale,
+            scale,
+        ) {
+            ResolvedDemand::Whole => return None,
+            ResolvedDemand::Empty => {}
+            ResolvedDemand::Rect(rect) => rects.push(rect),
+        }
+    }
+    Some(rects)
+}
+
+/// Whether `held` is completely clean relative to `node`'s current state so
+/// that held parts covering a bounded demand can suppress offscreen tile
+/// preparation without risking a stale or transparent re-capture.
+fn held_snapshot_is_clean(
+    node: &Rc<Node>,
+    picture: &Picture,
+    held: &Held,
+    extent: Rectangle,
+    scale: f32,
+    own_generation: u64,
+    own_invalidated: bool,
+) -> bool {
+    !own_invalidated
+        && !held.incomplete_tiles
+        && !node.tile_state.released.get()
+        && !unstable_snapshot_subtree(node)
+        && held.extent == extent
+        && held.scale.to_bits() == scale.to_bits()
+        && match &held.content {
+            SnapshotContent::Layer(held_layer) => {
+                held_layer.own.1 == own_generation
+                    && !held_layer.own.3
+                    && held_layer.content_version == node.damage_state.content_version.get()
+                    && picture
+                        .composite
+                        .transform
+                        .flatten()
+                        .inverse()
+                        .is_some_and(|inv| {
+                            same_completed_layer(
+                                held_layer,
+                                &layer_snapshot_content(node, matrix_of_homography(inv)),
+                            )
+                        })
+            }
+            _ => false,
+        }
+}
+
+/// Bounded source-layout rectangles currently demanded by active snapshot
+/// readers of `node` that require tile preparation before the next snapshot
+/// boundary. When `node`'s published snapshot is completely clean relative to
+/// `node`'s current completed state and already covers every bounded demand,
+/// returns an empty list so idle offscreen tiles are not kept pinned.
+pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &R,
+    to_root: Option<Homography>,
+) -> Vec<Rectangle> {
+    let extent = overflowing(node, picture);
+    let scale = picture.geometry.texture_scale;
+    let texels = |v: f32| {
+        u32::try_from((v * scale).round() as i64)
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    let size = Size::new(texels(extent.width), texels(extent.height));
+    if renderer.fits(size) && !is_large_snapshot(size, snapshot_budget_bytes()) {
+        return Vec::new();
+    }
+    let (source_id, own_generation, own_invalidated, is_glass_source) = {
+        let own = node.own.borrow();
+        (
+            own.id(),
+            own.generation(),
+            own.is_invalidated(),
+            own.is_glass_source(),
+        )
+    };
+    let frame = renderer.frame();
+    let mut demands = Vec::new();
+    let held = {
+        let registry = registry_of(renderer);
+        let registry = lock(&registry);
+        if let Some(snapshot) = registry.snapshots.get(&source_id) {
+            for &(last_frame, region) in snapshot.local_demands.values() {
+                if last_frame.saturating_add(1) >= frame
+                    && !matches!(region, DemandRegion::Whole)
+                    && !demands.contains(&region)
+                {
+                    demands.push(region);
+                }
+            }
+            snapshot.holds.clone()
+        } else {
+            None
+        }
+    };
+    if is_glass_source {
+        for demand in renderer.demanded_source_publications() {
+            if demand.source.id() == source_id {
+                for region in demand.regions {
+                    if !matches!(region, DemandRegion::Whole) && !demands.contains(&region) {
+                        demands.push(region);
+                    }
+                }
+            }
+        }
+    }
+    if demands.is_empty() {
+        return Vec::new();
+    }
+    let window_scale = renderer.snapshots().window_scale();
+    let rects: Vec<Rectangle> = demands
+        .into_iter()
+        .filter_map(|region| {
+            let map = match region {
+                DemandRegion::SourceLocal(_) => Homography::IDENTITY,
+                DemandRegion::WindowLogical(_) | DemandRegion::WindowPhysical(_) => to_root?,
+                DemandRegion::Whole => return None,
+            };
+            match resolve_demand_rect_in_source(
+                region,
+                extent,
+                picture.layout_origin,
+                map,
+                window_scale,
+                scale,
+            ) {
+                ResolvedDemand::Rect(rect) => Some(rect),
+                ResolvedDemand::Whole | ResolvedDemand::Empty => None,
+            }
+        })
+        .collect();
+    if rects.is_empty() {
+        return rects;
+    }
+    if let Some(held) = held.as_ref()
+        && held_snapshot_is_clean(
+            node,
+            picture,
+            held,
+            extent,
+            scale,
+            own_generation,
+            own_invalidated,
+        )
+        && rects
+            .iter()
+            .all(|&rect| parts_cover_rect(&held.parts, held.extent, rect))
+    {
+        return Vec::new();
+    }
+    rects
+}
+
+/// Whether `parts` completely cover `target` (clipped to `extent`).
+fn parts_cover_rect(parts: &[Part], extent: Rectangle, target: Rectangle) -> bool {
+    if let [only] = parts
+        && only.own.is_none()
+    {
+        return true;
+    }
+    let Some(clipped) = target.intersection(&extent) else {
+        return true;
+    };
+    let eps = 1e-2_f32;
+    if clipped.width <= 2.0 * eps || clipped.height <= 2.0 * eps {
+        return true;
+    }
+    let query = [
+        clipped.x + eps,
+        clipped.y + eps,
+        clipped.x + clipped.width - eps,
+        clipped.y + clipped.height - eps,
+    ];
+    let mut uncovered = vec![query];
+    for part in parts {
+        let [px0, py0, px1, py1] = part.own.unwrap_or([
+            part.rect.x,
+            part.rect.y,
+            part.rect.x + part.rect.width,
+            part.rect.y + part.rect.height,
+        ]);
+        let mut next = Vec::with_capacity(uncovered.len());
+        for [x0, y0, x1, y1] in uncovered {
+            let ix0 = x0.max(px0);
+            let iy0 = y0.max(py0);
+            let ix1 = x1.min(px1);
+            let iy1 = y1.min(py1);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                next.push([x0, y0, x1, y1]);
+                continue;
+            }
+            if y0 < iy0 {
+                next.push([x0, y0, x1, iy0]);
+            }
+            if iy1 < y1 {
+                next.push([x0, iy1, x1, y1]);
+            }
+            if x0 < ix0 {
+                next.push([x0, iy0, ix0, iy1]);
+            }
+            if ix1 < x1 {
+                next.push([ix1, iy0, x1, iy1]);
+            }
+        }
+        uncovered = next;
+        if uncovered.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a published snapshot's `parts` cover `demand`.
+pub(crate) fn parts_cover_demand(
+    parts: &[Part],
+    extent: Rectangle,
+    layout_origin: Point,
+    to_root: Homography,
+    window_scale: f32,
+    scale: f32,
+    demand: DemandRegion,
+) -> bool {
+    if let [only] = parts
+        && only.own.is_none()
+    {
+        return true;
+    }
+    match resolve_demand_rect_in_source(demand, extent, layout_origin, to_root, window_scale, scale)
+    {
+        ResolvedDemand::Whole => parts_cover_rect(parts, extent, extent),
+        ResolvedDemand::Empty => true,
+        ResolvedDemand::Rect(rect) => parts_cover_rect(parts, extent, rect),
+    }
+}
+
 /// A source-owned frame-boundary snapshot (D19): the source as a completed
 /// frame left it, immutable until the next boundary, shared by every reader
 /// of the source on one renderer — snapshot reads of `Backdrop::of` (D8
@@ -400,12 +1028,23 @@ pub(super) struct Snapshot {
     pub(super) elements: Option<Elements>,
     /// Whether a source too large to take was logged.
     pub(super) refused: bool,
+    /// Whether the most recent capture had to omit parts because of the
+    /// aggregate snapshot storage budget.
+    pub(super) budget_capped: bool,
+    /// Whether a budget cap/refusal warning has been logged for this source.
+    pub(super) budget_warned: bool,
     /// What the published texture holds; `None` before anything was taken
     /// and once the source is closed (a transparent backdrop).
     pub(super) holds: Option<Held>,
     /// The latest frame a reader asked for it in (`demand_snapshot`): taken
     /// at a boundary only while read.
     pub(super) wanted: u64,
+    /// Active local direct readers (`note_reader`), keyed by reader identity,
+    /// holding `(last_frame, region)`. Pruned at each frame boundary.
+    pub(super) local_demands: std::collections::HashMap<u64, (u64, DemandRegion)>,
+    /// Coalesced reader demands from `PublicationDemand` at the active frame
+    /// boundary (covers `Frosted`, `Backdrop::of` leases, and foreign readers).
+    pub(super) publication_demands: Vec<DemandRegion>,
     /// The boundary that last attempted this source, including unavailable sources.
     pub(super) attempted_frame: Option<u64>,
     /// Whether a layer drew the source when it was last taken: gone, it is a
@@ -438,8 +1077,12 @@ impl Snapshot {
             spares: Vec::new(),
             elements: None,
             refused: false,
+            budget_capped: false,
+            budget_warned: false,
             holds: None,
             wanted: frame,
+            local_demands: std::collections::HashMap::new(),
+            publication_demands: Vec::new(),
             attempted_frame: None,
             was_layer: false,
             results: Vec::new(),
@@ -481,6 +1124,10 @@ pub(crate) struct Held {
     /// The boundary that produced this placement record. Idle boundaries do
     /// not change it.
     pub(crate) source_frame: u64,
+    /// Whether any newly captured part of a `Strategy::Tiled` source missed
+    /// one or more own-plane tiles because the reader demand arrived before
+    /// the source planned and recorded those offscreen tiles.
+    pub(super) incomplete_tiles: bool,
 }
 
 /// Exact source state whose equality permits reusing published pixels.
@@ -728,6 +1375,7 @@ pub(super) fn context_plane_content_eq(
         && a.clip == b.clip
         && a.shape == b.shape
         && a.window == b.window
+        && a.mip_window == b.mip_window
         && equivalent_label(a.sample_family, b.sample_family, families)
         && a.sample_owned == b.sample_owned
         && a.sample_grid == b.sample_grid
@@ -845,11 +1493,14 @@ pub(super) fn surface_evidence(
 }
 
 /// Asks for `source`'s snapshot on `renderer` (D19): the next boundaries
-/// take it while it is asked for, by every reader alike. The published
-/// snapshot, if there is one: its textures, and what they hold.
+/// take it while it is asked for, by every reader alike. When `reader_demand`
+/// is supplied (`(reader_id, region)`), that reader's required region is
+/// recorded or updated in place. The published snapshot, if there is one:
+/// its textures, and what they hold.
 pub(super) fn demand_snapshot<R: SnapshotRenderer>(
     renderer: &R,
     source: &TextureCache,
+    reader_demand: Option<(u64, DemandRegion)>,
 ) -> Option<(
     Vec<TextureCache>,
     SourceHeld,
@@ -866,6 +1517,9 @@ pub(super) fn demand_snapshot<R: SnapshotRenderer>(
         .entry(source.id())
         .or_insert_with(|| Snapshot::new(source, frame));
     snapshot.wanted = snapshot.wanted.max(frame);
+    if let Some((reader_id, region)) = reader_demand {
+        let _ = snapshot.local_demands.insert(reader_id, (frame, region));
+    }
     let held = SourceHeld::from(snapshot.holds.as_ref()?);
     let textures = snapshot.published.clone();
     let pixels = snapshot.pixels.clone()?;
@@ -883,6 +1537,20 @@ pub(super) fn demand_snapshot<R: SnapshotRenderer>(
         .then_some((textures, held, version, pixels))
 }
 
+/// Removes `reader_id`'s local demand entry from the snapshot previously
+/// recorded on `node` (if any).
+fn release_local_demand(node: &Node) {
+    let previous = node.glass_state.backdrop_history.borrow_mut().take();
+    if let Some(reader) = previous
+        && let Some(registry) = reader.store.upgrade()
+    {
+        let mut registry = lock(&registry);
+        if let Some(snapshot) = registry.snapshots.get_mut(&reader.source) {
+            let _ = snapshot.local_demands.remove(&node.id.raw());
+        }
+    }
+}
+
 /// The published snapshot `node`'s read names, without asking for it.
 pub(super) fn published_snapshot(node: &Node) -> Option<(Vec<TextureCache>, Held)> {
     let (store, source) = node
@@ -897,55 +1565,84 @@ pub(super) fn published_snapshot(node: &Node) -> Option<(Vec<TextureCache>, Held
     Some((snapshot.published.clone(), snapshot.holds.clone()?))
 }
 
-/// Notes `node` as a snapshot reader of `source` and asks for the snapshot:
-/// on its draw, and on its update (`demand_backdrop`), so that a boundary
-/// before its first draw takes it.
-pub(super) fn note_reader<R: SnapshotRenderer>(node: &Node, source: &TextureCache, renderer: &R) {
+/// Notes `node` as a snapshot reader of `source` with its required `region`
+/// and asks for the snapshot: on its draw, and on its update
+/// (`demand_backdrop`), so that a boundary before its first draw takes it.
+pub(super) fn note_reader<R: SnapshotRenderer>(
+    node: &Node,
+    source: &TextureCache,
+    renderer: &R,
+    region: DemandRegion,
+) {
     let store = std::sync::Arc::downgrade(&renderer.snapshots().registry);
     node.lifecycle_state.drawn_by.set(renderer.frames_of());
     let feedback = is_feedback(node, source.id());
     let mut reader = node.glass_state.backdrop_history.borrow_mut();
-    match reader.as_mut() {
+    let replaced = match reader.as_mut() {
         Some(reader)
             if reader.source == source.id() && std::sync::Weak::ptr_eq(&reader.store, &store) =>
         {
             reader.feedback = feedback;
+            reader.last_demand = region;
+            None
         }
-        _ => {
-            *reader = Some(Reader {
-                store,
-                source: source.id(),
-                feedback,
-            });
+        _ => reader.replace(Reader {
+            store,
+            source: source.id(),
+            feedback,
+            last_demand: region,
+        }),
+    };
+    drop(reader);
+    if let Some(old) = replaced
+        && let Some(registry) = old.store.upgrade()
+    {
+        let mut registry = lock(&registry);
+        if let Some(snapshot) = registry.snapshots.get_mut(&old.source) {
+            let _ = snapshot.local_demands.remove(&node.id.raw());
         }
     }
-    drop(reader);
-    let _ = demand_snapshot(renderer, source);
+    let _ = demand_snapshot(renderer, source, Some((node.id.raw(), region)));
 }
 
 /// On a layer's update (before the frame's boundary): a layer reading a
 /// named source as a snapshot asks for it now, so the boundary takes it for
 /// the reader's first frame when the source was drawn before (D19, the
 /// first-read contract).
-pub(crate) fn demand_backdrop<R: SnapshotRenderer>(node: &Node, renderer: &R) {
+pub(crate) fn demand_backdrop<R: SnapshotRenderer>(node: &Node, renderer: &R, viewport: Rectangle) {
     node.lifecycle_state.drawn_by.set(renderer.frames_of());
     let picture = node.picture.get();
     let named_backdrop = picture
         .as_ref()
         .and_then(|picture| picture.effects.backdrop.as_ref())
-        .and_then(|(_, backdrop)| Some((backdrop, backdrop.source()?)));
-    let Some((backdrop, named)) = named_backdrop else {
+        .and_then(|(list, backdrop)| Some((list, backdrop, backdrop.source()?)));
+    let Some((list, backdrop, named)) = named_backdrop else {
         // A cached widget can outlive its named backdrop. Release the tree's
-        // lease and imported textures as soon as the new picture drops it.
+        // lease, local demand, and imported textures as soon as the new
+        // picture drops it.
         *node.glass_state.source_read.borrow_mut() = ReadInstance::default();
+        release_local_demand(node);
         return;
     };
-    note_reader(node, named, renderer);
+    let picture_ref = picture
+        .as_ref()
+        .expect("named backdrop came from this picture");
+    let region = DemandRegion::for_node(
+        node,
+        picture_ref,
+        list,
+        backdrop,
+        None,
+        Some(viewport),
+        renderer,
+    );
+    note_reader(node, named, renderer, region);
     let read = SourceRead::configured(
         named.clone(),
         backdrop.publisher(),
         backdrop.mapping().unwrap_or_default(),
-    );
+    )
+    .with_demand(region);
     let _ = read.register_interest(renderer, &mut node.glass_state.source_read.borrow_mut());
 }
 
@@ -959,10 +1656,21 @@ pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) 
     let id = node.own.borrow().id();
     let frame = renderer.frame();
     let registry = registry_of(renderer);
-    let read = lock(&registry)
-        .snapshots
-        .get(&id)
-        .is_some_and(|snapshot| snapshot.wanted.saturating_add(1) >= frame);
+    let (read, incomplete) = {
+        let registry = lock(&registry);
+        registry
+            .snapshots
+            .get(&id)
+            .map_or((false, false), |snapshot| {
+                (
+                    snapshot.wanted.saturating_add(1) >= frame,
+                    snapshot
+                        .holds
+                        .as_ref()
+                        .is_some_and(|held| held.incomplete_tiles),
+                )
+            })
+    };
     if !read {
         return false;
     }
@@ -970,7 +1678,7 @@ pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) 
         before.frame == frame
             && (before.picture.is_none() || before.version != node.damage_state.version.get())
     });
-    changed || node.own.borrow().is_invalidated()
+    changed || incomplete || node.own.borrow().is_invalidated()
 }
 
 /// The rectangle a pane's backdrop is captured over in its layout space,
@@ -1062,63 +1770,210 @@ pub(crate) struct Part {
 }
 
 /// The parts a snapshot of `extent` at `scale` texels per pixel, `size`
-/// texels, is taken in: the whole when it fits one texture; else squares of
-/// the largest side (a power of two, at most 4 096) that fits with its
-/// gutter, on the extent's texel grid from its corner. `None` when not even
-/// the smallest part fits.
-pub(super) fn snapshot_parts<R: SnapshotRenderer>(
+/// texels, is taken in: the whole when it fits one texture and `budget_bytes`;
+/// else tiles of the bounded side, restricted to those intersecting
+/// `demanded_rects` when supplied, and hard-capped so total RGBA8 bytes never
+/// Builds one tiled snapshot [`Part`] at grid cell `(col, row)`.
+fn snapshot_grid_part(
+    extent: Rectangle,
+    scale: f32,
+    size: Size<u32>,
+    side: u32,
+    gutter: u32,
+    col: u32,
+    row: u32,
+) -> Part {
+    let texel = |texels: i64| (texels as f64 / f64::from(scale)) as f32;
+    let at = |origin: f32, texels: u32| {
+        (f64::from(origin) + f64::from(texels) / f64::from(scale)) as f32
+    };
+    let x = col.saturating_mul(side);
+    let y = row.saturating_mul(side);
+    let width = side.min(size.width.saturating_sub(x));
+    let height = side.min(size.height.saturating_sub(y));
+    let own = [
+        at(extent.x, x),
+        at(extent.y, y),
+        at(extent.x, x + width),
+        at(extent.y, y + height),
+    ];
+    let g = i64::from(gutter);
+    Part {
+        rect: Rectangle {
+            x: own[0] - texel(g),
+            y: own[1] - texel(g),
+            width: texel(i64::from(width) + 2 * g),
+            height: texel(i64::from(height) + 2 * g),
+        },
+        size: Size::new(width + 2 * gutter, height + 2 * gutter),
+        own: Some(own),
+        // At most 2^24 texels a side (`fits`), less the gutter.
+        #[allow(clippy::cast_possible_wrap)]
+        grid: (x as i32 - gutter as i32, y as i32 - gutter as i32),
+    }
+}
+
+/// Sweeps grid cells intersecting `rects` in ascending `(row, col)` order
+/// without enumerating empty row gaps or cells past `budget_bytes`, building
+/// each admitted [`Part`] directly and stopping on the first candidate that
+/// exceeds `budget_bytes`. Returns `(parts, budget_capped)`.
+#[allow(clippy::too_many_arguments)]
+fn sweep_demanded_parts_bounded(
+    extent: Rectangle,
+    scale: f32,
+    size: Size<u32>,
+    side: u32,
+    gutter: u32,
+    rects: &[Rectangle],
+    budget_bytes: u64,
+) -> (Vec<Part>, bool) {
+    let cols = size.width.div_ceil(side);
+    let rows = size.height.div_ceil(side);
+    let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(rects.len());
+    let mut row_breaks: Vec<u32> = Vec::with_capacity(rects.len().saturating_mul(2));
+    for &rect in rects {
+        let tx0 = ((f64::from(rect.x) - f64::from(extent.x)) * f64::from(scale))
+            .floor()
+            .max(0.0);
+        let ty0 = ((f64::from(rect.y) - f64::from(extent.y)) * f64::from(scale))
+            .floor()
+            .max(0.0);
+        let tx1 = ((f64::from(rect.x + rect.width) - f64::from(extent.x)) * f64::from(scale))
+            .ceil()
+            .min(f64::from(size.width));
+        let ty1 = ((f64::from(rect.y + rect.height) - f64::from(extent.y)) * f64::from(scale))
+            .ceil()
+            .min(f64::from(size.height));
+        if !(tx1 > tx0 && ty1 > ty0) {
+            continue;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let col_start = ((tx0 as u32) / side).min(cols);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let col_end = (((tx1 as u32).saturating_sub(1) / side) + 1).min(cols);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let row_start = ((ty0 as u32) / side).min(rows);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let row_end = (((ty1 as u32).saturating_sub(1) / side) + 1).min(rows);
+        if row_start < row_end && col_start < col_end {
+            boxes.push((row_start, row_end, col_start, col_end));
+            row_breaks.push(row_start);
+            row_breaks.push(row_end);
+        }
+    }
+    if boxes.is_empty() {
+        return (Vec::new(), false);
+    }
+    row_breaks.sort_unstable();
+    row_breaks.dedup();
+
+    let mut parts = Vec::new();
+    let mut used_bytes = 0_u64;
+    let mut budget_capped = false;
+    let mut col_spans: Vec<(u32, u32)> = Vec::new();
+    let mut merged_cols: Vec<(u32, u32)> = Vec::new();
+
+    'bands: for band in row_breaks.windows(2) {
+        let (r0, r1) = (band[0], band[1]);
+        col_spans.clear();
+        for &(row_start, row_end, col_start, col_end) in &boxes {
+            if row_start <= r0 && row_end >= r1 {
+                col_spans.push((col_start, col_end));
+            }
+        }
+        if col_spans.is_empty() {
+            continue;
+        }
+        col_spans.sort_unstable();
+        merged_cols.clear();
+        for &(c0, c1) in &col_spans {
+            if let Some((_, last_end)) = merged_cols.last_mut()
+                && c0 <= *last_end
+            {
+                *last_end = (*last_end).max(c1);
+            } else {
+                merged_cols.push((c0, c1));
+            }
+        }
+        for row in r0..r1 {
+            for &(c0, c1) in &merged_cols {
+                for col in c0..c1 {
+                    let part = snapshot_grid_part(extent, scale, size, side, gutter, col, row);
+                    let bytes = part_bytes(&part);
+                    if used_bytes.saturating_add(bytes) > budget_bytes {
+                        budget_capped = true;
+                        break 'bands;
+                    }
+                    used_bytes = used_bytes.saturating_add(bytes);
+                    parts.push(part);
+                }
+            }
+        }
+    }
+    (parts, budget_capped)
+}
+
+/// The parts a snapshot of `extent` (`size` texels at `scale`) is recorded in,
+/// restricted to cells intersecting `demanded_rects` (when `Some`) and bounded
+/// so the aggregate RGBA8 byte cost of returned parts does not exceed
+/// `budget_bytes`. Returns `(parts, budget_capped)`.
+pub(super) fn snapshot_parts_bounded<R: SnapshotRenderer>(
     renderer: &R,
     extent: Rectangle,
     scale: f32,
     size: Size<u32>,
     tiles: Option<u32>,
-) -> Vec<Part> {
+    demanded_rects: Option<&[Rectangle]>,
+    budget_bytes: u64,
+) -> (Vec<Part>, bool) {
     if tiles.is_none() && renderer.fits(size) {
-        return vec![Part {
+        let whole = Part {
             rect: extent,
             size,
             own: None,
             grid: (0, 0),
-        }];
+        };
+        if part_bytes(&whole) <= budget_bytes {
+            return (vec![whole], false);
+        }
     }
     let gutter = SNAPSHOT_GUTTER;
-    let side = bounded_snapshot_side(tiles.unwrap_or(4096), |size| renderer.fits(size));
-    let texel = |texels: i64| (texels as f64 / f64::from(scale)) as f32;
-    let at = |origin: f32, texels: u32| {
-        (f64::from(origin) + f64::from(texels) / f64::from(scale)) as f32
-    };
-    let mut parts = Vec::new();
-    let mut y = 0;
-    while y < size.height {
-        let height = side.min(size.height - y);
-        let mut x = 0;
-        while x < size.width {
-            let width = side.min(size.width - x);
-            let own = [
-                at(extent.x, x),
-                at(extent.y, y),
-                at(extent.x, x + width),
-                at(extent.y, y + height),
-            ];
-            let g = i64::from(gutter);
-            parts.push(Part {
-                rect: Rectangle {
-                    x: own[0] - texel(g),
-                    y: own[1] - texel(g),
-                    width: texel(i64::from(width) + 2 * g),
-                    height: texel(i64::from(height) + 2 * g),
-                },
-                size: Size::new(width + 2 * gutter, height + 2 * gutter),
-                own: Some(own),
-                // At most 2^24 texels a side (`fits`), less the gutter.
-                #[allow(clippy::cast_possible_wrap)]
-                grid: (x as i32 - gutter as i32, y as i32 - gutter as i32),
-            });
-            x += side;
-        }
-        y += side;
+    let requested_side = tiles.unwrap_or(if renderer.fits(size) {
+        SNAPSHOT_TILE
+    } else {
+        4096
+    });
+    let side = bounded_snapshot_side(requested_side, |size| renderer.fits(size));
+    if let Some(rects) = demanded_rects {
+        return sweep_demanded_parts_bounded(
+            extent,
+            scale,
+            size,
+            side,
+            gutter,
+            rects,
+            budget_bytes,
+        );
     }
-    parts
+
+    let mut parts = Vec::new();
+    let mut used_bytes = 0_u64;
+    let mut budget_capped = false;
+    let cols = size.width.div_ceil(side);
+    let rows = size.height.div_ceil(side);
+    'rows: for row in 0..rows {
+        for col in 0..cols {
+            let part = snapshot_grid_part(extent, scale, size, side, gutter, col, row);
+            let bytes = part_bytes(&part);
+            if used_bytes.saturating_add(bytes) > budget_bytes {
+                budget_capped = true;
+                break 'rows;
+            }
+            used_bytes = used_bytes.saturating_add(bytes);
+            parts.push(part);
+        }
+    }
+    (parts, budget_capped)
 }
 
 /// Select an owned side whose complete allocation, including both gutters,
@@ -1161,13 +2016,24 @@ pub(super) fn bounded_snapshot_side(requested: u32, fits: impl Fn(Size<u32>) -> 
 /// steadiest.
 pub(super) const SNAPSHOT_TILE: u32 = 512;
 
-/// How a layer's snapshot is laid out: whole when it fits one texture, else
-/// partitioned into 512-texel COW tiles unless an explicit diagnostic tiling
-/// mode overrides it.
-pub(super) fn snapshot_layout(fits: bool) -> (Option<u32>, bool) {
+/// Whether a snapshot of `size` texels is large enough under
+/// [`crate::diagnostics::SnapshotTiling::Auto`] to require tiled,
+/// region-bounded capture instead of a single whole texture.
+pub(super) fn is_large_snapshot(size: Size<u32>, budget_bytes: u64) -> bool {
+    let bytes = rgba_bytes(size);
+    size.width > SNAPSHOT_WHOLE_MAX_SIDE
+        || size.height > SNAPSHOT_WHOLE_MAX_SIDE
+        || bytes > SNAPSHOT_WHOLE_MAX_BYTES
+        || bytes > budget_bytes
+}
+
+/// How a layer's snapshot is laid out: whole when it fits one texture and
+/// stays within the small-source whole threshold, else partitioned into
+/// 512-texel COW tiles unless an explicit diagnostic tiling mode overrides it.
+pub(super) fn snapshot_layout(fits: bool, large: bool) -> (Option<u32>, bool) {
     use crate::diagnostics::SnapshotTiling;
     match crate::diagnostics::settings().snapshot_tiling {
-        SnapshotTiling::Auto if fits => (None, false),
+        SnapshotTiling::Auto if fits && !large => (None, false),
         SnapshotTiling::Auto => (Some(SNAPSHOT_TILE), true),
         SnapshotTiling::Whole => (None, false),
         SnapshotTiling::Tiles { side, reuse } => (Some(side), reuse),
@@ -1395,8 +2261,11 @@ pub(super) enum Taken {
     Nothing,
     /// Too large for even the smallest part: nothing to read, logged.
     Refused,
+    /// Exceeded the aggregate snapshot storage budget so no part fits:
+    /// nothing to read, logged.
+    BudgetRefused,
     /// The source as published, taken alike: the published parts stand.
-    Unchanged(Held),
+    Unchanged { held: Held, budget_capped: bool },
     /// Taken anew: each part either kept from the published version (no
     /// change damaged it) or recorded into a texture no published version
     /// holds; whether every part was recorded, what it was taken from (a
@@ -1407,6 +2276,7 @@ pub(super) enum Taken {
         cacheable: bool,
         elements: Option<Box<Elements>>,
         reused: u64,
+        budget_capped: bool,
     },
 }
 
@@ -1420,6 +2290,7 @@ pub(super) enum Taken {
 /// pane inside it, drawn inside the capture, keeps the backdrop it was last
 /// drawn with (`prepare_backdrop`). A texture no layer draws is copied
 /// texel for texel. Also whether a layer drew it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn take_snapshot<R: SnapshotRenderer>(
     renderer: &mut R,
     frame: u64,
@@ -1428,6 +2299,8 @@ pub(super) fn take_snapshot<R: SnapshotRenderer>(
     previous: &Previous,
     spares: &mut Vec<TextureCache>,
     restored: bool,
+    demands: &[DemandRegion],
+    budget_bytes: u64,
 ) -> (Taken, bool) {
     let holds = previous.holds.as_ref();
     let store = renderer.frames_of();
@@ -1438,7 +2311,7 @@ pub(super) fn take_snapshot<R: SnapshotRenderer>(
     // when this renderer drew it.
     let context = context_entry(store, source.id()).and_then(|context| context.node.upgrade());
     if let Some(node) = context
-        && let Some(taken) = take_context(renderer, &node, holds, spares)
+        && let Some(taken) = take_context(renderer, &node, holds, spares, demands, budget_bytes)
     {
         return (taken, true);
     }
@@ -1461,21 +2334,44 @@ pub(super) fn take_snapshot<R: SnapshotRenderer>(
                 let dormant = dormant.filter(|_| previous.holds.is_none());
                 let previous = dormant.as_ref().unwrap_or(previous);
                 let outcome = if restored {
-                    take_layer(renderer, &node, &entry, previous, spares)
+                    take_layer(
+                        renderer,
+                        &node,
+                        &entry,
+                        previous,
+                        spares,
+                        demands,
+                        budget_bytes,
+                    )
                 } else {
                     as_last_drawn(&node, frame, || {
-                        take_layer(renderer, &node, &entry, previous, spares)
+                        take_layer(
+                            renderer,
+                            &node,
+                            &entry,
+                            previous,
+                            spares,
+                            demands,
+                            budget_bytes,
+                        )
                     })
                 };
                 // A new reader lifetime gets a new version, even when it can use
                 // exactly the native source parts the previous lifetime completed.
                 let outcome = match (outcome, dormant) {
-                    (Taken::Unchanged(held), Some(prior)) => Taken::Anew {
+                    (
+                        Taken::Unchanged {
+                            held,
+                            budget_capped,
+                        },
+                        Some(prior),
+                    ) => Taken::Anew {
                         held,
                         reused: prior.published.len() as u64,
                         textures: prior.published,
                         cacheable: true,
                         elements: prior.elements.map(Box::new),
+                        budget_capped,
                     },
                     (outcome, _) => outcome,
                 };
@@ -1484,7 +2380,10 @@ pub(super) fn take_snapshot<R: SnapshotRenderer>(
             None => (Taken::Nothing, true),
         },
         None if was_layer => (Taken::Nothing, true),
-        None => (take_texture(renderer, source, holds, spares), false),
+        None => (
+            take_texture(renderer, source, holds, spares, budget_bytes),
+            false,
+        ),
     }
 }
 
@@ -1688,16 +2587,19 @@ pub(super) fn trace_culling_snapshot<R: SnapshotRenderer>(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn take_layer<R: SnapshotRenderer>(
     renderer: &mut R,
     node: &Rc<Node>,
     entry: &TiledSource,
     previous: &Previous,
     spares: &mut Vec<TextureCache>,
+    demands: &[DemandRegion],
+    budget_bytes: u64,
 ) -> Taken {
     trace_culling_snapshot(renderer, node, entry, previous.holds.is_some());
     let holds = previous.holds.as_ref();
-    if let Some(taken) = take_context(renderer, node, holds, spares) {
+    if let Some(taken) = take_context(renderer, node, holds, spares, demands, budget_bytes) {
         return taken;
     }
     let Some(picture) = node.picture.get() else {
@@ -1728,44 +2630,71 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
     // bypass that capture with a weaker content-only shortcut; the resulting
     // native comparison still establishes the feedback fixed point.
     let content_is_complete = !unstable_snapshot_subtree(node);
+    let window_scale = renderer.snapshots().completed_window_scale();
+    let setting = crate::diagnostics::settings().snapshot_tiling;
+    let fits = renderer.fits(size);
+    let large = is_large_snapshot(size, budget_bytes);
+    let (tiles, reuse) = snapshot_layout(fits, large);
+    let use_region = (setting == crate::diagnostics::SnapshotTiling::Auto && large)
+        || rgba_bytes(size) > budget_bytes;
+    let demanded_rects = use_region
+        .then(|| {
+            resolve_demanded_rects(
+                demands,
+                extent,
+                picture.layout_origin,
+                to_root,
+                window_scale,
+                scale,
+            )
+        })
+        .flatten();
+    let (parts, budget_capped) = snapshot_parts_bounded(
+        renderer,
+        extent,
+        scale,
+        size,
+        tiles,
+        demanded_rects.as_deref(),
+        budget_bytes,
+    );
+    if budget_capped && parts.is_empty() {
+        return Taken::BudgetRefused;
+    }
+
     let same_content = content_is_complete
         && holds.is_some_and(|holds| {
-            holds.extent == extent
+            !holds.incomplete_tiles
+                && holds.extent == extent
                 && holds.scale.to_bits() == scale.to_bits()
+                && holds.parts == parts
                 && same_completed_snapshot(&holds.content, &content)
         });
-    let setting = crate::diagnostics::settings().snapshot_tiling;
-
-    // Placement and an unchanged source do not constitute evidence for a
-    // storage switch. Keep the exact published partition under Auto; an
-    // explicit diagnostic layout remains able to force a byte-for-byte
-    // transition without changing the authored source.
-    if setting == crate::diagnostics::SnapshotTiling::Auto
-        && let Some(holds) = holds
-        && same_content
-    {
-        return Taken::Unchanged(Held {
-            extent,
-            layout_origin: picture.layout_origin,
-            window_scale: renderer.snapshots().completed_window_scale(),
-            scale,
-            parts: holds.parts.clone(),
-            to_root,
-            stamp,
-            content,
-            placed: false,
-            source_frame: 0,
-        });
+    if same_content {
+        return Taken::Unchanged {
+            held: Held {
+                extent,
+                layout_origin: picture.layout_origin,
+                window_scale,
+                scale,
+                parts,
+                to_root,
+                stamp,
+                content,
+                placed: false,
+                source_frame: 0,
+                incomplete_tiles: false,
+            },
+            budget_capped,
+        };
     }
+
     let elements = elements_of(node, &picture, map);
     let damage = snapshot_damage(previous, &elements, extent, scale);
-    let fits = renderer.fits(size);
-    let (tiles, reuse) = snapshot_layout(fits);
-    let parts = snapshot_parts(renderer, extent, scale, size, tiles);
-    let held = Held {
+    let mut held = Held {
         extent,
         layout_origin: picture.layout_origin,
-        window_scale: renderer.snapshots().completed_window_scale(),
+        window_scale,
         scale,
         parts,
         to_root,
@@ -1773,19 +2702,44 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
         content,
         placed: false,
         source_frame: 0,
+        incomplete_tiles: false,
     };
-    if content_is_complete && holds.is_some_and(|holds| content_alike(holds, &held)) {
-        return Taken::Unchanged(held);
+    if content_is_complete
+        && holds.is_some_and(|holds| !holds.incomplete_tiles && content_alike(holds, &held))
+    {
+        return Taken::Unchanged {
+            held,
+            budget_capped,
+        };
     }
     // Copy-on-write (D23): a part of the published version on the same
     // texel grid that no change since damaged is kept, shared with it.
+    let prior_incomplete = holds.is_some_and(|holds| holds.incomplete_tiles);
     let kept = |part: &Part| {
-        if !reuse || damages(&damage, part, scale) {
+        if !reuse || prior_incomplete || damages(&damage, part, scale) {
             return None;
         }
         let at = holds?.parts.iter().position(|old| old == part)?;
         previous.published.get(at).cloned()
     };
+    if node.lifecycle_state.strategy.get() == Strategy::Tiled {
+        let grid = super::addressed(node, &picture);
+        let identity = Composite::new(FilterQuality::Bilinear);
+        let version = node.tile_state.version.get();
+        let recorded = node.tile_state.tiles.borrow();
+        held.incomplete_tiles = held.parts.iter().any(|part| {
+            if kept(part).is_some_and(|texture| renderer.holds(&texture)) {
+                return false;
+            }
+            super::visible_tiles(&grid, &identity, part.rect, picture.geometry.texture_scale)
+                .iter()
+                .any(|tile| {
+                    recorded
+                        .get(&tile.key)
+                        .is_none_or(|entry| entry.version != version)
+                })
+        });
+    }
     let (textures, cacheable, reused) = take_parts(renderer, &held, spares, kept, |r, viewport| {
         render_source(node, r, map, viewport, Some(&elements));
     });
@@ -1795,6 +2749,7 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
         cacheable,
         elements: Some(Box::new(elements)),
         reused,
+        budget_capped,
     }
 }
 
@@ -1855,6 +2810,8 @@ pub(super) fn take_context<R: SnapshotRenderer>(
     node: &Rc<Node>,
     holds: Option<&Held>,
     spares: &mut Vec<TextureCache>,
+    demands: &[DemandRegion],
+    budget_bytes: u64,
 ) -> Option<Taken> {
     use iced_animate::transform::Affine;
     use std::hash::{Hash, Hasher};
@@ -1916,7 +2873,43 @@ pub(super) fn take_context<R: SnapshotRenderer>(
     // the box therefore never becomes S_ctx(0, 0).
     let extent = Rectangle::new(Point::ORIGIN, projected.size());
     let size = Size::new((x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32);
-    let parts = snapshot_parts(renderer, extent, device, size, None);
+    let window_scale = renderer.snapshots().completed_window_scale();
+    let stored_layout_origin =
+        Point::new(layout_origin.x - projected.x, layout_origin.y - projected.y);
+    let to_root = Homography::from(
+        Affine::from(renderer.transformation())
+            * Affine::with_translation(Vector::new(projected.x, projected.y)),
+    );
+    let setting = crate::diagnostics::settings().snapshot_tiling;
+    let large = is_large_snapshot(size, budget_bytes);
+    let tiles =
+        (setting == crate::diagnostics::SnapshotTiling::Auto && large).then_some(SNAPSHOT_TILE);
+    let use_region = (setting == crate::diagnostics::SnapshotTiling::Auto && large)
+        || rgba_bytes(size) > budget_bytes;
+    let demanded_rects = use_region
+        .then(|| {
+            resolve_demanded_rects(
+                demands,
+                extent,
+                stored_layout_origin,
+                to_root,
+                window_scale,
+                device,
+            )
+        })
+        .flatten();
+    let (parts, budget_capped) = snapshot_parts_bounded(
+        renderer,
+        extent,
+        device,
+        size,
+        tiles,
+        demanded_rects.as_deref(),
+        budget_bytes,
+    );
+    if budget_capped && parts.is_empty() {
+        return Some(Taken::BudgetRefused);
+    }
     let Some(content) = context_snapshot_content(&pieces, projected) else {
         return Some(Taken::Refused);
     };
@@ -1939,22 +2932,23 @@ pub(super) fn take_context<R: SnapshotRenderer>(
     };
     let held = Held {
         extent,
-        layout_origin: Point::new(layout_origin.x - projected.x, layout_origin.y - projected.y),
-        window_scale: renderer.snapshots().completed_window_scale(),
+        layout_origin: stored_layout_origin,
+        window_scale,
         scale: device,
         parts,
         // Source-local projected pixels to the window's logical pixels.
-        to_root: Homography::from(
-            Affine::from(renderer.transformation())
-                * Affine::with_translation(Vector::new(projected.x, projected.y)),
-        ),
+        to_root,
         stamp,
         content: SnapshotContent::Context(Box::new(content)),
         placed: false,
         source_frame: 0,
+        incomplete_tiles: false,
     };
     if structurally_reusable && holds.is_some_and(|holds| content_alike(holds, &held)) {
-        return Some(Taken::Unchanged(held));
+        return Some(Taken::Unchanged {
+            held,
+            budget_capped,
+        });
     }
     let targets: Vec<TextureCache> = held.parts.iter().map(|_| spare(spares)).collect();
     let mut cacheable = true;
@@ -2003,6 +2997,7 @@ pub(super) fn take_context<R: SnapshotRenderer>(
         cacheable,
         elements: None,
         reused: 0,
+        budget_capped,
     })
 }
 
@@ -2011,6 +3006,7 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
     source: &TextureCache,
     holds: Option<&Held>,
     spares: &mut Vec<TextureCache>,
+    budget_bytes: u64,
 ) -> Taken {
     use iced_animate::transform::Affine;
     use std::hash::{Hash, Hasher};
@@ -2020,6 +3016,9 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
     let Some(placement) = renderer.placement_of(source.id()) else {
         return Taken::Nothing;
     };
+    if rgba_bytes(size) > budget_bytes {
+        return Taken::BudgetRefused;
+    }
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
@@ -2062,9 +3061,13 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
         },
         placed: false,
         source_frame: 0,
+        incomplete_tiles: false,
     };
     if holds.is_some_and(|holds| content_alike(holds, &held)) {
-        return Taken::Unchanged(held);
+        return Taken::Unchanged {
+            held,
+            budget_capped: false,
+        };
     }
     // The renderer's own tier, resolved (D54): an automatic `Snap` reads
     // bilinearly.
@@ -2084,6 +3087,7 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
         cacheable,
         elements: None,
         reused: 0,
+        budget_capped: false,
     }
 }
 
@@ -2254,9 +3258,19 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
     // Turn every coalesced domain demand into this store's ordinary snapshot
     // request before choosing the boundary's keys; no live texture is
     // exported and no partial publication becomes eligible.
+    {
+        let mut registry = lock(&shared);
+        for snapshot in registry.snapshots.values_mut() {
+            snapshot.publication_demands.clear();
+        }
+    }
     let demands = renderer.demanded_source_publications();
     for demand in &demands {
-        let _ = demand_snapshot(renderer, &demand.source);
+        let _ = demand_snapshot(renderer, &demand.source, None);
+        let mut registry = lock(&shared);
+        if let Some(snapshot) = registry.snapshots.get_mut(&demand.source.id()) {
+            snapshot.publication_demands.clone_from(&demand.regions);
+        }
     }
     let demanded: std::collections::HashMap<_, _> = demands
         .into_iter()
@@ -2267,7 +3281,7 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
             )
         })
         .collect();
-    let keys: Vec<TextureCacheId> = {
+    let mut keys: Vec<TextureCacheId> = {
         let mut registry = lock(&shared);
         let Registry {
             snapshots,
@@ -2277,7 +3291,11 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
         } = &mut *registry;
         snapshots.retain(|_, snapshot| {
             let wanted = snapshot.wanted.saturating_add(1) >= frame;
-            if !wanted {
+            if wanted {
+                snapshot
+                    .local_demands
+                    .retain(|_, (last_frame, _)| last_frame.saturating_add(1) >= frame);
+            } else {
                 if snapshot.holds.as_ref().is_some_and(|held| {
                     matches!(&held.content, SnapshotContent::Layer(layer) if layer.strategy == Strategy::Tiled)
                 }) {
@@ -2302,6 +3320,7 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
         });
         registry.snapshots.keys().copied().collect()
     };
+    keys.sort_unstable_by_key(|id| id.sort_key());
     // Gone layers' notings stand for their closure while some live
     // renderer of the thread reads them.
     let read: std::collections::HashSet<TextureCacheId> = RUNTIMES.with(|runtimes| {
@@ -2327,6 +3346,7 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
     });
     let taken = capture_feedback(renderer, &shared, &keys, frame, false);
     adopt_feedback(renderer, &shared, taken, frame);
+    trim_dormant_to_budget(&shared, snapshot_budget_bytes());
     // Publish only complete payloads after the boundary adopted all parts.
     // A never-published source (version zero) is not an unavailable payload;
     // a source that closed after publication has a newer version with no
@@ -2398,6 +3418,77 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
     release_closing(store);
 }
 
+/// Evicts dormant snapshots when active + dormant retained bytes exceed
+/// `budget_bytes`.
+fn trim_dormant_to_budget(shared: &Shared, budget_bytes: u64) {
+    let mut registry = lock(shared);
+    let active_bytes: u64 = registry
+        .snapshots
+        .values()
+        .filter_map(|snapshot| snapshot.holds.as_ref())
+        .fold(0_u64, |acc, held| acc.saturating_add(held_bytes(held)));
+    let mut dormant_bytes: u64 = registry
+        .dormant_sources
+        .values()
+        .filter_map(|previous| previous.holds.as_ref())
+        .fold(0_u64, |acc, held| acc.saturating_add(held_bytes(held)));
+    if active_bytes.saturating_add(dormant_bytes) <= budget_bytes {
+        return;
+    }
+    let mut keys: Vec<TextureCacheId> = registry.dormant_sources.keys().copied().collect();
+    keys.sort_unstable_by_key(|id| id.sort_key());
+    for id in keys {
+        if active_bytes.saturating_add(dormant_bytes) <= budget_bytes {
+            break;
+        }
+        if let Some(removed) = registry.dormant_sources.remove(&id)
+            && let Some(held) = removed.holds.as_ref()
+        {
+            dormant_bytes = dormant_bytes.saturating_sub(held_bytes(held));
+        }
+    }
+}
+
+/// Coalesces a snapshot's local and publication demands into a deduplicated
+/// list (short-circuiting to `[DemandRegion::Whole]` if any reader requires
+/// the whole source).
+fn coalesced_demands(snapshot: &Snapshot) -> Vec<DemandRegion> {
+    let mut out = Vec::new();
+    for demand in snapshot
+        .local_demands
+        .values()
+        .map(|(_, region)| *region)
+        .chain(snapshot.publication_demands.iter().copied())
+    {
+        if matches!(demand, DemandRegion::Whole) {
+            return vec![DemandRegion::Whole];
+        }
+        if !out.contains(&demand) {
+            out.push(demand);
+        }
+    }
+    out
+}
+
+/// Total RGBA8 bytes retained across all active and dormant snapshot parts in
+/// `renderer`'s store (`testing::snapshot_retained_bytes`).
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn snapshot_retained_bytes<R: SnapshotRenderer>(renderer: &R) -> u64 {
+    let registry = registry_of(renderer);
+    let registry = lock(&registry);
+    let active: u64 = registry
+        .snapshots
+        .values()
+        .filter_map(|snapshot| snapshot.holds.as_ref())
+        .fold(0_u64, |acc, held| acc.saturating_add(held_bytes(held)));
+    let dormant: u64 = registry
+        .dormant_sources
+        .values()
+        .filter_map(|previous| previous.holds.as_ref())
+        .fold(0_u64, |acc, held| acc.saturating_add(held_bytes(held)));
+    active.saturating_add(dormant)
+}
+
 pub(super) type TakenSnapshot = (TextureCacheId, Taken, bool, Option<u64>);
 
 pub(super) fn capture_feedback<R: SnapshotRenderer>(
@@ -2407,11 +3498,22 @@ pub(super) fn capture_feedback<R: SnapshotRenderer>(
     frame: u64,
     restore_prior: bool,
 ) -> Vec<TakenSnapshot> {
+    let total_budget = snapshot_budget_bytes();
+    let baseline_other: u64 = {
+        let registry = lock(shared);
+        registry
+            .snapshots
+            .iter()
+            .filter(|(id, _)| !keys.contains(id))
+            .filter_map(|(_, snapshot)| snapshot.holds.as_ref())
+            .fold(0_u64, |acc, held| acc.saturating_add(held_bytes(held)))
+    };
+    let mut used_in_boundary = 0_u64;
     let mut taken = Vec::new();
     let started = std::time::Instant::now();
     let mut anew = false;
     for &key in keys {
-        let Some((source, was_layer, previous, mut spares)) =
+        let Some((source, was_layer, previous, mut spares, demands)) =
             lock(shared).snapshots.get_mut(&key).map(|snapshot| {
                 snapshot.attempted_frame = Some(frame);
                 (
@@ -2424,11 +3526,14 @@ pub(super) fn capture_feedback<R: SnapshotRenderer>(
                     },
                     // What this boundary does not record into is let go of.
                     std::mem::take(&mut snapshot.spares),
+                    coalesced_demands(snapshot),
                 )
             })
         else {
             continue;
         };
+        let remaining_budget =
+            total_budget.saturating_sub(baseline_other.saturating_add(used_in_boundary));
         let (outcome, layer, inputs) = if restore_prior {
             let Some(node) = prior_completed_layer(renderer.frames_of(), source.id(), frame) else {
                 continue;
@@ -2442,6 +3547,8 @@ pub(super) fn capture_feedback<R: SnapshotRenderer>(
                     &previous,
                     &mut spares,
                     true,
+                    &demands,
+                    remaining_budget,
                 );
                 let inputs = snapshot_inputs(&source, renderer.frames_of());
                 (outcome, layer, inputs)
@@ -2455,10 +3562,15 @@ pub(super) fn capture_feedback<R: SnapshotRenderer>(
                 &previous,
                 &mut spares,
                 false,
+                &demands,
+                remaining_budget,
             );
             let inputs = snapshot_inputs(&source, renderer.frames_of());
             (outcome, layer, inputs)
         };
+        if let Taken::Unchanged { held, .. } | Taken::Anew { held, .. } = &outcome {
+            used_in_boundary = used_in_boundary.saturating_add(held_bytes(held));
+        }
         anew |= matches!(outcome, Taken::Anew { .. });
         drop(spares);
         taken.push((key, outcome, layer, inputs));
@@ -2643,20 +3755,23 @@ pub(crate) fn publish_late_local_reads<R: SnapshotRenderer>(renderer: &mut R) {
             }
             prior_records = true;
         }
-        let _ = demand_snapshot(renderer, &source);
+        let _ = demand_snapshot(renderer, &source, None);
         {
-            let registry = lock(&shared);
-            let Some(snapshot) = registry.snapshots.get(&key) else {
+            let mut registry = lock(&shared);
+            let Some(snapshot) = registry.snapshots.get_mut(&key) else {
                 continue;
             };
+            snapshot.publication_demands = demand.regions;
             if snapshot.content_version != 0 || snapshot.holds.is_some() {
                 continue;
             }
         }
         keys.push(key);
     }
+    keys.sort_unstable_by_key(|id| id.sort_key());
     let taken = capture_feedback(renderer, &shared, &keys, frame, true);
     adopt_feedback(renderer, &shared, taken, frame);
+    trim_dormant_to_budget(&shared, snapshot_budget_bytes());
     let transfers: Vec<_> = {
         let registry = lock(&shared);
         let generation = u64::try_from(registry.id).expect("snapshot store identity fits u64");
@@ -2750,6 +3865,35 @@ pub(super) fn note_snapshot_refusal(snapshot: &mut Snapshot, refused: bool) {
     snapshot.refused = refused;
 }
 
+pub(super) fn note_snapshot_budget(snapshot: &mut Snapshot, capped: bool) {
+    if capped && !snapshot.budget_warned {
+        log::warn!(
+            "{}: snapshot capture reached the aggregate snapshot storage budget ({} bytes); \
+             excess snapshot parts were omitted",
+            snapshot.source.id(),
+            snapshot_budget_bytes()
+        );
+    }
+    snapshot.budget_capped = capped;
+    snapshot.budget_warned = capped;
+}
+
+/// Spares retained after adopting a snapshot update; empty when the snapshot is
+/// budget-capped or an older reader still retains the prior pixel owner.
+fn retained_spares(
+    keep: bool,
+    published: &[TextureCache],
+    candidates: Vec<TextureCache>,
+) -> Vec<TextureCache> {
+    if !keep {
+        return Vec::new();
+    }
+    let mut spares = unpublished_textures(published, candidates);
+    spares.truncate(published.len());
+    spares
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn adopt(
     snapshot: &mut Snapshot,
     outcome: Taken,
@@ -2768,10 +3912,12 @@ pub(super) fn adopt(
     let refused = matches!(outcome, Taken::Refused);
     note_snapshot_refusal(snapshot, refused);
     match outcome {
-        Taken::Nothing | Taken::Refused => {
+        Taken::Nothing | Taken::Refused | Taken::BudgetRefused => {
+            note_snapshot_budget(snapshot, matches!(outcome, Taken::BudgetRefused));
             let changed = before.is_some() || !snapshot.published.is_empty();
             snapshot.holds = None;
             snapshot.published.clear();
+            snapshot.spares.clear();
             snapshot.pixels = None;
             snapshot.elements = None;
             snapshot.results.clear();
@@ -2782,7 +3928,11 @@ pub(super) fn adopt(
             }
             false
         }
-        Taken::Unchanged(mut held) => {
+        Taken::Unchanged {
+            mut held,
+            budget_capped,
+        } => {
+            note_snapshot_budget(snapshot, budget_capped);
             let placement_changed = adopt_snapshot_placement(
                 &mut held,
                 before.as_ref(),
@@ -2798,12 +3948,14 @@ pub(super) fn adopt(
             textures,
             cacheable,
             elements,
+            budget_capped,
             ..
         } => {
+            note_snapshot_budget(snapshot, budget_capped);
             let elements = elements.map(|elements| *elements);
             if !cacheable {
                 let changed = before.is_some() || !snapshot.published.is_empty();
-                snapshot.spares = unpublished_textures(&snapshot.published, textures);
+                snapshot.spares = retained_spares(!budget_capped, &snapshot.published, textures);
                 snapshot.holds = None;
                 snapshot.pixels = None;
                 snapshot.elements = None;
@@ -2828,7 +3980,7 @@ pub(super) fn adopt(
                     frame,
                 );
                 snapshot.holds = Some(held);
-                snapshot.spares = unpublished_textures(&snapshot.published, textures);
+                snapshot.spares = retained_spares(!budget_capped, &snapshot.published, textures);
                 snapshot.elements = elements;
                 return placement_changed;
             }
@@ -2844,11 +3996,11 @@ pub(super) fn adopt(
                 .as_ref()
                 .is_some_and(|pixels| std::sync::Arc::strong_count(pixels) > 1);
             let replaced = std::mem::replace(&mut snapshot.published, textures);
-            snapshot.spares = if old_is_retained {
-                Vec::new()
-            } else {
-                unpublished_textures(&snapshot.published, replaced)
-            };
+            snapshot.spares = retained_spares(
+                !old_is_retained && !budget_capped,
+                &snapshot.published,
+                replaced,
+            );
             snapshot.holds = Some(held);
             snapshot.elements = elements;
             if snapshot.content_version == 0 {
@@ -3019,12 +4171,19 @@ impl Node {
     /// is asked. Feedback that never reaches a fixed point (oscillating, or
     /// always changing) runs on.
     pub(crate) fn feedback_redraw(&self, frame: u64) -> bool {
-        let Some((store, key, feedback)) = self
+        let Some((store, key, feedback, last_demand)) = self
             .glass_state
             .backdrop_history
             .borrow()
             .as_ref()
-            .map(|reader| (reader.store.clone(), reader.source, reader.feedback))
+            .map(|reader| {
+                (
+                    reader.store.clone(),
+                    reader.source,
+                    reader.feedback,
+                    reader.last_demand,
+                )
+            })
         else {
             return false;
         };
@@ -3045,27 +4204,42 @@ impl Node {
                     .is_some_and(|before| latest == before || previous == before)
             });
             let state = registry.snapshots.get(&key).map(|snapshot| {
+                let uncovered = !snapshot.budget_capped
+                    && snapshot.holds.as_ref().is_some_and(|held| {
+                        !parts_cover_demand(
+                            &held.parts,
+                            held.extent,
+                            held.layout_origin,
+                            held.to_root,
+                            held.window_scale,
+                            held.scale,
+                            last_demand,
+                        )
+                    });
                 (
                     snapshot.holds.is_some(),
                     snapshot.results.last().copied(),
                     snapshot.inputs,
                     snapshot.steady_since,
                     snapshot.source.clone(),
+                    snapshot.budget_capped,
+                    uncovered,
                 )
             });
             (requested, state)
         };
         let ask = match state {
-            None => false,
-            Some((false, _, _, _, source)) => layer_entry(store_id, source.id())
+            None | Some((false, _, _, _, _, true, _)) => false,
+            Some((false, _, _, _, source, false, _)) => layer_entry(store_id, source.id())
                 .is_some_and(|entry| entry.node.strong_count() > 0),
-            Some((true, last, inputs, steady_since, source)) => {
+            Some((true, last, inputs, steady_since, source, _, uncovered)) => {
                 let now = snapshot_inputs(&source, store_id);
                 let pending = inputs_pending(&source, store_id);
                 let fixed = last.is_some_and(|(boundary, changed)| {
                     !changed && steady_since.saturating_add(1) <= boundary
                 }) && inputs == now
-                    && !pending;
+                    && !pending
+                    && !uncovered;
                 // Its widget state left the tree (D31): the next boundary
                 // takes it as last drawn, and the one after publishes its
                 // absence, which this asks for.
@@ -3112,5 +4286,220 @@ mod snapshot_part_tests {
             })
             .is_err()
         );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn bounded_parts_restrict_giant_sources_to_intersecting_tiles_only() {
+        let renderer = crate::renderer::headless_tiny_skia();
+
+        // 64 × 20,000 source with a single small reader near y = 0..8.
+        let tall_extent = Rectangle::new(Point::ORIGIN, Size::new(64.0, 20_000.0));
+        let tall_size = Size::new(64, 20_000);
+        let top_demand = [Rectangle::new(Point::new(10.0, 10.0), Size::new(8.0, 8.0))];
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            tall_extent,
+            1.0,
+            tall_size,
+            Some(SNAPSHOT_TILE),
+            Some(&top_demand),
+            MAX_SNAPSHOT_BYTES,
+        );
+        assert!(!capped);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].rect.y + parts[0].rect.height < 600.0);
+        assert!(part_bytes(&parts[0]) < 1024 * 1024);
+
+        // 800 × 1,000,000 source with two disjoint readers (near top and y = 500,000).
+        let huge_extent = Rectangle::new(Point::ORIGIN, Size::new(800.0, 1_000_000.0));
+        let huge_size = Size::new(800, 1_000_000);
+        let disjoint = [
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(8.0, 8.0)),
+            Rectangle::new(Point::new(10.0, 500_010.0), Size::new(8.0, 8.0)),
+        ];
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            huge_extent,
+            1.0,
+            huge_size,
+            Some(SNAPSHOT_TILE),
+            Some(&disjoint),
+            MAX_SNAPSHOT_BYTES,
+        );
+        assert!(!capped);
+        assert!(parts.len() <= 4, "got {} parts", parts.len());
+        let total: u64 = parts.iter().map(part_bytes).sum();
+        assert!(total < 5 * 1024 * 1024, "total bytes {total}");
+        assert!(
+            parts
+                .iter()
+                .all(|part| part.rect.y + part.rect.height < 900_000.0),
+            "no unreferenced tail tile should be partitioned"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn bounded_parts_enforce_byte_budget_on_unbounded_giant_source() {
+        let renderer = crate::renderer::headless_tiny_skia();
+        let huge_extent = Rectangle::new(Point::ORIGIN, Size::new(800.0, 1_000_000.0));
+        let huge_size = Size::new(800, 1_000_000);
+        let budget = 4 * 1024 * 1024;
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            huge_extent,
+            1.0,
+            huge_size,
+            Some(SNAPSHOT_TILE),
+            None,
+            budget,
+        );
+        assert!(capped);
+        let total: u64 = parts.iter().map(part_bytes).sum();
+        assert!(
+            total > 0 && total <= budget,
+            "total {total} exceeded budget {budget}"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn parts_cover_demand_detects_movement_past_captured_tiles() {
+        let renderer = crate::renderer::headless_tiny_skia();
+        let extent = Rectangle::new(Point::ORIGIN, Size::new(64.0, 20_000.0));
+        let size = Size::new(64, 20_000);
+        let top = DemandRegion::window_logical(Rectangle::new(
+            Point::new(8.0, 8.0),
+            Size::new(12.0, 12.0),
+        ));
+        let resolved = resolve_demanded_rects(
+            &[top],
+            extent,
+            Point::ORIGIN,
+            Homography::IDENTITY,
+            1.0,
+            1.0,
+        )
+        .expect("bounded demand");
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            extent,
+            1.0,
+            size,
+            Some(SNAPSHOT_TILE),
+            Some(&resolved),
+            MAX_SNAPSHOT_BYTES,
+        );
+        assert!(!capped);
+        assert!(parts_cover_demand(
+            &parts,
+            extent,
+            Point::ORIGIN,
+            Homography::IDENTITY,
+            1.0,
+            1.0,
+            top,
+        ));
+        let moved = DemandRegion::window_logical(Rectangle::new(
+            Point::new(8.0, 4_000.0),
+            Size::new(12.0, 12.0),
+        ));
+        assert!(!parts_cover_demand(
+            &parts,
+            extent,
+            Point::ORIGIN,
+            Homography::IDENTITY,
+            1.0,
+            1.0,
+            moved,
+        ));
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn broad_finite_demand_on_million_square_source_stops_at_budget_quickly() {
+        let renderer = crate::renderer::headless_tiny_skia();
+        let extent = Rectangle::new(Point::ORIGIN, Size::new(1_000_000.0, 1_000_000.0));
+        let size = Size::new(1_000_000, 1_000_000);
+        let broad = [extent];
+
+        let started = std::time::Instant::now();
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            extent,
+            1.0,
+            size,
+            Some(SNAPSHOT_TILE),
+            Some(&broad),
+            MAX_SNAPSHOT_BYTES,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(capped, "broad demand on 1M×1M source must hit byte budget");
+        assert!(
+            parts.len() <= 126 && !parts.is_empty(),
+            "expected at most 126 full 516×516 tiles under 128 MiB, got {}",
+            parts.len()
+        );
+        let total: u64 = parts.iter().map(part_bytes).sum();
+        assert!(
+            total <= MAX_SNAPSHOT_BYTES,
+            "retained {total} bytes exceeded {MAX_SNAPSHOT_BYTES}"
+        );
+        // Verify strict ascending `(row, col)` order and uniqueness.
+        let mut prev: Option<(i32, i32)> = None;
+        for part in &parts {
+            let key = (part.grid.1, part.grid.0);
+            if let Some(prev) = prev {
+                assert!(
+                    key > prev,
+                    "parts must be strictly ordered: {prev:?} -> {key:?}"
+                );
+            }
+            prev = Some(key);
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "exact-budget row sweep should complete in sub-millisecond time, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn sparse_overlapping_and_disjoint_demands_preserve_row_col_order_and_deduplicate() {
+        let renderer = crate::renderer::headless_tiny_skia();
+        let extent = Rectangle::new(Point::ORIGIN, Size::new(1_000_000.0, 1_000_000.0));
+        let size = Size::new(1_000_000, 1_000_000);
+        // Intentionally out-of-order, overlapping, and separated by ~900,000px
+        // of empty vertical space.
+        let rects = [
+            Rectangle::new(Point::new(10.0, 950_000.0), Size::new(100.0, 100.0)),
+            Rectangle::new(Point::new(500.0, 10.0), Size::new(600.0, 100.0)),
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(600.0, 100.0)),
+            Rectangle::new(Point::new(10.0, 950_000.0), Size::new(100.0, 100.0)),
+        ];
+        let (parts, capped) = snapshot_parts_bounded(
+            &renderer,
+            extent,
+            1.0,
+            size,
+            Some(SNAPSHOT_TILE),
+            Some(&rects),
+            MAX_SNAPSHOT_BYTES,
+        );
+        assert!(!capped);
+        let grids: Vec<(i32, i32)> = parts.iter().map(|p| (p.grid.1, p.grid.0)).collect();
+        // Row 0 covers cols 0, 1, 2 (from [10..610] union [500..1100]); far row
+        // covers col 0 at row 1855 (`950_000 / 512 = 1855`).
+        assert_eq!(
+            grids.len(),
+            4,
+            "expected 4 deduplicated tiles, got {grids:?}"
+        );
+        assert_eq!(grids[0], (-2, -2));
+        assert_eq!(grids[1], (-2, 510));
+        assert_eq!(grids[2], (-2, 1022));
+        assert_eq!(grids[3], (1855 * 512 - 2, -2));
     }
 }

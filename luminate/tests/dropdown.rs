@@ -705,3 +705,369 @@ fn options_revision_refreshes_in_place_mutated_options() {
         vec![Msg::Select("Apple".into()), Msg::Search(String::new())]
     );
 }
+
+fn custom_key_view<'a>(
+    items: &'a [String],
+    query: &'a str,
+    target_option: &'static str,
+    revision: Option<u64>,
+    calls: &std::sync::Arc<AtomicUsize>,
+) -> Element<'a, Msg> {
+    let calls = std::sync::Arc::clone(calls);
+    let mut widget = dropdown(items, None::<&String>, Msg::Select)
+        .search(query, Msg::Search)
+        .search_key(move |option: &String| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if option == target_option {
+                String::from("target")
+            } else {
+                String::from("other")
+            }
+        })
+        .select_on_exact_match(false);
+    if let Some(revision) = revision {
+        widget = widget.options_revision(revision);
+    }
+    page(widget)
+}
+
+#[test]
+fn swapping_search_key_without_options_revision_refreshes_matches() {
+    use std::sync::Arc;
+
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    let items = vec![String::from("Apple"), String::from("Banana")];
+    let key_calls = Arc::new(AtomicUsize::new(0));
+    let mut renderer = headless_tiny_skia();
+    let size = Size::new(500.0, 600.0);
+    let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+
+    let mut ui = UserInterface::build(
+        custom_key_view(&items, "target", "Apple", None, &key_calls),
+        size,
+        Cache::default(),
+        &mut renderer,
+    );
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let _ = ui.update(
+        &[frame()],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        key_calls.load(Ordering::Relaxed),
+        items.len(),
+        "opening and rendering a single build must evaluate custom keys once per option"
+    );
+
+    // Same options slice, same query, no options_revision, swapped search_key closure.
+    let mut ui = UserInterface::build(
+        custom_key_view(&items, "target", "Banana", None, &key_calls),
+        size,
+        ui.into_cache(),
+        &mut renderer,
+    );
+    let events = [Named::ArrowDown, Named::Enter]
+        .into_iter()
+        .flat_map(|key| iced_test::simulator::tap_key(Key::Named(key), None))
+        .collect::<Vec<_>>();
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        messages,
+        vec![Msg::Select("Banana".into()), Msg::Search(String::new())]
+    );
+}
+
+#[test]
+fn options_revision_caches_and_refreshes_swapped_search_key() {
+    use std::sync::Arc;
+
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    let items = vec![String::from("Apple"), String::from("Banana")];
+    let key_calls = Arc::new(AtomicUsize::new(0));
+    let mut renderer = headless_tiny_skia();
+    let size = Size::new(500.0, 600.0);
+    let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+
+    let mut ui = UserInterface::build(
+        custom_key_view(&items, "tar", "Apple", Some(1), &key_calls),
+        size,
+        Cache::default(),
+        &mut renderer,
+    );
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let _ = ui.update(
+        &[frame()],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(key_calls.load(Ordering::Relaxed), items.len());
+
+    // Same options_revision(1) across keystrokes reuses cached custom keys.
+    for query in ["targ", "target"] {
+        ui = UserInterface::build(
+            custom_key_view(&items, query, "Apple", Some(1), &key_calls),
+            size,
+            ui.into_cache(),
+            &mut renderer,
+        );
+        let _ = ui.update(
+            &[frame()],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    assert_eq!(
+        key_calls.load(Ordering::Relaxed),
+        items.len(),
+        "stable options_revision must reuse cached custom keys with zero redundant calls"
+    );
+
+    // Bumping options_revision(2) refreshes keys immediately for the swapped callback.
+    let mut ui = UserInterface::build(
+        custom_key_view(&items, "target", "Banana", Some(2), &key_calls),
+        size,
+        ui.into_cache(),
+        &mut renderer,
+    );
+    let events = [Named::ArrowDown, Named::Enter]
+        .into_iter()
+        .flat_map(|key| iced_test::simulator::tap_key(Key::Named(key), None))
+        .collect::<Vec<_>>();
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        key_calls.load(Ordering::Relaxed),
+        items.len() * 2,
+        "bumping options_revision must recompute custom keys once per option"
+    );
+    assert_eq!(
+        messages,
+        vec![Msg::Select("Banana".into()), Msg::Search(String::new())]
+    );
+}
+
+#[test]
+fn in_place_swapped_options_without_options_revision_refresh_default_search_keys() {
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    for highlight_before_swap in [true, false] {
+        let mut items = vec![String::from("Apple"), String::from("Banana")];
+        let ptr_before = items.as_ptr();
+        let len_before = items.len();
+        let mut renderer = headless_tiny_skia();
+        let size = Size::new(500.0, 600.0);
+        let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+        let mut messages = Vec::new();
+
+        // Open dropdown with query "App", default Display search key, no options_revision.
+        let mut ui = UserInterface::build(
+            page(dropdown(&items, None::<&String>, Msg::Select).search("App", Msg::Search)),
+            size,
+            Cache::default(),
+            &mut renderer,
+        );
+        let _ = ui.update(
+            &iced_test::simulator::click().collect::<Vec<_>>(),
+            mouse::Cursor::Available(Point::new(100.0, 55.0)),
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        if highlight_before_swap {
+            let _ = ui.update(
+                &iced_test::simulator::tap_key(Key::Named(Named::ArrowDown), None)
+                    .collect::<Vec<_>>(),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+        }
+
+        // Swap in place so `(ptr, len)` is guaranteed identical without allocator luck.
+        let cache = ui.into_cache();
+        items.swap(0, 1);
+        assert_eq!(items.as_ptr(), ptr_before);
+        assert_eq!(items.len(), len_before);
+        assert_eq!(items[1], "Apple");
+
+        // Rebuild with the swapped slice (default search key, no options_revision).
+        let mut ui = UserInterface::build(
+            page(dropdown(&items, None::<&String>, Msg::Select).search("App", Msg::Search)),
+            size,
+            cache,
+            &mut renderer,
+        );
+        let events: Vec<_> = if highlight_before_swap {
+            iced_test::simulator::tap_key(Key::Named(Named::Enter), None).collect()
+        } else {
+            [Named::ArrowDown, Named::Enter]
+                .into_iter()
+                .flat_map(|key| iced_test::simulator::tap_key(Key::Named(key), None))
+                .collect()
+        };
+        let _ = ui.update(
+            &events,
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert_eq!(
+            messages,
+            vec![Msg::Select("Apple".into()), Msg::Search(String::new())],
+            "swapped unversioned options must select Apple (index 1), not stale Banana (index 0) (highlight_before_swap={highlight_before_swap})"
+        );
+    }
+}
+
+#[test]
+fn unversioned_default_keys_reuse_cache_within_build_and_versioned_cache_across_rebuilds() {
+    use std::fmt;
+    use std::sync::Arc;
+
+    use iced_luminate::texture::testing::headless_tiny_skia;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+    #[derive(Clone)]
+    struct CountedOption {
+        label: &'static str,
+        display_calls: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for CountedOption {
+        fn eq(&self, other: &Self) -> bool {
+            self.label == other.label
+        }
+    }
+
+    impl fmt::Display for CountedOption {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.display_calls.fetch_add(1, Ordering::Relaxed);
+            f.write_str(self.label)
+        }
+    }
+
+    let display_calls = Arc::new(AtomicUsize::new(0));
+    let items = vec![
+        CountedOption {
+            label: "Apple",
+            display_calls: Arc::clone(&display_calls),
+        },
+        CountedOption {
+            label: "Banana",
+            display_calls: Arc::clone(&display_calls),
+        },
+    ];
+
+    let view = |query: &'static str, revision: Option<u64>| {
+        let mut d = dropdown(&items, None::<&CountedOption>, |option: CountedOption| {
+            Msg::Select(option.label.to_owned())
+        })
+        .item(|option: &CountedOption| text(option.label).into())
+        .search(query, Msg::Search);
+        if let Some(rev) = revision {
+            d = d.options_revision(rev);
+        }
+        page(d)
+    };
+
+    let mut renderer = headless_tiny_skia();
+    let size = Size::new(500.0, 600.0);
+    let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+
+    // Unversioned: opening and drawing in the same build evaluates each option key once.
+    let mut ui = UserInterface::build(view("App", None), size, Cache::default(), &mut renderer);
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let _ = ui.update(
+        &[frame()],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(
+        display_calls.load(Ordering::Relaxed),
+        items.len(),
+        "opening and rendering a single unversioned build must compute default keys once per option"
+    );
+
+    // Versioned: passing options_revision caches default Display keys across rebuilds.
+    display_calls.store(0, Ordering::Relaxed);
+    let mut ui = UserInterface::build(view("A", Some(1)), size, Cache::default(), &mut renderer);
+    let _ = ui.update(
+        &iced_test::simulator::click().collect::<Vec<_>>(),
+        mouse::Cursor::Available(Point::new(100.0, 55.0)),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    let _ = ui.update(
+        &[frame()],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert_eq!(display_calls.load(Ordering::Relaxed), items.len());
+
+    for query in ["Ap", "App"] {
+        ui = UserInterface::build(view(query, Some(1)), size, ui.into_cache(), &mut renderer);
+        let _ = ui.update(
+            &[frame()],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+    }
+    assert_eq!(
+        display_calls.load(Ordering::Relaxed),
+        items.len(),
+        "stable options_revision must reuse cached default Display keys across rebuilds"
+    );
+}

@@ -447,4 +447,52 @@ mod tests {
             "collected once per build, not per frame"
         );
     }
+
+    #[test]
+    fn step_start_layout_change_invalidates_host_layout() {
+        use crate::Curve;
+        use crate::timing::TimingFunction;
+
+        let motion = Motion::new();
+        let size_key = key!();
+        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+
+        // Seed settled at 40.0 and lay out once so the track is marked `Tier::Layout`.
+        let side = motion.to(size_key, &step_start, 40.0_f32);
+        let mut host: Root<'_> = Host::new(&motion, shape().width(&side).height(40.0));
+        let mut tree = Tree::new(&host as &dyn Widget<(), (), ()>);
+        let start = Instant::now();
+        let (request, relayout) = redraw(&mut host, &mut tree, start);
+        assert_eq!(request, RedrawRequest::Wait);
+        assert!(!relayout);
+
+        // Retarget with STEP_START from idle (`dt == 0` wakeup tick): immediately
+        // publishes 120.0 and must invalidate host layout on the first redraw.
+        let side = motion.to(size_key, &step_start, 120.0_f32);
+        assert_eq!(side.get(), 120.0);
+        let mut host: Root<'_> = Host::new(&motion, shape().width(&side).height(40.0));
+        let (request, relayout) = redraw(&mut host, &mut tree, start + Duration::from_millis(16));
+        assert_eq!(request, RedrawRequest::NextFrame);
+        assert!(
+            relayout,
+            "STEP_START layout jump from idle must invalidate layout"
+        );
+
+        // Subsequent frames holding 120.0 do not redundantly invalidate layout.
+        let (request, relayout) = redraw(&mut host, &mut tree, start + Duration::from_millis(32));
+        assert_eq!(request, RedrawRequest::NextFrame);
+        assert!(!relayout);
+
+        // Retargeting a layout track with STEP_START while the engine is already
+        // moving (`dt > 0` directly) must also invalidate layout immediately.
+        let side = motion.to(size_key, &step_start, 200.0_f32);
+        assert_eq!(side.get(), 200.0);
+        let mut host: Root<'_> = Host::new(&motion, shape().width(&side).height(40.0));
+        let (request, relayout) = redraw(&mut host, &mut tree, start + Duration::from_millis(48));
+        assert_eq!(request, RedrawRequest::NextFrame);
+        assert!(
+            relayout,
+            "STEP_START layout jump during active motion must invalidate layout"
+        );
+    }
 }

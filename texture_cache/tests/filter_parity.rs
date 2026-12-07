@@ -7,9 +7,12 @@
 // Test images are a few dozen texels across.
 #![allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
 
-use iced_animate::filter::{DropShadow, Filter, FilterList, Image, Plan, TexelRect};
+use iced_animate::filter::{
+    DropShadow, Filter, FilterList, Image, IntermediatePrecision, Plan, TexelRect,
+};
 use iced_animate::values::Length;
 use iced_core::{Color, Degrees, Vector};
+use iced_texture_cache::Backend;
 
 /// A deterministic generator (64-bit LCG), uniform in `[0, 1)`.
 struct Lcg(u64);
@@ -201,5 +204,75 @@ fn gpu_filters_match_the_executor_within_perceptual_parity() {
     assert!(
         wrong.is_empty(),
         "{adapter}: the shader exceeds perceptual parity with the executor: {wrong:?}"
+    );
+}
+
+/// Issue #8: opaque gray `204/255 = 0.8` through `brightness(0.625).contrast(200)`
+/// on the real `wgpu` adapter (`Rgba16Float` intermediates). `fs_load` rounds
+/// `0.8` to `1638/2048 = 0.7998046875`, yielding `~0.4755859375` instead of
+/// CPU's `0.5` — error `0.0244140625` (> 6 8-bit steps), far exceeding the
+/// `Float32` `Plan::error_bound()` (`~0.0002653`) while staying strictly inside
+/// `Plan::error_bound_for(IntermediatePrecision::Float16)` with
+/// `meets_budget_for(IntermediatePrecision::Float16) == false`.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn high_gain_matrix_gpu_error_stays_within_float16_bound() {
+    assert_eq!(
+        Backend::Wgpu.filter_precision(),
+        IntermediatePrecision::Float16
+    );
+    assert_eq!(
+        Backend::TinySkia.filter_precision(),
+        IntermediatePrecision::Float32
+    );
+
+    let plan = FilterList::none()
+        .brightness(0.625)
+        .contrast(200.0)
+        .plan(1.0);
+    assert!(plan.meets_budget());
+    assert!(plan.meets_budget_for(Backend::TinySkia.filter_precision()));
+    assert!(!plan.meets_budget_for(Backend::Wgpu.filter_precision()));
+
+    let rect = TexelRect::new(0, 0, 4, 4);
+    let mut input = Image::new(rect);
+    let gray = 204.0_f32 / 255.0;
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            input.set(x, y, [gray, gray, gray, 1.0]);
+        }
+    }
+
+    let cpu = plan.run(&input, rect);
+    let (adapter, gpu) = iced_texture_cache::testing::gpu_filter_f32(&plan, &input, rect, None)
+        .expect("a GPU adapter");
+
+    let f32_bound = plan.error_bound_for(IntermediatePrecision::Float32);
+    let f16_bound = plan.error_bound_for(IntermediatePrecision::Float16);
+    let mut worst_diff = 0.0_f64;
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let (c, g) = (cpu.at(x, y), gpu.at(x, y));
+            for ch in 0..3 {
+                assert!((f64::from(c[ch]) - 0.5).abs() < 1e-6, "cpu={c:?}");
+                worst_diff = worst_diff.max((f64::from(g[ch]) - f64::from(c[ch])).abs());
+            }
+            assert!((f64::from(g[3]) - 1.0).abs() <= f16_bound, "alpha={g:?}");
+        }
+    }
+    eprintln!(
+        "issue #8 ({adapter}): worst_diff={worst_diff:.10} ({:.4} steps), \
+         f32_bound={f32_bound:.7} ({:.4} steps), f16_bound={f16_bound:.7} ({:.4} steps)",
+        worst_diff * 255.0,
+        f32_bound * 255.0,
+        f16_bound * 255.0,
+    );
+    assert!(
+        worst_diff > f32_bound,
+        "{adapter}: expected Rgba16Float quantisation error ({worst_diff}) to exceed f32 bound ({f32_bound})"
+    );
+    assert!(
+        worst_diff <= f16_bound,
+        "{adapter}: GPU error ({worst_diff}) exceeded Float16 bound ({f16_bound})"
     );
 }

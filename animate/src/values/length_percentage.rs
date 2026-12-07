@@ -1,6 +1,7 @@
 //! `<length-percentage>`: an affine `calc(px + %)`, or an expression with
 //! `min()`, `max()` and `clamp()`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{Length, Offset};
@@ -15,6 +16,19 @@ use crate::{Anim, Curve, Motion, MotionKey, Target};
 /// ([`LengthPercentage::is_finite`] is `false`), bounding evaluation and
 /// structural traversal depth.
 pub const MAX_CALC_DEPTH: usize = 64;
+
+/// Maximum number of unique expression terms and affine operands in a
+/// [`LengthPercentage`] comparison expression.
+///
+/// Larger expressions collapse to an invalid `NaN` value
+/// ([`LengthPercentage::is_finite`] is `false`), bounding evaluation,
+/// equality checks, and animation track allocation. Shared sub-expressions
+/// in a DAG are counted once.
+pub const MAX_CALC_NODES: usize = 1024;
+
+/// Safety cap on DAG sub-expression entries created when forking shared
+/// animation state during retargeting.
+const MAX_STATE_ENTRIES: usize = MAX_CALC_NODES * 2;
 
 /// NaN-propagating minimum (CSS Values 4: any `NaN` operand yields `NaN`).
 #[inline]
@@ -71,10 +85,10 @@ fn max_nan_f32(a: f32, b: f32) -> f32 {
 /// combinations with the blend's weights, merging nodes that are equal, so
 /// retargeting between the same expressions never grows the value; and at
 /// exactly `t = 0` and `t = 1` the ends are returned unchanged.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LengthPercentage(Repr);
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum Repr {
     Affine(Offset),
     Calc(Arc<Calc>),
@@ -86,12 +100,266 @@ enum Repr {
 struct Calc {
     affine: Offset,
     depth: u16,
+    finite: bool,
+    has_nan: bool,
+    has_px: bool,
+    has_pct: bool,
+    /// Saturating upper bound on expanded tree units (`terms + affine operands`).
+    /// When `<= MAX_CALC_NODES`, unique DAG unit counting is skipped in O(1).
+    tree_units_upper: u32,
     terms: Vec<(f32, Node)>,
 }
 
-impl PartialEq for Calc {
+#[inline]
+fn calc_ptr(calc: &Arc<Calc>) -> usize {
+    Arc::as_ptr(calc).addr()
+}
+
+#[inline]
+fn offset_has_nan(offset: Offset) -> bool {
+    offset.px.is_nan() || offset.fraction.is_nan()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum NodeKey {
+    Min(usize),
+    Max(usize),
+    Clamp(usize),
+    Prefix(usize, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum OperandKey {
+    Affine(u32, u32),
+    Calc(usize),
+}
+
+#[inline]
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn operand_key(value: &LengthPercentage) -> OperandKey {
+    match &value.0 {
+        Repr::Affine(offset) => OperandKey::Affine(
+            canonical_f32_bits(offset.px),
+            canonical_f32_bits(offset.fraction),
+        ),
+        Repr::Calc(calc) => OperandKey::Calc(calc_ptr(calc)),
+    }
+}
+
+fn same_operand(a: &LengthPercentage, b: &LengthPercentage) -> bool {
+    operand_key(a) == operand_key(b)
+}
+
+/// Deduplicates identical operands in `min()` / `max()` while preserving
+/// first-occurrence order and `NaN` propagation.
+///
+/// Returns `None` if the list is empty or any operand contains `NaN`.
+fn dedup_operands(
+    items: impl IntoIterator<Item = LengthPercentage>,
+) -> Option<Vec<LengthPercentage>> {
+    let mut out: Vec<LengthPercentage> = Vec::new();
+    let mut seen: Option<HashSet<OperandKey>> = None;
+    for item in items {
+        if item.has_nan() {
+            return None;
+        }
+        let key = operand_key(&item);
+        let is_new = if let Some(set) = &mut seen {
+            set.insert(key)
+        } else if out.len() < 8 {
+            !out.iter().any(|existing| operand_key(existing) == key)
+        } else {
+            let mut set: HashSet<OperandKey> = out.iter().map(operand_key).collect();
+            let inserted = set.insert(key);
+            seen = Some(set);
+            inserted
+        };
+        if is_new {
+            out.push(item);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CalcSummary {
+    depth: u16,
+    finite: bool,
+    has_nan: bool,
+    has_px: bool,
+    has_pct: bool,
+    tree_units_upper: u32,
+}
+
+impl CalcSummary {
+    fn from_affine(affine: Offset) -> Self {
+        Self {
+            depth: 0,
+            finite: affine.is_finite(),
+            has_nan: offset_has_nan(affine),
+            has_px: affine.px != 0.0,
+            has_pct: affine.fraction != 0.0,
+            tree_units_upper: 0,
+        }
+    }
+
+    fn add_term(&mut self, weight: f32, node: NodeSummary) {
+        self.depth = self.depth.max(node.depth);
+        self.finite &= weight.is_finite() && node.finite;
+        self.has_nan |= weight.is_nan() || node.has_nan;
+        self.has_px |= node.has_px;
+        self.has_pct |= node.has_pct;
+        self.tree_units_upper = self.tree_units_upper.saturating_add(node.tree_units_upper);
+    }
+}
+
+impl Calc {
+    fn new(affine: Offset, depth: u16, terms: Vec<(f32, Node)>) -> Self {
+        let mut summary = CalcSummary::from_affine(affine);
+        for (weight, node) in &terms {
+            summary.add_term(*weight, node.summary());
+        }
+        Self {
+            affine,
+            depth,
+            finite: summary.finite,
+            has_nan: summary.has_nan,
+            has_px: summary.has_px,
+            has_pct: summary.has_pct,
+            tree_units_upper: summary.tree_units_upper,
+            terms,
+        }
+    }
+
+    fn from_summary(affine: Offset, summary: CalcSummary, terms: Vec<(f32, Node)>) -> Self {
+        Self {
+            affine,
+            depth: summary.depth,
+            finite: summary.finite,
+            has_nan: summary.has_nan,
+            has_px: summary.has_px,
+            has_pct: summary.has_pct,
+            tree_units_upper: summary.tree_units_upper,
+            terms,
+        }
+    }
+}
+
+/// Returns `true` when the DAG rooted at `terms` contains more than `limit`
+/// unique expression terms and affine leaf operands.
+fn dag_units_exceeds_limit(terms: &[(f32, Node)], limit: usize) -> bool {
+    let mut seen_calcs: HashSet<usize> = HashSet::new();
+    let mut seen_nodes: HashSet<NodeKey> = HashSet::new();
+    let mut stack: Vec<&Node> = Vec::new();
+    let mut units: usize = 0;
+
+    for (_, node) in terms {
+        units += 1;
+        if units > limit {
+            return true;
+        }
+        if seen_nodes.insert(node.key()) {
+            stack.push(node);
+        }
+    }
+
+    while let Some(node) = stack.pop() {
+        for child in node.children() {
+            match &child.0 {
+                Repr::Affine(_) => {
+                    units += 1;
+                    if units > limit {
+                        return true;
+                    }
+                }
+                Repr::Calc(calc) => {
+                    if seen_calcs.insert(calc_ptr(calc)) {
+                        for (_, sub_node) in &calc.terms {
+                            units += 1;
+                            if units > limit {
+                                return true;
+                            }
+                            if seen_nodes.insert(sub_node.key()) {
+                                stack.push(sub_node);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+impl PartialEq for LengthPercentage {
     fn eq(&self, other: &Self) -> bool {
-        self.affine == other.affine && self.terms == other.terms
+        lp_eq(self, other, &mut None)
+    }
+}
+
+fn lp_eq(
+    a: &LengthPercentage,
+    b: &LengthPercentage,
+    memo: &mut Option<HashSet<(usize, usize)>>,
+) -> bool {
+    match (&a.0, &b.0) {
+        (Repr::Affine(a), Repr::Affine(b)) => a == b,
+        (Repr::Calc(a), Repr::Calc(b)) => calc_eq(a, b, memo),
+        _ => false,
+    }
+}
+
+fn calc_eq(a: &Arc<Calc>, b: &Arc<Calc>, memo: &mut Option<HashSet<(usize, usize)>>) -> bool {
+    if a.has_nan || b.has_nan {
+        return false;
+    }
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if a.depth != b.depth || a.affine != b.affine || a.terms.len() != b.terms.len() {
+        return false;
+    }
+    let pair = (calc_ptr(a), calc_ptr(b));
+    if a.depth > 1 && memo.get_or_insert_with(HashSet::new).contains(&pair) {
+        return true;
+    }
+    let matched = a
+        .terms
+        .iter()
+        .zip(&b.terms)
+        .all(|((wa, na), (wb, nb))| wa == wb && node_eq(na, nb, memo));
+    if matched && a.depth > 1 {
+        let _ = memo.get_or_insert_with(HashSet::new).insert(pair);
+    }
+    matched
+}
+
+fn node_eq(a: &Node, b: &Node, memo: &mut Option<HashSet<(usize, usize)>>) -> bool {
+    match (a, b) {
+        (Node::Prefix(pa), Node::Prefix(pb)) => pa == pb,
+        (Node::Min(a), Node::Min(b)) | (Node::Max(a), Node::Max(b)) => {
+            if a.len() != b.len() {
+                return false;
+            }
+            if Arc::ptr_eq(a, b) && !a.iter().any(LengthPercentage::has_nan) {
+                return true;
+            }
+            a.iter().zip(b.iter()).all(|(x, y)| lp_eq(x, y, memo))
+        }
+        (Node::Clamp(a), Node::Clamp(b)) => {
+            if Arc::ptr_eq(a, b) && !a.iter().any(LengthPercentage::has_nan) {
+                return true;
+            }
+            a.iter().zip(b.iter()).all(|(x, y)| lp_eq(x, y, memo))
+        }
+        _ => false,
     }
 }
 
@@ -138,7 +406,49 @@ fn drain_calc(item: &mut LengthPercentage, stack: &mut Vec<Node>) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy)]
+struct NodeSummary {
+    depth: u16,
+    finite: bool,
+    has_nan: bool,
+    has_px: bool,
+    has_pct: bool,
+    tree_units_upper: u32,
+}
+
+impl NodeSummary {
+    fn from_children(children: &[LengthPercentage]) -> Self {
+        let mut max_child_depth = 0_u16;
+        let mut finite = !children.is_empty();
+        let mut has_nan = false;
+        let mut has_px = false;
+        let mut has_pct = false;
+        let mut tree_units_upper = 1_u32;
+        for child in children {
+            max_child_depth = max_child_depth.max(child.depth());
+            finite &= child.is_finite();
+            has_nan |= child.has_nan();
+            let (px, pct) = child.parts();
+            has_px |= px;
+            has_pct |= pct;
+            let child_units = match &child.0 {
+                Repr::Affine(_) => 1,
+                Repr::Calc(calc) => calc.tree_units_upper,
+            };
+            tree_units_upper = tree_units_upper.saturating_add(child_units);
+        }
+        Self {
+            depth: max_child_depth.saturating_add(1),
+            finite,
+            has_nan,
+            has_px,
+            has_pct,
+            tree_units_upper,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum Node {
     Prefix(Prefix),
     Min(Arc<[LengthPercentage]>),
@@ -146,7 +456,24 @@ pub(crate) enum Node {
     Clamp(Arc<[LengthPercentage; 3]>),
 }
 
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        node_eq(self, other, &mut None)
+    }
+}
+
 impl Node {
+    fn key(&self) -> NodeKey {
+        match self {
+            Self::Min(items) => NodeKey::Min(Arc::as_ptr(items).cast::<()>().addr()),
+            Self::Max(items) => NodeKey::Max(Arc::as_ptr(items).cast::<()>().addr()),
+            Self::Clamp(items) => NodeKey::Clamp(Arc::as_ptr(items).cast::<()>().addr()),
+            Self::Prefix(prefix) => {
+                NodeKey::Prefix(Arc::as_ptr(&prefix.values).addr(), prefix.index)
+            }
+        }
+    }
+
     fn resolve<const WIDE: bool>(&self, reference: f64) -> f64 {
         match self {
             Self::Prefix(prefix) => prefix.values.resolve::<WIDE>(prefix.index, reference),
@@ -196,6 +523,33 @@ impl Node {
         child_depth.saturating_add(1)
     }
 
+    fn tree_units_upper(&self) -> u32 {
+        self.children().iter().fold(1_u32, |acc, child| {
+            let child_units = match &child.0 {
+                Repr::Affine(_) => 1,
+                Repr::Calc(calc) => calc.tree_units_upper,
+            };
+            acc.saturating_add(child_units)
+        })
+    }
+
+    fn summary(&self) -> NodeSummary {
+        match self {
+            Self::Prefix(p) => {
+                let summary = p.values.summary(p.index);
+                NodeSummary {
+                    depth: summary.map_or(0, |s| s.max_depth).saturating_add(1),
+                    finite: summary.is_some_and(|s| s.finite),
+                    has_nan: summary.is_some_and(|s| s.has_nan),
+                    has_px: summary.is_some_and(|s| s.has_px),
+                    has_pct: summary.is_some_and(|s| s.has_pct),
+                    tree_units_upper: self.tree_units_upper(),
+                }
+            }
+            _ => NodeSummary::from_children(self.children()),
+        }
+    }
+
     /// Equality for merging linear-combination terms. Distinct live bound
     /// gradient prefix tables remain separate even if their initial operands
     /// coincide; all other nodes merge by value equality.
@@ -217,6 +571,92 @@ impl Node {
             Self::Clamp(_) => Operator::Clamp,
         }
     }
+}
+
+#[inline]
+fn evaluate_affine<const WIDE: bool>(offset: Offset, reference: f64) -> f64 {
+    if WIDE {
+        f64::from(offset.fraction).mul_add(reference, f64::from(offset.px))
+    } else {
+        f64::from(offset.resolve(reference as f32))
+    }
+}
+
+fn evaluate_memo<const WIDE: bool>(
+    value: &LengthPercentage,
+    reference: f64,
+    calc_cache: &mut HashMap<usize, f64>,
+    node_cache: &mut HashMap<NodeKey, f64>,
+) -> f64 {
+    match &value.0 {
+        Repr::Affine(offset) => evaluate_affine::<WIDE>(*offset, reference),
+        Repr::Calc(calc) => evaluate_calc_memo::<WIDE>(calc, reference, calc_cache, node_cache),
+    }
+}
+
+fn evaluate_calc_memo<const WIDE: bool>(
+    calc: &Arc<Calc>,
+    reference: f64,
+    calc_cache: &mut HashMap<usize, f64>,
+    node_cache: &mut HashMap<NodeKey, f64>,
+) -> f64 {
+    let ptr = calc_ptr(calc);
+    if let Some(&cached) = calc_cache.get(&ptr) {
+        return cached;
+    }
+    let result = calc.terms.iter().fold(
+        evaluate_affine::<WIDE>(calc.affine, reference),
+        |sum, (weight, node)| {
+            let value = evaluate_node_memo::<WIDE>(node, reference, calc_cache, node_cache);
+            if WIDE {
+                f64::from(*weight).mul_add(value, sum)
+            } else {
+                f64::from(sum as f32 + *weight * value as f32)
+            }
+        },
+    );
+    let _ = calc_cache.insert(ptr, result);
+    result
+}
+
+fn evaluate_node_memo<const WIDE: bool>(
+    node: &Node,
+    reference: f64,
+    calc_cache: &mut HashMap<usize, f64>,
+    node_cache: &mut HashMap<NodeKey, f64>,
+) -> f64 {
+    if let Node::Prefix(prefix) = node {
+        return prefix.values.resolve::<WIDE>(prefix.index, reference);
+    }
+    let key = node.key();
+    if let Some(&cached) = node_cache.get(&key) {
+        return cached;
+    }
+    let value = match node {
+        Node::Prefix(_) => unreachable!(),
+        Node::Min(items) => items
+            .iter()
+            .map(|item| evaluate_memo::<WIDE>(item, reference, calc_cache, node_cache))
+            .reduce(min_nan)
+            .unwrap_or(f64::NAN),
+        Node::Max(items) => items
+            .iter()
+            .map(|item| evaluate_memo::<WIDE>(item, reference, calc_cache, node_cache))
+            .reduce(max_nan)
+            .unwrap_or(f64::NAN),
+        Node::Clamp(items) => {
+            let [low, val, high] = &**items;
+            max_nan(
+                evaluate_memo::<WIDE>(low, reference, calc_cache, node_cache),
+                min_nan(
+                    evaluate_memo::<WIDE>(val, reference, calc_cache, node_cache),
+                    evaluate_memo::<WIDE>(high, reference, calc_cache, node_cache),
+                ),
+            )
+        }
+    };
+    let _ = node_cache.insert(key, value);
+    value
 }
 
 impl LengthPercentage {
@@ -245,23 +685,36 @@ impl LengthPercentage {
     }
 
     /// CSS `min(…)`; an empty list or an expression exceeding
-    /// [`MAX_CALC_DEPTH`] is invalid and resolves to `NaN`
-    /// ([`is_finite`](Self::is_finite) is then `false`).
+    /// [`MAX_CALC_DEPTH`] or [`MAX_CALC_NODES`] is invalid and resolves to
+    /// `NaN` ([`is_finite`](Self::is_finite) is then `false`).
     #[must_use]
     pub fn min(items: impl IntoIterator<Item = Self>) -> Self {
-        Self::node(Node::Min(items.into_iter().collect()))
+        let Some(items) = dedup_operands(items) else {
+            return Self::NAN;
+        };
+        Self::node(Node::Min(items.into()))
     }
 
     /// CSS `max(…)`; an empty list or an expression exceeding
-    /// [`MAX_CALC_DEPTH`] is invalid, as for [`min`](Self::min).
+    /// [`MAX_CALC_DEPTH`] or [`MAX_CALC_NODES`] is invalid, as for
+    /// [`min`](Self::min).
     #[must_use]
     pub fn max(items: impl IntoIterator<Item = Self>) -> Self {
-        Self::node(Node::Max(items.into_iter().collect()))
+        let Some(items) = dedup_operands(items) else {
+            return Self::NAN;
+        };
+        Self::node(Node::Max(items.into()))
     }
 
     /// CSS `clamp(low, value, high)`.
     #[must_use]
     pub fn clamp(low: Self, value: Self, high: Self) -> Self {
+        if low.has_nan() || value.has_nan() || high.has_nan() {
+            return Self::NAN;
+        }
+        if same_operand(&low, &value) && same_operand(&value, &high) {
+            return low;
+        }
         Self::node(Node::Clamp(Arc::new([low, value, high])))
     }
 
@@ -273,11 +726,11 @@ impl LengthPercentage {
         if usize::from(depth) > MAX_CALC_DEPTH {
             return Self::NAN;
         }
-        Self(Repr::Calc(Arc::new(Calc {
-            affine: Offset::ZERO,
+        Self(Repr::Calc(Arc::new(Calc::new(
+            Offset::ZERO,
             depth,
-            terms: vec![(1.0, Node::Prefix(prefix))],
-        })))
+            vec![(1.0, Node::Prefix(prefix))],
+        ))))
     }
 
     pub(crate) fn from_parts(affine: Offset, terms: Vec<(f32, Node)>) -> Self {
@@ -289,23 +742,60 @@ impl LengthPercentage {
             .map(|(_, node)| node.depth())
             .max()
             .unwrap_or(0);
-        Self(Repr::Calc(Arc::new(Calc {
-            affine,
-            depth,
-            terms,
-        })))
+        if usize::from(depth) > MAX_CALC_DEPTH {
+            return Self::NAN;
+        }
+        let calc = Calc::new(affine, depth, terms);
+        if usize::try_from(calc.tree_units_upper).unwrap_or(usize::MAX) > MAX_CALC_NODES
+            && dag_units_exceeds_limit(&calc.terms, MAX_CALC_NODES)
+        {
+            return Self::NAN;
+        }
+        Self(Repr::Calc(Arc::new(calc)))
     }
 
-    fn is_affine_nan(&self) -> bool {
-        matches!(
-            self.0,
-            Repr::Affine(offset) if offset.px.is_nan() || offset.fraction.is_nan()
-        )
+    pub(crate) fn from_parts_unchecked(affine: Offset, terms: Vec<(f32, Node)>) -> Self {
+        if terms.is_empty() {
+            return Self::affine(affine);
+        }
+        let depth = terms
+            .iter()
+            .map(|(_, node)| node.depth())
+            .max()
+            .unwrap_or(0);
+        Self(Repr::Calc(Arc::new(Calc::new(affine, depth, terms))))
+    }
+
+    fn from_parts_with_summary(
+        affine: Offset,
+        summary: CalcSummary,
+        terms: Vec<(f32, Node)>,
+    ) -> Self {
+        if terms.is_empty() {
+            return Self::affine(affine);
+        }
+        Self(Repr::Calc(Arc::new(Calc::from_summary(
+            affine, summary, terms,
+        ))))
+    }
+
+    pub(crate) fn has_nan(&self) -> bool {
+        match &self.0 {
+            Repr::Affine(offset) => offset_has_nan(*offset),
+            Repr::Calc(calc) => calc.has_nan,
+        }
+    }
+
+    pub(crate) fn dag_id(&self) -> Option<usize> {
+        match &self.0 {
+            Repr::Affine(_) => None,
+            Repr::Calc(calc) => Some(calc_ptr(calc)),
+        }
     }
 
     fn node(node: Node) -> Self {
         let children = node.children();
-        if children.is_empty() || children.iter().any(Self::is_affine_nan) {
+        if children.is_empty() || children.iter().any(Self::has_nan) {
             return Self::NAN;
         }
         // Single-argument `min(x)` / `max(x)` is `x`.
@@ -357,11 +847,13 @@ impl LengthPercentage {
         if usize::from(depth) > MAX_CALC_DEPTH {
             return Self::NAN;
         }
-        Self(Repr::Calc(Arc::new(Calc {
-            affine: Offset::ZERO,
-            depth,
-            terms: vec![(1.0, node)],
-        })))
+        let calc = Calc::new(Offset::ZERO, depth, vec![(1.0, node)]);
+        if usize::try_from(calc.tree_units_upper).unwrap_or(usize::MAX) > MAX_CALC_NODES
+            && dag_units_exceeds_limit(&calc.terms, MAX_CALC_NODES)
+        {
+            return Self::NAN;
+        }
+        Self(Repr::Calc(Arc::new(calc)))
     }
 
     /// The value in logical pixels, its percentages of `reference`.
@@ -377,26 +869,23 @@ impl LengthPercentage {
     }
 
     pub(crate) fn evaluate<const WIDE: bool>(&self, reference: f64) -> f64 {
-        let affine = |offset: Offset| {
-            if WIDE {
-                f64::from(offset.fraction).mul_add(reference, f64::from(offset.px))
-            } else {
-                f64::from(offset.resolve(reference as f32))
-            }
-        };
         match &self.0 {
-            Repr::Affine(offset) => affine(*offset),
+            Repr::Affine(offset) => evaluate_affine::<WIDE>(*offset, reference),
+            Repr::Calc(calc) if calc.depth <= 1 => calc.terms.iter().fold(
+                evaluate_affine::<WIDE>(calc.affine, reference),
+                |sum, (weight, node)| {
+                    let value = node.resolve::<WIDE>(reference);
+                    if WIDE {
+                        f64::from(*weight).mul_add(value, sum)
+                    } else {
+                        f64::from(sum as f32 + *weight * value as f32)
+                    }
+                },
+            ),
             Repr::Calc(calc) => {
-                calc.terms
-                    .iter()
-                    .fold(affine(calc.affine), |sum, (weight, node)| {
-                        let value = node.resolve::<WIDE>(reference);
-                        if WIDE {
-                            f64::from(*weight).mul_add(value, sum)
-                        } else {
-                            f64::from(sum as f32 + *weight * value as f32)
-                        }
-                    })
+                let mut calc_cache = HashMap::new();
+                let mut node_cache = HashMap::new();
+                evaluate_calc_memo::<WIDE>(calc, reference, &mut calc_cache, &mut node_cache)
             }
         }
     }
@@ -424,21 +913,7 @@ impl LengthPercentage {
     pub fn is_finite(&self) -> bool {
         match &self.0 {
             Repr::Affine(offset) => offset.is_finite(),
-            Repr::Calc(calc) => {
-                calc.affine.is_finite()
-                    && calc.terms.iter().all(|(weight, node)| {
-                        weight.is_finite()
-                            && match node {
-                                Node::Prefix(p) => {
-                                    p.values.summary(p.index).is_some_and(|s| s.finite)
-                                }
-                                _ => {
-                                    !node.children().is_empty()
-                                        && node.children().iter().all(Self::is_finite)
-                                }
-                            }
-                    })
-            }
+            Repr::Calc(calc) => calc.finite,
         }
     }
 
@@ -458,43 +933,65 @@ impl LengthPercentage {
     pub(crate) fn parts(&self) -> (bool, bool) {
         match &self.0 {
             Repr::Affine(offset) => (offset.px != 0.0, offset.fraction != 0.0),
-            Repr::Calc(calc) => {
-                let mut parts = (calc.affine.px != 0.0, calc.affine.fraction != 0.0);
-                for (_, node) in &calc.terms {
-                    if let Node::Prefix(p) = node {
-                        if let Some(summary) = p.values.summary(p.index) {
-                            parts.0 |= summary.has_px;
-                            parts.1 |= summary.has_pct;
-                        }
-                        continue;
-                    }
-                    for child in node.children() {
-                        let (length, percentage) = child.parts();
-                        parts.0 |= length;
-                        parts.1 |= percentage;
-                    }
-                }
-                parts
-            }
+            Repr::Calc(calc) => (calc.has_px, calc.has_pct),
         }
     }
 
-    /// How many expression nodes it holds, counting nested ones: how much
-    /// work a [`resolve`](Self::resolve) does. `0` for an affine value.
+    /// How many unique expression nodes it holds, counting nested ones: how
+    /// much work a [`resolve`](Self::resolve) does. `0` for an affine value.
     #[must_use]
     pub fn node_count(&self) -> usize {
         match &self.0 {
             Repr::Affine(_) => 0,
-            Repr::Calc(calc) => calc
+            Repr::Calc(calc) if calc.depth <= 1 => calc
                 .terms
                 .iter()
                 .map(|(_, node)| {
                     1 + match node {
                         Node::Prefix(p) => p.values.summary(p.index).map_or(0, |s| s.node_count),
-                        _ => node.children().iter().map(Self::node_count).sum::<usize>(),
+                        _ => 0,
                     }
                 })
                 .sum(),
+            Repr::Calc(calc) => {
+                let mut seen_calcs: HashSet<usize> = HashSet::new();
+                let mut seen_nodes: HashSet<NodeKey> = HashSet::new();
+                let mut stack: Vec<&Node> = Vec::new();
+                let mut count: usize = 0;
+
+                let _ = seen_calcs.insert(calc_ptr(calc));
+                for (_, node) in &calc.terms {
+                    if seen_nodes.insert(node.key()) {
+                        count += 1;
+                        if let Node::Prefix(p) = node {
+                            count += p.values.summary(p.index).map_or(0, |s| s.node_count);
+                        } else {
+                            stack.push(node);
+                        }
+                    }
+                }
+
+                while let Some(node) = stack.pop() {
+                    for child in node.children() {
+                        if let Repr::Calc(sub) = &child.0
+                            && seen_calcs.insert(calc_ptr(sub))
+                        {
+                            for (_, sub_node) in &sub.terms {
+                                if seen_nodes.insert(sub_node.key()) {
+                                    count += 1;
+                                    if let Node::Prefix(p) = sub_node {
+                                        count +=
+                                            p.values.summary(p.index).map_or(0, |s| s.node_count);
+                                    } else {
+                                        stack.push(sub_node);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                count
+            }
         }
     }
 
@@ -640,52 +1137,221 @@ impl Interpolate for LengthPercentage {
 
 /// The leaves of a [`LengthPercentage`] animated leaf by leaf (R4.1): the
 /// affine part's pixels and fraction, and per node its coefficient and its
-/// operands, each itself such a state.
+/// operands, stored in a compact DAG arena so shared sub-expressions share
+/// animation tracks rather than expanding exponentially.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct State {
     pub(crate) px: Leaf,
     pub(crate) fraction: Leaf,
-    pub(crate) nodes: Vec<NodeState>,
+    /// `None` for affine values (zero heap allocation); `Some` holds the
+    /// root's comparison terms and the arena of sub-expression states.
+    dag: Option<Box<Dag>>,
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = std::mem::take(&mut self.nodes);
-        while let Some(mut node) = stack.pop() {
-            for mut operand in node.operands.drain(..) {
-                stack.append(&mut operand.nodes);
-            }
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Dag {
+    root_nodes: Vec<NodeState>,
+    /// Sub-expression states in strict bottom-up topological order: every
+    /// operand index referenced by `entries[i].nodes` is strictly less than
+    /// `i`, and every entry is reachable from `root_nodes`.
+    entries: Vec<SubState>,
+    /// Deduplicated operand index lists referenced by [`NodeState::operands`].
+    operand_lists: Vec<Arc<[u32]>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SubState {
+    px: Leaf,
+    fraction: Leaf,
+    nodes: Vec<NodeState>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NodeState {
     pub(crate) coefficient: Leaf,
     pub(crate) operator: Operator,
-    pub(crate) operands: Vec<State>,
+    /// Index into [`Dag::operand_lists`], or `None` for bound prefixes that
+    /// carry no DAG operands.
+    pub(crate) operands: Option<u32>,
 }
 
-impl NodeState {
-    pub(crate) fn read_node(&self, reader: &dyn Reader) -> Node {
-        let operands = self
-            .operands
-            .iter()
-            .map(|operand| LengthPercentage::read(operand, reader));
-        match &self.operator {
-            Operator::Prefix(p) => Node::Prefix(p.clone()),
-            Operator::Min => Node::Min(operands.collect()),
-            Operator::Max => Node::Max(operands.collect()),
+/// Memoised materialiser for a [`Dag`] read: each sub-expression entry and
+/// each shared operand list is constructed at most once, preserving `Arc` and
+/// [`NodeKey`] sharing in the returned [`LengthPercentage`].
+pub(crate) struct ReadDag<'a> {
+    dag: &'a Dag,
+    entries: Vec<LengthPercentage>,
+    slices: Vec<Option<(Arc<[LengthPercentage]>, NodeSummary)>>,
+    clamps: HashMap<u32, (Arc<[LengthPercentage; 3]>, NodeSummary)>,
+}
+
+impl<'a> ReadDag<'a> {
+    fn new(dag: &'a Dag, reader: &dyn Reader) -> Self {
+        let mut read = Self {
+            dag,
+            entries: Vec::with_capacity(dag.entries.len()),
+            slices: vec![None; dag.operand_lists.len()],
+            clamps: HashMap::new(),
+        };
+        for entry in &dag.entries {
+            let affine = Offset::new(reader.at(entry.px), reader.at(entry.fraction));
+            let value = if entry.nodes.is_empty() {
+                LengthPercentage::affine(affine)
+            } else {
+                let mut terms = Vec::with_capacity(entry.nodes.len());
+                let mut summary = CalcSummary::from_affine(affine);
+                for node in &entry.nodes {
+                    let weight = reader.at(node.coefficient);
+                    let (built_node, node_summary) = read.read_node_with_summary(node);
+                    summary.add_term(weight, node_summary);
+                    terms.push((weight, built_node));
+                }
+                LengthPercentage::from_parts_with_summary(affine, summary, terms)
+            };
+            read.entries.push(value);
+        }
+        read
+    }
+
+    pub(crate) fn read_node(&mut self, node: &NodeState) -> Node {
+        self.read_node_with_summary(node).0
+    }
+
+    fn read_node_with_summary(&mut self, node: &NodeState) -> (Node, NodeSummary) {
+        match &node.operator {
+            Operator::Prefix(p) => {
+                let built = Node::Prefix(p.clone());
+                let summary = built.summary();
+                (built, summary)
+            }
+            Operator::Min => {
+                let (items, summary) = self.read_slice(node.operands);
+                (Node::Min(items), summary)
+            }
+            Operator::Max => {
+                let (items, summary) = self.read_slice(node.operands);
+                (Node::Max(items), summary)
+            }
             Operator::Clamp => {
-                let operands: Vec<LengthPercentage> = operands.collect();
-                let [low, value, high]: [LengthPercentage; 3] =
-                    operands.try_into().expect("clamp has three operands");
-                Node::Clamp(Arc::new([low, value, high]))
+                let (items, summary) = self.read_clamp(node.operands);
+                (Node::Clamp(items), summary)
             }
         }
+    }
+
+    fn read_slice(&mut self, list: Option<u32>) -> (Arc<[LengthPercentage]>, NodeSummary) {
+        let Some(id) = list else {
+            let empty: Arc<[LengthPercentage]> = Arc::from([]);
+            let summary = NodeSummary::from_children(&empty);
+            return (empty, summary);
+        };
+        if let Some((items, summary)) = &self.slices[id as usize] {
+            return (Arc::clone(items), *summary);
+        }
+        let items: Arc<[LengthPercentage]> = self.dag.operand_lists[id as usize]
+            .iter()
+            .map(|&idx| self.entries[idx as usize].clone())
+            .collect();
+        let summary = NodeSummary::from_children(&items);
+        self.slices[id as usize] = Some((Arc::clone(&items), summary));
+        (items, summary)
+    }
+
+    fn read_clamp(&mut self, list: Option<u32>) -> (Arc<[LengthPercentage; 3]>, NodeSummary) {
+        let id = list.expect("clamp has three operands");
+        if let Some((items, summary)) = self.clamps.get(&id) {
+            return (Arc::clone(items), *summary);
+        }
+        let ops = &self.dag.operand_lists[id as usize];
+        assert_eq!(ops.len(), 3, "clamp has three operands");
+        let items = Arc::new([
+            self.entries[ops[0] as usize].clone(),
+            self.entries[ops[1] as usize].clone(),
+            self.entries[ops[2] as usize].clone(),
+        ]);
+        let summary = NodeSummary::from_children(&*items);
+        let _ = self.clamps.insert(id, (Arc::clone(&items), summary));
+        (items, summary)
+    }
+}
+
+/// Lightweight view of either the root of a [`State`] or an entry in its
+/// sub-expression arena.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateRef<'a> {
+    state: &'a State,
+    entry: Option<u32>,
+}
+
+impl<'a> StateRef<'a> {
+    pub(crate) fn px(self) -> Leaf {
+        match self.entry {
+            None => self.state.px,
+            Some(idx) => {
+                self.state
+                    .dag
+                    .as_ref()
+                    .expect("entry index requires dag")
+                    .entries[idx as usize]
+                    .px
+            }
+        }
+    }
+
+    pub(crate) fn fraction(self) -> Leaf {
+        match self.entry {
+            None => self.state.fraction,
+            Some(idx) => {
+                self.state
+                    .dag
+                    .as_ref()
+                    .expect("entry index requires dag")
+                    .entries[idx as usize]
+                    .fraction
+            }
+        }
+    }
+
+    pub(crate) fn nodes(self) -> &'a [NodeState] {
+        match self.entry {
+            None => self.state.root_nodes(),
+            Some(idx) => {
+                &self
+                    .state
+                    .dag
+                    .as_ref()
+                    .expect("entry index requires dag")
+                    .entries[idx as usize]
+                    .nodes
+            }
+        }
+    }
+
+    pub(crate) fn operands(self, node: &NodeState) -> &'a [u32] {
+        match (self.state.dag.as_deref(), node.operands) {
+            (Some(dag), Some(id)) => dag.operand_lists[id as usize].as_ref(),
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn operand(self, idx: u32) -> Self {
+        Self {
+            state: self.state,
+            entry: Some(idx),
+        }
+    }
+
+    pub(crate) fn entry_index(self) -> Option<u32> {
+        self.entry
+    }
+
+    pub(crate) fn read_dag(self, reader: &dyn Reader) -> ReadDag<'a> {
+        let dag = self
+            .state
+            .dag
+            .as_deref()
+            .expect("read_dag requires a non-empty dag");
+        ReadDag::new(dag, reader)
     }
 }
 
@@ -708,53 +1374,573 @@ impl PartialEq for Operator {
 }
 
 impl State {
-    /// How many nodes the state holds, nested ones included.
-    #[cfg(test)]
-    pub(crate) fn node_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .map(|node| 1 + node.operands.iter().map(Self::node_count).sum::<usize>())
-            .sum()
+    pub(crate) fn root_nodes(&self) -> &[NodeState] {
+        self.dag
+            .as_deref()
+            .map_or(&[], |dag| dag.root_nodes.as_slice())
     }
 
-    /// Every leaf it holds, into `out`.
-    pub(crate) fn collect(&self, out: &mut Vec<Leaf>) {
-        enum Work<'a> {
-            State(&'a State),
-            Leaf(Leaf),
+    pub(crate) fn as_ref(&self) -> StateRef<'_> {
+        StateRef {
+            state: self,
+            entry: None,
         }
+    }
 
-        let mut stack = vec![Work::State(self)];
-        while let Some(item) = stack.pop() {
-            match item {
-                Work::Leaf(leaf) => out.push(leaf),
-                Work::State(state) => {
-                    out.push(state.px);
-                    out.push(state.fraction);
-                    for node in state.nodes.iter().rev() {
-                        for operand in node.operands.iter().rev() {
-                            stack.push(Work::State(operand));
+    pub(crate) fn entry_count(&self) -> usize {
+        self.dag.as_deref().map_or(0, |dag| dag.entries.len())
+    }
+
+    /// How many unique comparison nodes the state holds, nested ones included.
+    #[cfg(test)]
+    pub(crate) fn node_count(&self) -> usize {
+        self.dag.as_deref().map_or(0, |dag| {
+            dag.root_nodes.len()
+                + dag
+                    .entries
+                    .iter()
+                    .map(|entry| entry.nodes.len())
+                    .sum::<usize>()
+        })
+    }
+
+    /// Total number of operand indices stored across all deduplicated operand
+    /// lists in this state's DAG.
+    #[cfg(test)]
+    pub(crate) fn stored_operand_count(&self) -> usize {
+        self.dag.as_deref().map_or(0, |dag| {
+            dag.operand_lists.iter().map(|list| list.len()).sum()
+        })
+    }
+
+    /// Every unique leaf it holds, into `out` (`px` first, `fraction` second).
+    pub(crate) fn collect(&self, out: &mut Vec<Leaf>) {
+        out.push(self.px);
+        out.push(self.fraction);
+        let Some(dag) = &self.dag else {
+            return;
+        };
+        for node in &dag.root_nodes {
+            out.push(node.coefficient);
+        }
+        for entry in &dag.entries {
+            out.push(entry.px);
+            out.push(entry.fraction);
+            for node in &entry.nodes {
+                out.push(node.coefficient);
+            }
+        }
+    }
+
+    pub(crate) fn release(self, leaves: &mut Leaves<'_>) {
+        leaves.release(self.px);
+        leaves.release(self.fraction);
+        let Some(dag) = self.dag else {
+            return;
+        };
+        for node in dag.root_nodes {
+            leaves.release(node.coefficient);
+        }
+        for entry in dag.entries {
+            leaves.release(entry.px);
+            leaves.release(entry.fraction);
+            for node in entry.nodes {
+                leaves.release(node.coefficient);
+            }
+        }
+    }
+}
+
+fn intern_operands(
+    operand_lists: &mut Vec<Arc<[u32]>>,
+    dedup: &mut HashMap<Arc<[u32]>, u32>,
+    operands: Arc<[u32]>,
+) -> u32 {
+    if let Some(&id) = dedup.get(&operands) {
+        return id;
+    }
+    let id = u32::try_from(operand_lists.len()).expect("fewer than 2³² operand lists");
+    operand_lists.push(Arc::clone(&operands));
+    let _ = dedup.insert(operands, id);
+    id
+}
+
+struct DagBuilder<'a, 'b> {
+    leaves: &'a mut Leaves<'b>,
+    entries: Vec<SubState>,
+    operand_lists: Vec<Arc<[u32]>>,
+    operand_dedup: HashMap<Arc<[u32]>, u32>,
+    calc_map: HashMap<usize, u32>,
+    node_operands: HashMap<NodeKey, u32>,
+}
+
+impl DagBuilder<'_, '_> {
+    fn build_node_operands(&mut self, node: &Node) -> Option<u32> {
+        let children = node.children();
+        if children.is_empty() {
+            return None;
+        }
+        let key = node.key();
+        if let Some(&cached) = self.node_operands.get(&key) {
+            return Some(cached);
+        }
+        let operands: Arc<[u32]> = children
+            .iter()
+            .map(|child| self.build_entry(child))
+            .collect();
+        let list_id = intern_operands(&mut self.operand_lists, &mut self.operand_dedup, operands);
+        let _ = self.node_operands.insert(key, list_id);
+        Some(list_id)
+    }
+
+    fn build_entry(&mut self, value: &LengthPercentage) -> u32 {
+        if let Repr::Calc(calc) = &value.0 {
+            let ptr = calc_ptr(calc);
+            if let Some(&idx) = self.calc_map.get(&ptr) {
+                return idx;
+            }
+            let nodes: Vec<NodeState> = calc
+                .terms
+                .iter()
+                .map(|(weight, node)| NodeState {
+                    coefficient: self.leaves.rest(*weight),
+                    operator: node.operator(),
+                    operands: self.build_node_operands(node),
+                })
+                .collect();
+            let entry = SubState {
+                px: self.leaves.rest(calc.affine.px),
+                fraction: self.leaves.rest(calc.affine.fraction),
+                nodes,
+            };
+            let idx = u32::try_from(self.entries.len()).expect("fewer than 2³² state entries");
+            self.entries.push(entry);
+            let _ = self.calc_map.insert(ptr, idx);
+            idx
+        } else {
+            let (affine, _) = value.split();
+            let entry = SubState {
+                px: self.leaves.rest(affine.px),
+                fraction: self.leaves.rest(affine.fraction),
+                nodes: Vec::new(),
+            };
+            let idx = u32::try_from(self.entries.len()).expect("fewer than 2³² state entries");
+            self.entries.push(entry);
+            idx
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TargetKey {
+    Affine(u32, u32),
+    Calc(usize),
+}
+
+fn target_key(value: &LengthPercentage) -> TargetKey {
+    match &value.0 {
+        Repr::Affine(offset) => TargetKey::Affine(
+            canonical_f32_bits(offset.px),
+            canonical_f32_bits(offset.fraction),
+        ),
+        Repr::Calc(calc) => TargetKey::Calc(calc_ptr(calc)),
+    }
+}
+
+fn fork_leaf(leaves: &mut Leaves<'_>, old_leaf: Leaf, target: f32) -> Leaf {
+    let leaf = leaves.fork(old_leaf);
+    leaves.retarget(leaf, target);
+    leaf
+}
+
+struct RetargetPlan {
+    needed_frozen: Vec<bool>,
+    remaining_retargets: Vec<u32>,
+}
+
+struct RetargetPlanner<'a> {
+    old_entries: &'a [SubState],
+    old_operand_lists: &'a [Arc<[u32]>],
+    needed_frozen: Vec<bool>,
+    remaining_retargets: Vec<u32>,
+    visited_entries: HashSet<(u32, TargetKey)>,
+    visited_lists: HashSet<(u32, NodeKey)>,
+    visited_frozen_lists: HashSet<u32>,
+}
+
+impl<'a> RetargetPlanner<'a> {
+    fn plan(
+        old_root_nodes: &[NodeState],
+        old_entries: &'a [SubState],
+        old_operand_lists: &'a [Arc<[u32]>],
+        root_terms: &[(f32, Node)],
+    ) -> RetargetPlan {
+        let old_len = old_entries.len();
+        let mut planner = Self {
+            old_entries,
+            old_operand_lists,
+            needed_frozen: vec![false; old_len],
+            remaining_retargets: vec![0_u32; old_len],
+            visited_entries: HashSet::new(),
+            visited_lists: HashSet::new(),
+            visited_frozen_lists: HashSet::new(),
+        };
+        planner.visit_nodes(old_root_nodes, root_terms);
+        // Entries are in strict bottom-up topological order (`operand < i`), so
+        // a single reverse sweep marks every entry reachable from any fading
+        // branch.
+        for i in (0..old_len).rev() {
+            if planner.needed_frozen[i] {
+                for node in &planner.old_entries[i].nodes {
+                    if let Some(list_id) = node.operands
+                        && planner.visited_frozen_lists.insert(list_id)
+                    {
+                        for &old_op in planner.old_operand_lists[list_id as usize].iter() {
+                            planner.needed_frozen[old_op as usize] = true;
                         }
-                        stack.push(Work::Leaf(node.coefficient));
                     }
                 }
             }
         }
+        RetargetPlan {
+            needed_frozen: planner.needed_frozen,
+            remaining_retargets: planner.remaining_retargets,
+        }
     }
 
-    pub(crate) fn release(mut self, leaves: &mut Leaves<'_>) {
-        leaves.release(self.px);
-        leaves.release(self.fraction);
-        let mut stack = std::mem::take(&mut self.nodes);
-        while let Some(mut node) = stack.pop() {
-            leaves.release(node.coefficient);
-            for mut operand in node.operands.drain(..) {
-                leaves.release(operand.px);
-                leaves.release(operand.fraction);
-                stack.append(&mut operand.nodes);
+    fn visit_nodes(&mut self, old_nodes: &[NodeState], terms: &[(f32, Node)]) {
+        let mut paired_target = vec![false; terms.len()];
+        for node in old_nodes {
+            let old_ops = node
+                .operands
+                .map_or(&[][..], |id| self.old_operand_lists[id as usize].as_ref());
+            let partner = terms.iter().enumerate().position(|(index, (_, target))| {
+                !paired_target[index]
+                    && target.operator() == node.operator
+                    && target.children().len() == old_ops.len()
+            });
+            if let Some(target_idx) = partner {
+                paired_target[target_idx] = true;
+                let (_, target) = &terms[target_idx];
+                if let Some(list_id) = node.operands
+                    && !self.visited_lists.insert((list_id, target.key()))
+                {
+                    continue;
+                }
+                for (&old_op, child) in old_ops.iter().zip(target.children()) {
+                    let key = (old_op, target_key(child));
+                    if !self.visited_entries.insert(key) {
+                        continue;
+                    }
+                    self.remaining_retargets[old_op as usize] =
+                        self.remaining_retargets[old_op as usize].saturating_add(1);
+                    let (_, child_terms) = child.split();
+                    self.visit_nodes(&self.old_entries[old_op as usize].nodes, child_terms);
+                }
+            } else if let Some(list_id) = node.operands
+                && self.visited_frozen_lists.insert(list_id)
+            {
+                for &old_op in old_ops {
+                    self.needed_frozen[old_op as usize] = true;
+                }
             }
         }
     }
+}
+
+struct Retargeter<'a, 'b> {
+    old_entries: Vec<SubState>,
+    old_operand_lists: Vec<Arc<[u32]>>,
+    needed_frozen: Vec<bool>,
+    remaining_retargets: Vec<u32>,
+    claimed: Vec<bool>,
+    claimed_new_idx: Vec<Option<u32>>,
+    new_entries: Vec<SubState>,
+    new_operand_lists: Vec<Arc<[u32]>>,
+    operand_dedup: HashMap<Arc<[u32]>, u32>,
+    retargeted: HashMap<(u32, TargetKey), u32>,
+    retargeted_lists: HashMap<(u32, NodeKey), u32>,
+    frozen: HashMap<u32, u32>,
+    frozen_lists: HashMap<u32, u32>,
+    rest_calcs: HashMap<usize, u32>,
+    rest_nodes: HashMap<NodeKey, u32>,
+    leaves: &'a mut Leaves<'b>,
+}
+
+impl Retargeter<'_, '_> {
+    fn intern_operands(&mut self, operands: Arc<[u32]>) -> u32 {
+        intern_operands(
+            &mut self.new_operand_lists,
+            &mut self.operand_dedup,
+            operands,
+        )
+    }
+
+    fn retarget_nodes(
+        &mut self,
+        old_nodes: &[NodeState],
+        terms: &[(f32, Node)],
+        forked: bool,
+    ) -> Vec<NodeState> {
+        let mut paired_target = vec![false; terms.len()];
+        let mut pairs: Vec<Option<usize>> = Vec::with_capacity(old_nodes.len());
+        let allow_pair = !forked || self.new_entries.len() < MAX_STATE_ENTRIES;
+        for node in old_nodes {
+            let old_len = node
+                .operands
+                .map_or(0, |id| self.old_operand_lists[id as usize].len());
+            let partner = if allow_pair {
+                terms.iter().enumerate().position(|(index, (_, target))| {
+                    !paired_target[index]
+                        && target.operator() == node.operator
+                        && target.children().len() == old_len
+                })
+            } else {
+                None
+            };
+            if let Some(index) = partner {
+                paired_target[index] = true;
+            }
+            pairs.push(partner);
+        }
+
+        let mut results: Vec<Option<NodeState>> = vec![None; old_nodes.len()];
+        // Pass 1: paired nodes retarget their subgraphs (forking any entry
+        // still needed frozen or by another distinct target).
+        for (i, (node, partner)) in old_nodes.iter().zip(&pairs).enumerate() {
+            let Some(target_idx) = *partner else {
+                continue;
+            };
+            let (weight, target) = &terms[target_idx];
+            let coefficient = if forked {
+                fork_leaf(self.leaves, node.coefficient, *weight)
+            } else {
+                self.leaves.retarget(node.coefficient, *weight);
+                node.coefficient
+            };
+            let operands = node
+                .operands
+                .map(|list_id| self.retarget_list(list_id, target));
+            results[i] = Some(NodeState {
+                coefficient,
+                operator: node.operator.clone(),
+                operands,
+            });
+        }
+
+        // Pass 2: unpaired nodes fade their coefficient to 0, adopting their
+        // untouched operand subgraphs.
+        for (i, (node, partner)) in old_nodes.iter().zip(&pairs).enumerate() {
+            if partner.is_some() {
+                continue;
+            }
+            let coefficient = if forked {
+                fork_leaf(self.leaves, node.coefficient, 0.0)
+            } else {
+                self.leaves.retarget(node.coefficient, 0.0);
+                node.coefficient
+            };
+            let operands = node.operands.map(|list_id| self.adopt_frozen_list(list_id));
+            results[i] = Some(NodeState {
+                coefficient,
+                operator: node.operator.clone(),
+                operands,
+            });
+        }
+
+        let mut new_nodes: Vec<NodeState> = results.into_iter().flatten().collect();
+        for (index, (weight, target)) in terms.iter().enumerate() {
+            if !paired_target[index] {
+                let operands = self.build_rest_node_operands(target);
+                new_nodes.push(NodeState {
+                    coefficient: self.leaves.enter(0.0, *weight),
+                    operator: target.operator(),
+                    operands,
+                });
+            }
+        }
+        new_nodes
+    }
+
+    fn retarget_list(&mut self, old_list_id: u32, target: &Node) -> u32 {
+        let key = (old_list_id, target.key());
+        if let Some(&cached) = self.retargeted_lists.get(&key) {
+            return cached;
+        }
+        let old_ops = Arc::clone(&self.old_operand_lists[old_list_id as usize]);
+        let new_ops: Arc<[u32]> = old_ops
+            .iter()
+            .zip(target.children())
+            .map(|(&old_op, child)| self.retarget_entry(old_op, child))
+            .collect();
+        let new_list_id = self.intern_operands(new_ops);
+        let _ = self.retargeted_lists.insert(key, new_list_id);
+        new_list_id
+    }
+
+    fn retarget_entry(&mut self, old_idx: u32, target: &LengthPercentage) -> u32 {
+        let key = (old_idx, target_key(target));
+        if let Some(&cached) = self.retargeted.get(&key) {
+            return cached;
+        }
+        let old_i = old_idx as usize;
+        let remaining = &mut self.remaining_retargets[old_i];
+        let is_last_retarget = *remaining <= 1;
+        *remaining = remaining.saturating_sub(1);
+        let forked = self.claimed[old_i] || self.needed_frozen[old_i] || !is_last_retarget;
+        if !forked {
+            self.claimed[old_i] = true;
+        }
+        let (affine, terms) = target.split();
+        let (old_px, old_fraction, old_nodes) = {
+            let entry = &self.old_entries[old_i];
+            (entry.px, entry.fraction, entry.nodes.clone())
+        };
+        let (px, fraction) = if forked {
+            (
+                fork_leaf(self.leaves, old_px, affine.px),
+                fork_leaf(self.leaves, old_fraction, affine.fraction),
+            )
+        } else {
+            self.leaves.retarget(old_px, affine.px);
+            self.leaves.retarget(old_fraction, affine.fraction);
+            (old_px, old_fraction)
+        };
+        let nodes = self.retarget_nodes(&old_nodes, terms, forked);
+        let new_idx = u32::try_from(self.new_entries.len()).expect("fewer than 2³² state entries");
+        self.new_entries.push(SubState {
+            px,
+            fraction,
+            nodes,
+        });
+        if !forked {
+            self.claimed_new_idx[old_i] = Some(new_idx);
+        }
+        let _ = self.retargeted.insert(key, new_idx);
+        new_idx
+    }
+
+    fn adopt_frozen_list(&mut self, old_list_id: u32) -> u32 {
+        if let Some(&cached) = self.frozen_lists.get(&old_list_id) {
+            return cached;
+        }
+        let old_ops = Arc::clone(&self.old_operand_lists[old_list_id as usize]);
+        let new_ops: Arc<[u32]> = old_ops
+            .iter()
+            .map(|&old_op| self.adopt_frozen(old_op))
+            .collect();
+        let new_list_id = self.intern_operands(new_ops);
+        let _ = self.frozen_lists.insert(old_list_id, new_list_id);
+        new_list_id
+    }
+
+    fn adopt_frozen(&mut self, old_idx: u32) -> u32 {
+        if let Some(&cached) = self.frozen.get(&old_idx) {
+            return cached;
+        }
+        let old_i = old_idx as usize;
+        if self.claimed[old_i] {
+            // Only reachable when the `MAX_STATE_ENTRIES` safety cap stopped
+            // pairing early inside a forked subgraph. Reuse the already-built
+            // entry rather than double-owning `old_i`'s leaves.
+            let existing = self.claimed_new_idx[old_i]
+                .expect("claimed DAG entry must already have a new index");
+            let _ = self.frozen.insert(old_idx, existing);
+            return existing;
+        }
+        self.claimed[old_i] = true;
+        let (px, fraction, old_nodes) = {
+            let entry = &self.old_entries[old_i];
+            (entry.px, entry.fraction, entry.nodes.clone())
+        };
+        let nodes = old_nodes
+            .into_iter()
+            .map(|node| NodeState {
+                coefficient: node.coefficient,
+                operator: node.operator,
+                operands: node.operands.map(|list_id| self.adopt_frozen_list(list_id)),
+            })
+            .collect();
+        let new_idx = u32::try_from(self.new_entries.len()).expect("fewer than 2³² state entries");
+        self.new_entries.push(SubState {
+            px,
+            fraction,
+            nodes,
+        });
+        self.claimed_new_idx[old_i] = Some(new_idx);
+        let _ = self.frozen.insert(old_idx, new_idx);
+        new_idx
+    }
+
+    fn build_rest_node_operands(&mut self, node: &Node) -> Option<u32> {
+        let children = node.children();
+        if children.is_empty() {
+            return None;
+        }
+        let key = node.key();
+        if let Some(&cached) = self.rest_nodes.get(&key) {
+            return Some(cached);
+        }
+        let operands: Arc<[u32]> = children
+            .iter()
+            .map(|child| self.build_rest_entry(child))
+            .collect();
+        let list_id = self.intern_operands(operands);
+        let _ = self.rest_nodes.insert(key, list_id);
+        Some(list_id)
+    }
+
+    fn build_rest_entry(&mut self, value: &LengthPercentage) -> u32 {
+        if let Repr::Calc(calc) = &value.0 {
+            let ptr = calc_ptr(calc);
+            if let Some(&idx) = self.rest_calcs.get(&ptr) {
+                return idx;
+            }
+            let nodes: Vec<NodeState> = calc
+                .terms
+                .iter()
+                .map(|(weight, node)| NodeState {
+                    coefficient: self.leaves.rest(*weight),
+                    operator: node.operator(),
+                    operands: self.build_rest_node_operands(node),
+                })
+                .collect();
+            let entry = SubState {
+                px: self.leaves.rest(calc.affine.px),
+                fraction: self.leaves.rest(calc.affine.fraction),
+                nodes,
+            };
+            let idx = u32::try_from(self.new_entries.len()).expect("fewer than 2³² state entries");
+            self.new_entries.push(entry);
+            let _ = self.rest_calcs.insert(ptr, idx);
+            idx
+        } else {
+            let (affine, _) = value.split();
+            let entry = SubState {
+                px: self.leaves.rest(affine.px),
+                fraction: self.leaves.rest(affine.fraction),
+                nodes: Vec::new(),
+            };
+            let idx = u32::try_from(self.new_entries.len()).expect("fewer than 2³² state entries");
+            self.new_entries.push(entry);
+            idx
+        }
+    }
+}
+
+fn prune_node_list(nodes: &mut Vec<NodeState>, leaves: &mut Leaves<'_>) -> bool {
+    let mut pruned = false;
+    let mut kept = Vec::with_capacity(nodes.len());
+    for node in std::mem::take(nodes) {
+        if leaves.rests_at(node.coefficient, 0.0) {
+            leaves.release(node.coefficient);
+            pruned = true;
+        } else {
+            kept.push(node);
+        }
+    }
+    *nodes = kept;
+    pruned
 }
 
 impl Structure for LengthPercentage {
@@ -763,21 +1949,39 @@ impl Structure for LengthPercentage {
 
     fn rest(&self, leaves: &mut Leaves<'_>) -> State {
         let (affine, terms) = self.split();
+        let px = leaves.rest(affine.px);
+        let fraction = leaves.rest(affine.fraction);
+        if terms.is_empty() {
+            return State {
+                px,
+                fraction,
+                dag: None,
+            };
+        }
+        let mut builder = DagBuilder {
+            leaves,
+            entries: Vec::new(),
+            operand_lists: Vec::new(),
+            operand_dedup: HashMap::new(),
+            calc_map: HashMap::new(),
+            node_operands: HashMap::new(),
+        };
+        let root_nodes = terms
+            .iter()
+            .map(|(weight, node)| NodeState {
+                coefficient: builder.leaves.rest(*weight),
+                operator: node.operator(),
+                operands: builder.build_node_operands(node),
+            })
+            .collect();
         State {
-            px: leaves.rest(affine.px),
-            fraction: leaves.rest(affine.fraction),
-            nodes: terms
-                .iter()
-                .map(|(weight, node)| NodeState {
-                    coefficient: leaves.rest(*weight),
-                    operator: node.operator(),
-                    operands: node
-                        .children()
-                        .iter()
-                        .map(|child| child.rest(leaves))
-                        .collect(),
-                })
-                .collect(),
+            px,
+            fraction,
+            dag: Some(Box::new(Dag {
+                root_nodes,
+                entries: builder.entries,
+                operand_lists: builder.operand_lists,
+            })),
         }
     }
 
@@ -790,75 +1994,176 @@ impl Structure for LengthPercentage {
         let (affine, terms) = self.split();
         leaves.retarget(state.px, affine.px);
         leaves.retarget(state.fraction, affine.fraction);
-        let mut paired = vec![false; terms.len()];
-        for node in &mut state.nodes {
-            let partner = terms.iter().enumerate().position(|(index, (_, target))| {
-                !paired[index]
-                    && target.operator() == node.operator
-                    && target.children().len() == node.operands.len()
-            });
-            match partner {
-                Some(index) => {
-                    paired[index] = true;
-                    let (weight, target) = &terms[index];
-                    leaves.retarget(node.coefficient, *weight);
-                    for (operand, child) in node.operands.iter_mut().zip(target.children()) {
-                        child.retarget(operand, leaves);
-                    }
+        if terms.is_empty() {
+            if let Some(dag) = &state.dag {
+                for node in &dag.root_nodes {
+                    leaves.retarget(node.coefficient, 0.0);
                 }
-                None => leaves.retarget(node.coefficient, 0.0),
+            }
+            return;
+        }
+        let old_dag = state.dag.take().map(|b| *b).unwrap_or_default();
+        let old_len = old_dag.entries.len();
+        let plan = RetargetPlanner::plan(
+            &old_dag.root_nodes,
+            &old_dag.entries,
+            &old_dag.operand_lists,
+            terms,
+        );
+        let mut retargeter = Retargeter {
+            old_entries: old_dag.entries,
+            old_operand_lists: old_dag.operand_lists,
+            needed_frozen: plan.needed_frozen,
+            remaining_retargets: plan.remaining_retargets,
+            claimed: vec![false; old_len],
+            claimed_new_idx: vec![None; old_len],
+            new_entries: Vec::with_capacity(old_len),
+            new_operand_lists: Vec::new(),
+            operand_dedup: HashMap::new(),
+            retargeted: HashMap::new(),
+            retargeted_lists: HashMap::new(),
+            frozen: HashMap::new(),
+            frozen_lists: HashMap::new(),
+            rest_calcs: HashMap::new(),
+            rest_nodes: HashMap::new(),
+            leaves,
+        };
+        let root_nodes = retargeter.retarget_nodes(&old_dag.root_nodes, terms, false);
+        for (entry, &was_claimed) in retargeter.old_entries.into_iter().zip(&retargeter.claimed) {
+            if !was_claimed {
+                retargeter.leaves.release(entry.px);
+                retargeter.leaves.release(entry.fraction);
+                for node in entry.nodes {
+                    retargeter.leaves.release(node.coefficient);
+                }
             }
         }
-        for (index, (weight, target)) in terms.iter().enumerate() {
-            if !paired[index] {
-                let operands = target
-                    .children()
-                    .iter()
-                    .map(|child| child.rest(leaves))
-                    .collect();
-                state.nodes.push(NodeState {
-                    coefficient: leaves.enter(0.0, *weight),
-                    operator: target.operator(),
-                    operands,
-                });
-            }
-        }
+        state.dag = (!root_nodes.is_empty()).then(|| {
+            Box::new(Dag {
+                root_nodes,
+                entries: retargeter.new_entries,
+                operand_lists: retargeter.new_operand_lists,
+            })
+        });
     }
 
     /// A node whose coefficient rests at exactly 0 contributes exactly
-    /// nothing, and goes.
+    /// nothing, and goes; any sub-expressions rendered unreachable are
+    /// released and compacted out of the arena.
     fn prune(state: &mut State, leaves: &mut Leaves<'_>) {
-        let mut kept = Vec::with_capacity(state.nodes.len());
-        for mut node in std::mem::take(&mut state.nodes) {
-            if leaves.rests_at(node.coefficient, 0.0) {
-                leaves.release(node.coefficient);
-                for operand in node.operands.drain(..) {
-                    operand.release(leaves);
+        let Some(dag) = &mut state.dag else {
+            return;
+        };
+        let mut pruned = prune_node_list(&mut dag.root_nodes, leaves);
+        for entry in &mut dag.entries {
+            pruned |= prune_node_list(&mut entry.nodes, leaves);
+        }
+        if !pruned {
+            return;
+        }
+        if dag.root_nodes.is_empty() {
+            let dag = state.dag.take().expect("dag checked above");
+            for entry in dag.entries {
+                leaves.release(entry.px);
+                leaves.release(entry.fraction);
+                for node in entry.nodes {
+                    leaves.release(node.coefficient);
                 }
-            } else {
-                for operand in &mut node.operands {
-                    Self::prune(operand, leaves);
+            }
+            return;
+        }
+        // Entries are in bottom-up topological order (`operand < i`), so a
+        // single reverse sweep marks every transitively reachable entry and
+        // operand list.
+        let mut reachable = vec![false; dag.entries.len()];
+        let mut used_lists = vec![false; dag.operand_lists.len()];
+        for node in &dag.root_nodes {
+            if let Some(list_id) = node.operands
+                && !used_lists[list_id as usize]
+            {
+                used_lists[list_id as usize] = true;
+                for &op in dag.operand_lists[list_id as usize].iter() {
+                    reachable[op as usize] = true;
                 }
-                kept.push(node);
             }
         }
-        state.nodes = kept;
+        for i in (0..dag.entries.len()).rev() {
+            if reachable[i] {
+                for node in &dag.entries[i].nodes {
+                    if let Some(list_id) = node.operands
+                        && !used_lists[list_id as usize]
+                    {
+                        used_lists[list_id as usize] = true;
+                        for &op in dag.operand_lists[list_id as usize].iter() {
+                            reachable[op as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut remap = vec![0_u32; dag.entries.len()];
+        let mut new_entries = Vec::with_capacity(dag.entries.len());
+        for (i, entry) in dag.entries.drain(..).enumerate() {
+            if reachable[i] {
+                let new_idx =
+                    u32::try_from(new_entries.len()).expect("fewer than 2³² state entries");
+                remap[i] = new_idx;
+                new_entries.push(entry);
+            } else {
+                leaves.release(entry.px);
+                leaves.release(entry.fraction);
+                for node in entry.nodes {
+                    leaves.release(node.coefficient);
+                }
+            }
+        }
+        let mut list_remap = vec![0_u32; dag.operand_lists.len()];
+        let mut new_operand_lists = Vec::with_capacity(dag.operand_lists.len());
+        for (i, list) in dag.operand_lists.drain(..).enumerate() {
+            if used_lists[i] {
+                let new_id =
+                    u32::try_from(new_operand_lists.len()).expect("fewer than 2³² operand lists");
+                list_remap[i] = new_id;
+                let remapped: Arc<[u32]> = list.iter().map(|&op| remap[op as usize]).collect();
+                new_operand_lists.push(remapped);
+            }
+        }
+        for node in &mut dag.root_nodes {
+            if let Some(list_id) = &mut node.operands {
+                *list_id = list_remap[*list_id as usize];
+            }
+        }
+        for entry in &mut new_entries {
+            for node in &mut entry.nodes {
+                if let Some(list_id) = &mut node.operands {
+                    *list_id = list_remap[*list_id as usize];
+                }
+            }
+        }
+        dag.entries = new_entries;
+        dag.operand_lists = new_operand_lists;
     }
 
     fn read(state: &State, reader: &dyn Reader) -> Self {
-        let at = |leaf| reader.at(leaf);
-        let affine = Offset::new(at(state.px), at(state.fraction));
-        if state.nodes.is_empty() {
+        let affine = Offset::new(reader.at(state.px), reader.at(state.fraction));
+        let Some(dag) = &state.dag else {
+            return Self::affine(affine);
+        };
+        if dag.root_nodes.is_empty() {
             return Self::affine(affine);
         }
-        let terms = state
-            .nodes
-            .iter()
-            .map(|node| (at(node.coefficient), node.read_node(reader)))
-            .collect();
+        let mut read = ReadDag::new(dag, reader);
+        let mut terms = Vec::with_capacity(dag.root_nodes.len());
+        let mut summary = CalcSummary::from_affine(affine);
+        for node in &dag.root_nodes {
+            let weight = reader.at(node.coefficient);
+            let (built_node, node_summary) = read.read_node_with_summary(node);
+            summary.add_term(weight, node_summary);
+            terms.push((weight, built_node));
+        }
         // Kept as the state holds it, zero coefficients included: a read
         // is the state's value, not a canonical form.
-        Self::from_parts(affine, terms)
+        Self::from_parts_with_summary(affine, summary, terms)
     }
 }
 
@@ -1027,11 +2332,11 @@ mod tests {
         // without overflowing the stack.
         let mut raw = lp(1.0, 0.0);
         for _ in 0..20_000 {
-            raw = LengthPercentage(Repr::Calc(Arc::new(Calc {
-                affine: Offset::ZERO,
-                depth: 1,
-                terms: vec![(1.0, Node::Min(Arc::from([raw, lp(0.0, 0.5)])))],
-            })));
+            raw = LengthPercentage(Repr::Calc(Arc::new(Calc::new(
+                Offset::ZERO,
+                1,
+                vec![(1.0, Node::Min(Arc::from([raw, lp(0.0, 0.5)])))],
+            ))));
         }
         drop(raw);
     }
@@ -1394,6 +2699,556 @@ mod tests {
             let _ = clock.run(3);
             assert_eq!(scalar.get(), 100.0);
             assert_eq!(length.get().resolve(0.0), 100.0);
+        }
+
+        /// Issue #9: exact reproducer — `min(10px, 50%)` wrapped 12 and 30
+        /// times in `max(x.clone(), x)` simplifies idempotently and binds into
+        /// a tiny bounded number of tracks (not 40,958+).
+        #[test]
+        fn repeated_idempotent_max_dag_binds_with_constant_tracks() {
+            for rounds in [12_usize, 30] {
+                let mut x = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+                for _ in 0..rounds {
+                    x = LengthPercentage::max([x.clone(), x]);
+                }
+                assert!(x.is_finite());
+                assert_eq!(x.node_count(), 1);
+                assert_eq!(x.resolve(10.0), 5.0);
+                assert_eq!(x.resolve(40.0), 10.0);
+
+                let m = Motion::new();
+                let curve = spring(0.0);
+                let (handle, shared) = m.structured(key!(), &curve, x);
+                assert!(
+                    shared.leaf_count() <= 16,
+                    "rounds={rounds}: got {} leaves",
+                    shared.leaf_count()
+                );
+                assert_eq!(handle.get().resolve(10.0), 5.0);
+                assert_eq!(handle.get().resolve(40.0), 10.0);
+            }
+        }
+
+        /// Issue #9: non-identical shared diamond DAG
+        /// `a = min(x, cap_a); b = min(x, cap_b); x = max(a, b)` wrapped 12–20
+        /// times binds in O(unique nodes) tracks, evaluates accurately,
+        /// retargets cleanly, and prunes cleanly on settle.
+        #[test]
+        fn non_identical_shared_dag_binds_retargets_and_prunes_in_linear_tracks() {
+            let build_diamond = |rounds: usize, base_px: f32, cap_a: f32, cap_b: f32| {
+                let mut x = LengthPercentage::min([lp(base_px, 0.0), lp(0.0, 0.5)]);
+                for i in 0..rounds {
+                    let a = LengthPercentage::min([x.clone(), lp(cap_a + i as f32, 0.0)]);
+                    let b = LengthPercentage::min([x, lp(cap_b + i as f32, 0.0)]);
+                    x = LengthPercentage::max([a, b]);
+                }
+                x
+            };
+
+            let start = build_diamond(20, 10.0, 100.0, 200.0);
+            let same_start = build_diamond(20, 10.0, 100.0, 200.0);
+            let goal = build_diamond(20, 80.0, 150.0, 250.0);
+
+            assert!(start.is_finite());
+            assert_eq!(start.node_count(), 61);
+            assert_eq!(start, start);
+            assert_eq!(start, same_start);
+            assert_ne!(start, goal);
+            for reference in [10.0_f32, 40.0, 200.0, 1000.0] {
+                assert_eq!(start.resolve(reference), (10.0_f32).min(0.5 * reference));
+                assert_eq!(goal.resolve(reference), (80.0_f32).min(0.5 * reference));
+            }
+
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let curve = spring(0.2);
+
+            let (handle, shared) = m.structured(k, &curve, start.clone());
+            let initial_leaves = shared.leaf_count();
+            assert!(
+                initial_leaves < 400,
+                "20-round shared DAG must bind in O(unique nodes) leaves, got {initial_leaves}"
+            );
+            assert_eq!(
+                shared.published.load().state.node_count(),
+                start.node_count()
+            );
+            for reference in [10.0_f32, 40.0, 400.0] {
+                assert_eq!(handle.get().resolve(reference), start.resolve(reference));
+            }
+
+            // Retarget to an isomorphic diamond DAG with updated values: keeps
+            // O(unique nodes) leaves without forking or leaking.
+            let _ = clock.run(1);
+            let (handle, shared) = m.structured(k, &curve, goal.clone());
+            assert_eq!(
+                shared.leaf_count(),
+                initial_leaves,
+                "isomorphic DAG retarget must reuse shared tracks"
+            );
+            let _ = clock.run_until_settled();
+            for reference in [10.0_f32, 100.0, 400.0] {
+                assert_eq!(handle.get().resolve(reference), goal.resolve(reference));
+            }
+
+            // Retarget to a plain affine value and verify every DAG leaf is
+            // pruned cleanly on settle.
+            let final_affine = lp(42.0, 0.25);
+            let (handle, shared) = m.structured(k, &curve, final_affine.clone());
+            let _ = clock.run_until_settled();
+            let _ = m.structured(k, &curve, final_affine.clone());
+            assert_eq!(shared.published.load().state.node_count(), 0);
+            assert_eq!(shared.leaf_count(), 2);
+            for reference in [0.0_f32, 100.0, 400.0] {
+                assert_eq!(
+                    handle.get().resolve(reference),
+                    final_affine.resolve(reference)
+                );
+            }
+        }
+
+        /// Issue #9: shared `Node` operands under distinct outer `Calc`s
+        /// (`max(x + 1px, x + 2px)`) also stay O(unique nodes).
+        #[test]
+        fn shared_node_with_offset_shifts_binds_in_linear_tracks() {
+            let mut x = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            for _ in 0..20 {
+                x = LengthPercentage::max([x.clone() + lp(1.0, 0.0), x + lp(2.0, 0.0)]);
+            }
+            assert!(x.is_finite());
+            assert_eq!(x.resolve(10.0), 5.0 + 40.0);
+            assert_eq!(x.resolve(40.0), 10.0 + 40.0);
+
+            let m = Motion::new();
+            let curve = spring(0.0);
+            let (handle, shared) = m.structured(key!(), &curve, x);
+            assert!(
+                shared.leaf_count() < 300,
+                "expected O(unique nodes) leaves, got {}",
+                shared.leaf_count()
+            );
+            assert_eq!(handle.get().resolve(10.0), 45.0);
+            assert_eq!(handle.get().resolve(40.0), 50.0);
+        }
+
+        /// Issue #9: when a previously shared sub-DAG diverges into two
+        /// different sub-expressions on retarget, each branch forks cleanly
+        /// with continuous motion and settles to its own target.
+        #[test]
+        fn diverging_shared_sub_dag_forks_cleanly_on_retarget() {
+            let shared_x = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let start = LengthPercentage::max([
+                LengthPercentage::min([shared_x.clone(), lp(100.0, 0.0)]),
+                LengthPercentage::min([shared_x, lp(200.0, 0.0)]),
+            ]);
+            // Left branch moves 10px -> 30px; right branch moves 10px -> 60px.
+            let left_goal = LengthPercentage::min([lp(30.0, 0.0), lp(0.0, 0.5)]);
+            let right_goal = LengthPercentage::min([lp(60.0, 0.0), lp(0.0, 0.5)]);
+            let goal = LengthPercentage::max([
+                LengthPercentage::min([left_goal, lp(100.0, 0.0)]),
+                LengthPercentage::min([right_goal, lp(200.0, 0.0)]),
+            ]);
+
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let curve = spring(0.0);
+            let (handle, _) = m.structured(k, &curve, start.clone());
+            assert_eq!(handle.get().resolve(200.0), 10.0);
+            let _ = clock.run(1);
+
+            let (handle, _) = m.structured(k, &curve, goal.clone());
+            // Immediately at retarget, position is continuous.
+            assert_eq!(handle.get().resolve(200.0), 10.0);
+            let _ = clock.run_until_settled();
+            for reference in [20.0_f32, 80.0, 150.0, 400.0] {
+                assert_eq!(handle.get().resolve(reference), goal.resolve(reference));
+            }
+        }
+
+        /// Issue #9: `NaN` propagation still works through deduplication and
+        /// idempotent `min`/`max`/`clamp`, and oversized non-shared trees
+        /// collapse cleanly to `NaN` at [`MAX_CALC_NODES`].
+        #[test]
+        fn nan_propagation_and_max_calc_nodes_budget() {
+            fn build_tree(depth: usize, seed: usize) -> LengthPercentage {
+                if depth == 0 {
+                    return LengthPercentage::min([
+                        lp(seed as f32, 0.0),
+                        lp(0.0, 0.01 * ((seed % 97) + 1) as f32),
+                    ]);
+                }
+                LengthPercentage::max([
+                    build_tree(depth - 1, seed * 2 + 1),
+                    build_tree(depth - 1, seed * 2 + 2),
+                ])
+            }
+
+            let nan = LengthPercentage::px(f32::NAN);
+            let calc_nan = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]) + lp(f32::NAN, 0.0);
+            for expr in [
+                LengthPercentage::max([nan.clone(), nan.clone()]),
+                LengthPercentage::min([nan.clone(), nan.clone()]),
+                LengthPercentage::max([lp(10.0, 0.0), nan.clone()]),
+                LengthPercentage::max([calc_nan.clone(), calc_nan]),
+                LengthPercentage::clamp(nan.clone(), nan.clone(), nan),
+            ] {
+                assert!(!expr.is_finite());
+                assert!(expr.resolve(100.0).is_nan());
+                assert!(expr.resolve_wide(100.0).is_nan());
+            }
+
+            // A huge non-shared flat `min()` exceeding MAX_CALC_NODES collapses
+            // to NaN rather than allocating thousands of animation tracks.
+            let wide = LengthPercentage::min(
+                (0..=MAX_CALC_NODES).map(|i| lp(i as f32, 0.001 * (i + 1) as f32)),
+            );
+            assert!(!wide.is_finite());
+            assert!(wide.resolve(100.0).is_nan());
+
+            // A non-shared binary tree exceeding MAX_CALC_NODES also collapses
+            // to NaN cleanly.
+            let huge_tree = build_tree(10, 0);
+            assert!(!huge_tree.is_finite());
+            assert!(huge_tree.resolve(100.0).is_nan());
+        }
+
+        fn build_shared_branches(count: usize, shift: f32) -> LengthPercentage {
+            let inner = LengthPercentage::min(
+                (0..count).map(|i| lp(i as f32 + shift, 0.001 * (i + 1) as f32)),
+            );
+            LengthPercentage::max((0..count).map(|j| inner.clone() + lp(j as f32 + 1.0, 0.0)))
+        }
+
+        fn assert_inner_min_arc_shared(value: &LengthPercentage, expected_branches: usize) {
+            let (_, terms) = value.split();
+            let [(_, Node::Max(branches))] = terms else {
+                panic!("expected single outer max node, got {terms:?}");
+            };
+            assert_eq!(branches.len(), expected_branches);
+            let mut first_arc: Option<&Arc<[LengthPercentage]>> = None;
+            let mut first_key: Option<NodeKey> = None;
+            for branch in branches.iter() {
+                let (_, branch_terms) = branch.split();
+                let [(_, node @ Node::Min(items))] = branch_terms else {
+                    panic!("expected single inner min node, got {branch_terms:?}");
+                };
+                if let Some(first) = first_arc {
+                    assert!(
+                        Arc::ptr_eq(first, items),
+                        "inner operand Arc must be shared across all branches"
+                    );
+                    assert_eq!(first_key, Some(node.key()));
+                } else {
+                    first_arc = Some(items);
+                    first_key = Some(node.key());
+                }
+            }
+        }
+
+        /// Issue #5: reading an animated 32-branch shared-operand expression
+        /// preserves `Arc` / `NodeKey` sharing so `.scaled(1.0)` stays finite
+        /// at rest, mid-animation, and while fading.
+        #[test]
+        fn reading_shared_32_branch_expression_stays_finite_at_rest_and_mid_animation() {
+            // 1 + 32 + 32 = 65 <= 1024; unshared materialisation would recount
+            // 1 + 32 + 32*32 = 1057 > 1024 and collapse to NaN.
+            let x32 = build_shared_branches(32, 0.0);
+            let y32 = build_shared_branches(32, 20.0);
+            assert!(x32.is_finite());
+            assert!(x32.scaled(1.0).is_finite());
+            assert_eq!(x32.node_count(), 2);
+
+            let m = Motion::new();
+            let mut clock = FrameClock::new(&m);
+            let k = key!();
+            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let (handle, shared) = m.structured(k, &curve, x32);
+            assert_eq!(shared.published.load().state.stored_operand_count(), 64);
+
+            let rest_read = handle.get();
+            assert!(rest_read.is_finite());
+            assert!(rest_read.scaled(1.0).is_finite());
+            assert_eq!(rest_read.node_count(), 2);
+            assert_inner_min_arc_shared(&rest_read, 32);
+
+            // Mid-animation retarget to another 32-branch shared expression.
+            let _ = clock.run(1);
+            let (handle, shared) = m.structured(k, &curve, y32);
+            assert_eq!(shared.published.load().state.stored_operand_count(), 64);
+            let _ = clock.run(15);
+            let mid_read = handle.get();
+            assert!(mid_read.is_finite());
+            assert!(mid_read.scaled(1.0).is_finite());
+            assert_eq!(mid_read.node_count(), 2);
+            assert_inner_min_arc_shared(&mid_read, 32);
+
+            // Mid-animation retarget to a plain affine value (fading 32-branch).
+            let (handle, _) = m.structured(k, &curve, lp(5.0, 0.0));
+            let _ = clock.run(10);
+            let fading_read = handle.get();
+            assert!(fading_read.is_finite());
+            assert!(fading_read.scaled(1.0).is_finite());
+            assert_eq!(fading_read.node_count(), 2);
+        }
+
+        /// Issue #5: a 500-branch expression sharing 500 operands stays
+        /// O(1,000) in DAG storage and `read()` (not 250,000), preserves `Arc`
+        /// sharing across `min`/`max`/`clamp`, and keeps `.scaled(1.0)` finite.
+        #[test]
+        fn reading_shared_500_branch_and_clamp_expressions_preserves_arc_sharing() {
+            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let x500 = build_shared_branches(500, 0.0);
+            let y500 = build_shared_branches(500, 10.0);
+            assert!(x500.is_finite());
+            assert!(x500.scaled(1.0).is_finite());
+            assert_eq!(x500.node_count(), 2);
+            assert!(!dag_units_exceeds_limit(x500.split().1, MAX_CALC_NODES));
+
+            let m500 = Motion::new();
+            let mut clock500 = FrameClock::new(&m500);
+            let k500 = key!();
+            let (handle500, shared500) = m500.structured(k500, &curve, x500.clone());
+            assert_eq!(
+                shared500.published.load().state.stored_operand_count(),
+                1000,
+                "500 branches sharing 500 operands must store 1,000 operands, not 250,000"
+            );
+
+            let read500 = handle500.get();
+            assert!(read500.is_finite());
+            assert!(read500.scaled(1.0).is_finite());
+            assert_eq!(read500.node_count(), 2);
+            assert!(!dag_units_exceeds_limit(read500.split().1, MAX_CALC_NODES));
+            assert_inner_min_arc_shared(&read500, 500);
+            assert_eq!(read500.resolve(100.0), x500.resolve(100.0));
+
+            let _ = clock500.run(1);
+            let (handle500, shared500) = m500.structured(k500, &curve, y500);
+            assert_eq!(
+                shared500.published.load().state.stored_operand_count(),
+                1000
+            );
+            let _ = clock500.run(10);
+            let mid500 = handle500.get();
+            assert!(mid500.is_finite());
+            assert!(mid500.scaled(1.0).is_finite());
+            assert_eq!(mid500.node_count(), 2);
+            assert!(!dag_units_exceeds_limit(mid500.split().1, MAX_CALC_NODES));
+            assert_inner_min_arc_shared(&mid500, 500);
+
+            // Shared `clamp(...)` operands also preserve Arc sharing on read.
+            let clamp_inner = LengthPercentage::clamp(lp(10.0, 0.0), lp(0.0, 0.5), lp(80.0, 0.0));
+            let clamp_expr = LengthPercentage::max(
+                (0..16).map(|j| clamp_inner.clone() + lp(j as f32 + 1.0, 0.0)),
+            );
+            let handle_clamp = m500.to(key!(), &curve, clamp_expr.clone());
+            let read_clamp = handle_clamp.get();
+            assert_eq!(read_clamp.node_count(), clamp_expr.node_count());
+            let [(_, Node::Max(clamp_branches))] = read_clamp.split().1 else {
+                panic!("expected outer max");
+            };
+            let [(_, Node::Clamp(first_clamp))] = clamp_branches[0].split().1 else {
+                panic!("expected inner clamp");
+            };
+            for branch in &clamp_branches[1..] {
+                let [(_, Node::Clamp(other_clamp))] = branch.split().1 else {
+                    panic!("expected inner clamp");
+                };
+                assert!(Arc::ptr_eq(first_clamp, other_clamp));
+            }
+        }
+
+        /// Issue #12: exact reproducer — `min(s, 100%) + max(s, 0%)` with
+        /// cloned `s = min(10px, 50%)` retargeted linearly to
+        /// `min(min(90px, 50%), 100%)` matches independently constructed trees
+        /// identically (midpoint 55 px, not 75 px, at reference 200 px).
+        #[test]
+        fn cloning_an_expression_does_not_change_its_animation() {
+            let s = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let shared_start = LengthPercentage::min([s.clone(), lp(0.0, 1.0)])
+                + LengthPercentage::max([s, lp(0.0, 0.0)]);
+            let s1 = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let s2 = LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+            let unshared_start = LengthPercentage::min([s1, lp(0.0, 1.0)])
+                + LengthPercentage::max([s2, lp(0.0, 0.0)]);
+            let goal = LengthPercentage::min([
+                LengthPercentage::min([lp(90.0, 0.0), lp(0.0, 0.5)]),
+                lp(0.0, 1.0),
+            ]);
+
+            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let m_shared = Motion::new();
+            let m_unshared = Motion::new();
+            let (k_shared, k_unshared) = (key!(), key!());
+            let mut now = std::time::Instant::now();
+
+            let _ = m_shared.to(k_shared, &curve, shared_start);
+            let _ = m_unshared.to(k_unshared, &curve, unshared_start);
+            let _ = m_shared.tick(now);
+            let _ = m_unshared.tick(now);
+
+            let h_shared = m_shared.to(k_shared, &curve, goal.clone());
+            let h_unshared = m_unshared.to(k_unshared, &curve, goal);
+            // The first tick after rest anchors the start of the motion (`dt = 0`).
+            now += Duration::from_millis(1);
+            let _ = m_shared.tick(now);
+            let _ = m_unshared.tick(now);
+
+            // Advance across t = 0.0, 0.25, 0.5, 0.75, 1.0 in 25 ms steps
+            // (staying below the engine's per-frame `dt` clamp).
+            for (quarter, expected_at_200) in
+                [(0, 20.0_f32), (1, 37.5), (2, 55.0), (3, 72.5), (4, 90.0)]
+            {
+                if quarter > 0 {
+                    for _ in 0..10 {
+                        now += Duration::from_millis(25);
+                        let _ = m_shared.tick(now);
+                        let _ = m_unshared.tick(now);
+                    }
+                }
+                for reference in [50.0_f32, 100.0, 200.0, 400.0] {
+                    let a = h_shared.get().resolve(reference);
+                    let b = h_unshared.get().resolve(reference);
+                    assert_eq!(
+                        a, b,
+                        "quarter {quarter} at ref {reference}: shared {a} != unshared {b}"
+                    );
+                }
+                let at_200 = h_shared.get().resolve(200.0);
+                assert!(
+                    (at_200 - expected_at_200).abs() < 1e-4,
+                    "quarter {quarter} at ref 200: got {at_200}, expected {expected_at_200}"
+                );
+            }
+        }
+
+        /// Issue #12: nested shared grandchildren animate identically to
+        /// unshared trees when some outer branches pair, some retarget to
+        /// affine values, and some inner terms fade out.
+        #[test]
+        fn nested_shared_subexpressions_animate_identically_to_unshared_trees() {
+            let build_nested = |share: bool| {
+                let make_g = || LengthPercentage::min([lp(10.0, 0.0), lp(0.0, 0.5)]);
+                let g = make_g();
+                let next_g = || if share { g.clone() } else { make_g() };
+                let branch_a = LengthPercentage::min([next_g(), lp(0.0, 1.0)])
+                    + LengthPercentage::max([next_g(), lp(0.0, 0.0)]);
+                let branch_b = LengthPercentage::min([next_g(), lp(0.0, 1.5)]);
+                let branch_c = LengthPercentage::min([next_g(), lp(0.0, 2.0)]);
+                LengthPercentage::max([branch_a, branch_b, branch_c])
+            };
+            let nested_goal = LengthPercentage::max([
+                LengthPercentage::min([
+                    LengthPercentage::min([lp(90.0, 0.0), lp(0.0, 0.5)]),
+                    lp(0.0, 1.0),
+                ]),
+                lp(40.0, 0.0),
+                LengthPercentage::min([
+                    LengthPercentage::min([lp(70.0, 0.0), lp(0.0, 0.5)]),
+                    lp(0.0, 2.0),
+                ]),
+            ]);
+
+            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let m_s = Motion::new();
+            let m_u = Motion::new();
+            let (ks, ku) = (key!(), key!());
+            let mut now = std::time::Instant::now();
+            let _ = m_s.to(ks, &curve, build_nested(true));
+            let _ = m_u.to(ku, &curve, build_nested(false));
+            let _ = m_s.tick(now);
+            let _ = m_u.tick(now);
+
+            let hs = m_s.to(ks, &curve, nested_goal.clone());
+            let hu = m_u.to(ku, &curve, nested_goal);
+            now += Duration::from_millis(1);
+            let _ = m_s.tick(now);
+            let _ = m_u.tick(now);
+            for quarter in 0..=4 {
+                if quarter > 0 {
+                    for _ in 0..10 {
+                        now += Duration::from_millis(25);
+                        let _ = m_s.tick(now);
+                        let _ = m_u.tick(now);
+                    }
+                }
+                for reference in [20.0_f32, 80.0, 200.0, 400.0] {
+                    assert_eq!(
+                        hs.get().resolve(reference),
+                        hu.get().resolve(reference),
+                        "nested quarter {quarter} at ref {reference}"
+                    );
+                }
+            }
+        }
+
+        /// Issue #12: a shared sub-expression already moving mid-flight under
+        /// an ease or a bouncy spring that splits into an unchanged branch, a
+        /// newly retargeted branch, and a fading branch matches the unshared
+        /// tree at every frame.
+        #[test]
+        fn mid_flight_diverging_shared_subexpression_matches_unshared_tree() {
+            for curve in [
+                Curve::ease(crate::Easing::Linear, Duration::from_secs(1)),
+                spring(0.35),
+            ] {
+                let make_pose = |px: f32, share: bool| {
+                    let make_s = || LengthPercentage::min([lp(px, 0.0), lp(0.0, 0.5)]);
+                    let s = make_s();
+                    let next_s = || if share { s.clone() } else { make_s() };
+                    LengthPercentage::max([
+                        LengthPercentage::min([next_s(), lp(0.0, 1.0)]),
+                        LengthPercentage::min([next_s(), lp(0.0, 2.0)]),
+                    ]) + LengthPercentage::max([next_s(), lp(0.0, 0.0)])
+                };
+
+                let m_s = Motion::new();
+                let m_u = Motion::new();
+                let mut clock_s = FrameClock::new(&m_s);
+                let mut clock_u = FrameClock::new(&m_u);
+                let (ks, ku) = (key!(), key!());
+
+                let _ = m_s.to(ks, &curve, make_pose(0.0, true));
+                let _ = m_u.to(ku, &curve, make_pose(0.0, false));
+                let _ = clock_s.run(1);
+                let _ = clock_u.run(1);
+
+                // Start moving 0px -> 50px on all three copies of `s`.
+                let _ = m_s.to(ks, &curve, make_pose(50.0, true));
+                let _ = m_u.to(ku, &curve, make_pose(50.0, false));
+                let _ = clock_s.run(18);
+                let _ = clock_u.run(18);
+
+                // Mid-flight: branch 1 keeps target 50px (unchanged), branch 2
+                // retargets to 120px, and the trailing `+ max(s, 0%)` fades out.
+                let split_goal = LengthPercentage::max([
+                    LengthPercentage::min([
+                        LengthPercentage::min([lp(50.0, 0.0), lp(0.0, 0.5)]),
+                        lp(0.0, 1.0),
+                    ]),
+                    LengthPercentage::min([
+                        LengthPercentage::min([lp(120.0, 0.0), lp(0.0, 0.5)]),
+                        lp(0.0, 2.0),
+                    ]),
+                ]);
+                let hs = m_s.to(ks, &curve, split_goal.clone());
+                let hu = m_u.to(ku, &curve, split_goal);
+
+                for frame in 0..80 {
+                    for reference in [40.0_f32, 120.0, 300.0] {
+                        let a = hs.get().resolve(reference);
+                        let b = hu.get().resolve(reference);
+                        assert!(
+                            (a - b).abs() <= 1e-5,
+                            "frame {frame} ref {reference}: shared {a} != unshared {b}"
+                        );
+                    }
+                    let _ = clock_s.run(1);
+                    let _ = clock_u.run(1);
+                }
+            }
         }
     }
 }

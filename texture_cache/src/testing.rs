@@ -302,11 +302,24 @@ pub fn canonical_software_backdrop_filter_runs() -> u64 {
     crate::glass_graph::soft::backdrop_filter_executions()
 }
 
+/// Bounded post-C filter parts planned on this thread. Diagnostics only.
+#[must_use]
+pub fn planned_group_filter_parts() -> u64 {
+    crate::diagnostics::get(|local| &local.planned_group_filter_parts)
+}
+
 /// Bounded post-C filter parts planned with a finite C input wider than
 /// the backend texture limit. Diagnostics only.
 #[must_use]
 pub fn streamed_group_filter_parts() -> u64 {
     crate::diagnostics::get(|local| &local.streamed_group_filter_parts)
+}
+
+/// Ordinary filtered output chunks planned on this thread (`filtered_chunks`).
+/// Diagnostics only.
+#[must_use]
+pub fn planned_filter_chunks() -> u64 {
+    crate::diagnostics::get(|local| &local.planned_filter_chunks)
 }
 
 /// Ordinary filtered output windows whose finite source was consumed
@@ -628,6 +641,26 @@ pub fn snapshot_counts(renderer: &crate::Renderer) -> (usize, u64) {
     crate::node::snapshot_counts(renderer)
 }
 
+/// Total RGBA8 bytes retained across all published and dormant source
+/// snapshot parts in `renderer`'s snapshot store. Diagnostics only.
+#[must_use]
+pub fn snapshot_retained_bytes(renderer: &crate::Renderer) -> u64 {
+    crate::node::snapshot_retained_bytes(renderer)
+}
+
+/// Caps the aggregate RGBA8 snapshot byte budget on this thread (`None`
+/// restores the crate's default cap). Diagnostics only.
+pub fn simulate_max_snapshot_bytes(bytes: Option<u64>) {
+    crate::diagnostics::configure(|settings| settings.max_snapshot_bytes = bytes);
+}
+
+/// Current simulated aggregate snapshot byte budget on this thread.
+/// Diagnostics only.
+#[must_use]
+pub fn simulated_max_snapshot_bytes() -> Option<u64> {
+    crate::diagnostics::settings().max_snapshot_bytes
+}
+
 /// How source snapshots (D19) are laid out and taken on this thread
 /// (D23): see [`SnapshotTiling`]. Diagnostics only, to compare
 /// copy-on-write tiles with a full copy and to measure them.
@@ -744,6 +777,18 @@ pub fn hold_snapshot_version(
 ) -> Option<HeldSnapshotVersion> {
     crate::node::hold_snapshot_state(renderer, source)
         .map(|(pixels, geometry)| HeldSnapshotVersion { pixels, geometry })
+}
+
+/// Source-space logical extent of the published snapshot retained in `held`.
+#[must_use]
+pub fn held_snapshot_extent(held: &HeldSnapshotVersion) -> iced_core::Rectangle {
+    held.geometry.extent
+}
+
+/// Source-space logical rectangles of every part retained in `held`.
+#[must_use]
+pub fn held_snapshot_part_rects(held: &HeldSnapshotVersion) -> Vec<iced_core::Rectangle> {
+    held.geometry.parts.iter().map(|part| part.rect).collect()
 }
 
 /// Exact source placement and logical/physical layout of two held versions.
@@ -877,6 +922,19 @@ pub fn held_snapshot_level_bytes(
 #[must_use]
 pub fn held_snapshot_mip_tiles(held: &HeldSnapshotVersion) -> usize {
     held.pixels.built_mip_tiles()
+}
+
+/// Returns `(cumulative_bytes, peak_single_alloc_bytes)` allocated for
+/// temporary or cached textures during snapshot mip reduction on this thread
+/// since the previous call, resetting both counters to zero.
+#[must_use]
+pub fn take_snapshot_mip_alloc_bytes() -> (u64, u64) {
+    crate::diagnostics::local(|local| {
+        (
+            local.snapshot_mip_alloc_bytes.replace(0),
+            local.snapshot_mip_peak_bytes.replace(0),
+        )
+    })
 }
 
 /// Native level-zero storage parts of this exact publication. Unlike

@@ -77,6 +77,13 @@ lane_tests() {
   # it: built on each backend with an executor.
   run cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
   run cargo build -p luminate_consumer_check --no-default-features --features wgpu
+  # Explicit `iced/web-colors` coverage (`GAMMA_CORRECTION == false`): no
+  # workspace crate enables `web-colors` by default so `--all-features` keeps
+  # gamma-correct linear colour; activate `iced_wgpu/web-colors` explicitly
+  # here (the `gpu` CI job runs the matching GPU storage tests).
+  run cargo clippy -p iced_texture_cache --all-targets --features iced_wgpu/web-colors -- -D warnings
+  run cargo nextest run -p iced_texture_cache --lib --features iced_wgpu/web-colors
+  run cargo nextest run -p iced_texture_cache -p workspace_tests --test gradient_storage --features iced_wgpu/web-colors
 }
 
 # --- docs --------------------------------------------------------------------

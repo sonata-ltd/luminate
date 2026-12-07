@@ -15,7 +15,9 @@ CSS `filter` and `backdrop-filter` on `Layer`s on both backends, plus the
     `f64` and reduced grids within a measured accuracy bound (`Accuracy`), for
     any σ.
   - `chain.rs`: compiles a filter list into executable passes (`Plan`),
-    output extents, input reach (`input_for`), damage, and `error_bound()`.
+    output extents, input reach (`input_for`), damage, and precision-aware
+    error bounds (`IntermediatePrecision`, `Plan::error_bound`,
+    `Plan::error_bound_for`, `Plan::meets_budget`, `Plan::meets_budget_for`).
   - `run.rs`: `f32` CPU executor (`Plan::run`, `Plan::run_mirrored`) used by
     the software backend.
   - `motion.rs`: structured spring/ease animation (`FilterAnimation`,
@@ -94,8 +96,26 @@ Wide blurs run on reduced grids: `log₂ d` halvings by `[1, 3, 3, 1]/8`, a
 reduced Gaussian, and cubic B-spline reconstruction (evaluated analytically in
 WGSL and Rust), accounting for the added variance so the requested σ is
 preserved. Reduction level is chosen per blur from the downstream chain's
-amplification (`Plan::error_bound()` / `Plan::meets_budget()`), with no cap on
-σ.
+amplification, with no cap on σ.
+
+Error bounds are reported per intermediate storage precision
+(`IntermediatePrecision`):
+
+- **`IntermediatePrecision::Float32`** (`Plan::error_bound()` /
+  `Plan::meets_budget()`, equivalent to
+  `Plan::error_bound_for(IntermediatePrecision::Float32)`): models the software
+  CPU executor (`Plan::run`, `Plan::run_mirrored`, `tiny-skia`), which retains
+  `f32` intermediates between passes and uses pairwise summation.
+- **`IntermediatePrecision::Float16`**
+  (`Plan::error_bound_for(IntermediatePrecision::Float16)` /
+  `Plan::meets_budget_for(IntermediatePrecision::Float16)`): models the `wgpu`
+  pipeline (`Rgba16Float` / `R16Float` intermediates, WGSL sequential sums,
+  2.5 ULP division, and analytic B-spline weights), adding IEEE-754 binary16
+  storage quantisation (`2⁻¹¹·|x| + 2⁻¹⁴`) at `fs_load` and after every
+  intermediate pass write (each matrix, halving, tap, reconstruction,
+  line-mean, and shadow pass). Callers can query the active backend's precision
+  directly via `Backend::filter_precision()` or
+  `TextureRenderer::filter_precision()`.
 
 ## Working space and GPU execution (`effect/gpu.rs`, `shader/effect.wgsl`)
 
@@ -117,8 +137,11 @@ values, matching Filter Effects 1 §5:
 - **Intermediates & pooling:** 4-channel filter passes use `Rgba16Float`
   intermediates; drop-shadow alpha blurs use single-channel `R16Float`
   intermediates (`PASS_TAPS_R`, `PASS_HALVE_R`, `PASS_RECONSTRUCT_R`), cutting
-  memory bandwidth by 4×. Intermediate textures are reused from a bucketed
-  pool (`Tex`), with shader reads bounded to logical `Params::src_size`.
+  memory bandwidth by 4×. Half-float quantisation across these intermediates is
+  accounted for by `Plan::error_bound_for(IntermediatePrecision::Float16)` and
+  `Plan::meets_budget_for(IntermediatePrecision::Float16)`. Intermediate
+  textures are reused from a bucketed pool (`Tex`), with shader reads bounded
+  to logical `Params::src_size`.
 - **Standard FMA arithmetic:** `shader/effect.wgsl` is a single static WGSL
   module using ordinary hardware floating-point / FMA instructions (no
   bitwise compiler-defeating guards, no software integer division, no

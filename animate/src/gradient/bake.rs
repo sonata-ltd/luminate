@@ -1,10 +1,13 @@
-//! CPU-baked 1D piecewise-linear linear-sRGB gradient ramps for GPU rendering.
+//! CPU-baked 1D piecewise-linear gradient ramps for GPU rendering.
 //!
 //! All 15 CSS Color 4 interpolation spaces, missing components, polar hue
 //! methods, Oklab ray-trace gamut mapping, and transition hints are evaluated
-//! on the CPU here into contiguous premultiplied linear-sRGB segments. The GPU
-//! shader then only evaluates and analytically integrates piecewise-linear
-//! linear-sRGB segments — zero colour-space math on the GPU.
+//! on the CPU here into contiguous premultiplied segments in the resolved
+//! gradient's storage encoding ([`Encoding::Linear`](super::Encoding::Linear)
+//! for gamma-correct targets, or [`Encoding::Srgb`](super::Encoding::Srgb)
+//! under `iced/web-colors`). The GPU shader then only evaluates and
+//! analytically integrates piecewise-linear segments — zero colour-space math
+//! on the GPU.
 
 use std::sync::{Arc, OnceLock};
 
@@ -52,34 +55,35 @@ pub enum BakedGeometry {
     },
 }
 
-/// One piecewise-linear segment of a CPU-baked premultiplied linear-sRGB ramp.
+/// One piecewise-linear segment of a CPU-baked premultiplied ramp in the
+/// resolved gradient's storage encoding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BakedSegment {
     /// Start position on the CSS gradient line (`f64`, measured from `0%`).
     pub start: f64,
     /// End position on the CSS gradient line (`end > start`).
     pub end: f64,
-    /// Premultiplied linear-sRGB colour at `start`.
+    /// Premultiplied colour at `start` (in the resolved gradient's storage encoding).
     pub c0: [f32; 4],
-    /// Premultiplied linear-sRGB colour at `end`.
+    /// Premultiplied colour at `end` (in the resolved gradient's storage encoding).
     pub c1: [f32; 4],
     /// Cumulative integral `∫ c(u) du` over all preceding segments (`0..k`).
     pub prefix: [f64; 4],
 }
 
-/// A resolved gradient baked on the CPU into premultiplied linear-sRGB
-/// piecewise-linear segments, ready for the static GPU gradient shader.
+/// A resolved gradient baked on the CPU into premultiplied piecewise-linear
+/// segments in its storage encoding, ready for the static GPU gradient shader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BakedRamp {
     /// Exact `f64` geometry in box coordinates.
     pub geometry: BakedGeometry,
     /// Whether the gradient box is empty (nothing painted).
     pub empty: bool,
-    /// Constant premultiplied linear-sRGB colour when the whole gradient is solid.
+    /// Constant premultiplied colour when the whole gradient is solid.
     pub solid: Option<[f32; 4]>,
-    /// Premultiplied linear-sRGB colour before `first`.
+    /// Premultiplied colour before `first`.
     pub before: [f32; 4],
-    /// Premultiplied linear-sRGB colour at and after `last`.
+    /// Premultiplied colour at and after `last`.
     pub after: [f32; 4],
     /// First stop position on the CSS gradient line (`f64`).
     pub first: f64,
@@ -87,7 +91,7 @@ pub struct BakedRamp {
     pub last: f64,
     /// Repeating period `(first, length)` in `f64`, when repeating.
     pub period: Option<(f64, f64)>,
-    /// Exact `f64` average premultiplied linear-sRGB colour over one period.
+    /// Exact `f64` average premultiplied colour over one period.
     pub period_avg: [f32; 4],
     /// Contiguous positive-length segments covering `[first, last]`.
     pub segments: Vec<BakedSegment>,
@@ -106,29 +110,6 @@ impl PartialEq for BakedCache {
 impl BakedCache {
     pub(crate) fn get_or_init(&self, init: impl FnOnce() -> BakedRamp) -> &Arc<BakedRamp> {
         self.0.get_or_init(|| Arc::new(init()))
-    }
-}
-
-/// Converts a premultiplied sRGB-encoded colour to premultiplied linear-sRGB.
-fn encoded_premul_to_linear(c: [f32; 4]) -> [f32; 4] {
-    let a = c[3].clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return [0.0; 4];
-    }
-    let inv = 1.0 / a;
-    [
-        color::decode_srgb((c[0] * inv).clamp(0.0, 1.0)) * a,
-        color::decode_srgb((c[1] * inv).clamp(0.0, 1.0)) * a,
-        color::decode_srgb((c[2] * inv).clamp(0.0, 1.0)) * a,
-        a,
-    ]
-}
-
-fn to_linear_premul(c: [f32; 4], encoded: bool) -> [f32; 4] {
-    if encoded {
-        encoded_premul_to_linear(c)
-    } else {
-        c
     }
 }
 
@@ -176,20 +157,27 @@ fn lerp4(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
     ]
 }
 
-/// Checks whether a linear-sRGB approximation stays within `< 0.03` sRGB LSB
-/// and `< 1/4096` linear-light error on every channel.
-fn within_tolerance(approx: [f32; 4], exact: [f32; 4]) -> bool {
+/// Checks whether a piecewise-linear approximation stays within `< 0.03`
+/// stored sRGB LSB (and `< 1/4096` linear-light error when `encoded` is
+/// `false`) on every channel.
+fn within_tolerance(approx: [f32; 4], exact: [f32; 4], encoded: bool) -> bool {
     if (approx[3] - exact[3]).abs() > 0.03 / 255.0 {
         return false;
     }
     for ch in 0..3 {
-        if (approx[ch] - exact[ch]).abs() > 1.0 / 4096.0 {
-            return false;
-        }
-        let ea = color::encode_srgb(approx[ch].clamp(0.0, 1.0));
-        let eb = color::encode_srgb(exact[ch].clamp(0.0, 1.0));
-        if (ea - eb).abs() > 0.03 / 255.0 {
-            return false;
+        if encoded {
+            if (approx[ch] - exact[ch]).abs() > 0.03 / 255.0 {
+                return false;
+            }
+        } else {
+            if (approx[ch] - exact[ch]).abs() > 1.0 / 4096.0 {
+                return false;
+            }
+            let ea = color::encode_srgb(approx[ch].clamp(0.0, 1.0));
+            let eb = color::encode_srgb(exact[ch].clamp(0.0, 1.0));
+            if (ea - eb).abs() > 0.03 / 255.0 {
+                return false;
+            }
         }
     }
     true
@@ -213,15 +201,15 @@ fn subdivide(
     let can_split = allow_split && depth < MAX_DEPTH && tm > t0 && tm < t1;
     if can_split {
         let cm = decode_at(seg, origin, pair_len, tm, decoder);
-        let mut ok = within_tolerance(lerp4(c0, c1, 0.5), cm);
+        let mut ok = within_tolerance(lerp4(c0, c1, 0.5), cm, decoder.encode);
         if ok && depth == 0 {
             // Check quarter points at depth 0 so symmetric S-curves never slip past.
             let tq1 = f64::midpoint(t0, tm);
             let tq3 = f64::midpoint(tm, t1);
             let cq1 = decode_at(seg, origin, pair_len, tq1, decoder);
             let cq3 = decode_at(seg, origin, pair_len, tq3, decoder);
-            ok = within_tolerance(lerp4(c0, c1, 0.25), cq1)
-                && within_tolerance(lerp4(c0, c1, 0.75), cq3);
+            ok = within_tolerance(lerp4(c0, c1, 0.25), cq1, decoder.encode)
+                && within_tolerance(lerp4(c0, c1, 0.75), cq3, decoder.encode);
         }
         if !ok {
             subdivide(
@@ -262,7 +250,8 @@ fn subdivide(
     });
 }
 
-fn bake_segments(resolved: &Resolved, linear_decoder: &Decoder) -> Vec<BakedSegment> {
+fn bake_segments(resolved: &Resolved) -> Vec<BakedSegment> {
+    let decoder = &resolved.decoder;
     let mut segments = Vec::with_capacity(resolved.segments.len() * 4);
     for (idx, (seg, &[start, end, origin, pair_len])) in resolved
         .segments
@@ -274,7 +263,7 @@ fn bake_segments(resolved: &Resolved, linear_decoder: &Decoder) -> Vec<BakedSegm
             continue;
         }
         if seg.constant {
-            let c = linear_decoder.decode(seg.c0);
+            let c = decoder.decode(seg.c0);
             segments.push(BakedSegment {
                 start,
                 end,
@@ -286,7 +275,7 @@ fn bake_segments(resolved: &Resolved, linear_decoder: &Decoder) -> Vec<BakedSegm
         }
         // Step-function limits at hint H = 0 (exponent 0) and H = 1 (exponent +∞).
         if seg.hint == 0.0 {
-            let c = linear_decoder.decode(seg.c1);
+            let c = decoder.decode(seg.c1);
             segments.push(BakedSegment {
                 start,
                 end,
@@ -297,7 +286,7 @@ fn bake_segments(resolved: &Resolved, linear_decoder: &Decoder) -> Vec<BakedSegm
             continue;
         }
         if seg.hint == f32::INFINITY {
-            let c = linear_decoder.decode(seg.c0);
+            let c = decoder.decode(seg.c0);
             segments.push(BakedSegment {
                 start,
                 end,
@@ -307,15 +296,15 @@ fn bake_segments(resolved: &Resolved, linear_decoder: &Decoder) -> Vec<BakedSegm
             });
             continue;
         }
-        let c0 = decode_at(seg, origin, pair_len, start, linear_decoder);
-        let c1 = decode_at(seg, origin, pair_len, end, linear_decoder);
+        let c0 = decode_at(seg, origin, pair_len, start, decoder);
+        let c1 = decode_at(seg, origin, pair_len, end, decoder);
         let remaining = resolved.segments.len().saturating_sub(idx);
         let allow_split = segments.len() + remaining < ADAPTIVE_CAP;
         subdivide(
             seg,
             origin,
             pair_len,
-            linear_decoder,
+            decoder,
             start,
             end,
             c0,
@@ -348,14 +337,9 @@ pub(crate) fn bake(resolved: &Resolved) -> BakedRamp {
         },
     };
 
-    let encoded = resolved.decoder.encode;
-    let linear_decoder = Decoder {
-        encode: false,
-        ..resolved.decoder
-    };
-    let before = to_linear_premul(resolved.before, encoded);
-    let after = to_linear_premul(resolved.after, encoded);
-    let solid = resolved.solid.map(|c| to_linear_premul(c, encoded));
+    let before = resolved.before;
+    let after = resolved.after;
+    let solid = resolved.solid;
 
     if resolved.empty || solid.is_some() {
         let fill = solid.unwrap_or([0.0; 4]);
@@ -377,7 +361,7 @@ pub(crate) fn bake(resolved: &Resolved) -> BakedRamp {
         };
     }
 
-    let mut segments = bake_segments(resolved, &linear_decoder);
+    let mut segments = bake_segments(resolved);
 
     // Compute exact f64 cumulative prefix integrals.
     let mut running = [0.0_f64; 4];
@@ -495,46 +479,98 @@ mod tests {
         )
         .unwrap();
 
-        for interp in spaces {
-            let g = Gradient::linear(Side::Right)
-                .stop_at(oklch_vivid, LineOffset::fraction(0.0))
-                .hint(LineOffset::fraction(0.2))
-                .stop_at(p3_cyan, LineOffset::fraction(0.5))
-                .stop_at(
-                    Color::from_rgba(0.1, 0.05, 0.4, 0.5),
-                    LineOffset::fraction(0.5),
-                )
-                .stop_at(Color::from_rgb(0.95, 0.8, 0.1), LineOffset::fraction(1.0))
-                .with_interpolation(interp);
-            let resolved = g.resolve(Size::new(200.0, 40.0)).unwrap();
-            let ramp = resolved.baked_ramp();
-            assert_ne!(ramp.segments.len(), 0);
-            assert!(
-                ramp.segments.len() < 2048,
-                "compact ramp for {interp:?}: {}",
-                ramp.segments.len()
-            );
+        for encoding in [
+            crate::gradient::Encoding::Linear,
+            crate::gradient::Encoding::Srgb,
+        ] {
+            for interp in spaces {
+                let g = Gradient::linear(Side::Right)
+                    .stop_at(oklch_vivid, LineOffset::fraction(0.0))
+                    .hint(LineOffset::fraction(0.2))
+                    .stop_at(p3_cyan, LineOffset::fraction(0.5))
+                    .stop_at(
+                        Color::from_rgba(0.1, 0.05, 0.4, 0.5),
+                        LineOffset::fraction(0.5),
+                    )
+                    .stop_at(Color::from_rgb(0.95, 0.8, 0.1), LineOffset::fraction(1.0))
+                    .with_interpolation(interp);
+                let resolved = g.resolve_for(Size::new(200.0, 40.0), encoding).unwrap();
+                let ramp = resolved.baked_ramp();
+                assert_ne!(ramp.segments.len(), 0);
+                assert!(
+                    ramp.segments.len() < 2048,
+                    "compact ramp for {encoding:?} {interp:?}: {}",
+                    ramp.segments.len()
+                );
 
-            for step in 0..=400 {
-                let u = f64::from(step) * 0.5;
-                if (u - 100.0).abs() < 1e-6 {
-                    continue; // hard stop discontinuity
-                }
-                let got = sample_baked(ramp, u);
-                let want = resolved.sample((u - resolved.origin_t()) as f32);
-                for ch in 0..3 {
-                    let e_got = crate::color::encode_srgb(got[ch].clamp(0.0, 1.0)) * 255.0;
-                    let e_want = crate::color::encode_srgb(want[ch].clamp(0.0, 1.0)) * 255.0;
+                for step in 0..=400 {
+                    let u = f64::from(step) * 0.5;
+                    if (u - 100.0).abs() < 1e-6 {
+                        continue; // hard stop discontinuity
+                    }
+                    let got = sample_baked(ramp, u);
+                    let want = resolved.sample((u - resolved.origin_t()) as f32);
+                    for ch in 0..3 {
+                        let to_level = |v: f32| match encoding {
+                            crate::gradient::Encoding::Linear => {
+                                crate::color::encode_srgb(v.clamp(0.0, 1.0)) * 255.0
+                            }
+                            crate::gradient::Encoding::Srgb => v.clamp(0.0, 1.0) * 255.0,
+                        };
+                        let e_got = to_level(got[ch]);
+                        let e_want = to_level(want[ch]);
+                        assert!(
+                            (e_got - e_want).abs() <= 0.5,
+                            "{encoding:?} {interp:?} u={u} ch={ch}: got {e_got:.3} vs want {e_want:.3}"
+                        );
+                    }
                     assert!(
-                        (e_got - e_want).abs() <= 0.5,
-                        "{interp:?} u={u} ch={ch}: got {e_got:.3} vs want {e_want:.3}"
+                        (got[3] - want[3]).abs() * 255.0 <= 0.5,
+                        "{encoding:?} {interp:?} u={u} alpha: {} vs {}",
+                        got[3],
+                        want[3]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn baked_ramp_respects_srgb_encoding_for_solid_and_translucent_stops() {
+        let gray = Color::from_rgb8(128, 128, 128);
+        let solid_srgb = Gradient::linear(Side::Right)
+            .stop(gray)
+            .resolve_for(Size::new(10.0, 10.0), crate::gradient::Encoding::Srgb)
+            .unwrap();
+        let ramp = solid_srgb.baked_ramp();
+        let expected = 128.0 / 255.0;
+        let fill = sample_baked(ramp, 5.0);
+        assert_eq!(ramp.before, fill);
+        assert_eq!(ramp.after, fill);
+        for (ch, &val) in fill[..3].iter().enumerate() {
+            assert!(
+                (val - expected).abs() < 1e-6,
+                "sRGB solid gray channel {ch}: got {val} (expected {expected})",
+            );
+        }
+        assert_eq!(fill[3], 1.0);
+
+        let translucent = Gradient::linear(Side::Right)
+            .stop(Color::from_rgba8(128, 64, 255, 0.5))
+            .stop(Color::from_rgba8(200, 128, 32, 0.75))
+            .resolve_for(Size::new(100.0, 10.0), crate::gradient::Encoding::Srgb)
+            .unwrap();
+        let ramp = translucent.baked_ramp();
+        for step in 0..=100 {
+            let u = f64::from(step);
+            let got = sample_baked(ramp, u);
+            let want = translucent.sample((u - translucent.origin_t()) as f32);
+            for ch in 0..4 {
                 assert!(
-                    (got[3] - want[3]).abs() * 255.0 <= 0.5,
-                    "{interp:?} u={u} alpha: {} vs {}",
-                    got[3],
-                    want[3]
+                    (got[ch] - want[ch]).abs() * 255.0 <= 0.05,
+                    "u={u} ch={ch}: got {} vs want {}",
+                    got[ch],
+                    want[ch]
                 );
             }
         }

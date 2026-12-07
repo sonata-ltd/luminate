@@ -411,3 +411,148 @@ fn a_grown_surface_keeps_every_level_on_the_layers_texel_grid() {
         }
     }
 }
+
+/// Issue #2: `bounded_group_filter` keeps disconnected `Plan::extent` regions
+/// separate, intersects each with visible output demand before tiling, skips
+/// empty-input tiles, and never tiles across empty transparent gaps.
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn bounded_group_filter_keeps_disconnected_shadows_separate_and_respects_demand() {
+    use iced_animate::filter::chain::TexelRect;
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_animate::values::Length;
+    use iced_core::Color;
+
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            crate::diagnostics::configure(|s| s.max_texture_size = self.0);
+        }
+    }
+    let previous = crate::diagnostics::settings().max_texture_size;
+    let _restore = RestoreLimit(previous);
+    crate::diagnostics::configure(|s| s.max_texture_size = Some(64));
+
+    let renderer = crate::renderer::headless_tiny_skia();
+    let composite = Composite::new(FilterQuality::Bilinear);
+
+    // Scenario A: 8×8 pane in a 32×32 viewport with DropShadow(192, 192) and
+    // simulated 64-px texture limit -> ONLY 1 output tile covering [0..8, 0..8].
+    let mut pane = picture(rect(0.0, 0.0, 8.0, 8.0), 1.0);
+    pane.effects.filter = FilterList::new([Filter::DropShadow(
+        DropShadow::new(Vector::new(192.0, 192.0), Color::from_rgb8(0, 255, 0))
+            .with_blur(Length::px(0.0)),
+    )]);
+    let source_bounds = rect(0.0, 0.0, 8.0, 8.0);
+    let demand_a = output_demand(&composite, rect(0.0, 0.0, 32.0, 32.0), source_bounds, 1.0);
+    let plan_a = bounded_group_filter(&pane, &renderer, source_bounds, source_bounds, demand_a)
+        .ok()
+        .expect("scenario A plan");
+    assert_eq!(plan_a.parts.len(), 1, "scenario A must plan 1 part, not 49");
+    assert_eq!(plan_a.parts[0].owned, TexelRect::new(0, 0, 8, 8));
+    assert_eq!(plan_a.parts[0].output, TexelRect::new(0, 0, 8, 8));
+    assert_eq!(plan_a.output_bounds, rect(0.0, 0.0, 8.0, 8.0));
+
+    // Scenario B: large 256×256 viewport where both the 8×8 pane and the
+    // shadow at (192, 192) are visible -> ONLY 2 parts, zero in the gap.
+    let demand_b = output_demand(&composite, rect(0.0, 0.0, 256.0, 256.0), source_bounds, 1.0);
+    let plan_b = bounded_group_filter(&pane, &renderer, source_bounds, source_bounds, demand_b)
+        .ok()
+        .expect("scenario B plan");
+    assert_eq!(plan_b.parts.len(), 2, "scenario B must plan 2 parts");
+    assert_eq!(plan_b.parts[0].owned, TexelRect::new(0, 0, 8, 8));
+    assert_eq!(plan_b.parts[0].region_index, 0);
+    assert_eq!(plan_b.parts[1].owned, TexelRect::new(192, 192, 200, 200));
+    assert_eq!(plan_b.parts[1].region_index, 1);
+
+    // Scenario C: extreme diagonal offset (16_384, 16_384) on a 32×32 pane ->
+    // planned output bytes stay tiny (< 1 MiB, NOT >1 GiB) both clipped and
+    // unbounded.
+    let mut extreme = picture(rect(0.0, 0.0, 32.0, 32.0), 1.0);
+    extreme.effects.filter = FilterList::new([Filter::DropShadow(
+        DropShadow::new(Vector::new(16_384.0, 16_384.0), Color::from_rgb8(0, 255, 0))
+            .with_blur(Length::px(0.0)),
+    )]);
+    let extreme_bounds = rect(0.0, 0.0, 32.0, 32.0);
+    let demand_c_clipped =
+        output_demand(&composite, rect(0.0, 0.0, 64.0, 64.0), extreme_bounds, 1.0);
+    let plan_c_clipped = bounded_group_filter(
+        &extreme,
+        &renderer,
+        extreme_bounds,
+        extreme_bounds,
+        demand_c_clipped,
+    )
+    .ok()
+    .expect("scenario C clipped plan");
+    assert_eq!(plan_c_clipped.parts.len(), 1);
+    assert_eq!(plan_c_clipped.parts[0].output, TexelRect::new(0, 0, 32, 32));
+
+    let plan_c_all = bounded_group_filter(
+        &extreme,
+        &renderer,
+        extreme_bounds,
+        extreme_bounds,
+        OutputDemand::Unbounded,
+    )
+    .ok()
+    .expect("scenario C unbounded plan");
+    assert_eq!(plan_c_all.parts.len(), 2);
+    let total_bytes: u64 = plan_c_all
+        .parts
+        .iter()
+        .map(|part| u64::from(part.job.size().width) * u64::from(part.job.size().height) * 4)
+        .sum();
+    assert_eq!(total_bytes, 2 * 32 * 32 * 4);
+    assert!(total_bytes < 1024 * 1024);
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn bounded_group_filter_overlapping_shadow_produces_disjoint_owned_tiles() {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_animate::values::Length;
+    use iced_core::Color;
+
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            crate::diagnostics::configure(|s| s.max_texture_size = self.0);
+        }
+    }
+    let previous = crate::diagnostics::settings().max_texture_size;
+    let _restore = RestoreLimit(previous);
+    crate::diagnostics::configure(|s| s.max_texture_size = Some(16));
+
+    let renderer = crate::renderer::headless_tiny_skia();
+    let mut overlapping = picture(rect(0.0, 0.0, 16.0, 16.0), 1.0);
+    overlapping.effects.filter = FilterList::new([Filter::DropShadow(
+        DropShadow::new(Vector::new(4.0, 4.0), Color::from_rgb8(0, 255, 0))
+            .with_blur(Length::px(2.0)),
+    )]);
+    let overlap_bounds = rect(0.0, 0.0, 16.0, 16.0);
+    let plan_overlap = bounded_group_filter(
+        &overlapping,
+        &renderer,
+        overlap_bounds,
+        overlap_bounds,
+        OutputDemand::Unbounded,
+    )
+    .ok()
+    .expect("overlapping plan");
+    assert!(plan_overlap.parts.len() > 1);
+    for (i, a) in plan_overlap.parts.iter().enumerate() {
+        for b in &plan_overlap.parts[i + 1..] {
+            let x0 = a.owned.x0.max(b.owned.x0);
+            let y0 = a.owned.y0.max(b.owned.y0);
+            let x1 = a.owned.x1.min(b.owned.x1);
+            let y1 = a.owned.y1.min(b.owned.y1);
+            assert!(
+                x0 >= x1 || y0 >= y1,
+                "overlapping owned parts: {:?} and {:?}",
+                a.owned,
+                b.owned
+            );
+        }
+    }
+}

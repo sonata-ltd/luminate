@@ -315,7 +315,6 @@ impl Genie {
     /// straight cut. The shader rounds in destination space instead, per
     /// row, clamped to half the visible shape so a narrow end becomes a
     /// stadium rather than growing corners bigger than itself.
-    #[cfg(any(feature = "wgpu", test))]
     pub(crate) fn anchor_corners(self, corners: [f32; 4]) -> [f32; 4] {
         // iced's order, as (right, bottom) pairs.
         const ORDER: [(bool, bool); 4] =
@@ -420,6 +419,101 @@ impl Genie {
         }
 
         Some((flip(u, flip_x), flip(v, flip_y)))
+    }
+
+    /// Which source point `point` (in destination `bounds` space) shows on the
+    /// GPU genie shader, rejecting pixels clipped by `warp.wgsl`'s
+    /// destination-space rounded-corner mask (`sample_warp_geometry`).
+    ///
+    /// Mirrors `warp.wgsl` at the 50% geometric boundary
+    /// `(r - dx).hypot(r - dy) <= r`: corner distances `dl`, `dr`, `dt`, `db`
+    /// are measured against the live row span `0..w` and visible travel
+    /// `0..far` in logical `bounds` units, with each corner radius clamped to
+    /// `0.5 * min(w * bounds.width, far * bounds.height)`.
+    #[must_use]
+    #[allow(clippy::many_single_char_names)]
+    pub(crate) fn source_point_with_corners(
+        self,
+        bounds: Rectangle,
+        corners: iced_core::border::Radius,
+        point: Point,
+    ) -> Option<Point> {
+        let raw: [f32; 4] = corners.into();
+        if !self.is_live() {
+            let has_corners = raw.iter().any(|r| *r > 0.0);
+            return (!has_corners || crate::geometry::point_in_rounded_rect(point, bounds, raw))
+                .then_some(point);
+        }
+        if self.progress <= CLOSED || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return None;
+        }
+        let x = (point.x - bounds.x) / bounds.width;
+        let y = (point.y - bounds.y) / bounds.height;
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return None;
+        }
+        let (flip_x, flip_y) = self.flips();
+        let (px, py) = (flip(x, flip_x), flip(y, flip_y));
+        let (k, s) = self.phases();
+        if s >= 1.0 {
+            return None;
+        }
+        let w = width(py, k, self.shape);
+        if w <= CLOSED {
+            return None;
+        }
+        let u = px / w;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let v = self.row(py);
+        if !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+
+        let clamped = crate::geometry::clamp_radii(bounds.size(), raw);
+        if clamped != [0.0; 4] {
+            let anchor_radii = self.anchor_corners(clamped);
+            let far = self.far_edge();
+            let width_px = w * bounds.width;
+            let dl = px * bounds.width;
+            let dr = (w - px) * bounds.width;
+            let dt = py * bounds.height;
+            let db = (far - py) * bounds.height;
+            let corner_r = match (dl <= dr, dt <= db) {
+                (true, true) => anchor_radii[0],
+                (false, true) => anchor_radii[1],
+                (false, false) => anchor_radii[2],
+                (true, false) => anchor_radii[3],
+            };
+            let r = corner_r.min(0.5 * width_px.min(far * bounds.height));
+            if r > 0.0 {
+                let dx = dl.min(dr);
+                let dy = dt.min(db);
+                if dx < r && dy < r && (r - dx).hypot(r - dy) > r {
+                    return None;
+                }
+            }
+        }
+
+        Some(Point::new(
+            bounds.x + flip(u, flip_x) * bounds.width,
+            bounds.y + flip(v, flip_y) * bounds.height,
+        ))
+    }
+
+    /// Whether destination point `point` (in `bounds` space) survives the GPU
+    /// genie shader's destination-space rounded-corner mask (`warp.wgsl`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn contains_destination_corners(
+        self,
+        bounds: Rectangle,
+        corners: iced_core::border::Radius,
+        point: Point,
+    ) -> bool {
+        self.source_point_with_corners(bounds, corners, point)
+            .is_some()
     }
 
     /// Continuous unconstrained inverse mapping for an active drag capture
@@ -678,6 +772,46 @@ impl Warp {
         cursor: mouse::Cursor,
     ) -> mouse::Cursor {
         let map = |point| self.source_point(exact, bounds, point);
+        match cursor {
+            mouse::Cursor::Available(point) => {
+                map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
+            }
+            mouse::Cursor::Levitating(point) => {
+                map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Levitating)
+            }
+            mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+        }
+    }
+
+    /// Like [`source_point`](Self::source_point) with `exact = true`, also
+    /// applying the GPU genie shader's destination-space rounded-corner mask
+    /// (`warp.wgsl`).
+    pub(crate) fn source_point_with_corners(
+        self,
+        bounds: Rectangle,
+        corners: iced_core::border::Radius,
+        point: Point,
+    ) -> Option<Point> {
+        match self {
+            Self::None => {
+                let raw: [f32; 4] = corners.into();
+                let has_corners = raw.iter().any(|r| *r > 0.0);
+                (!has_corners || crate::geometry::point_in_rounded_rect(point, bounds, raw))
+                    .then_some(point)
+            }
+            Self::Genie(genie) => genie.source_point_with_corners(bounds, corners, point),
+        }
+    }
+
+    /// [`source_point_with_corners`](Self::source_point_with_corners) applied
+    /// to a cursor.
+    pub(crate) fn map_cursor_with_corners(
+        self,
+        bounds: Rectangle,
+        corners: iced_core::border::Radius,
+        cursor: mouse::Cursor,
+    ) -> mouse::Cursor {
+        let map = |point| self.source_point_with_corners(bounds, corners, point);
         match cursor {
             mouse::Cursor::Available(point) => {
                 map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
@@ -1409,5 +1543,154 @@ mod tests {
         assert_eq!(Corner::TopRight.fixed_point(bounds), (110.0, 20.0));
         assert_eq!(Corner::BottomLeft.fixed_point(bounds), (10.0, 70.0));
         assert_eq!(Corner::BottomRight.fixed_point(bounds), (110.0, 70.0));
+    }
+
+    #[test]
+    fn destination_rounded_genie_reproducer_and_near_far_edge_and_tiny_skia() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let corners = iced_core::border::Radius::from(40.0);
+        let genie = Genie::new(0.5, GenieShape::default());
+        let warp = Warp::Genie(genie);
+
+        // Exact reproducer: (2.5, 2.5) is 100% clipped by `warp.wgsl` even
+        // though its source-space image (~20.76, ~83.04) lies deep inside the
+        // source-space rounded rect.
+        let clipped_corner = Point::new(2.5, 2.5);
+        let mapped_unrounded = warp
+            .source_point(true, bounds, clipped_corner)
+            .expect("unrounded genie reaches (2.5, 2.5)");
+        assert!(
+            crate::geometry::point_in_rounded_rect(mapped_unrounded, bounds, corners.into()),
+            "source-space check falsely accepts (2.5, 2.5) via {mapped_unrounded:?}"
+        );
+        assert!(
+            !genie.contains_destination_corners(bounds, corners, clipped_corner),
+            "destination-space GPU genie hit-test must reject clipped corner (2.5, 2.5)"
+        );
+        assert_eq!(
+            warp.source_point_with_corners(bounds, corners, clipped_corner),
+            None
+        );
+
+        // Visible interior pixel in the neck must hit.
+        let interior = Point::new(12.0, 40.0);
+        assert!(genie.contains_destination_corners(bounds, corners, interior));
+        assert!(
+            warp.source_point_with_corners(bounds, corners, interior)
+                .is_some()
+        );
+
+        // Converse case near the squashed far edge: destination-space corner is
+        // visible (`dx = 12, dy = 12, (40-12)*sqrt(2) ≈ 39.6 <= 40`), whereas
+        // row squash pushes the source point closer to the bottom edge so
+        // source-space `point_in_rounded_rect` falsely rejects it.
+        let far_px = genie.far_edge() * bounds.height;
+        let near_far_corner = Point::new(12.0, far_px - 12.0);
+        let mapped_far = warp
+            .source_point(true, bounds, near_far_corner)
+            .expect("near-far-corner lies inside genie");
+        assert!(
+            !crate::geometry::point_in_rounded_rect(mapped_far, bounds, corners.into()),
+            "source-space check falsely rejects visible near-far-corner via {mapped_far:?}"
+        );
+        assert!(
+            genie.contains_destination_corners(bounds, corners, near_far_corner),
+            "destination-space GPU genie hit-test must accept visible near-far-corner"
+        );
+
+        // TinySkia (`exact = false`) keeps the affine scale approximation +
+        // source-space rounded rect check.
+        let skia_corner = warp
+            .source_point(false, bounds, clipped_corner)
+            .expect("affine stand-in maps (2.5, 2.5) to (5, 5)");
+        assert!(!crate::geometry::point_in_rounded_rect(
+            skia_corner,
+            bounds,
+            corners.into()
+        ));
+        let skia_inside = warp
+            .source_point(false, bounds, Point::new(20.0, 20.0))
+            .expect("affine stand-in maps (20, 20) to (40, 40)");
+        assert!(crate::geometry::point_in_rounded_rect(
+            skia_inside,
+            bounds,
+            corners.into()
+        ));
+    }
+
+    #[test]
+    fn destination_rounded_genie_matches_shader_across_anchors_and_non_uniform_radii() {
+        let offset_bounds = Rectangle::new(Point::new(17.0, 23.0), Size::new(200.0, 160.0));
+        let non_uniform = iced_core::border::Radius {
+            top_left: 44.0,
+            top_right: 26.0,
+            bottom_right: 14.0,
+            bottom_left: 0.0,
+        };
+        let clamped = crate::geometry::clamp_radii(offset_bounds.size(), non_uniform.into());
+        for anchor in [
+            Corner::TopLeft,
+            Corner::TopRight,
+            Corner::BottomLeft,
+            Corner::BottomRight,
+        ] {
+            let genie = Genie::new(
+                0.5,
+                GenieShape {
+                    anchor,
+                    ..GenieShape::default()
+                },
+            );
+            let (flip_x, flip_y) = genie.flips();
+            let (stretch, _) = genie.phases();
+            let far = genie.far_edge();
+            let anchor_radii = genie.anchor_corners(clamped);
+
+            for ix in 0..=40 {
+                for iy in 0..=40 {
+                    let norm_x = (ix as f32 + 0.5) / 41.0;
+                    let norm_y = (iy as f32 + 0.5) / 41.0;
+                    let pt = Point::new(
+                        offset_bounds.x + norm_x * offset_bounds.width,
+                        offset_bounds.y + norm_y * offset_bounds.height,
+                    );
+                    let got = genie.contains_destination_corners(offset_bounds, non_uniform, pt);
+                    let Some(_) = genie.source(norm_x, norm_y) else {
+                        assert!(
+                            !got,
+                            "anchor {anchor:?} at ({norm_x}, {norm_y}) outside genie"
+                        );
+                        continue;
+                    };
+                    let (px, py) = (flip(norm_x, flip_x), flip(norm_y, flip_y));
+                    let row_width = width(py, stretch, genie.shape());
+                    let width_px = row_width * offset_bounds.width;
+                    let dl = px * offset_bounds.width;
+                    let dr = (row_width - px) * offset_bounds.width;
+                    let dt = py * offset_bounds.height;
+                    let db = (far - py) * offset_bounds.height;
+                    let corner_r = if dt <= db {
+                        if dl <= dr {
+                            anchor_radii[0]
+                        } else {
+                            anchor_radii[1]
+                        }
+                    } else if dl <= dr {
+                        anchor_radii[3]
+                    } else {
+                        anchor_radii[2]
+                    };
+                    let radius = corner_r.min(0.5 * width_px.min(far * offset_bounds.height));
+                    let alpha = corner_alpha(dl, dr, dt, db, radius);
+                    if (alpha - 0.5).abs() > 1e-4 {
+                        assert_eq!(
+                            got,
+                            alpha >= 0.5,
+                            "anchor {anchor:?} at ({norm_x}, {norm_y}): got {got}, alpha {alpha}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -5,6 +5,8 @@
 use super::{BackfaceVisibility, Matrix3d, Node, Picture, Rectangle, Vector, scene_node};
 use crate::clip::ClipPolygon;
 use crate::discovery::Announcement;
+use crate::renderer::Backend;
+use crate::warp::{Genie, Warp};
 use iced_animate::transform::Homography;
 use iced_animate::transform::scene::Plane;
 use iced_core::{
@@ -18,6 +20,7 @@ use std::cell::{Cell, RefCell};
 struct Parent {
     members: Matrix3d,
     clip_map: Matrix3d,
+    warps: Vec<WarpStage>,
     clip: ClipPolygon,
     viewport: Rectangle,
     preserves: bool,
@@ -145,12 +148,200 @@ impl Operation for Branches {
     }
 }
 
+/// Bit-exact cache key for a GPU [`Genie`] warp carried by a [`Projection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GenieWarpKey {
+    progress: u32,
+    anchor: u8,
+    target_width: u32,
+    stretch_power: u32,
+    curve_in: u32,
+    curve_out: u32,
+    frame: [u32; 4],
+}
+
+/// Forward GPU genie warp applied in `picture.content` space before the
+/// layer's composite transform.
+#[derive(Debug, Clone, Copy)]
+struct GenieWarp {
+    genie: Genie,
+    frame: Rectangle,
+}
+
+impl GenieWarp {
+    fn cache_key(self) -> GenieWarpKey {
+        let shape = self.genie.shape();
+        GenieWarpKey {
+            progress: self.genie.progress().to_bits(),
+            anchor: shape.anchor as u8,
+            target_width: shape.target_width.to_bits(),
+            stretch_power: shape.stretch_power.to_bits(),
+            curve_in: shape.curve_in.to_bits(),
+            curve_out: shape.curve_out.to_bits(),
+            frame: [
+                self.frame.x.to_bits(),
+                self.frame.y.to_bits(),
+                self.frame.width.to_bits(),
+                self.frame.height.to_bits(),
+            ],
+        }
+    }
+
+    fn map_point(self, point: Point) -> Option<Point> {
+        if self.frame.width <= 0.0 || self.frame.height <= 0.0 {
+            return None;
+        }
+        let u = (point.x - self.frame.x) / self.frame.width;
+        let v = (point.y - self.frame.y) / self.frame.height;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let (du, dv) = self.genie.destination(u, v)?;
+        let mapped = Point::new(
+            self.frame.x + du * self.frame.width,
+            self.frame.y + dv * self.frame.height,
+        );
+        (mapped.x.is_finite() && mapped.y.is_finite()).then_some(mapped)
+    }
+
+    fn map_rect(self, rect: Rectangle) -> Option<Rectangle> {
+        if self.frame.width <= 0.0 || self.frame.height <= 0.0 {
+            return None;
+        }
+        let clipped = rect.intersection(&self.frame)?;
+        let (_, swallowed) = self.genie.phases();
+        let (flip_x, from_bottom) = self.genie.flips();
+        let mut top = (clipped.y - self.frame.y) / self.frame.height;
+        let mut bottom = (clipped.y + clipped.height - self.frame.y) / self.frame.height;
+        let swallowed_row = if from_bottom {
+            bottom = bottom.min(1.0 - swallowed);
+            1.0 - swallowed
+        } else {
+            top = top.max(swallowed);
+            swallowed
+        };
+        if top > bottom {
+            return None;
+        }
+        let u0 = (clipped.x - self.frame.x) / self.frame.width;
+        let u1 = (clipped.x + clipped.width - self.frame.x) / self.frame.width;
+        let anchor_corner = (
+            if flip_x { 1.0 } else { 0.0 },
+            if from_bottom { 1.0 } else { 0.0 },
+        );
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any = false;
+        for u in [u0, u1] {
+            for row in [top, bottom] {
+                let mapped = self.genie.destination(u, row).or_else(|| {
+                    (top < bottom && (row - swallowed_row).abs() <= f32::EPSILON)
+                        .then_some(anchor_corner)
+                });
+                if let Some((du, dv)) = mapped {
+                    let x = self.frame.x + du * self.frame.width;
+                    let y = self.frame.y + dv * self.frame.height;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        let out = Rectangle::new(
+            Point::new(min_x, min_y),
+            iced_core::Size::new((max_x - min_x).max(0.0), (max_y - min_y).max(0.0)),
+        );
+        crate::geometry::is_finite(out).then_some(out)
+    }
+}
+
+/// Bit-exact cache key for one [`WarpStage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WarpStageKey {
+    genie: GenieWarpKey,
+    after: [u32; 9],
+}
+
+/// One live GPU genie warp and the projective transform applied after it,
+/// taking warped coordinates in `genie.frame` space into the enclosing
+/// warp's surface space (or window space for the outermost stage).
+#[derive(Debug, Clone, Copy)]
+struct WarpStage {
+    genie: GenieWarp,
+    after: Homography,
+}
+
+impl WarpStage {
+    fn cache_key(self) -> WarpStageKey {
+        WarpStageKey {
+            genie: self.genie.cache_key(),
+            after: self.after.to_array().map(f32::to_bits),
+        }
+    }
+}
+
+fn polygon_bounds(polygon: &ClipPolygon) -> Option<Rectangle> {
+    let points = polygon.points();
+    let first = *points.first()?;
+    let (mut min_x, mut min_y) = (first.x, first.y);
+    let (mut max_x, mut max_y) = (first.x, first.y);
+    for &point in &points[1..] {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    let out = Rectangle::new(
+        Point::new(min_x, min_y),
+        iced_core::Size::new((max_x - min_x).max(0.0), (max_y - min_y).max(0.0)),
+    );
+    crate::geometry::is_finite(out).then_some(out)
+}
+
+fn map_point_chain(local: Homography, warps: &[WarpStage], point: Point) -> Option<Point> {
+    let mut point = local.map_point(point)?;
+    for stage in warps {
+        point = stage.genie.map_point(point)?;
+        point = stage.after.map_point(point)?;
+    }
+    Some(point)
+}
+
+fn map_rect_chain(local: Homography, warps: &[WarpStage], rect: Rectangle) -> Option<ClipPolygon> {
+    let Some((last, init)) = warps.split_last() else {
+        return ClipPolygon::mapped_rect(local, rect);
+    };
+    let mut current = if local == Homography::IDENTITY {
+        rect
+    } else {
+        polygon_bounds(&ClipPolygon::mapped_rect(local, rect)?)?
+    };
+    for stage in init {
+        let warped = stage.genie.map_rect(current)?;
+        current = if stage.after == Homography::IDENTITY {
+            warped
+        } else {
+            polygon_bounds(&ClipPolygon::mapped_rect(stage.after, warped)?)?
+        };
+    }
+    let warped = last.genie.map_rect(current)?;
+    ClipPolygon::mapped_rect(last.after, warped)
+}
+
 /// Bit-exact cache key for a [`Projection`], allowing [`Layer`](crate::Layer)
 /// to reuse its projected overlay layout tree across repeated `overlay()` calls
 /// without re-running `operate` or cloning `layout::Node`s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectionKey {
     map: [u32; 9],
+    warps: Vec<WarpStageKey>,
     shift: [u32; 2],
     outside: [u32; 2],
     clip: Option<Vec<[u32; 2]>>,
@@ -158,6 +349,7 @@ pub(super) struct ProjectionKey {
 
 pub(super) struct Projection {
     map: Homography,
+    warps: Vec<WarpStage>,
     clip: Option<ClipPolygon>,
     shift: Vector,
     outside: Point,
@@ -167,6 +359,12 @@ impl Projection {
     pub(super) fn cache_key(&self) -> ProjectionKey {
         ProjectionKey {
             map: self.map.to_array().map(f32::to_bits),
+            warps: self
+                .warps
+                .iter()
+                .copied()
+                .map(WarpStage::cache_key)
+                .collect(),
             shift: [self.shift.x.to_bits(), self.shift.y.to_bits()],
             outside: [self.outside.x.to_bits(), self.outside.y.to_bits()],
             clip: self.clip.as_ref().map(|clip| {
@@ -176,6 +374,14 @@ impl Projection {
                     .collect()
             }),
         }
+    }
+
+    fn map_point(&self, point: Point) -> Option<Point> {
+        map_point_chain(self.map, &self.warps, point)
+    }
+
+    fn mapped_rect(&self, rect: Rectangle) -> Option<ClipPolygon> {
+        map_rect_chain(self.map, &self.warps, rect)
     }
 
     pub(super) fn layout(
@@ -220,10 +426,7 @@ impl Projection {
         let member = member || branch.member;
         let bounds = layout.bounds();
         let clipped = |clip: Option<ClipPolygon>, offset: Vector| {
-            clip?.intersect(&ClipPolygon::mapped_rect(
-                self.map,
-                bounds + self.shift + offset,
-            )?)
+            clip?.intersect(&self.mapped_rect(bounds + self.shift + offset)?)
         };
         if branch.clip {
             clip = clipped(clip, offset);
@@ -235,7 +438,7 @@ impl Projection {
         } else {
             let rect = bounds + self.shift + offset;
             let anchor = clip.as_ref().and_then(|clip| {
-                let at = self.map.map_point(rect.position());
+                let at = self.map_point(rect.position());
                 // An origin exactly on a clip edge can belong to a control
                 // entirely on the other side. Require visible area there.
                 if let Some(at) = at
@@ -246,7 +449,7 @@ impl Projection {
                 {
                     return Some(at);
                 }
-                let visible = clip.intersect(&ClipPolygon::mapped_rect(self.map, rect)?)?;
+                let visible = clip.intersect(&self.mapped_rect(rect)?)?;
                 Some(
                     at.filter(|at| clip.contains(*at))
                         .unwrap_or_else(|| match at {
@@ -312,47 +515,96 @@ fn top_left_vertex(points: &[Point]) -> Point {
         .unwrap_or(Point::ORIGIN)
 }
 
+fn enter_parent(
+    parent: Option<&Parent>,
+    node: &Node,
+    viewport: Rectangle,
+    translation: Vector,
+) -> Option<(Matrix3d, Vec<WarpStage>, ClipPolygon, Rectangle)> {
+    let shift = |v: Vector| Matrix3d::with_translation(v.x, v.y, 0.0);
+    let (to_window, warps, clip, viewport) = if let Some(p) = parent {
+        let mut clip = p.clip.clone();
+        if let Some(rect) = node.attachment.get().clip {
+            clip = clip.intersect(&map_rect_chain(p.clip_map.flatten(), &p.warps, rect)?)?;
+        }
+        (
+            p.members * shift(translation),
+            p.warps.clone(),
+            clip,
+            p.viewport,
+        )
+    } else {
+        (
+            shift(translation),
+            Vec::new(),
+            ClipPolygon::rect(viewport)?,
+            viewport,
+        )
+    };
+    // ContentStack already includes the carried slide in iced's translation.
+    let to_window = to_window * shift(-node.lifecycle_state.carried.get());
+    Some((to_window, warps, clip, viewport))
+}
+
 pub(super) fn place<T>(
     picture: &Picture,
     node: &Node,
     viewport: Rectangle,
     translation: Vector,
     scale: f32,
+    backend: Backend,
     content: impl FnOnce(&Projection, &Rectangle) -> Option<T>,
 ) -> Option<T> {
     if picture.hidden {
         return None;
     }
-    let shift = |v: Vector| Matrix3d::with_translation(v.x, v.y, 0.0);
     let parent = PARENT.with_borrow(Clone::clone);
-    let (to_window, mut clip, viewport) = if let Some(p) = &parent {
-        let mut clip = p.clip.clone();
-        if let Some(rect) = node.attachment.get().clip {
-            clip = clip.intersect(&ClipPolygon::mapped_rect(p.clip_map.flatten(), rect)?)?;
-        }
-        (p.members * shift(translation), clip, p.viewport)
-    } else {
-        (shift(translation), ClipPolygon::rect(viewport)?, viewport)
-    };
-
-    // ContentStack already includes the carried slide in iced's translation.
-    let to_window = to_window * shift(-node.lifecycle_state.carried.get());
-    let transform = to_window * picture.composite.transform.to_matrix();
+    let (to_window, parent_warps, mut clip, viewport) =
+        enter_parent(parent.as_ref(), node, viewport, translation)?;
+    let base_transform = to_window * picture.composite.transform.to_matrix();
     let warp = picture.composite.warp.affine_transform(picture.content)?;
-    let transform = transform * scene_node::matrix_of(warp);
+    let affine_transform = base_transform * scene_node::matrix_of(warp);
+    let genie = match picture.composite.warp {
+        Warp::Genie(genie) if backend == Backend::Wgpu && genie.is_live() => Some(GenieWarp {
+            genie,
+            frame: picture.content,
+        }),
+        _ => None,
+    };
+    let (transform, plane_bounds) = if let Some(genie) = genie {
+        (base_transform, genie.map_rect(picture.content)?)
+    } else {
+        (affine_transform, picture.content)
+    };
+    let (local_map, projection_warps) = if let Some(genie) = genie {
+        let mut warps = Vec::with_capacity(parent_warps.len() + 1);
+        warps.push(WarpStage {
+            genie,
+            after: base_transform.flatten(),
+        });
+        warps.extend_from_slice(&parent_warps);
+        (Homography::IDENTITY, warps)
+    } else {
+        (affine_transform.flatten(), parent_warps.clone())
+    };
     let plane = Plane {
         transform,
-        bounds: picture.content,
+        bounds: plane_bounds,
         backface: if picture.preserves || parent.is_some_and(|p| p.preserves) {
             picture.backface
         } else {
             BackfaceVisibility::Visible
         },
     };
-    let map = transform.flatten();
     let shown = plane
         .draws(scale)
-        .then(|| clip.intersect(&ClipPolygon::mapped_rect(map, plane.bounds)?))
+        .then(|| {
+            clip.intersect(&map_rect_chain(
+                local_map,
+                &projection_warps,
+                picture.content,
+            )?)
+        })
         .flatten();
     if picture.crop.is_some() {
         clip = shown.clone()?;
@@ -364,7 +616,8 @@ pub(super) fn place<T>(
         return None;
     }
     let projection = Projection {
-        map,
+        map: local_map,
+        warps: projection_warps.clone(),
         clip: shown.as_ref().map(|_| clip.clone()),
         shift: picture.geometry.content_bounds.position() - picture.layout_origin,
         outside: viewport.position()
@@ -373,15 +626,20 @@ pub(super) fn place<T>(
                 viewport.height + plane.bounds.height + 1.0,
             ),
     };
-    let members = if picture.grouped {
+    let (members, child_warps) = if genie.is_some() && picture.grouped {
+        // A live GPU genie renders its members into its own unwarped group
+        // surface first, then applies its genie shader and outer transforms.
+        (scene_node::flattening(Matrix3d::IDENTITY), projection_warps)
+    } else if picture.grouped {
         // A group draws its members into its own surface before placing it.
-        scene_node::flattening(transform)
+        (scene_node::flattening(affine_transform), parent_warps)
     } else {
-        to_window * picture.children
+        (to_window * picture.children, parent_warps)
     };
     let parent = Parent {
         members: members * picture.perspective.unwrap_or(Matrix3d::IDENTITY),
         clip_map: members,
+        warps: child_warps,
         clip,
         viewport,
         preserves: picture.preserves,
@@ -468,5 +726,429 @@ mod tests {
 
         // Deterministic fallback when logical anchor is behind the eye.
         assert_eq!(top_left_vertex(&poly), Point::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn genie_overlay_follows_gpu_forward_map_on_wgpu_and_affine_standin_on_tiny_skia() {
+        use crate::filter::FilterQuality;
+        use crate::geometry::CompositeGeometry;
+        use crate::node::VisualEffects;
+        use crate::record::Composite;
+        use crate::texture_cache::TextureCache;
+        use crate::warp::GenieShape;
+        use iced_animate::transform::Transform;
+
+        let layer_rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let control_size = Size::new(40.0, 24.0);
+        let control_node = layout::Node::new(control_size).move_to((10.0, 60.0));
+        let root_node = layout::Node::with_children(layer_rect.size(), vec![control_node]);
+
+        let make_picture = |progress: f32, translate: Vector| {
+            let warp = Warp::Genie(Genie::new(progress, GenieShape::default()));
+            let transform = Matrix3d::with_translation(translate.x, translate.y, 0.0);
+            Picture {
+                layout_origin: layer_rect.position(),
+                geometry: CompositeGeometry {
+                    physical: Size::new(100, 100),
+                    texture_scale: 1.0,
+                    cache_bounds: layer_rect,
+                    content_bounds: layer_rect,
+                    inset: 0.0,
+                },
+                content: layer_rect,
+                crop: None,
+                composite: Composite::new(FilterQuality::Bilinear)
+                    .transform(Transform::from(transform))
+                    .warp(warp),
+                children: transform,
+                perspective: None,
+                preserves: false,
+                grouped: true,
+                backface: BackfaceVisibility::Visible,
+                hidden: false,
+                grown_from: None,
+                effects: VisualEffects {
+                    warp,
+                    ..VisualEffects::default()
+                },
+            }
+        };
+
+        let project_for = |progress: f32, translate: Vector, backend: Backend| {
+            let picture = make_picture(progress, translate);
+            let node = Node::new(TextureCache::new());
+            place(
+                &picture,
+                &node,
+                viewport,
+                Vector::ZERO,
+                1.0,
+                backend,
+                |projection, _| {
+                    let projected = projection.layout(Layout::new(&root_node), |_, _| {});
+                    let child = Layout::new(&projected)
+                        .children()
+                        .next()
+                        .expect("control child")
+                        .bounds();
+                    Some((child, projection.cache_key()))
+                },
+            )
+            .expect("genie overlay should be visible at progress 0.8")
+        };
+
+        // Wgpu: follows Genie::destination (~(8.38, 58.89)) and keeps native popup size.
+        let (wgpu_bounds, wgpu_key) = project_for(0.8, Vector::ZERO, Backend::Wgpu);
+        assert!(
+            (wgpu_bounds.x - 8.38).abs() < 0.05 && (wgpu_bounds.y - 58.89).abs() < 0.05,
+            "expected wgpu genie anchor near (8.38, 58.89), got ({}, {})",
+            wgpu_bounds.x,
+            wgpu_bounds.y
+        );
+        assert_eq!(wgpu_bounds.size(), control_size);
+
+        // TinySkia: matches the software uniform-scale affine stand-in (8.0, 48.0).
+        let (skia_bounds, skia_key) = project_for(0.8, Vector::ZERO, Backend::TinySkia);
+        assert!(
+            (skia_bounds.x - 8.0).abs() < 1e-4 && (skia_bounds.y - 48.0).abs() < 1e-4,
+            "expected tiny-skia affine anchor at (8.0, 48.0), got ({}, {})",
+            skia_bounds.x,
+            skia_bounds.y
+        );
+        assert_eq!(skia_bounds.size(), control_size);
+
+        // Cache keys distinguish backends and genie progress.
+        assert_ne!(wgpu_key, skia_key);
+        let (_, wgpu_key_half) = project_for(0.5, Vector::ZERO, Backend::Wgpu);
+        assert_ne!(wgpu_key, wgpu_key_half);
+
+        // Outer layer translation composes after the GPU genie forward map.
+        let (wgpu_shifted, _) = project_for(0.8, Vector::new(30.0, 50.0), Backend::Wgpu);
+        assert!(
+            (wgpu_shifted.x - 38.38).abs() < 0.05 && (wgpu_shifted.y - 108.89).abs() < 0.05,
+            "expected shifted wgpu genie anchor near (38.38, 108.89), got ({}, {})",
+            wgpu_shifted.x,
+            wgpu_shifted.y
+        );
+        assert_eq!(wgpu_shifted.size(), control_size);
+    }
+
+    fn test_picture(rect: Rectangle, warp: Warp, transform: Matrix3d, grouped: bool) -> Picture {
+        use crate::filter::FilterQuality;
+        use crate::geometry::CompositeGeometry;
+        use crate::node::VisualEffects;
+        use crate::record::Composite;
+        use iced_animate::transform::Transform;
+
+        Picture {
+            layout_origin: rect.position(),
+            geometry: CompositeGeometry {
+                physical: Size::new(rect.width as u32, rect.height as u32),
+                texture_scale: 1.0,
+                cache_bounds: rect,
+                content_bounds: rect,
+                inset: 0.0,
+            },
+            content: rect,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear)
+                .transform(Transform::from(transform))
+                .warp(warp),
+            children: transform,
+            perspective: None,
+            preserves: false,
+            grouped,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects: VisualEffects {
+                warp,
+                ..VisualEffects::default()
+            },
+        }
+    }
+
+    #[test]
+    fn nested_plain_layer_inside_gpu_genie_preserves_forward_map_and_invalidates_key() {
+        use crate::texture_cache::TextureCache;
+        use crate::warp::GenieShape;
+
+        let layer_rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let control_size = Size::new(40.0, 24.0);
+
+        let run_nested_plain = |progress: f32, backend: Backend| {
+            let outer_pic = test_picture(
+                layer_rect,
+                Warp::Genie(Genie::new(progress, GenieShape::default())),
+                Matrix3d::IDENTITY,
+                true,
+            );
+            let inner_pic = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, false);
+            let inner_root = layout::Node::with_children(
+                layer_rect.size(),
+                vec![layout::Node::new(control_size).move_to((10.0, 60.0))],
+            );
+
+            place(
+                &outer_pic,
+                &Node::new(TextureCache::new()),
+                viewport,
+                Vector::ZERO,
+                1.0,
+                backend,
+                |_, visible| {
+                    place(
+                        &inner_pic,
+                        &Node::new(TextureCache::new()),
+                        *visible,
+                        Vector::ZERO,
+                        1.0,
+                        backend,
+                        |projection, _| {
+                            let projected = projection.layout(Layout::new(&inner_root), |_, _| {});
+                            let child = Layout::new(&projected)
+                                .children()
+                                .next()
+                                .expect("control child")
+                                .bounds();
+                            Some((child, projection.cache_key()))
+                        },
+                    )
+                },
+            )
+            .expect("nested overlay inside genie should be visible")
+        };
+
+        let (wgpu_bounds, wgpu_key_08) = run_nested_plain(0.8, Backend::Wgpu);
+        assert!(
+            (wgpu_bounds.x - 8.38).abs() < 0.05 && (wgpu_bounds.y - 58.89).abs() < 0.05,
+            "nested plain layer inside GPU genie must anchor near (8.38, 58.89), got ({}, {})",
+            wgpu_bounds.x,
+            wgpu_bounds.y
+        );
+        assert_eq!(wgpu_bounds.size(), control_size);
+
+        let (_, wgpu_key_05) = run_nested_plain(0.5, Backend::Wgpu);
+        assert_ne!(
+            wgpu_key_08, wgpu_key_05,
+            "child ProjectionKey must invalidate when ancestor genie progress changes"
+        );
+
+        let (skia_bounds, skia_key_08) = run_nested_plain(0.8, Backend::TinySkia);
+        assert!(
+            (skia_bounds.x - 8.0).abs() < 1e-4 && (skia_bounds.y - 48.0).abs() < 1e-4,
+            "TinySkia nested layer must keep affine fallback (8.0, 48.0), got ({}, {})",
+            skia_bounds.x,
+            skia_bounds.y
+        );
+        assert_eq!(skia_bounds.size(), control_size);
+        assert_ne!(wgpu_key_08, skia_key_08);
+    }
+
+    fn first_child_bounds(projection: &Projection, root: &layout::Node) -> Rectangle {
+        let projected = projection.layout(Layout::new(root), |_, _| {});
+        Layout::new(&projected)
+            .children()
+            .next()
+            .expect("control child")
+            .bounds()
+    }
+
+    #[test]
+    fn multi_level_nested_and_scaled_layers_compose_inside_gpu_genie() {
+        use crate::texture_cache::TextureCache;
+        use crate::warp::GenieShape;
+
+        let layer_rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let control_size = Size::new(40.0, 24.0);
+        let outer_pic = test_picture(
+            layer_rect,
+            Warp::Genie(Genie::new(0.8, GenieShape::default())),
+            Matrix3d::IDENTITY,
+            true,
+        );
+
+        let mid_pic = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, false);
+        let leaf_pic = test_picture(
+            layer_rect,
+            Warp::None,
+            Matrix3d::with_translation(10.0, 20.0, 0.0),
+            false,
+        );
+        let leaf_root = layout::Node::with_children(
+            layer_rect.size(),
+            vec![layout::Node::new(control_size).move_to((0.0, 40.0))],
+        );
+        let translated = place(
+            &outer_pic,
+            &Node::new(TextureCache::new()),
+            viewport,
+            Vector::ZERO,
+            1.0,
+            Backend::Wgpu,
+            |_, visible| {
+                place(
+                    &mid_pic,
+                    &Node::new(TextureCache::new()),
+                    *visible,
+                    Vector::ZERO,
+                    1.0,
+                    Backend::Wgpu,
+                    |_, visible| {
+                        place(
+                            &leaf_pic,
+                            &Node::new(TextureCache::new()),
+                            *visible,
+                            Vector::ZERO,
+                            1.0,
+                            Backend::Wgpu,
+                            |projection, _| Some(first_child_bounds(projection, &leaf_root)),
+                        )
+                    },
+                )
+            },
+        )
+        .expect("multi-level nested overlay should be visible");
+        assert!(
+            (translated.x - 8.38).abs() < 0.05 && (translated.y - 58.89).abs() < 0.05,
+            "got ({}, {})",
+            translated.x,
+            translated.y
+        );
+        assert_eq!(translated.size(), control_size);
+
+        let scaled_pic = test_picture(
+            layer_rect,
+            Warp::None,
+            Matrix3d::with_scale(2.0, 2.0, 1.0),
+            false,
+        );
+        let scaled_root = layout::Node::with_children(
+            layer_rect.size(),
+            vec![layout::Node::new(control_size).move_to((5.0, 30.0))],
+        );
+        let scaled = place(
+            &outer_pic,
+            &Node::new(TextureCache::new()),
+            viewport,
+            Vector::ZERO,
+            1.0,
+            Backend::Wgpu,
+            |_, visible| {
+                place(
+                    &scaled_pic,
+                    &Node::new(TextureCache::new()),
+                    *visible,
+                    Vector::ZERO,
+                    1.0,
+                    Backend::Wgpu,
+                    |projection, _| Some(first_child_bounds(projection, &scaled_root)),
+                )
+            },
+        )
+        .expect("scaled nested overlay should be visible");
+        assert!(
+            (scaled.x - 8.38).abs() < 0.05 && (scaled.y - 58.89).abs() < 0.05,
+            "got ({}, {})",
+            scaled.x,
+            scaled.y
+        );
+    }
+
+    #[test]
+    fn nested_gpu_genies_and_attachment_clip_compose_forward_chain() {
+        use crate::node::Attachment;
+        use crate::texture_cache::TextureCache;
+        use crate::warp::GenieShape;
+
+        let layer_rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let control_size = Size::new(40.0, 24.0);
+
+        let g_outer = Genie::new(0.8, GenieShape::default());
+        let g_inner = Genie::new(0.8, GenieShape::default());
+        let outer_pic = test_picture(layer_rect, Warp::Genie(g_outer), Matrix3d::IDENTITY, true);
+        let inner_pic = test_picture(layer_rect, Warp::Genie(g_inner), Matrix3d::IDENTITY, true);
+        let inner_root = layout::Node::with_children(
+            layer_rect.size(),
+            vec![layout::Node::new(control_size).move_to((10.0, 60.0))],
+        );
+        let (ix, iy) = g_inner.destination(0.1, 0.6).expect("inner destination");
+        let (ox, oy) = g_outer.destination(ix, iy).expect("outer destination");
+
+        let bounds = place(
+            &outer_pic,
+            &Node::new(TextureCache::new()),
+            viewport,
+            Vector::ZERO,
+            1.0,
+            Backend::Wgpu,
+            |_, visible| {
+                place(
+                    &inner_pic,
+                    &Node::new(TextureCache::new()),
+                    *visible,
+                    Vector::ZERO,
+                    1.0,
+                    Backend::Wgpu,
+                    |projection, _| {
+                        let projected = projection.layout(Layout::new(&inner_root), |_, _| {});
+                        Some(
+                            Layout::new(&projected)
+                                .children()
+                                .next()
+                                .expect("control child")
+                                .bounds(),
+                        )
+                    },
+                )
+            },
+        )
+        .expect("nested genie overlay should be visible");
+        assert!(
+            (bounds.x - ox * 100.0).abs() < 1e-3 && (bounds.y - oy * 100.0).abs() < 1e-3,
+            "genie inside genie expected ({}, {}), got ({}, {})",
+            ox * 100.0,
+            oy * 100.0,
+            bounds.x,
+            bounds.y
+        );
+        assert_eq!(bounds.size(), control_size);
+
+        let half_pic = test_picture(
+            layer_rect,
+            Warp::Genie(Genie::new(0.5, GenieShape::default())),
+            Matrix3d::IDENTITY,
+            true,
+        );
+        let plain_pic = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, false);
+        let inner_node = Node::new(TextureCache::new());
+        inner_node.attachment.set(Attachment {
+            clip: Some(Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0))),
+            ..Attachment::default()
+        });
+        let result = place(
+            &half_pic,
+            &Node::new(TextureCache::new()),
+            viewport,
+            Vector::ZERO,
+            1.0,
+            Backend::Wgpu,
+            |_, visible| {
+                place(
+                    &plain_pic,
+                    &inner_node,
+                    *visible,
+                    Vector::ZERO,
+                    1.0,
+                    Backend::Wgpu,
+                    |_, _| Some(()),
+                )
+            },
+        );
+        assert_eq!(result, None);
     }
 }

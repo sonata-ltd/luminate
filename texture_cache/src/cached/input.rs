@@ -36,10 +36,22 @@ where
     /// The pointer as this layer's own content sees it inside a 3D
     /// rendering context whose pointer is over `hit`: on its box where it is
     /// over this layer's plane, nowhere otherwise.
-    fn hit_cursor(&self, cursor: mouse::Cursor, hit: Hit, bounds: Rectangle) -> mouse::Cursor {
+    fn hit_cursor(
+        &self,
+        cursor: mouse::Cursor,
+        hit: Hit,
+        captured: bool,
+        bounds: Rectangle,
+        backend: Backend,
+    ) -> mouse::Cursor {
+        let effects = self.visual_effects();
         match hit {
             Some((id, local))
-                if id == self.cache.id() && self.visual_effects().hit_test_local(bounds, local) =>
+                if id == self.cache.id()
+                    && (captured
+                        || self.is_morphing()
+                        || effects.clips_corners_in_warp_destination(backend)
+                        || effects.hit_test_local(bounds, local)) =>
             {
                 match cursor {
                     mouse::Cursor::Levitating(_) => mouse::Cursor::Levitating(local),
@@ -110,9 +122,10 @@ where
                 )
             };
             let event = hits.event_for(self.cache.id(), bounds.position());
+            let captured = hits.is_captured(self.cache.id());
             let claim = hits.press.filter(|press| press.target == self.cache.id());
             UpdateFrame {
-                cursor: self.hit_cursor(cursor, hits.cursor, bounds),
+                cursor: self.hit_cursor(cursor, hits.cursor, captured, bounds, renderer.backend()),
                 event,
                 viewport: local_viewport,
                 frame,
@@ -227,8 +240,16 @@ where
         };
         let cursor = geometry::map_cursor_through(cursor, transform);
 
-        let local_cursor = if let Some(morph) = self.morph_frame(bounds) {
-            let map = |point| morph.source_point(point);
+        let morph = self.morph_frame(bounds);
+        let effects = self.visual_effects();
+        let destination_warp_corners =
+            morph.is_none() && effects.clips_corners_in_warp_destination(renderer.backend());
+        let local_cursor = if let Some(morph) = morph {
+            let map = |point| {
+                let in_shape = morph.radius <= 0.0
+                    || geometry::point_in_rounded_rect(point, morph.frame, [morph.radius; 4]);
+                in_shape.then(|| morph.source_point(point)).flatten()
+            };
             match cursor {
                 mouse::Cursor::Available(point) => {
                     map(point).map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available)
@@ -238,12 +259,20 @@ where
                 }
                 mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
             }
+        } else if destination_warp_corners {
+            // Unfiltered Wgpu genie rounds corners in destination space
+            // (`warp.wgsl`) and skips the source-space `coverage()` mask.
+            self.warp()
+                .map_cursor_with_corners(bounds, effects.corners, cursor)
         } else {
             let exact = renderer.backend() == Backend::Wgpu;
             self.warp().map_cursor(exact, bounds, cursor)
         };
 
-        let effects = self.visual_effects();
+        if morph.is_some() || destination_warp_corners {
+            return local_cursor;
+        }
+
         match local_cursor {
             mouse::Cursor::Available(point) if !effects.hit_test_local(bounds, point) => {
                 mouse::Cursor::Unavailable

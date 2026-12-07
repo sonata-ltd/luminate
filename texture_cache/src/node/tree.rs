@@ -165,6 +165,10 @@ pub(crate) struct GlassReaderState {
     pub(crate) reader_declarations: RefCell<Vec<ReaderDeclaration>>,
     /// The outermost layer's current renderer space in the window.
     pub(crate) root_to_window: Cell<Option<Homography>>,
+    /// The map from this node's parent layout space to the window's logical
+    /// pixels, noted on draw so `update`'s snapshot demand stays accurate even
+    /// when the node lies inside a scrolled or transformed ancestor.
+    pub(super) parent_to_window: Cell<Option<Homography>>,
     /// Where the padded own-plane texture lies for a window-anchored reader.
     pub(super) reader_to_window: Cell<Option<Homography>>,
     /// Source selections and pane paint captured by the retained own plane.
@@ -1146,6 +1150,89 @@ pub(super) fn visible_within(
     crate::geometry::is_finite(back)
         .then(|| back.intersection(&content))
         .flatten()
+}
+
+/// Output texels of a filtered picture that can contribute to the visible
+/// viewport and clip, expressed in the source's local texel grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputDemand {
+    /// Any local texel may be sampled (for example, under a live warp or a
+    /// non-finite projective back-projection).
+    Unbounded,
+    /// No local texel can reach the visible viewport and clip.
+    Empty,
+    /// Only output texels intersecting this rectangle can reach the visible
+    /// viewport and clip (padded by one texel on each side when transformed or
+    /// off-grid so rotated or scaled edges do not suffer sub-pixel edge
+    /// attenuation at the clip).
+    Rect(iced_animate::filter::chain::TexelRect),
+}
+
+/// Maps `viewport` (intersected with `composite.clip`) back into the local
+/// texel lattice anchored at `source_bounds.position()` at `scale`.
+pub(super) fn output_demand(
+    composite: &Composite,
+    viewport: Rectangle,
+    source_bounds: Rectangle,
+    scale: f32,
+) -> OutputDemand {
+    use iced_animate::filter::chain::TexelRect;
+
+    if composite.warp.is_live() {
+        return OutputDemand::Unbounded;
+    }
+    let visible = match &composite.clip {
+        Some(clip) => match viewport.intersection(&clip.bounds()) {
+            Some(visible) => visible,
+            None => return OutputDemand::Empty,
+        },
+        None => viewport,
+    };
+    if visible.width <= 0.0 || visible.height <= 0.0 {
+        return OutputDemand::Empty;
+    }
+    let Some(inverse) = composite.transform.flatten().inverse() else {
+        return OutputDemand::Empty;
+    };
+    let Some(back) = crate::clip::ClipPolygon::mapped_rect(inverse, visible)
+        .map(|polygon| polygon.bounds())
+        .or_else(|| corners_mapped(inverse, visible))
+    else {
+        return OutputDemand::Empty;
+    };
+    if !crate::geometry::is_finite(back) {
+        return OutputDemand::Unbounded;
+    }
+    let s = f64::from(scale);
+    let x0_raw = (f64::from(back.x) - f64::from(source_bounds.x)) * s;
+    let y0_raw = (f64::from(back.y) - f64::from(source_bounds.y)) * s;
+    let x1_raw = (f64::from(back.x) + f64::from(back.width) - f64::from(source_bounds.x)) * s;
+    let y1_raw = (f64::from(back.y) + f64::from(back.height) - f64::from(source_bounds.y)) * s;
+    let exact_grid = inverse == Homography::IDENTITY
+        && x0_raw.fract() == 0.0
+        && y0_raw.fract() == 0.0
+        && x1_raw.fract() == 0.0
+        && y1_raw.fract() == 0.0;
+    let pad = if exact_grid { 0.0 } else { 1.0 };
+    let x0 = x0_raw.floor() - pad;
+    let y0 = y0_raw.floor() - pad;
+    let x1 = x1_raw.ceil() + pad;
+    let y1 = y1_raw.ceil() + pad;
+    let clamp_i64 = |v: f64| {
+        if v <= i64::MIN as f64 {
+            i64::MIN
+        } else if v >= i64::MAX as f64 {
+            i64::MAX
+        } else {
+            v as i64
+        }
+    };
+    let rect = TexelRect::new(clamp_i64(x0), clamp_i64(y0), clamp_i64(x1), clamp_i64(y1));
+    if rect.is_empty() {
+        OutputDemand::Empty
+    } else {
+        OutputDemand::Rect(rect)
+    }
 }
 
 /// What a group must record again: nothing, some regions of its layout

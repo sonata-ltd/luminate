@@ -109,6 +109,8 @@ struct State {
         crate::TextureCacheId,
         Option<crate::effect::Publisher>,
     )>,
+    pane_to_window: std::cell::Cell<Option<iced_animate::transform::Homography>>,
+    uncovered_demand: Option<crate::node::DemandRegion>,
 }
 
 impl State {
@@ -117,6 +119,8 @@ impl State {
             identity: TextureCache::new(),
             read: RefCell::new(crate::node::ReadInstance::default()),
             bootstrap: None,
+            pane_to_window: std::cell::Cell::new(None),
+            uncovered_demand: None,
         }
     }
 }
@@ -363,26 +367,47 @@ where
             let state = tree.state.downcast_mut::<State>();
             if !self.has_effect() {
                 state.bootstrap = None;
+                state.uncovered_demand = None;
                 *state.read.get_mut() = crate::node::ReadInstance::default();
                 return;
             }
             // Do not drop `ReadInstance` publication interest or `bootstrap`
             // while transiently scrolled offscreen or faded to zero opacity;
             // retaining interest avoids a 1-frame transparent flash on return.
-            if self
-                .visible_clip(layout.bounds(), viewport, self.opacity.get())
-                .is_none()
-            {
+            let Some(clip) = self.visible_clip(layout.bounds(), viewport, self.opacity.get())
+            else {
                 return;
-            }
+            };
+            let pane_to_window = state.pane_to_window.get().or_else(|| {
+                (crate::ancestors::enclosing_layer().is_none()
+                    && viewport.x == 0.0
+                    && viewport.y == 0.0)
+                    .then_some(iced_animate::transform::Homography::IDENTITY)
+            });
+            let region = crate::node::DemandRegion::for_frosted(
+                self.mapping,
+                layout.bounds(),
+                clip,
+                &self.frost(),
+                renderer.scale_factor(),
+                pane_to_window,
+                renderer.snapshots().window_scale(),
+            );
             let read = crate::node::SourceRead::configured(
                 self.source.clone(),
                 self.publisher,
                 self.mapping,
-            );
-            if read.resolve(renderer, state.read.get_mut()).is_some() {
+            )
+            .with_demand(region);
+            if let Some(snapshot) = read.resolve(renderer, state.read.get_mut()) {
                 state.bootstrap = None;
+                if snapshot.covers_demand(region) {
+                    state.uncovered_demand = None;
+                } else if state.uncovered_demand.replace(region) != Some(region) {
+                    shell.request_redraw();
+                }
             } else {
+                state.uncovered_demand = None;
                 // Give a source first drawn this frame a boundary to publish
                 // at. The retained publication interest and source updates
                 // handle later changes while a missing source stays idle.
@@ -412,8 +437,21 @@ where
 
         let state = tree.state.downcast_ref::<State>();
         let identity = state.identity.id();
+        let pane_to_window =
+            crate::node::to_window(renderer, iced_animate::transform::Homography::IDENTITY);
+        state.pane_to_window.set(pane_to_window);
+        let region = crate::node::DemandRegion::for_frosted(
+            self.mapping,
+            bounds,
+            clip,
+            &self.frost(),
+            renderer.scale_factor(),
+            pane_to_window,
+            renderer.snapshots().window_scale(),
+        );
         let read =
-            crate::node::SourceRead::configured(self.source.clone(), self.publisher, self.mapping);
+            crate::node::SourceRead::configured(self.source.clone(), self.publisher, self.mapping)
+                .with_demand(region);
         let Some(snapshot) = read.resolve(renderer, &mut state.read.borrow_mut()) else {
             return;
         };

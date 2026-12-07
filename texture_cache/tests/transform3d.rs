@@ -1743,6 +1743,333 @@ fn a_context_in_a_flat_parent_is_ordered_then_flattened() {
     assert_a_context_in_a_flat_parent_is_ordered_then_flattened(headless_tiny_skia);
 }
 
+/// Issue #4 regression: a deep (>64-plane) `preserve-3d` stack with a shared
+/// support plane at `z = 0` must never cut off `BSP` recursion and dump
+/// remaining planes in declaration order. With `z = 70` (red) declared before
+/// `z = 69` (blue) — and likewise at 200 planes — red must paint in front.
+fn assert_deep_shared_support_stack_orders_front_plane(renderer: fn() -> Renderer) {
+    use iced::widget::Stack;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    for total_planes in [71_usize, 200_usize] {
+        let mut children: Vec<El<'static>> = Vec::with_capacity(total_planes);
+        // Two in-plane children at z = 0 share `support = Some(IDENTITY)`,
+        // routing the block through `bsp_nested_order`.
+        for _ in 0..2 {
+            children.push(
+                Layer::with_cache(
+                    TextureCache::new(),
+                    bar(40.0, 40.0, Color::from_rgb(0.0, 0.5, 0.0)),
+                )
+                .into(),
+            );
+        }
+        let mid_count = total_planes - 4;
+        for z in 1..=mid_count {
+            children.push(
+                Layer::with_cache(
+                    TextureCache::new(),
+                    bar(40.0, 40.0, Color::from_rgb(0.2, 0.2, 0.2)),
+                )
+                .transform(TransformList::new().translate_z(z as f32))
+                .into(),
+            );
+        }
+        // Front-most RED plane declared BEFORE the slightly-behind BLUE plane.
+        let z_front = (total_planes - 1) as f32;
+        let z_behind = (total_planes - 2) as f32;
+        children.push(
+            Layer::with_cache(TextureCache::new(), bar(40.0, 40.0, RED))
+                .transform(TransformList::new().translate_z(z_front))
+                .into(),
+        );
+        children.push(
+            Layer::with_cache(TextureCache::new(), bar(40.0, 40.0, BLUE))
+                .transform(TransformList::new().translate_z(z_behind))
+                .into(),
+        );
+        assert_eq!(children.len(), total_planes);
+
+        let root = at_20(
+            Layer::with_cache(TextureCache::new(), Stack::with_children(children))
+                .transform_style(TransformStyle::Preserve3d),
+        );
+        let shot = Harness::new(renderer()).frame(root);
+        let px = pixel(&shot, 40, 40);
+        assert!(
+            is_red(px),
+            "{total_planes}-plane preserve-3d stack must paint z={z_front} (red) over \
+             z={z_behind} (blue); got pixel {px:?}"
+        );
+    }
+}
+
+/// Issue #4 regression: intersecting planes placed past 64 parallel planes in
+/// a shared-support `preserve-3d` context must still split and order
+/// accurately across their intersection line.
+fn assert_deep_shared_support_stack_splits_intersecting_planes(renderer: Renderer) {
+    use iced::widget::Stack;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let mut children: Vec<El<'static>> = Vec::with_capacity(72);
+    for _ in 0..2 {
+        children.push(
+            Layer::with_cache(
+                TextureCache::new(),
+                bar(40.0, 40.0, Color::from_rgb(0.2, 0.2, 0.2)),
+            )
+            .into(),
+        );
+    }
+    for z in 1..=68 {
+        children.push(
+            Layer::with_cache(
+                TextureCache::new(),
+                bar(40.0, 40.0, Color::from_rgb(0.2, 0.2, 0.2)),
+            )
+            .transform(TransformList::new().translate_z(z as f32))
+            .into(),
+        );
+    }
+    // Two crossing cards in front of the 70-plane background stack:
+    // `rotateY(+45°)` pushes the left half toward +z (closer) and right half toward -z;
+    // `rotateY(-45°)` does the opposite.
+    children.push(
+        Layer::with_cache(TextureCache::new(), bar(40.0, 40.0, RED))
+            .transform(
+                TransformList::new()
+                    .translate_z(150.0)
+                    .rotate_y(Degrees(45.0)),
+            )
+            .into(),
+    );
+    children.push(
+        Layer::with_cache(TextureCache::new(), bar(40.0, 40.0, BLUE))
+            .transform(
+                TransformList::new()
+                    .translate_z(150.0)
+                    .rotate_y(Degrees(-45.0)),
+            )
+            .into(),
+    );
+
+    let root = at_20(
+        Layer::with_cache(TextureCache::new(), Stack::with_children(children))
+            .transform_style(TransformStyle::Preserve3d),
+    );
+    let shot = Harness::new(renderer).frame(root);
+    let left = pixel(&shot, 32, 40);
+    let right = pixel(&shot, 48, 40);
+    assert!(
+        (is_red(left) && is_blue(right)) || (is_blue(left) && is_red(right)),
+        "intersecting planes in a 72-plane preserve-3d stack must swap colour across their \
+         intersection line; left={left:?}, right={right:?}"
+    );
+}
+
+#[test]
+fn deep_shared_support_stack_orders_front_plane() {
+    assert_deep_shared_support_stack_orders_front_plane(headless_tiny_skia);
+}
+
+#[test]
+fn deep_shared_support_stack_splits_intersecting_planes() {
+    assert_deep_shared_support_stack_splits_intersecting_planes(headless_tiny_skia());
+}
+
+/// Overlapping buttons at large `|z|` must dispatch clicks to the visible
+/// front button (matching drawing's `f64`-precision tie tolerance rather than
+/// `1e-5 * |z|`), while exact coplanar buttons still break ties by painting
+/// order.
+fn assert_large_z_hit_matches_rendered_front_button(make: impl Fn() -> Renderer) {
+    use iced_texture_cache::stack;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let cases = [
+        // Positive large Z: front RED button declared first (Z = 100_000.5)
+        // must draw in front of and capture clicks over rear BLUE (Z = 100_000.0).
+        (
+            0.0_f32,
+            100_000.5_f32,
+            100_000.0_f32,
+            true,
+            Message::Pressed,
+        ),
+        // Negative large Z (world Z = -100_000.0 vs -100_000.5, with root behind
+        // at Z = -100_010.0 so the buttons are the front-most planes in the context):
+        // front RED button declared first beats rear BLUE.
+        (-100_010.0_f32, 10.0_f32, 9.5_f32, true, Message::Pressed),
+        // Exact coplanar at large positive Z: painting/declaration order wins
+        // (second BLUE button draws on top and receives the click).
+        (
+            0.0_f32,
+            100_000.0_f32,
+            100_000.0_f32,
+            false,
+            Message::OtherPressed,
+        ),
+        // Exact coplanar at large negative Z (world Z = -100_000.0):
+        // painting/declaration order wins.
+        (
+            -100_010.0_f32,
+            10.0_f32,
+            10.0_f32,
+            false,
+            Message::OtherPressed,
+        ),
+    ];
+
+    for (root_z, first_z, second_z, expect_red, expected_msg) in cases {
+        let [root, first, second] = std::array::from_fn(|_| TextureCache::new());
+        let tree = || -> El<'static> {
+            let first_btn = Layer::with_cache(
+                first.clone(),
+                button(bar(40.0, 40.0, RED))
+                    .padding(0)
+                    .on_press(Message::Pressed),
+            )
+            .transform(TransformList::new().translate_z(first_z));
+            let second_btn = Layer::with_cache(
+                second.clone(),
+                button(bar(40.0, 40.0, BLUE))
+                    .padding(0)
+                    .on_press(Message::OtherPressed),
+            )
+            .transform(TransformList::new().translate_z(second_z));
+            let mut ctx = Layer::with_cache(root.clone(), stack![first_btn, second_btn])
+                .transform_style(TransformStyle::Preserve3d);
+            if root_z != 0.0 {
+                ctx = ctx.transform(TransformList::new().translate_z(root_z));
+            }
+            at_20(ctx)
+        };
+
+        let mut harness = Harness::new(make());
+        let shot = harness.frame(tree());
+        let centre = pixel(&shot, 40, 40);
+        let world_first = root_z + first_z;
+        let world_second = root_z + second_z;
+        if expect_red {
+            assert!(
+                is_red(centre),
+                "({world_first}, {world_second}): expected RED front button at centre, got {centre:?}"
+            );
+        } else {
+            assert!(
+                is_blue(centre),
+                "({world_first}, {world_second}): expected BLUE coplanar second button at centre, got {centre:?}"
+            );
+        }
+
+        let messages = harness.click(tree, Point::new(40.0, 40.0));
+        assert_eq!(
+            messages,
+            vec![expected_msg],
+            "({world_first}, {world_second}): click at centre must reach visible front button"
+        );
+    }
+}
+
+#[test]
+fn large_z_hit_matches_rendered_front_button() {
+    assert_large_z_hit_matches_rendered_front_button(headless_tiny_skia);
+}
+
+struct MaxTextureLimitGuard;
+
+impl MaxTextureLimitGuard {
+    fn set(limit: u32) -> Self {
+        iced_texture_cache::testing::simulate_max_texture_size(Some(limit));
+        Self
+    }
+}
+
+impl Drop for MaxTextureLimitGuard {
+    fn drop(&mut self) {
+        iced_texture_cache::testing::simulate_max_texture_size(None);
+    }
+}
+
+fn assert_preserve_3d_child_keeps_filter_chain_past_texture_limit(make: impl Fn() -> Renderer) {
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let size = Size::new(32.0, 32.0);
+    // Case 1: 8×8 red child with `invert(1)` + drop shadow at +100px under a
+    // simulated 64px texture-side limit. Source (8×8) fits one texture
+    // (`in_tiles == false`), combined extent (108×8) exceeds 64px
+    // (`PastOneTexture`) without triggering `is_sparse_disconnected` (bbox area
+    // 864 <= 65_536). Must fall back to `filtered_chunks` and render cyan!
+    {
+        let _limit = MaxTextureLimitGuard::set(64);
+        let filter = FilterList::new([
+            Filter::Invert(1.0),
+            Filter::DropShadow(DropShadow::new(iced::Vector::new(100.0, 0.0), Color::BLACK)),
+        ]);
+        let mut harness = Harness::sized(make(), size);
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            let child: El<'static> = Layer::new(shape().width(8.0).height(8.0).fill(RED))
+                .filter(filter.clone())
+                .into();
+            let root: El<'static> = Layer::new(child)
+                .transform_style(TransformStyle::Preserve3d)
+                .into();
+            pixels = harness.frame(root);
+        }
+        let idx = ((4 * 32 + 4) * 4) as usize;
+        let px = [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ];
+        assert!(
+            px[0] <= 10 && px[1] >= 245 && px[2] >= 245 && px[3] == 255,
+            "preserve-3d child with invert(1) + distant drop-shadow under 64px limit must render cyan, got {px:?}"
+        );
+    }
+
+    // Case 2: Very distant drop shadow (+10_000px) triggers `is_sparse_disconnected`
+    // without any simulated limit. Must still render cyan!
+    {
+        let filter = FilterList::new([
+            Filter::Invert(1.0),
+            Filter::DropShadow(DropShadow::new(
+                iced::Vector::new(10_000.0, 0.0),
+                Color::BLACK,
+            )),
+        ]);
+        let mut harness = Harness::sized(make(), size);
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            let child: El<'static> = Layer::new(shape().width(8.0).height(8.0).fill(RED))
+                .filter(filter.clone())
+                .into();
+            let root: El<'static> = Layer::new(child)
+                .transform_style(TransformStyle::Preserve3d)
+                .into();
+            pixels = harness.frame(root);
+        }
+        let idx = ((4 * 32 + 4) * 4) as usize;
+        let px = [
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            pixels[idx + 3],
+        ];
+        assert!(
+            px[0] <= 10 && px[1] >= 245 && px[2] >= 245 && px[3] == 255,
+            "preserve-3d child with invert(1) + sparse distant drop-shadow must render cyan, got {px:?}"
+        );
+    }
+}
+
+#[test]
+fn preserve_3d_child_keeps_filter_chain_past_texture_limit() {
+    assert_preserve_3d_child_keeps_filter_chain_past_texture_limit(headless_tiny_skia);
+}
+
 // --- wgpu (ignored without an adapter) -------------------------------------
 
 mod gpu {
@@ -1945,6 +2272,30 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn perspective_matches_the_reference() {
         assert_perspective_matches_the_reference(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn deep_shared_support_stack_orders_front_plane() {
+        assert_deep_shared_support_stack_orders_front_plane(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn deep_shared_support_stack_splits_intersecting_planes() {
+        assert_deep_shared_support_stack_splits_intersecting_planes(headless_wgpu());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn large_z_hit_matches_rendered_front_button() {
+        assert_large_z_hit_matches_rendered_front_button(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn preserve_3d_child_keeps_filter_chain_past_texture_limit() {
+        assert_preserve_3d_child_keeps_filter_chain_past_texture_limit(headless_wgpu);
     }
 }
 

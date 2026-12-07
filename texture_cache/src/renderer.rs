@@ -155,6 +155,26 @@ pub enum Backend {
     TinySkia,
 }
 
+impl Backend {
+    /// The intermediate buffer precision this backend uses for CSS filter
+    /// chains: [`IntermediatePrecision::Float16`](iced_animate::filter::IntermediatePrecision::Float16)
+    /// (`Rgba16Float` / `R16Float`) on [`Backend::Wgpu`], and
+    /// [`IntermediatePrecision::Float32`](iced_animate::filter::IntermediatePrecision::Float32)
+    /// on [`Backend::TinySkia`].
+    ///
+    /// Pass the result to
+    /// [`Plan::error_bound_for`](iced_animate::filter::Plan::error_bound_for)
+    /// or [`Plan::meets_budget_for`](iced_animate::filter::Plan::meets_budget_for)
+    /// for the accuracy guarantee on this backend.
+    #[must_use]
+    pub const fn filter_precision(self) -> iced_animate::filter::IntermediatePrecision {
+        match self {
+            Self::Wgpu => iced_animate::filter::IntermediatePrecision::Float16,
+            Self::TinySkia => iced_animate::filter::IntermediatePrecision::Float32,
+        }
+    }
+}
+
 impl fmt::Display for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -770,6 +790,38 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn snapshot_reduce_clipped(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.snapshot_reduce_clipped(
+                source,
+                target,
+                levels,
+                offset,
+                size,
+                scale_factor,
+                clip,
+            ),
+            Self::Secondary(renderer) => renderer.snapshot_reduce_clipped(
+                source,
+                target,
+                levels,
+                offset,
+                size,
+                scale_factor,
+                clip,
+            ),
+        }
+    }
+
     fn draw_grouped_glass(
         &mut self,
         identity: crate::TextureCacheId,
@@ -858,6 +910,7 @@ impl crate::record::InternalRenderer for Renderer {
         source: &TextureCache,
         publisher: Option<crate::effect::Publisher>,
         uses_placement: bool,
+        demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     ) {
         match self {
@@ -865,12 +918,14 @@ impl crate::record::InternalRenderer for Renderer {
                 source,
                 publisher,
                 uses_placement,
+                demand,
                 interest,
             ),
             Self::Secondary(renderer) => renderer.refresh_source_publication_interest(
                 source,
                 publisher,
                 uses_placement,
+                demand,
                 interest,
             ),
         }

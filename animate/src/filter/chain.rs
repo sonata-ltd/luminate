@@ -127,11 +127,42 @@ impl ShadowPass {
     }
 }
 
+/// Storage precision of the intermediate buffers between filter passes.
+///
+/// Filter arithmetic runs in `f32` on both backends, while the intermediate
+/// surfaces between passes are stored at different precisions:
+///
+/// - [`Float32`](Self::Float32): `f32` intermediates, used by the software CPU
+///   executor ([`Plan::run`], [`Plan::run_mirrored`], and `tiny-skia`).
+/// - [`Float16`](Self::Float16): IEEE-754 binary16 intermediates
+///   (`Rgba16Float` for four-channel passes and `R16Float` for drop-shadow
+///   alpha blurs), used by the `wgpu` backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IntermediatePrecision {
+    /// 32-bit IEEE-754 floating-point intermediates (CPU executor).
+    Float32,
+    /// 16-bit IEEE-754 floating-point intermediates (`Rgba16Float` / `R16Float`
+    /// GPU pipeline).
+    Float16,
+}
+
 /// The passes of a [`FilterList`] on one texel grid.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     passes: Vec<Pass>,
     error_bound: f64,
+    error_bound_f16: f64,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            passes: Vec::new(),
+            error_bound: forward_bound(&[], &[], IntermediatePrecision::Float32),
+            error_bound_f16: forward_bound(&[], &[], IntermediatePrecision::Float16),
+        }
+    }
 }
 
 /// The total error the plan aims to keep within, before the final
@@ -192,6 +223,24 @@ impl Spec {
 /// `f32`'s unit roundoff.
 const UNIT: f64 = 1.0 / 16_777_216.0;
 
+/// IEEE-754 binary16 (`f16`) unit roundoff (`2⁻¹¹`).
+const UNIT_F16: f64 = 1.0 / 2048.0;
+
+/// Smallest normal IEEE-754 binary16 value (`2⁻¹⁴`): bounds subnormal
+/// quantisation and hardware flush-to-zero when writing `Rgba16Float` /
+/// `R16Float` intermediates.
+const SUBNORMAL_F16: f64 = 1.0 / 16_384.0;
+
+/// Extra rounding allowance for the analytic `f32` cubic B-spline weights
+/// evaluated in WGSL (`reconstruct_info`) relative to the `f64`-computed CPU
+/// weights.
+const WGSL_RECONSTRUCT_WEIGHT_ERROR: f64 = 16.0 * UNIT;
+
+/// Conservative upper bound on the sequential loop length of `fs_line`
+/// (mirrored box mean) on a GPU texture; boxes past the device texture limit
+/// fall back to the CPU pairwise executor (`through_executor`).
+const GPU_MAX_LINE_TERMS: u64 = 65_536;
+
 /// `f64`'s.
 const UNIT64: f64 = 1.0 / 9_007_199_254_740_992.0;
 
@@ -217,61 +266,122 @@ pub(crate) const SHADOW_GAIN: f64 = 3.0;
 /// `γ_k = k·u/(1 − k·u)`: the relative error bound of `k` roundings.
 fn gamma(unit: f64, k: u32) -> f64 {
     let k = f64::from(k) * unit;
+    if k >= 1.0 {
+        return f64::INFINITY;
+    }
     k / (1.0 - k)
+}
+
+/// Additional quantisation error introduced when storing a value of magnitude
+/// at most `magnitude` into an intermediate buffer of `precision`.
+fn store_error(precision: IntermediatePrecision, magnitude: f64) -> f64 {
+    match precision {
+        IntermediatePrecision::Float32 => 0.0,
+        IntermediatePrecision::Float16 => UNIT_F16 * magnitude + SUBNORMAL_F16,
+    }
 }
 
 /// An error bound and a magnitude bound, colour units, through one
 /// weighted sum of `n` terms of total weight `mass` (D1): the input's
-/// error carried (`mass·e`), the products' and the pairwise additions'
-/// rounding (`γ_{⌈log₂ n⌉+1}` of the terms' magnitudes), the weights' own
-/// rounding to `f32` once more when `rounded` (the levels' bounds already
-/// hold it: counted twice, conservatively), and a flush to zero of each
-/// product and partial sum.
-fn sum_stage((e, m): (f64, f64), n: u64, mass: f64, rounded: bool) -> (f64, f64) {
-    let k = super::run::Pairwise::depth(n) + 1;
-    let weights = if rounded { UNIT } else { 0.0 };
-    (
-        mass * e + (gamma(UNIT, k) + weights) * mass * (m + e) + 2.0 * n as f64 * FLUSH,
-        mass * m,
-    )
+/// error carried (`mass·e`), the products' and additions' rounding
+/// (`γ_{⌈log₂ n⌉+1}` for CPU pairwise sums, `γ_n` for WGSL sequential loops),
+/// the weights' own rounding to `f32` once more when `rounded` (the levels'
+/// bounds already hold it: counted twice, conservatively), a flush to zero of
+/// each product and partial sum, and — under [`IntermediatePrecision::Float16`]
+/// — the `Rgba16Float` / `R16Float` intermediate write at the end of the stage.
+fn sum_stage(
+    (e, m): (f64, f64),
+    n: u64,
+    mass: f64,
+    rounded: bool,
+    precision: IntermediatePrecision,
+    extra_weight_error: f64,
+    clamped: bool,
+) -> (f64, f64) {
+    let k = match precision {
+        IntermediatePrecision::Float32 => super::run::Pairwise::depth(n) + 1,
+        IntermediatePrecision::Float16 => u32::try_from(n.max(1)).unwrap_or(u32::MAX),
+    };
+    let weights = if rounded { UNIT } else { 0.0 } + extra_weight_error;
+    let e_sum = mass * e + (gamma(UNIT, k) + weights) * mass * (m + e) + 2.0 * n as f64 * FLUSH;
+    let m_sum = mass * m;
+    match precision {
+        IntermediatePrecision::Float32 => (e_sum, m_sum),
+        IntermediatePrecision::Float16 => {
+            let store_mag = if clamped { 1.0 } else { m_sum + e_sum };
+            (
+                e_sum + store_error(precision, store_mag),
+                if clamped { 1.0 } else { m_sum },
+            )
+        }
+    }
 }
 
 /// Error and magnitude through one axis of a blur, every path it may take:
 /// the taps (unreduced), or the halvings (exact weights, mass 1), the
 /// reduced taps and the B-spline; and, for a backdrop filter, the mirrored
-/// box's mean over at most [`Axis::mirrored_mean_limit`] terms.
-pub(crate) fn axis_error(axis: &Axis, input: (f64, f64)) -> (f64, f64) {
+/// box's mean over at most [`Axis::mirrored_mean_limit`] terms. Under
+/// [`IntermediatePrecision::Float16`], every halving, tap, reconstruction and
+/// line-mean pass writes to an `Rgba16Float` / `R16Float` intermediate.
+pub(crate) fn axis_error(
+    axis: &Axis,
+    input: (f64, f64),
+    precision: IntermediatePrecision,
+    clamped: bool,
+) -> (f64, f64) {
     let taps = axis.taps().weights();
     let mass: f64 = taps.iter().map(|w| f64::from(w.abs())).sum();
     let n = taps.len() as u64;
     let mut path = input;
     if axis.halvings() > 0 {
         for _ in 0..axis.halvings() {
-            path = sum_stage(path, 4, 1.0, false);
+            path = sum_stage(path, 4, 1.0, false, precision, 0.0, false);
         }
-        path = sum_stage(path, n, mass, true);
-        path = sum_stage(path, 4, RECONSTRUCTION_MASS, true);
+        path = sum_stage(path, n, mass, true, precision, 0.0, false);
+        let reconstruct_extra = match precision {
+            IntermediatePrecision::Float32 => 0.0,
+            IntermediatePrecision::Float16 => WGSL_RECONSTRUCT_WEIGHT_ERROR,
+        };
+        path = sum_stage(
+            path,
+            4,
+            RECONSTRUCTION_MASS,
+            true,
+            precision,
+            reconstruct_extra,
+            clamped,
+        );
     } else {
-        path = sum_stage(path, n, mass, true);
+        path = sum_stage(path, n, mass, true, precision, 0.0, clamped);
     }
     if let Some(limit) = axis.mirrored_mean_limit() {
+        let terms = match precision {
+            IntermediatePrecision::Float32 => limit,
+            IntermediatePrecision::Float16 => limit.min(GPU_MAX_LINE_TERMS),
+        };
         // Weights `f32(1/n)`, n of them: mass within 1 + u.
-        let mean = sum_stage(input, limit, 1.0 + UNIT, true);
+        let mean = sum_stage(input, terms, 1.0 + UNIT, true, precision, 0.0, clamped);
         path = (path.0.max(mean.0), path.1.max(mean.1));
     }
     path
 }
 
 /// The error after a matrix pass of `stages` (`f32` coefficients, as both
-/// backends multiply) for input error `e`: the input's error magnified
-/// `3·Π gains` (C5), plus the pass's own arithmetic — the unpremultiplying
-/// division (correctly rounded on both backends: `u`), each stage's row
-/// (`(u + γ₅)` of its magnitude, the absolute row sum with the constant:
-/// coefficient rounding, four products, four sums left to right) magnified
-/// by the later stages' gains, the fusion's slack and its `f64` rounding —
-/// twice (colour and alpha both carry it into the premultiply), and the
-/// premultiply's rounding.
-pub(crate) fn matrix_error(stages: &[[f32; 20]], fused_rounding: f64, e: f64) -> f64 {
+/// backends multiply) for input error `e` and intermediate `precision`: the
+/// input's error magnified `min(2·Π + 1, 3·Π)` of its stages' gains (C5), plus
+/// the pass's own arithmetic — the unpremultiplying division (`u` on CPU;
+/// WGSL's 2.5 ULP = `5u` on GPU), each stage's row (`(u + γ₅)` of its
+/// magnitude, the absolute row sum with the constant: coefficient rounding,
+/// four products, four sums left to right) magnified by the later stages'
+/// gains, the fusion's slack and its `f64` rounding — twice (colour and alpha
+/// both carry it into the premultiply), the premultiply's rounding, and the
+/// final clamped intermediate store for `precision`.
+pub(crate) fn matrix_error(
+    stages: &[[f32; 20]],
+    fused_rounding: f64,
+    e: f64,
+    precision: IntermediatePrecision,
+) -> f64 {
     let gain = |s: &[f32; 20]| {
         (0..4)
             .map(|r| (0..4).map(|c| f64::from(s[r * 5 + c].abs())).sum::<f64>())
@@ -288,9 +398,13 @@ pub(crate) fn matrix_error(stages: &[[f32; 20]], fused_rounding: f64, e: f64) ->
         arithmetic += (UNIT + gamma(UNIT, 5)) * magnitude(stage) * after;
         after *= gain(stage);
     }
+    let div_error = match precision {
+        IntermediatePrecision::Float32 => UNIT,
+        IntermediatePrecision::Float16 => 5.0 * UNIT,
+    };
     // `after` is now every stage's gain: the division's error goes through all.
-    arithmetic += UNIT * after + super::matrix::FUSION_SLACK + fused_rounding;
-    premul_matrix_gain(after) * e + 2.0 * arithmetic + UNIT
+    arithmetic += div_error * after + super::matrix::FUSION_SLACK + fused_rounding;
+    premul_matrix_gain(after) * e + 2.0 * arithmetic + UNIT + store_error(precision, 1.0)
 }
 
 /// Both axes of a blur at the cheapest level whose bound, with its own
@@ -319,7 +433,13 @@ fn plan_axes(
         if level != Accuracy::Standard && x.work().max(y.work()) > max_work {
             continue;
         }
-        let arithmetic = axis_error(&y, axis_error(&x, (0.0, 1.0))).0;
+        let arithmetic = axis_error(
+            &y,
+            axis_error(&x, (0.0, 1.0), IntermediatePrecision::Float32, false),
+            IntermediatePrecision::Float32,
+            true,
+        )
+        .0;
         let met = level.bound() + arithmetic <= allowance;
         best = Some((x, y, level, met));
         if met {
@@ -507,7 +627,8 @@ impl Plan {
                 }
             }
         }
-        let bound = forward_bound(&passes, &fused_rounding);
+        let bound = forward_bound(&passes, &fused_rounding, IntermediatePrecision::Float32);
+        let bound_f16 = forward_bound(&passes, &fused_rounding, IntermediatePrecision::Float16);
         let has_blur = passes.iter().any(|pass| match pass {
             Pass::Blur(_) => true,
             Pass::Shadow(shadow) => shadow.x().sigma() > 0.0 || shadow.y().sigma() > 0.0,
@@ -524,6 +645,7 @@ impl Plan {
         Self {
             passes,
             error_bound: bound,
+            error_bound_f16: bound_f16,
         }
     }
 
@@ -565,37 +687,81 @@ impl Plan {
         Self {
             passes,
             error_bound: 0.0,
+            error_bound_f16: 0.0,
         }
     }
 
     /// The most the plan's output can differ from the exact filter chain
     /// (the reference's untruncated Gaussian, `f64`, every function
     /// clamped), in colour units, before the final rounding to the storage
-    /// format, for input decoded from 8-bit bytes: the largest error of any
-    /// channel of any texel (the ∞-norm), propagated forward through the
-    /// passes (D1) — the decode, every pass's `f32` arithmetic (pairwise
-    /// sums, products, the weights' rounding, the division and
-    /// premultiply), each blur's level bound, the fusion's slack, and what
-    /// later passes magnify of all of it (a matrix pass `min(2·Π + 1, 3·Π)`
-    /// of its stages' gains, each the largest absolute row sum of the
-    /// linear part; a blur its weights' mass; a shadow up to 3×). The same
-    /// on both backends, which compute the same `f32` values. Within
-    /// [`ERROR_BUDGET`] exactly when [`meets_budget`](Self::meets_budget).
+    /// format, when run with [`IntermediatePrecision::Float32`] intermediates
+    /// (the software CPU executor: [`Plan::run`], [`Plan::run_mirrored`], and
+    /// `tiny-skia`).
+    ///
+    /// Equivalent to
+    /// [`error_bound_for(IntermediatePrecision::Float32)`](Self::error_bound_for).
+    /// On the `wgpu` backend, where intermediates are stored in half-float
+    /// (`Rgba16Float` / `R16Float`), call
+    /// [`error_bound_for(IntermediatePrecision::Float16)`](Self::error_bound_for)
+    /// for the backend-accurate bound. Within [`ERROR_BUDGET`] exactly when
+    /// [`meets_budget`](Self::meets_budget).
     #[must_use]
     pub fn error_bound(&self) -> f64 {
         self.error_bound
     }
 
-    /// Whether the plan keeps the accuracy guarantee: its
-    /// [`error_bound`](Self::error_bound) within [`ERROR_BUDGET`], so the
-    /// stored result is within one 8-bit step of the exact chain (half a
-    /// step of error, half of the final rounding). `false` for a chain
-    /// whose gains after a blur no bounded blur within the work limit can
-    /// meet: the plan still runs (its most exact bounded levels), but
-    /// promises only its `error_bound`, not the budget.
+    /// Whether the plan keeps the accuracy guarantee with
+    /// [`IntermediatePrecision::Float32`] intermediates (the software CPU
+    /// executor): its [`error_bound`](Self::error_bound) within
+    /// [`ERROR_BUDGET`], so the stored result is within one 8-bit step of the
+    /// exact chain (half a step of error, half of the final rounding).
+    ///
+    /// Equivalent to
+    /// [`meets_budget_for(IntermediatePrecision::Float32)`](Self::meets_budget_for).
+    /// On the `wgpu` backend (`Rgba16Float` / `R16Float` intermediates), call
+    /// [`meets_budget_for(IntermediatePrecision::Float16)`](Self::meets_budget_for).
+    /// `false` for a chain whose gains after a blur no bounded blur within the
+    /// work limit can meet: the plan still runs (its most exact bounded
+    /// levels), but promises only its `error_bound`, not the budget.
     #[must_use]
     pub fn meets_budget(&self) -> bool {
-        self.error_bound <= ERROR_BUDGET
+        self.meets_budget_for(IntermediatePrecision::Float32)
+    }
+
+    /// The most the plan's output can differ from the exact filter chain
+    /// (the reference's untruncated Gaussian, `f64`, every function
+    /// clamped), in colour units, before the final rounding to the storage
+    /// format, for input decoded from 8-bit bytes and executed with
+    /// intermediate buffers of `precision`: the largest error of any channel
+    /// of any texel (the ∞-norm), propagated forward through the passes (D1) —
+    /// the decode, every pass's `f32` arithmetic (pairwise sums on CPU or
+    /// sequential loops on GPU, products, the weights' rounding, the division
+    /// and premultiply), each blur's level bound, the fusion's slack, what
+    /// later passes magnify of all of it (a matrix pass `min(2·Π + 1, 3·Π)`
+    /// of its stages' gains, each the largest absolute row sum of the linear
+    /// part; a blur its weights' mass; a shadow up to 3×), and — for
+    /// [`IntermediatePrecision::Float16`] — IEEE-754 binary16 storage
+    /// quantisation at input load (`fs_load`) and every `Rgba16Float` /
+    /// `R16Float` intermediate write (including every halving, tap,
+    /// reconstruction, line-mean, matrix, and shadow pass).
+    ///
+    /// Within [`ERROR_BUDGET`] exactly when
+    /// [`meets_budget_for(precision)`](Self::meets_budget_for).
+    #[must_use]
+    pub fn error_bound_for(&self, precision: IntermediatePrecision) -> f64 {
+        match precision {
+            IntermediatePrecision::Float32 => self.error_bound,
+            IntermediatePrecision::Float16 => self.error_bound_f16,
+        }
+    }
+
+    /// Whether the plan keeps the [`ERROR_BUDGET`] accuracy guarantee when
+    /// executed with intermediate buffers of `precision`: its
+    /// [`error_bound_for(precision)`](Self::error_bound_for) is at most
+    /// [`ERROR_BUDGET`].
+    #[must_use]
+    pub fn meets_budget_for(&self, precision: IntermediatePrecision) -> bool {
+        self.error_bound_for(precision) <= ERROR_BUDGET
     }
 
     /// Each pass's windows: for every part it draws, the input texels an
@@ -701,29 +867,38 @@ impl Plan {
 }
 
 /// The plan's error bound (D1), propagated forward pass by pass from the
-/// decoded input (error [`DECODE`], magnitude 1) in the ∞-norm over
+/// decoded input (error [`DECODE`], plus the `fs_load` half-float store under
+/// [`IntermediatePrecision::Float16`]; magnitude 1) in the ∞-norm over
 /// channels and texels: each pass maps the error `e` of its input to its
 /// output's — a blur through its axes' sums ([`axis_error`]) plus its
 /// level's bound, then clamped (magnitude 1); a shadow `2e + e_s + e·e_s`
 /// (its content, and `e_s` its blurred alpha's error, [`SHADOW_GAIN`]) plus
-/// its merge's rounding; a matrix pass [`matrix_error`].
-fn forward_bound(passes: &[Pass], fused_rounding: &[f64]) -> f64 {
-    let mut e = DECODE;
+/// its merge's rounding and final store; a matrix pass [`matrix_error`].
+fn forward_bound(passes: &[Pass], fused_rounding: &[f64], precision: IntermediatePrecision) -> f64 {
+    let mut e = DECODE + store_error(precision, 1.0);
     let mut rounding = fused_rounding.iter();
     for pass in passes {
         e = match pass {
-            Pass::Matrix(matrix) => {
-                matrix_error(matrix.stages(), rounding.next().copied().unwrap_or(0.0), e)
-            }
+            Pass::Matrix(matrix) => matrix_error(
+                matrix.stages(),
+                rounding.next().copied().unwrap_or(0.0),
+                e,
+                precision,
+            ),
             Pass::Blur(blur) => {
-                axis_error(&blur.y, axis_error(&blur.x, (e, 1.0))).0 + blur.accuracy.bound()
+                let x = axis_error(&blur.x, (e, 1.0), precision, false);
+                axis_error(&blur.y, x, precision, true).0 + blur.accuracy.bound()
             }
             Pass::Shadow(shadow) => {
-                let blurred = axis_error(&shadow.y, axis_error(&shadow.x, (e, 1.0))).0
-                    + shadow.accuracy.bound();
+                let x = axis_error(&shadow.x, (e, 1.0), precision, false);
+                let blurred = axis_error(&shadow.y, x, precision, true).0 + shadow.accuracy.bound();
                 // c·s, ·(1 − a), 1 − a, the sum, and the colour's own
                 // premultiplied rounding.
-                2.0 * e + blurred + e * blurred + 7.0 * UNIT * (1.0 + e)
+                2.0 * e
+                    + blurred
+                    + e * blurred
+                    + 7.0 * UNIT * (1.0 + e)
+                    + store_error(precision, 1.0)
             }
         };
     }

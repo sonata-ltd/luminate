@@ -530,6 +530,31 @@ impl TinySkiaCacheStore {
         scale_factor: f32,
         gate: Option<&TextureCache>,
     ) -> bool {
+        self.reduce_clipped(
+            source,
+            target,
+            levels,
+            offset,
+            size,
+            scale_factor,
+            gate,
+            None,
+        )
+    }
+
+    #[allow(clippy::cast_possible_wrap)] // texture sizes are at most 16 384
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_clipped(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        gate: Option<&TextureCache>,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
         let _ = gate; // decided before: see `hash_area`
         let size = clamp_size(size);
         if !fits_cpu(size) {
@@ -598,19 +623,25 @@ impl TinySkiaCacheStore {
         if let Some((pixmap, _)) = texture.scratch.as_mut() {
             let width = size.width as usize;
             let pixels = pixmap.data_mut();
-            // Clipped to the target on every side.
-            let x0 = offset.0.max(0);
-            let x1 = (offset.0 + reduced_size.width as i32).min(size.width as i32);
-            for row in 0..reduced_size.height as i32 {
-                let y = offset.1 + row;
-                if y < 0 || y >= size.height as i32 || x1 <= x0 {
-                    continue;
+            // Clipped to the target and optional destination clip on every side.
+            let mut x0 = offset.0.max(0);
+            let mut y0 = offset.1.max(0);
+            let mut x1 = (offset.0 + reduced_size.width as i32).min(size.width as i32);
+            let mut y1 = (offset.1 + reduced_size.height as i32).min(size.height as i32);
+            if let Some([cx, cy, cw, ch]) = clip {
+                x0 = x0.max(cx as i32);
+                y0 = y0.max(cy as i32);
+                x1 = x1.min(cx.saturating_add(cw) as i32);
+                y1 = y1.min(cy.saturating_add(ch) as i32);
+            }
+            if x1 > x0 && y1 > y0 {
+                for y in y0..y1 {
+                    let row = (y - offset.1) as usize;
+                    let from = (row * reduced_size.width as usize + (x0 - offset.0) as usize) * 4;
+                    let to = (y as usize * width + x0 as usize) * 4;
+                    let len = (x1 - x0) as usize * 4;
+                    pixels[to..to + len].copy_from_slice(&data[from..from + len]);
                 }
-                let from =
-                    (row as usize * reduced_size.width as usize + (x0 - offset.0) as usize) * 4;
-                let to = (y as usize * width + x0 as usize) * 4;
-                let len = (x1 - x0) as usize * 4;
-                pixels[to..to + len].copy_from_slice(&data[from..from + len]);
             }
         }
         texture.resampled = None;
@@ -633,7 +664,41 @@ impl TinySkiaCacheStore {
         size: Size<u32>,
         scale_factor: f32,
     ) -> bool {
-        self.reduce(source, target, levels, offset, size, scale_factor, None)
+        self.reduce_clipped(
+            source,
+            target,
+            levels,
+            offset,
+            size,
+            scale_factor,
+            None,
+            None,
+        )
+    }
+
+    /// Standard mip reduction / level-0 copy for snapshots on tiny-skia with
+    /// an optional destination clip rectangle (`[x, y, width, height]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_reduce_clipped(
+        &self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
+        self.reduce_clipped(
+            source,
+            target,
+            levels,
+            offset,
+            size,
+            scale_factor,
+            None,
+            clip,
+        )
     }
 
     /// See [`TextureRenderer::filter_texture`](super::TextureRenderer::filter_texture):

@@ -284,6 +284,7 @@ struct InterestReader {
     reader_store: usize,
     publisher: Option<iced_core::window::Id>,
     uses_placement: bool,
+    demand: crate::node::DemandRegion,
 }
 
 /// One reader tree's exact demand lifetime. Dropping the last instance
@@ -329,15 +330,36 @@ impl Drop for DemandLease {
     }
 }
 
-/// A coalesced source request and whether any live reader's mapping consumes
-/// source placement (Vp), and whether any of its readers lives in another
-/// store and therefore needs a transported pixel payload.
+/// A coalesced source request, whether any live reader's mapping consumes
+/// source placement (Vp), whether any of its readers lives in another store
+/// and therefore needs a transported pixel payload, and the coalesced source
+/// regions demanded by its readers.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub(crate) struct PublicationDemand {
     pub(crate) source: crate::TextureCache,
     pub(crate) uses_placement: bool,
     pub(crate) requires_transfer: bool,
+    pub(crate) regions: Vec<crate::node::DemandRegion>,
+}
+
+fn coalesce_regions(
+    dst: &mut Vec<crate::node::DemandRegion>,
+    src: impl IntoIterator<Item = crate::node::DemandRegion>,
+) {
+    if matches!(dst.as_slice(), [crate::node::DemandRegion::Whole]) {
+        return;
+    }
+    for region in src {
+        if matches!(region, crate::node::DemandRegion::Whole) {
+            dst.clear();
+            dst.push(crate::node::DemandRegion::Whole);
+            return;
+        }
+        if !dst.contains(&region) {
+            dst.push(region);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -813,6 +835,7 @@ impl Domain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn acquire_interest(
         self: &Arc<Self>,
         target: usize,
@@ -821,6 +844,7 @@ impl Domain {
         reader_store: usize,
         publisher: Option<Publisher>,
         uses_placement: bool,
+        demand: crate::node::DemandRegion,
     ) -> DemandLease {
         let mut state = lock(&self.state);
         let entry = state
@@ -838,12 +862,20 @@ impl Domain {
                 .values()
                 .any(|reader| reader.reader_store != target),
         );
+        let mut before_regions = Vec::new();
+        coalesce_regions(
+            &mut before_regions,
+            entry.readers.values().map(|reader| reader.demand),
+        );
+        let mut after_regions = before_regions.clone();
+        coalesce_regions(&mut after_regions, [demand]);
         let old = entry.readers.insert(
             serial,
             InterestReader {
                 reader_store,
                 publisher: publisher.as_ref().map(Publisher::id),
                 uses_placement,
+                demand,
             },
         );
         debug_assert!(old.is_none());
@@ -853,7 +885,8 @@ impl Domain {
                 != entry
                     .readers
                     .values()
-                    .any(|reader| reader.reader_store != target);
+                    .any(|reader| reader.reader_store != target)
+            || (reader_store != target && after_regions != before_regions);
         state
             .reader_keys
             .entry(reader_store)
@@ -868,6 +901,33 @@ impl Domain {
             target,
             source: source.id(),
             serial,
+        }
+    }
+
+    fn update_interest_demand(
+        &self,
+        target: usize,
+        source: crate::TextureCacheId,
+        serial: u64,
+        demand: crate::node::DemandRegion,
+    ) {
+        let notify = {
+            let mut state = lock(&self.state);
+            let Some(entry) = state.interests.get_mut(&(target, source)) else {
+                return;
+            };
+            let Some(reader) = entry.readers.get_mut(&serial) else {
+                return;
+            };
+            if reader.demand == demand {
+                false
+            } else {
+                reader.demand = demand;
+                reader.reader_store != target
+            }
+        };
+        if notify {
+            self.notify();
         }
     }
 
@@ -923,6 +983,7 @@ impl Domain {
                         source: texture.clone(),
                         uses_placement: true,
                         requires_transfer: true,
+                        regions: vec![crate::node::DemandRegion::Whole],
                     },
                 )
             })
@@ -939,16 +1000,23 @@ impl Domain {
                 .readers
                 .values()
                 .any(|reader| reader.reader_store != target);
+            let mut regions = Vec::new();
+            coalesce_regions(
+                &mut regions,
+                interest.readers.values().map(|reader| reader.demand),
+            );
             demands
                 .entry(source)
                 .and_modify(|demand| {
                     demand.uses_placement |= uses_placement;
                     demand.requires_transfer |= requires_transfer;
+                    coalesce_regions(&mut demand.regions, regions.iter().copied());
                 })
                 .or_insert_with(|| PublicationDemand {
                     source: interest.source.clone(),
                     uses_placement,
                     requires_transfer,
+                    regions,
                 });
         }
         demands.into_values().collect()
@@ -1570,6 +1638,7 @@ pub(crate) fn interest(
     source: &crate::TextureCache,
     publisher: Option<Publisher>,
     uses_placement: bool,
+    demand: crate::node::DemandRegion,
     current: &mut Option<PublicationInterest>,
 ) {
     static NEXT_INTEREST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1618,6 +1687,16 @@ pub(crate) fn interest(
                 })
     });
     if unchanged {
+        if let Some(interest) = current.as_ref() {
+            for lease in &interest.leases {
+                lease.domain.update_interest_demand(
+                    lease.target,
+                    lease.source,
+                    lease.serial,
+                    demand,
+                );
+            }
+        }
         return;
     }
     let serial = next_id(&NEXT_INTEREST);
@@ -1631,6 +1710,7 @@ pub(crate) fn interest(
                 reader_store,
                 publisher,
                 uses_placement,
+                demand,
             )
         })
         .collect();
@@ -1646,6 +1726,7 @@ pub(crate) fn demands(default: &Arc<Domain>, store: usize) -> Vec<PublicationDem
                 .and_modify(|existing: &mut PublicationDemand| {
                     existing.uses_placement |= demand.uses_placement;
                     existing.requires_transfer |= demand.requires_transfer;
+                    coalesce_regions(&mut existing.regions, demand.regions.iter().copied());
                 })
                 .or_insert(demand);
         }
@@ -2774,14 +2855,30 @@ mod tests {
         let source = crate::TextureCache::new();
 
         let mut fixed = None;
-        interest(&domain, reader, &source, Some(publisher), false, &mut fixed);
+        interest(
+            &domain,
+            reader,
+            &source,
+            Some(publisher),
+            false,
+            crate::node::DemandRegion::Whole,
+            &mut fixed,
+        );
         let demand = demands(&domain, source_store);
         assert_eq!(demand.len(), 1);
         assert!(!demand[0].uses_placement);
         assert!(demand[0].requires_transfer);
 
         let mut placed = None;
-        interest(&domain, reader, &source, Some(publisher), true, &mut placed);
+        interest(
+            &domain,
+            reader,
+            &source,
+            Some(publisher),
+            true,
+            crate::node::DemandRegion::Whole,
+            &mut placed,
+        );
         assert!(demands(&domain, source_store)[0].uses_placement);
         drop(placed);
         assert!(!demands(&domain, source_store)[0].uses_placement);
@@ -2810,6 +2907,7 @@ mod tests {
             &source,
             Some(publisher),
             false,
+            crate::node::DemandRegion::Whole,
             &mut local,
         );
         let local_demand = demands(&domain, source_store);
@@ -2831,6 +2929,7 @@ mod tests {
             &source,
             Some(publisher),
             false,
+            crate::node::DemandRegion::Whole,
             &mut foreign,
         );
         assert!(
@@ -2859,7 +2958,15 @@ mod tests {
         let claim = domain.claim(source_store, publisher);
         let source = crate::TextureCache::new();
         let mut live = None;
-        interest(&domain, reader, &source, Some(publisher), true, &mut live);
+        interest(
+            &domain,
+            reader,
+            &source,
+            Some(publisher),
+            true,
+            crate::node::DemandRegion::Whole,
+            &mut live,
+        );
         assert_eq!(demands(&domain, source_store).len(), 1);
         drop(claim);
         assert!(
@@ -2893,6 +3000,7 @@ mod tests {
             &source,
             Some(default_publisher),
             false,
+            crate::node::DemandRegion::Whole,
             &mut in_default,
         );
         let mut in_scope = None;
@@ -2902,6 +3010,7 @@ mod tests {
             &source,
             Some(scoped_publisher),
             false,
+            crate::node::DemandRegion::Whole,
             &mut in_scope,
         );
         assert!(wanted(&default, source_store, source.id()));
@@ -2921,6 +3030,7 @@ mod tests {
             &source,
             Some(scoped_publisher),
             false,
+            crate::node::DemandRegion::Whole,
             &mut closing,
         );
         assert!(wanted(&default, source_store, source.id()));
@@ -2958,6 +3068,7 @@ mod tests {
                 reader,
                 Some(publisher),
                 false,
+                crate::node::DemandRegion::Whole,
             ));
             let snapshot = one_part_transfer(source.id(), version(1, 1), true);
             pixels.push(Arc::downgrade(&snapshot.images[0].bytes));
@@ -3015,7 +3126,15 @@ mod tests {
         let publisher = Publisher::window(iced_core::window::Id::unique());
         let _claim = domain.claim(store, publisher);
         let source = crate::TextureCache::new();
-        let _lease = domain.acquire_interest(store, &source, 1, reader, Some(publisher), true);
+        let _lease = domain.acquire_interest(
+            store,
+            &source,
+            1,
+            reader,
+            Some(publisher),
+            true,
+            crate::node::DemandRegion::Whole,
+        );
         let frame = |v, full| one_part_transfer(source.id(), version(v, v), full);
         let selected = |target| {
             domain
@@ -3054,9 +3173,26 @@ mod tests {
         let registration = domain.register_store(store);
         let claim = domain.claim(store, publisher);
         let source = crate::TextureCache::new();
-        let lease =
-            |serial| domain.acquire_interest(store, &source, serial, reader, Some(publisher), true);
-        let local = domain.acquire_interest(store, &source, 7, store, None, false);
+        let lease = |serial| {
+            domain.acquire_interest(
+                store,
+                &source,
+                serial,
+                reader,
+                Some(publisher),
+                true,
+                crate::node::DemandRegion::Whole,
+            )
+        };
+        let local = domain.acquire_interest(
+            store,
+            &source,
+            7,
+            store,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
         let frame = |v, full| one_part_transfer(source.id(), v, full);
         let begin = |v| {
             let metadata = frame(v, false);
@@ -3104,12 +3240,28 @@ mod tests {
         let _first = first.register_store(store);
         let _later = later.register_store(store);
         let source = crate::TextureCache::new();
-        let _lease = first.acquire_interest(store, &source, 1, reader, None, true);
+        let _lease = first.acquire_interest(
+            store,
+            &source,
+            1,
+            reader,
+            None,
+            true,
+            crate::node::DemandRegion::Whole,
+        );
         let metadata = one_part_transfer(source.id(), version(1, 1), false);
         let pixels = one_part_transfer(source.id(), metadata.version, true);
         assert!(publish(&first, store, metadata.clone()));
         let pending = Readback::begin(&first, store, &metadata).unwrap();
-        let _lease = later.acquire_interest(store, &source, 2, reader, None, true);
+        let _lease = later.acquire_interest(
+            store,
+            &source,
+            2,
+            reader,
+            None,
+            true,
+            crate::node::DemandRegion::Whole,
+        );
         assert!(publish(&first, store, metadata.clone()));
         let both = Readback::begin(&first, store, &metadata).unwrap();
         #[cfg(feature = "wgpu")]
@@ -3135,8 +3287,24 @@ mod tests {
         let store = 10200;
         let _store = domain.register_store(store);
         let source = crate::TextureCache::new();
-        let local = domain.acquire_interest(store, &source, 1, store, None, false);
-        let foreign = domain.acquire_interest(store, &source, 2, store + 1, None, false);
+        let local = domain.acquire_interest(
+            store,
+            &source,
+            1,
+            store,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        let foreign = domain.acquire_interest(
+            store,
+            &source,
+            2,
+            store + 1,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
         let full = one_part_transfer(source.id(), version(1, 1), true);
         let image = Arc::downgrade(&full.images[0].bytes);
         assert!(domain.publish_transfer(store, full));
@@ -3154,7 +3322,15 @@ mod tests {
         );
         drop(local);
         assert!(!complete_readback(&domain, store, &stale()));
-        let _again = domain.acquire_interest(store, &source, 3, store + 1, None, false);
+        let _again = domain.acquire_interest(
+            store,
+            &source,
+            3,
+            store + 1,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
         assert!(!complete_readback(&domain, store, &stale()));
         assert!(
             domain.publish_transfer(store, one_part_transfer(source.id(), version(2, 1), false))
@@ -3173,13 +3349,37 @@ mod tests {
         let store = 10300;
         let _store = domain.register_store(store);
         let source = crate::TextureCache::new();
-        let _local = domain.acquire_interest(store, &source, 1, store, None, false);
-        let placed = domain.acquire_interest(store, &source, 2, store + 1, None, true);
+        let _local = domain.acquire_interest(
+            store,
+            &source,
+            1,
+            store,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        let placed = domain.acquire_interest(
+            store,
+            &source,
+            2,
+            store + 1,
+            None,
+            true,
+            crate::node::DemandRegion::Whole,
+        );
         assert!(
             domain.publish_transfer(store, one_part_transfer(source.id(), version(7, 3), true))
         );
         drop(placed);
-        let _fixed = domain.acquire_interest(store, &source, 3, store + 1, None, false);
+        let _fixed = domain.acquire_interest(
+            store,
+            &source,
+            3,
+            store + 1,
+            None,
+            false,
+            crate::node::DemandRegion::Whole,
+        );
         let fixed = version(7, 0);
         assert!(transfer_needed(&domain, store, source.id(), fixed));
         assert!(complete_readback(
@@ -3474,6 +3674,7 @@ mod tests {
             &source,
             Some(unscoped),
             false,
+            crate::node::DemandRegion::Whole,
             &mut reader,
         );
         let requested = demands(&default, source_store);
@@ -3700,6 +3901,7 @@ mod tests {
             foreign_reader,
             Some(publisher),
             true,
+            crate::node::DemandRegion::Whole,
         );
         let before = domain.finished();
 
@@ -3723,6 +3925,103 @@ mod tests {
             domain.finished(),
             before + 1,
             "complete foreign transfer wakes subscribers exactly once"
+        );
+    }
+
+    #[test]
+    fn second_cross_window_reader_with_new_demand_wakes_idle_publisher() {
+        let domain = Domain::new();
+        let source_store = 9401;
+        let foreign_reader = 9402;
+        let _source = domain.register_store(source_store);
+        let _reader = domain.register_store(foreign_reader);
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim(source_store, publisher);
+        let source = crate::TextureCache::new();
+
+        let region_a = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 0.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+        let region_b = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 8_000.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+
+        // First foreign reader wakes the publisher.
+        let before_first = domain.finished();
+        let _lease_a = domain.acquire_interest(
+            source_store,
+            &source,
+            1,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_a,
+        );
+        assert_eq!(
+            domain.finished(),
+            before_first + 1,
+            "first foreign reader must wake the publisher"
+        );
+
+        // Second foreign reader over a different tile must immediately wake
+        // the idle publisher even though `readers.is_empty()`, `uses_placement`,
+        // and `any(foreign)` are all unchanged.
+        let before_second = domain.finished();
+        let _lease_b = domain.acquire_interest(
+            source_store,
+            &source,
+            2,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_b,
+        );
+        assert_eq!(
+            domain.finished(),
+            before_second + 1,
+            "second cross-window reader with a new demand region must wake the publisher"
+        );
+
+        // A third foreign reader over an already-demanded region must not
+        // spuriously wake the publisher.
+        let before_dup = domain.finished();
+        let _lease_dup = domain.acquire_interest(
+            source_store,
+            &source,
+            3,
+            foreign_reader,
+            Some(publisher),
+            false,
+            region_a,
+        );
+        assert_eq!(
+            domain.finished(),
+            before_dup,
+            "duplicate foreign demand region must not emit a redundant wake"
+        );
+
+        // A same-store reader over yet another region does not emit a
+        // cross-window wake because its own store is already driving the frame.
+        let region_c = crate::node::DemandRegion::source_local(iced_core::Rectangle::new(
+            iced_core::Point::new(0.0, 12_000.0),
+            iced_core::Size::new(64.0, 64.0),
+        ));
+        let before_local = domain.finished();
+        let _lease_local = domain.acquire_interest(
+            source_store,
+            &source,
+            4,
+            source_store,
+            Some(publisher),
+            false,
+            region_c,
+        );
+        assert_eq!(
+            domain.finished(),
+            before_local,
+            "same-store reader acquisition should not trigger a cross-window wake"
         );
     }
 }

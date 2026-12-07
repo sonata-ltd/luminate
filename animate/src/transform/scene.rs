@@ -2112,4 +2112,39 @@ mod tests {
         }];
         assert_eq!(front_most_in(&planes, &bogus, Point::ORIGIN), None);
     }
+
+    #[test]
+    fn front_most_distinguishes_close_planes_at_large_z() {
+        let cases = [
+            // Positive large Z: front plane declared first beats rear.
+            (100_000.5_f32, 100_000.0_f32, 0),
+            // Negative large Z: front plane declared first beats rear.
+            (-100_000.0_f32, -100_000.5_f32, 0),
+            // Exact coplanar at large Z: later plane in painting order wins.
+            (100_000.0_f32, 100_000.0_f32, 1),
+            (-100_000.0_f32, -100_000.0_f32, 1),
+        ];
+        for (z0, z1, expected) in cases {
+            let planes = [
+                card(Matrix3d::with_translation(0.0, 0.0, z0)),
+                card(Matrix3d::with_translation(0.0, 0.0, z1)),
+            ];
+            let fragments = order(&planes, 1.0);
+            assert_eq!(
+                fragments.last().map(|f| f.plane),
+                Some(expected),
+                "order mismatch for ({z0}, {z1})"
+            );
+            assert_eq!(
+                front_most(&planes, 1.0, Point::ORIGIN).map(|(p, _)| p),
+                Some(expected),
+                "front_most mismatch for ({z0}, {z1})"
+            );
+            assert_eq!(
+                front_most_in(&planes, &fragments, Point::ORIGIN).map(|(p, _)| p),
+                Some(expected),
+                "front_most_in mismatch for ({z0}, {z1})"
+            );
+        }
+    }
 }

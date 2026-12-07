@@ -35,11 +35,12 @@ use id::{
 };
 use picture::{PictureCell, same_content, same_picture};
 use render::{
-    BoundedGroupFilter, Filtered, aim, authored_scope, backdrop_path, backdrop_stamp,
+    BoundedGroupFilter, Chunks, Filtered, aim, authored_scope, backdrop_path, backdrop_stamp,
     bounded_group_filter, contains, cut_for, draw_own_plane, empty_group_reader, filter_picture,
-    filtered_chunks, grid_offset, grouped_backdrops, grouped_frost, member_frame, overflowing,
-    own_depth, pane_from_root, prepare_grouped_glass_read, record_at, record_list, recorded_grid,
-    refuse, render_prefix, surface_minified, surface_tiles, then, tile_generations, total_records,
+    filtered_chunks, grid_offset, grouped_backdrops, grouped_frost, is_sparse_disconnected,
+    member_frame, overflowing, own_depth, pane_from_root, prepare_grouped_glass_read, record_at,
+    record_list, recorded_grid, refuse, render_prefix, surface_minified, surface_tiles, then,
+    tile_generations, total_records,
 };
 use runtime::{
     ContextSource, RUNTIMES, Reader, ReaderSelection, Shared, context_entry, context_pieces,
@@ -49,8 +50,8 @@ use runtime::{
 };
 use snapshot::{
     CAPTURING, PLACEMENTS, Previous, Snapshot, SurfaceEvidence, backdrop_rect, demand_snapshot,
-    in_own_pixels, note_reader, owner_placement, placed_stamp, placing, published_snapshot,
-    reads_placed, surface_evidence,
+    in_own_pixels, note_reader, owner_placement, parts_cover_demand, placed_stamp, placing,
+    published_snapshot, reads_placed, snapshot_demanded_source_rects, surface_evidence,
 };
 use tiles::{
     PLANNING, device_scale, draw_tile, everything, everything_rect, mip, note_past_exact,
@@ -58,8 +59,8 @@ use tiles::{
     tiles, want, with_plan_scale,
 };
 use tree::{
-    as_last_drawn, clipped, covered, footprint, member_damage, placement, spacing, visible_local,
-    visible_within,
+    OutputDemand, as_last_drawn, clipped, covered, footprint, member_damage, output_demand,
+    placement, spacing, visible_local,
 };
 
 // Test-only imports expected via `use super::*;` in `extent_tests` and `snapshot_damage_tests`.
@@ -130,11 +131,14 @@ pub(crate) use runtime::{
     snapshot_probe, snapshot_stats, snapshot_version,
 };
 pub(crate) use snapshot::{
-    Held, Part, SNAPSHOT_GUTTER, begin_local_read_phase, demand_backdrop, publish_feedback,
-    publish_late_local_reads, read_late_changed, to_window,
+    DemandRegion, Held, Part, SNAPSHOT_GUTTER, begin_local_read_phase, demand_backdrop,
+    publish_feedback, publish_late_local_reads, read_late_changed, rgba_bytes,
+    snapshot_budget_bytes, to_window,
 };
 #[cfg(any(test, feature = "internal-testing"))]
-pub(crate) use snapshot::{hold_snapshot, hold_snapshot_state, snapshot_members};
+pub(crate) use snapshot::{
+    hold_snapshot, hold_snapshot_state, snapshot_members, snapshot_retained_bytes,
+};
 #[cfg(any(test, feature = "internal-testing"))]
 pub(crate) use tiles::PYRAMID_BUDGET;
 pub(crate) use tiles::{

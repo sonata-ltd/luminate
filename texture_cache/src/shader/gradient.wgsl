@@ -1,4 +1,5 @@
-// Static GPU gradient shader for CPU-baked premultiplied linear-sRGB ramps.
+// Static GPU gradient shader for CPU-baked premultiplied ramps (linear-sRGB
+// under gamma correction, sRGB-encoded under `iced/web-colors`).
 //
 // Single-call-site structure: one `eval_all` call in `fs_main`, one
 // `integrate_line` call in `eval_term`, and one `integral_clamped` call in
@@ -204,8 +205,21 @@ fn avg_clamped(t: Term, a: f32, b: f32) -> Eval {
         } else {
             let sa = fetch(t.seg_base + ka * SEG_LEN);
             if sa.y > u0 { sum += seg_color(t.seg_base, ka, 0.5 * (u0 + sa.y)) * (sa.y - u0); }
-            sum += fetch(t.seg_base + kb * SEG_LEN + 3u) - fetch(t.seg_base + (ka + 1u) * SEG_LEN + 3u);
             let sb = fetch(t.seg_base + kb * SEG_LEN);
+            let p_hi = fetch(t.seg_base + kb * SEG_LEN + 3u);
+            let p_lo = fetch(t.seg_base + (ka + 1u) * SEG_LEN + 3u);
+            let p_mag = abs(p_hi) + abs(p_lo);
+            let max_p = max(max(p_mag.x, p_mag.y), max(p_mag.z, p_mag.w));
+            if max_p * 2e-4 > max(sb.x - sa.y, 0.0) {
+                for (var k = ka + 1u; k < kb; k = k + 1u) {
+                    let base = t.seg_base + k * SEG_LEN;
+                    let s0 = fetch(base);
+                    let seg_w = s0.y - s0.x;
+                    if seg_w > 0.0 { sum += 0.5 * (fetch(base + 1u) + fetch(base + 2u)) * seg_w; }
+                }
+            } else {
+                sum += p_hi - p_lo;
+            }
             if u1 > sb.x { sum += seg_color(t.seg_base, kb, 0.5 * (sb.x + u1)) * (u1 - sb.x); }
         }
     }

@@ -1793,6 +1793,7 @@ impl Drop for State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OverlayCacheKey {
     epoch: u64,
+    backend: Backend,
     bounds: [u32; 4],
     children: usize,
     projection: native_overlay::ProjectionKey,
@@ -2311,7 +2312,7 @@ where
             // A snapshot read asks for its source's snapshot before the
             // frame's boundary, which then takes it for this frame (D19).
             if redraw_now.is_some() {
-                scene_node::demand_backdrop(&state.node, renderer);
+                scene_node::demand_backdrop(&state.node, renderer, *viewport);
             }
             let geometry = (picture.geometry.physical, picture.geometry.texture_scale);
             // Stale by what the layer's strategy keeps: its texture, or its
@@ -2659,9 +2660,11 @@ where
             *viewport,
             translation,
             scale,
+            renderer.backend(),
             |projection, visible| {
                 let key = OverlayCacheKey {
                     epoch: tree.state.downcast_ref::<State>().overlay_epoch,
+                    backend: renderer.backend(),
                     bounds: [
                         bounds.x.to_bits(),
                         bounds.y.to_bits(),

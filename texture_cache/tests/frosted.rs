@@ -2020,3 +2020,185 @@ fn glass_reads_a_layers_members_too() {
     let over_plane = pixel(&rgba, WINDOW.width as u32, 20, 20);
     assert!(over_plane[2] > 240 && over_plane[0] < 15, "{over_plane:?}");
 }
+
+/// Issue #2 (Scenarios A, B, C + overlapping + multi-pass): a distant drop
+/// shadow on a backdrop-filtered pane keeps disconnected regions separate and
+/// intersects with visible output demand before tiling.
+#[test]
+fn composition_run_distant_drop_shadow_respects_demand_and_avoids_empty_gap() {
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.0);
+        }
+    }
+    let _runs = CompositionRuns::enabled();
+    let previous = iced_texture_cache::testing::simulated_max_texture_size();
+    let _restore = RestoreLimit(previous);
+
+    let green = Color::from_rgb8(0, 255, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+
+    // Scenario A: 8×8 backdrop-filtered pane in a 32×32 viewport with
+    // DropShadow(192, 192) and simulated 64-px texture limit.
+    let scene_a = || {
+        stack![
+            shape().width(32.0).height(32.0).fill(blue),
+            layer(shape().width(8.0).height(8.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    let mut ref_a = Harness::new(Size::new(32.0, 32.0));
+    let expected_a = ref_a.frame(scene_a());
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let before_a = iced_texture_cache::testing::planned_group_filter_parts();
+    let mut bounded_a = Harness::new(Size::new(32.0, 32.0));
+    let actual_a = bounded_a.frame(scene_a());
+    let planned_a = iced_texture_cache::testing::planned_group_filter_parts() - before_a;
+    assert_eq!(
+        planned_a, 1,
+        "scenario A must plan 1 output tile covering [0..8, 0..8], not 49 across the gap"
+    );
+    assert_eq!(actual_a, expected_a, "scenario A pixels must match oracle");
+    assert_eq!(pixel(&actual_a, 32, 4, 4), [128, 0, 128, 255]);
+    assert_eq!(pixel(&actual_a, 32, 20, 20), [0, 0, 255, 255]);
+
+    // Scenario B: large 220×220 viewport where both the 8×8 pane at (0, 0)
+    // and its distant shadow at (192, 192) are visible under 64-px cap.
+    let scene_b = || {
+        stack![
+            shape().width(220.0).height(220.0).fill(blue),
+            layer(shape().width(8.0).height(8.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    iced_texture_cache::testing::simulate_max_texture_size(None);
+    let mut ref_b = Harness::new(Size::new(220.0, 220.0));
+    let expected_b = ref_b.frame(scene_b());
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let before_b = iced_texture_cache::testing::planned_group_filter_parts();
+    let mut bounded_b = Harness::new(Size::new(220.0, 220.0));
+    let actual_b = bounded_b.frame(scene_b());
+    let planned_b = iced_texture_cache::testing::planned_group_filter_parts() - before_b;
+    assert_eq!(
+        planned_b, 2,
+        "scenario B must plan only 2 tiles (pane + shadow), not 49 across the gap"
+    );
+    assert_eq!(actual_b, expected_b, "scenario B pixels must match oracle");
+    assert_eq!(pixel(&actual_b, 220, 4, 4), [128, 0, 128, 255]);
+    assert_eq!(pixel(&actual_b, 220, 100, 100), [0, 0, 255, 255]);
+    assert_eq!(pixel(&actual_b, 220, 196, 196), [0, 128, 128, 255]);
+
+    // Scenario C: extreme diagonal offset (16_384, 16_384) on a 32×32 pane
+    // renders cleanly without panic/OOM and plans only 1 tile in a 64×64 view.
+    let scene_c = || {
+        stack![
+            shape().width(64.0).height(64.0).fill(blue),
+            layer(shape().width(32.0).height(32.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(16_384.0, 16_384.0), green)
+                        .with_blur(Length::px(0.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    let before_c = iced_texture_cache::testing::planned_group_filter_parts();
+    let mut bounded_c = Harness::new(Size::new(64.0, 64.0));
+    let actual_c = bounded_c.frame(scene_c());
+    let planned_c = iced_texture_cache::testing::planned_group_filter_parts() - before_c;
+    assert_eq!(
+        planned_c, 1,
+        "scenario C must plan 1 tile in 64×64 viewport"
+    );
+    assert_eq!(pixel(&actual_c, 64, 16, 16), [128, 0, 128, 255]);
+    assert_eq!(pixel(&actual_c, 64, 48, 48), [0, 0, 255, 255]);
+}
+
+/// Issue #2 follow-up: multi-pass distant shadow chains (`drop-shadow` + `blur`
+/// in either order) and overlapping tiled source+shadow render accurately
+/// without empty-gap blowup or double-compositing seams.
+#[test]
+fn composition_run_distant_shadow_chains_and_overlapping_tiles_are_exact() {
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::simulate_max_texture_size(self.0);
+        }
+    }
+    let _runs = CompositionRuns::enabled();
+    let previous = iced_texture_cache::testing::simulated_max_texture_size();
+    let _restore = RestoreLimit(previous);
+
+    let green = Color::from_rgb8(0, 255, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+
+    for filters in [
+        FilterList::new([
+            Filter::DropShadow(
+                DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+            ),
+            Filter::Blur(Length::px(4.0)),
+        ]),
+        FilterList::new([
+            Filter::Blur(Length::px(4.0)),
+            Filter::DropShadow(
+                DropShadow::new(Vector::new(192.0, 192.0), green).with_blur(Length::px(0.0)),
+            ),
+        ]),
+    ] {
+        let multi = || {
+            stack![
+                shape().width(220.0).height(220.0).fill(blue),
+                layer(shape().width(8.0).height(8.0).fill(RED))
+                    .opacity(0.5)
+                    .filter(filters.clone())
+                    .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                    .backdrop(Backdrop::root()),
+            ]
+        };
+        iced_texture_cache::testing::simulate_max_texture_size(None);
+        let expected = Harness::new(Size::new(220.0, 220.0)).frame(multi());
+        iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+        let before = iced_texture_cache::testing::planned_group_filter_parts();
+        let actual = Harness::new(Size::new(220.0, 220.0)).frame(multi());
+        let planned = iced_texture_cache::testing::planned_group_filter_parts() - before;
+        assert_eq!(planned, 2, "multi-pass distant shadow must plan 2 regions");
+        assert_eq!(actual, expected, "multi-pass distant shadow pixels");
+    }
+
+    // Overlapping source + shadow under a tight texture cap: no double-compositing seam.
+    let overlap_scene = || {
+        stack![
+            shape().width(40.0).height(40.0).fill(blue),
+            layer(shape().width(16.0).height(16.0).fill(RED))
+                .opacity(0.5)
+                .filter(FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(4.0, 4.0), green).with_blur(Length::px(2.0)),
+                )]))
+                .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
+                .backdrop(Backdrop::root()),
+        ]
+    };
+    iced_texture_cache::testing::simulate_max_texture_size(None);
+    let expected_overlap = Harness::new(Size::new(40.0, 40.0)).frame(overlap_scene());
+    iced_texture_cache::testing::simulate_max_texture_size(Some(16));
+    let actual_overlap = Harness::new(Size::new(40.0, 40.0)).frame(overlap_scene());
+    assert_eq!(
+        actual_overlap, expected_overlap,
+        "overlapping tiled source+shadow must have no double-compositing seam"
+    );
+}

@@ -1077,6 +1077,116 @@ fn a_backdrop_over_a_minified_tiled_root_matches_one_texture() {
     assert_minified_backdrop_reduction_meets_the_reference(headless_tiny_skia);
 }
 
+/// Issue #2 on ordinary filtered layers (`draw_filtered_windowed` /
+/// `filtered_chunks`): disconnected drop-shadow regions stay separate, respect
+/// viewport demand, and never tile across empty transparent gaps.
+#[test]
+fn filtered_chunks_skip_empty_gap_and_offscreen_distant_shadows() {
+    struct RestoreLimit(Option<u32>);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            testing::simulate_max_texture_size(self.0);
+        }
+    }
+    let previous = testing::simulated_max_texture_size();
+    let _restore = RestoreLimit(previous);
+
+    let green = Color::from_rgb8(0, 255, 0);
+    let red = Color::from_rgb8(255, 0, 0);
+
+    let scene = |pane_side: f32, offset: f32| -> El<'static> {
+        layer(shape().width(pane_side).height(pane_side).fill(red))
+            .filter(FilterList::new([Filter::DropShadow(
+                DropShadow::new(Vector::new(offset, offset), green).with_blur(Length::px(0.0)),
+            )]))
+            .into()
+    };
+
+    // Scenario A: 8×8 pane in 32×32 viewport with (192, 192) shadow & 64-px cap.
+    let expected_a = shot_frames(
+        &mut headless_tiny_skia(),
+        scene(8.0, 192.0),
+        Size::new(32.0, 32.0),
+        1,
+    );
+    testing::simulate_max_texture_size(Some(64));
+    let before_a = testing::planned_filter_chunks();
+    let actual_a = shot_frames(
+        &mut headless_tiny_skia(),
+        scene(8.0, 192.0),
+        Size::new(32.0, 32.0),
+        1,
+    );
+    let chunks_a = testing::planned_filter_chunks() - before_a;
+    assert_eq!(chunks_a, 1, "scenario A must plan 1 chunk, got {chunks_a}");
+    assert_eq!(actual_a, expected_a);
+
+    // Scenario B: 220×220 viewport where both pane and shadow are visible.
+    testing::simulate_max_texture_size(None);
+    let expected_b = shot_frames(
+        &mut headless_tiny_skia(),
+        scene(8.0, 192.0),
+        Size::new(220.0, 220.0),
+        1,
+    );
+    testing::simulate_max_texture_size(Some(64));
+    let before_b = testing::planned_filter_chunks();
+    let actual_b = shot_frames(
+        &mut headless_tiny_skia(),
+        scene(8.0, 192.0),
+        Size::new(220.0, 220.0),
+        1,
+    );
+    let chunks_b = testing::planned_filter_chunks() - before_b;
+    assert_eq!(chunks_b, 2, "scenario B must plan 2 chunks, got {chunks_b}");
+    assert_eq!(actual_b, expected_b);
+
+    // Scenario C: extreme diagonal offset (16_384, 16_384) on 32×32 pane.
+    testing::simulate_max_texture_size(None);
+    let before_c = testing::planned_filter_chunks();
+    let actual_c = shot_frames(
+        &mut headless_tiny_skia(),
+        scene(32.0, 16_384.0),
+        Size::new(64.0, 64.0),
+        1,
+    );
+    let chunks_c = testing::planned_filter_chunks() - before_c;
+    assert_eq!(chunks_c, 1, "scenario C must plan 1 chunk, got {chunks_c}");
+    assert_eq!(
+        &actual_c[(16 * 64 + 16) * 4..(16 * 64 + 17) * 4],
+        &[255, 0, 0, 255]
+    );
+}
+
+fn assert_extreme_finite_blur_does_not_panic(make: impl Fn() -> Renderer) {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let size = Size::new(32.0, 32.0);
+    let extreme_blur = FilterList::new([Filter::Blur(Length::px(1e19))]);
+
+    // Flat layer with `blur(1e19)`.
+    let flat_root: El<'static> = layer(block(8.0, 8.0, Color::from_rgb(1.0, 0.0, 0.0)))
+        .filter(extreme_blur.clone())
+        .into();
+    let flat_pixels = shot(&mut make(), flat_root, size);
+    assert_eq!(flat_pixels.len(), 32 * 32 * 4);
+
+    // Same `blur(1e19)` child inside a `preserve-3d` parent.
+    let child_3d: El<'static> = layer(block(8.0, 8.0, Color::from_rgb(1.0, 0.0, 0.0)))
+        .filter(extreme_blur)
+        .into();
+    let root_3d: El<'static> = layer(child_3d)
+        .transform_style(TransformStyle::Preserve3d)
+        .into();
+    let pixels_3d = shot(&mut make(), root_3d, size);
+    assert_eq!(pixels_3d.len(), 32 * 32 * 4);
+}
+
+#[test]
+fn extreme_finite_blur_does_not_panic() {
+    assert_extreme_finite_blur_does_not_panic(headless_tiny_skia);
+}
+
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::*;
@@ -1167,5 +1277,11 @@ mod gpu {
             assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(headless_wgpu, false);
 
         assert_minified_backdrop_reduction_meets_the_reference(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_extreme_finite_blur_does_not_panic() {
+        assert_extreme_finite_blur_does_not_panic(headless_wgpu);
     }
 }

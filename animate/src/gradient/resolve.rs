@@ -108,7 +108,8 @@ pub struct Resolved {
     /// The positions every `f32` one here is narrowed from, in `f64`: what
     /// [`measured_from`](Self::measured_from) measures afresh.
     pub(crate) exact: Arc<Exact>,
-    /// Lazy CPU-baked linear-sRGB piecewise-linear ramp for GPU rendering.
+    /// Lazy CPU-baked piecewise-linear ramp (in this gradient's storage encoding)
+    /// for GPU rendering.
     pub(crate) baked: super::bake::BakedCache,
 }
 
@@ -204,8 +205,9 @@ impl Resolved {
         &self.segments
     }
 
-    /// CPU-baked premultiplied linear-sRGB piecewise-linear ramp for GPU rendering,
-    /// cached lazily on first call.
+    /// CPU-baked premultiplied piecewise-linear ramp (in this gradient's
+    /// [`encoding`](Self::encoding)) for GPU rendering, cached lazily on first
+    /// call.
     #[doc(hidden)]
     #[must_use]
     pub fn baked_ramp(&self) -> &Arc<super::bake::BakedRamp> {

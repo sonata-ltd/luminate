@@ -86,7 +86,7 @@ pub(crate) struct PlaneParams {
     pub(crate) window: [f32; 4],
     /// `[grid_w, grid_h, domain_x, domain_y]`
     pub(crate) per_unit: [f32; 4],
-    /// `[family_lo, family_hi, _reserved, dual_mode]`
+    /// `[family_lo, family_hi, has_explicit_owned, dual_mode]`
     pub(crate) family: [u32; 4],
     /// `[ox0, oy0, ox1, oy1]` half-open ownership in source texels
     pub(crate) owned: [f32; 4],
@@ -322,7 +322,7 @@ pub(crate) fn canonical_role_params(
         family: [
             plane.sample_family as u32,
             (plane.sample_family >> 32) as u32,
-            0,
+            u32::from(plane.sample_owned.is_some()),
             0,
         ],
         owned: read.owned,
@@ -377,6 +377,7 @@ pub(crate) fn semantic_role_read(
     let mut semantic = role.clone();
     if semantic.shape.is_some() {
         semantic.window = None;
+        semantic.mip_window = None;
         semantic.sample_grid = None;
         semantic.sample_owned = None;
         semantic.sample_only = false;
@@ -831,6 +832,9 @@ fn family_is_multipart(shaded: &Shaded, plane_idx: usize) -> bool {
     let Some((_, params)) = shaded.get(plane_idx).and_then(Option::as_ref) else {
         return false;
     };
+    if params.family[2] != 0 {
+        return true;
+    }
     let fam = params.family();
     if fam == 0 {
         return false;

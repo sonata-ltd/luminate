@@ -5,9 +5,9 @@
 //! footprint-filtered colour of each destination pixel, the painted shape's
 //! coverage, dithering and quantisation. The software backend runs it per
 //! pixel into a retained image. The GPU bakes each resolved gradient on the
-//! CPU into premultiplied linear-sRGB piecewise-linear segments and draws it
-//! with one static shader (`shader/gradient.wgsl`) inside iced's active
-//! render pass using hardware premultiplied alpha blending.
+//! CPU into premultiplied piecewise-linear segments in the renderer's storage
+//! encoding and draws it with one static shader (`shader/gradient.wgsl`) inside
+//! iced's active render pass using hardware premultiplied alpha blending.
 
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -39,11 +39,11 @@ use crate::values::{Length, LengthPercentage};
 /// The shorter list is padded with identity functions matching the longer
 /// one. Pairs at the same position blend function by function while they
 /// share a name or a primitive (keeping their percentages, and whole turns
-/// of a rotation); a pair of matrices (`matrix`, `matrix3d`,
-/// `perspective`, or `rotate3d` about two axes) blends by decomposition and
-/// matching goes on; from the first pair that does not match, the rest of
-/// each list is multiplied into one matrix, resolved against the reference
-/// box, and the two blend by decomposition — 2D (Transforms 1 §11.2) when
+/// of a rotation); a matching pair of `matrix()`, `matrix3d()`, or
+/// `perspective()` functions (or `rotate3d` about two axes) blends by
+/// decomposition and matching goes on; from the first pair that does not
+/// match, the rest of each list is multiplied into one matrix, resolved
+/// against the reference box, and the two blend by decomposition — 2D (Transforms 1 §11.2) when
 /// both are 2D matrices, 3D (Transforms 2 §13) otherwise — into one
 /// `matrix()` or `matrix3d()`. When any matrix to be decomposed has no
 /// inverse the whole animation is discrete, as §9 requires: the first list
@@ -769,5 +769,83 @@ mod tests {
             half.to_matrix(BOX),
             Matrix3d::with_rotation_y(Degrees(180.0))
         ));
+    }
+
+    /// Issue #10: `perspective()` and `matrix()` do not share a primitive, so
+    /// the whole remainder must multiply into matrices rather than pairing the
+    /// trailing `rotate(0deg)` with `rotate(360deg)` (which would flip 180°).
+    #[test]
+    fn perspective_and_matrix_mismatch_blends_remainder_upright() {
+        let from = TransformList::new().perspective(400.0).rotate(Degrees(0.0));
+        let to = TransformList::new()
+            .matrix(Affine::IDENTITY)
+            .rotate(Degrees(360.0));
+        let half = from.interpolate_at(&to, 0.5, BOX);
+        assert_eq!(
+            half.len(),
+            1,
+            "mismatched perspective/matrix must collapse the remainder into one matrix: {half:?}"
+        );
+        let matrix = half.to_matrix(BOX);
+        let expected = from
+            .to_matrix(BOX)
+            .decompose()
+            .unwrap()
+            .interpolate(to.to_matrix(BOX).decompose().unwrap(), 0.5)
+            .recompose();
+        assert!(
+            close3(matrix, expected),
+            "matrix = {matrix:?}, expected = {expected:?}"
+        );
+        // Must remain upright (0° rotation), not upside-down (180°).
+        let x_axis = matrix.map_point([1.0, 0.0, 0.0]);
+        let y_axis = matrix.map_point([0.0, 1.0, 0.0]);
+        assert!(
+            (x_axis[0] / x_axis[3] - 1.0).abs() < 1e-4 && (x_axis[1] / x_axis[3]).abs() < 1e-4,
+            "x_axis = {x_axis:?}"
+        );
+        assert!(
+            (y_axis[0] / y_axis[3]).abs() < 1e-4 && (y_axis[1] / y_axis[3] - 1.0).abs() < 1e-4,
+            "y_axis = {y_axis:?}"
+        );
+    }
+
+    /// Round 3 Issue #16: `matrix()` and `matrix3d()` do not share a primitive
+    /// type (CSS Transforms 1 §10 / 2 §14), so `matrix(I) rotate(0deg)` ->
+    /// `matrix3d(I) rotate(360deg)` must fall back to matrix interpolation for
+    /// the whole remainder and stay upright (identity) at `t = 0.5`, NOT flip
+    /// 180° by pairing the trailing rotations.
+    #[test]
+    fn matrix_and_matrix3d_mismatch_blends_remainder_upright() {
+        let m2d = TransformList::new()
+            .matrix(Affine::IDENTITY)
+            .rotate(Degrees(0.0));
+        let m3d = TransformList::new()
+            .matrix_3d(Matrix3d::IDENTITY)
+            .rotate(Degrees(360.0));
+
+        for (from, to) in [(&m2d, &m3d), (&m3d, &m2d)] {
+            let half = from.interpolate_at(to, 0.5, BOX);
+            assert_eq!(
+                half.len(),
+                1,
+                "mismatched matrix/matrix3d must collapse the remainder into one matrix: {half:?}"
+            );
+            let matrix = half.to_matrix(BOX);
+            assert!(
+                close3(matrix, Matrix3d::IDENTITY),
+                "expected identity (upright), not 180° flip: {matrix:?}"
+            );
+            let x_axis = matrix.map_point([1.0, 0.0, 0.0]);
+            let y_axis = matrix.map_point([0.0, 1.0, 0.0]);
+            assert!(
+                (x_axis[0] / x_axis[3] - 1.0).abs() < 1e-4 && (x_axis[1] / x_axis[3]).abs() < 1e-4,
+                "x_axis = {x_axis:?}"
+            );
+            assert!(
+                (y_axis[0] / y_axis[3]).abs() < 1e-4 && (y_axis[1] / y_axis[3] - 1.0).abs() < 1e-4,
+                "y_axis = {y_axis:?}"
+            );
+        }
     }
 }

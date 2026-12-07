@@ -207,6 +207,37 @@ pub(crate) fn plan_color(
         now = to;
         converted = Some(pairs);
     }
+    finish_color_plan(space, now, converted, color)
+}
+
+/// Plans a retarget from an authored colour that has settled at rest,
+/// re-seating the leaves in the pair's space directly from `settled` so no
+/// stale [`LeafSpace`] or cross-space round-trip drift carries over.
+pub(crate) fn plan_settled_color(
+    settled: &StopColor,
+    color: &StopColor,
+    colors: ColorAnimation,
+) -> Option<ColorPlan> {
+    let space = leaf_space(colors, settled.is_legacy(), color.is_legacy());
+    let (c, alpha) = components(settled, space.space);
+    let now = premultiply(
+        space.space,
+        c.map(|v| v.unwrap_or(0.0)),
+        alpha.unwrap_or(0.0),
+    );
+    if !now.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let converted = Some(now.map(|position| (position, 0.0)));
+    finish_color_plan(space, now, converted, color)
+}
+
+fn finish_color_plan(
+    space: LeafSpace,
+    mut now: [f32; 4],
+    converted: Option<[(f32, f32); 4]>,
+    color: &StopColor,
+) -> Option<ColorPlan> {
     let (current, current_alpha) = unpremultiply(space.space, now);
     let (target, alpha) = components(color, space.space);
     let alpha = alpha.unwrap_or(current_alpha);
@@ -302,28 +333,9 @@ pub(crate) fn instant(clock: u64, after: Option<Duration>) -> Option<u64> {
     after.map(|after| clock.saturating_add(u64::try_from(after.as_nanos()).unwrap_or(u64::MAX)))
 }
 
-/// The first progress at which `easing` reaches 0.5: a scan, then
-/// bisection, once.
+/// The first progress at which `easing` reaches 0.5.
 fn first_half(easing: &TimingFunction) -> f32 {
-    const STEPS: u32 = 4096;
-    let mut previous = 0.0;
-    for step in 0..=STEPS {
-        let p = step as f32 / STEPS as f32;
-        if easing.value(p, false) >= 0.5 {
-            let (mut low, mut high) = (previous, p);
-            for _ in 0..32 {
-                let mid = f32::midpoint(low, high);
-                if easing.value(mid, false) >= 0.5 {
-                    high = mid;
-                } else {
-                    low = mid;
-                }
-            }
-            return high;
-        }
-        previous = p;
-    }
-    1.0
+    easing.first_crossing(0.5)
 }
 
 /// A leaf: an index into the state's tracks.
@@ -423,6 +435,34 @@ impl Leaves<'_> {
             self.tracks.push(Some(track));
             self.ordinals.push(Some(ordinal));
             leaf
+        }
+    }
+
+    /// Creates an independent copy of `leaf` preserving its live solver state,
+    /// delay, and cycle progress.
+    pub(crate) fn fork(&mut self, leaf: Leaf) -> Leaf {
+        *self.salt += 1;
+        let ordinal = *self.salt;
+        let key = TrackKey::Leaf {
+            parent: self.key,
+            group: self.group,
+            ordinal,
+        };
+        let track = Arc::new(self.track(leaf).fork(self.build));
+        if let Some(tier) = self.tier {
+            track.mark_tier(tier);
+        }
+        let _ = self.map.insert(key, Arc::clone(&track));
+        self.mutated = true;
+        if let Some(slot) = self.free.pop() {
+            self.tracks[slot as usize] = Some(track);
+            self.ordinals[slot as usize] = Some(ordinal);
+            slot
+        } else {
+            let slot = Leaf::try_from(self.tracks.len()).expect("fewer than 2³² leaves");
+            self.tracks.push(Some(track));
+            self.ordinals.push(Some(ordinal));
+            slot
         }
     }
 

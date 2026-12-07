@@ -21,6 +21,8 @@ pub(crate) struct Settings {
     pub(crate) force_tiles: bool,
     /// `testing::simulate_max_texture_size` (`None`: the backend's own).
     pub(crate) max_texture_size: Option<u32>,
+    /// `testing::simulate_max_snapshot_bytes` (`None`: [`crate::node::MAX_SNAPSHOT_BYTES`]).
+    pub(crate) max_snapshot_bytes: Option<u64>,
     /// `testing::simulate_transfer_texture_size` (`None`: the receiver's
     /// ordinary texture limit).
     pub(crate) transfer_texture_size: Option<u32>,
@@ -66,6 +68,7 @@ impl Settings {
         legacy_frame_format: false,
         force_tiles: false,
         max_texture_size: None,
+        max_snapshot_bytes: None,
         transfer_texture_size: None,
         cull_members: true,
         log_received_regions: false,
@@ -294,9 +297,13 @@ pub(crate) struct Local {
     pub(crate) named_gpu_backdrop_builds: Cell<u64>,
     pub(crate) named_gpu_filter_runs: Cell<u64>,
     pub(crate) named_gpu_filter_stores: Cell<u64>,
+    /// Bounded post-C filter parts planned across visible disconnected regions.
+    pub(crate) planned_group_filter_parts: Cell<u64>,
     /// Bounded post-C filter parts whose finite C input was wider than the
     /// backend texture limit and therefore used the streamed executor.
     pub(crate) streamed_group_filter_parts: Cell<u64>,
+    /// Windowed filter chunks planned across visible disconnected regions.
+    pub(crate) planned_filter_chunks: Cell<u64>,
     pub(crate) streamed_filter_chunks: Cell<u64>,
     /// Bounded source windows exported for ordinary streamed filters. A
     /// permanent public GPU fixture uses this to distinguish one working
@@ -358,6 +365,12 @@ pub(crate) struct Local {
     /// Retained member subtrees actually traversed while snapshot parts are
     /// recorded. D24 compares this with the full member×part product.
     pub(crate) snapshot_member_draws: Cell<u64>,
+    /// Cumulative RGBA8 bytes allocated for temporary/cached textures during
+    /// snapshot mip reduction on this thread.
+    pub(crate) snapshot_mip_alloc_bytes: Cell<u64>,
+    /// Largest single RGBA8 texture allocation made during snapshot mip
+    /// reduction on this thread.
+    pub(crate) snapshot_mip_peak_bytes: Cell<u64>,
     /// Clips allocated to be carried (`clip.rs`).
     pub(crate) clip_allocations: Cell<u64>,
     /// Software rasters refused by the software texture limit
@@ -397,7 +410,9 @@ impl Local {
             named_gpu_backdrop_builds: Cell::new(0),
             named_gpu_filter_runs: Cell::new(0),
             named_gpu_filter_stores: Cell::new(0),
+            planned_group_filter_parts: Cell::new(0),
             streamed_group_filter_parts: Cell::new(0),
+            planned_filter_chunks: Cell::new(0),
             streamed_filter_chunks: Cell::new(0),
             streamed_filter_windows: Cell::new(0),
             streamed_gpu_filter_parts: Cell::new(0),
@@ -425,6 +440,8 @@ impl Local {
             transport_imports: Cell::new(0),
             transport_exports: Cell::new(0),
             snapshot_member_draws: Cell::new(0),
+            snapshot_mip_alloc_bytes: Cell::new(0),
+            snapshot_mip_peak_bytes: Cell::new(0),
             clip_allocations: Cell::new(0),
             oversized_rasters: Cell::new(0),
             #[cfg(feature = "wgpu")]

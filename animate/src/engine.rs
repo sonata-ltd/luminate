@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1127,16 +1127,15 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut status = TickStatus::default();
-        let mut settled_parents: Vec<MotionKey> = Vec::new();
+        let mut settled_parents: HashSet<MotionKey> = HashSet::new();
 
         for (&track_key, track) in tracks.iter() {
             let step = track.tick(dt);
             status.animating |= step.animating;
             if step.settled
                 && let TrackKey::Leaf { parent, .. } = track_key
-                && !settled_parents.contains(&parent)
             {
-                settled_parents.push(parent);
+                let _ = settled_parents.insert(parent);
             }
             if step.changed {
                 let layout = track.tier() == Some(Tier::Layout);
@@ -1174,7 +1173,9 @@ impl Motion {
     }
 
     /// The status for a frame that advanced nothing: whether tracks are still
-    /// waiting for frames, never a stale layout.
+    /// waiting for frames, and whether any layout-tier track already published
+    /// a new value out-of-tick (e.g. a zero-delay `STEP_START` or reversed
+    /// spring).
     fn pending_status(&self) -> TickStatus {
         let tracks = self
             .0
@@ -1182,10 +1183,17 @@ impl Motion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        TickStatus {
-            animating: tracks.values().any(|track| !track.is_settled()),
-            layout_invalid: false,
+        let mut status = TickStatus::default();
+        for track in tracks.values() {
+            status.animating |= !track.is_settled();
+            if track.tier() == Some(Tier::Layout) && track.take_dirty() {
+                status.layout_invalid = true;
+                if track.is_forever() {
+                    track.warn_forever_layout();
+                }
+            }
         }
+        status
     }
 
     /// Records that a `view()` build has finished.
@@ -3692,6 +3700,404 @@ mod tests {
             h_gap.get() < 50.0,
             "a 500ms gap must not jump a smooth spring near its target: {}",
             h_gap.get()
+        );
+    }
+
+    /// Issue #13(a): `STEP_START` must publish its jumped initial value on the
+    /// very first redraw (including after a `dt = 0` idle wakeup tick), while
+    /// delayed and reversed step curves respect their CSS boundaries.
+    #[test]
+    fn step_start_is_observable_immediately_on_first_redraw() {
+        use crate::Repeat;
+        use crate::timing::TimingFunction;
+
+        let m = Motion::new();
+        let start = Instant::now();
+
+        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let played = m.play(key!(), &step_start, 0.0_f32, 100.0);
+        assert_eq!(
+            played.get(),
+            100.0,
+            "play with STEP_START must display 100.0 immediately"
+        );
+
+        // `Motion::to` with zero-delay STEP_START must also publish 100.0 immediately.
+        let k_to = key!();
+        let _ = m.to(k_to, &step_start, 0.0_f32);
+        let retargeted = m.to(k_to, &step_start, 100.0_f32);
+        assert_eq!(
+            retargeted.get(),
+            100.0,
+            "retarget with STEP_START must display 100.0 immediately"
+        );
+
+        // Delayed STEP_START must stay at `from` until delay elapses.
+        let delayed_curve = step_start.clone().delayed(Duration::from_millis(200));
+        let delayed = m.play(key!(), &delayed_curve, 0.0_f32, 100.0);
+        assert_eq!(delayed.get(), 0.0, "delayed STEP_START holds `from`");
+
+        // Reversed STEP_START acts like STEP_END: starts at 100.0 and holds until end.
+        let rev_start = m.play(
+            key!(),
+            step_start.repeat(Repeat::ONCE.reverse()),
+            0.0_f32,
+            100.0,
+        );
+        assert_eq!(rev_start.get(), 100.0);
+
+        // Reversed STEP_END acts like STEP_START: jumps to 0.0 immediately.
+        let rev_end = m.play(
+            key!(),
+            Curve::timing(TimingFunction::STEP_END, Duration::from_secs(1))
+                .repeat(Repeat::ONCE.reverse()),
+            0.0_f32,
+            100.0,
+        );
+        assert_eq!(rev_end.get(), 0.0);
+
+        // Tick from idle (`dt = 0.0`): first redraw still observes 100.0.
+        let status = m.tick(start);
+        assert!(status.animating);
+        assert_eq!(played.get(), 100.0);
+        assert_eq!(retargeted.get(), 100.0);
+        assert_eq!(delayed.get(), 0.0);
+        assert_eq!(rev_start.get(), 100.0);
+        assert_eq!(rev_end.get(), 0.0);
+
+        // Advance in 50ms frames (within `MAX_FRAME`): still inside the 200ms delay at 150ms.
+        let _ = m.tick(start + Duration::from_millis(50));
+        let _ = m.tick(start + Duration::from_millis(100));
+        let _ = m.tick(start + Duration::from_millis(150));
+        assert_eq!(delayed.get(), 0.0);
+
+        // Once past the 200ms delay, delayed STEP_START jumps to 100.0.
+        let _ = m.tick(start + Duration::from_millis(200));
+        let _ = m.tick(start + Duration::from_millis(216));
+        assert_eq!(delayed.get(), 100.0);
+    }
+
+    /// Issue #13(b): a discrete `FilterList` transition timed by a 1-second
+    /// `PiecewiseLinear` with a narrow spike crossing 0.5 at 100ms must switch
+    /// at 100ms, not miss the spike and delay until 950ms.
+    #[test]
+    fn discrete_filter_timeline_catches_narrow_piecewise_linear_spike() {
+        use std::sync::Arc;
+
+        use crate::Easing;
+        use crate::filter::{FilterAnimation, FilterList};
+        use crate::structured::Discrete;
+        use crate::timing::TimingFunction;
+        use crate::values::Length;
+
+        let motion = Motion::new();
+        let filter_key = key!();
+        let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
+        let spike = TimingFunction::PiecewiseLinear(Arc::from([
+            (0.0, 0.0),
+            (0.0999, 0.0),
+            (0.1000, 0.8),
+            (0.1001, 0.0),
+            (0.95, 1.0),
+            (1.0, 1.0),
+        ]));
+        let options = FilterAnimation {
+            discrete: Discrete::Timeline {
+                duration: Duration::from_secs(1),
+                easing: spike,
+            },
+            ..FilterAnimation::default()
+        };
+
+        let from = FilterList::default().blur(Length::px(4.0));
+        let to = FilterList::default().grayscale(1.0);
+        let _ = motion.to_with(filter_key, &curve, from.clone(), options.clone());
+        let handle = motion.to_with(filter_key, &curve, to.clone(), options);
+
+        let mut now = Instant::now();
+        let _ = motion.tick(now); // establish clock (dt = 0)
+        assert_eq!(
+            handle.get(),
+            from,
+            "before spike, filter must still show `from`"
+        );
+
+        // Advance in 25ms frames (< MAX_FRAME) to 75ms: still `from`.
+        for _ in 0..3 {
+            now += Duration::from_millis(25);
+            let _ = motion.tick(now);
+        }
+        assert_eq!(
+            handle.get(),
+            from,
+            "at 75ms, before 100ms spike, must still show `from`"
+        );
+
+        // One more 25ms frame reaches 100ms: must switch to `to` now (NOT at 950ms).
+        now += Duration::from_millis(25);
+        let _ = motion.tick(now);
+        assert_eq!(
+            handle.get(),
+            to,
+            "at 100ms, narrow PiecewiseLinear spike must switch discrete filter to `to`"
+        );
+    }
+
+    /// Issue #14: settling 1,000+ simultaneous structured `LengthPercentage`
+    /// animations prunes every parent in linear time without quadratic scans.
+    #[test]
+    fn settling_many_structured_animations_prunes_cleanly() {
+        use crate::values::LengthPercentage;
+        use crate::{Easing, MotionKey};
+
+        const COUNT: usize = 1_200;
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let curve = Curve::ease(Easing::Linear, Duration::from_millis(48));
+
+        let mut handles = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let k = MotionKey::unique();
+            let complex = LengthPercentage::min([
+                LengthPercentage::px(i as f32),
+                LengthPercentage::fraction(0.5),
+            ]);
+            let simple = LengthPercentage::px((i as f32) + 10.0);
+            let _ = m.to(k, &curve, complex);
+            handles.push((m.to(k, &curve, simple.clone()), simple));
+        }
+
+        let frames = clock.run_until_settled();
+        assert!(frames > 0);
+        for (handle, expected) in &handles {
+            assert_eq!(handle.get(), *expected);
+        }
+        // Every retired `min(...)` branch was pruned down to the single simple leaf.
+        let tracks = m.0.tracks.lock().unwrap();
+        // Each structured key keeps 1 anchor track + 2 scalar leaves (px, %).
+        assert_eq!(tracks.len(), COUNT * 3);
+    }
+
+    /// Round 3 Issue #13: a `STEP_START` layout change immediately publishes
+    /// its jumped value outside `Track::advance`, and must still report
+    /// `layout_invalid: true` whether ticked from idle (`dt == 0`) or directly
+    /// with `dt > 0`, for both scalar and structured (`LengthPercentage`)
+    /// layout tracks.
+    #[test]
+    fn step_start_layout_change_invalidates_scalar_and_structured_tracks() {
+        use crate::timing::TimingFunction;
+        use crate::values::LengthPercentage;
+
+        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+
+        // 1. Scalar layout track from idle (`dt == 0`) and while moving (`dt > 0`).
+        let m = Motion::new();
+        let k = key!();
+        let h = m.to(k, &step_start, 0.0_f32);
+        h.mark_tier(Tier::Layout);
+        let h = m.to(k, &step_start, 100.0_f32);
+        assert_eq!(h.get(), 100.0);
+
+        let t0 = Instant::now();
+        let s0 = m.tick(t0);
+        assert!(s0.animating);
+        assert!(
+            s0.layout_invalid,
+            "STEP_START scalar layout jump must invalidate layout on dt == 0 tick"
+        );
+
+        let s1 = m.tick(t0 + Duration::from_millis(16));
+        assert!(s1.animating);
+        assert!(!s1.layout_invalid, "holding 100.0 must not relayout again");
+
+        // Now engine is already moving (`dt > 0` path): retarget again.
+        let h = m.to(k, &step_start, 200.0_f32);
+        assert_eq!(h.get(), 200.0);
+        let s2 = m.tick(t0 + Duration::from_millis(32));
+        assert!(s2.animating);
+        assert!(
+            s2.layout_invalid,
+            "STEP_START scalar layout jump must invalidate layout on dt > 0 tick"
+        );
+
+        // 2. Structured `LengthPercentage` layout track (simple and expression).
+        let m = Motion::new();
+        let k = key!();
+        let h = m.to(k, &step_start, LengthPercentage::px(0.0));
+        h.mark_tier(Tier::Layout);
+        let h = m.to(k, &step_start, LengthPercentage::px(100.0));
+        assert_eq!(h.get(), LengthPercentage::px(100.0));
+
+        let t0 = Instant::now();
+        let s0 = m.tick(t0);
+        assert!(s0.animating);
+        assert!(
+            s0.layout_invalid,
+            "STEP_START structured layout jump must invalidate layout on dt == 0 tick"
+        );
+
+        let s1 = m.tick(t0 + Duration::from_millis(16));
+        assert!(!s1.layout_invalid);
+
+        // Expression retarget while moving (`dt > 0`).
+        let expr =
+            LengthPercentage::min([LengthPercentage::px(100.0), LengthPercentage::fraction(0.5)]);
+        let h = m.to(k, &step_start, expr.clone());
+        assert_eq!(h.get(), expr);
+        let s2 = m.tick(t0 + Duration::from_millis(32));
+        assert!(s2.animating);
+        assert!(
+            s2.layout_invalid,
+            "STEP_START structured expression jump must invalidate layout on dt > 0 tick"
+        );
+    }
+
+    /// Round 3 Issue #14: a zero-delay reversed spring retargeted through
+    /// `Motion::to` must immediately publish its reversed starting endpoint,
+    /// matching `Motion::play`, and trigger layout invalidation when on
+    /// `Tier::Layout`; a delayed reversed spring must hold its prior pose
+    /// until the delay elapses.
+    #[test]
+    fn reversed_spring_through_to_matches_play_and_respects_delay() {
+        use crate::Repeat;
+
+        let base = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)));
+
+        for repeat in [Repeat::ONCE.reverse(), Repeat::times(2).alternate_reverse()] {
+            let curve = base.clone().repeat(repeat);
+            let m_to = Motion::new();
+            let m_play = Motion::new();
+            let k = key!();
+
+            let _ = m_to.to(k, &curve, 0.0_f32);
+            let v_to = m_to.to(k, &curve, 100.0_f32);
+            v_to.mark_tier(Tier::Layout);
+
+            let v_play = m_play.play(k, &curve, 0.0_f32, 100.0_f32);
+            v_play.mark_tier(Tier::Layout);
+
+            assert_eq!(
+                v_to.get(),
+                100.0,
+                "zero-delay reversed spring via `to` must publish 100.0 immediately ({repeat:?})"
+            );
+            assert_eq!(v_to.get(), v_play.get());
+
+            let start = Instant::now();
+            let st_to = m_to.tick(start);
+            let st_play = m_play.tick(start);
+            assert!(st_to.animating);
+            assert!(
+                st_to.layout_invalid,
+                "reversed spring jump on Layout tier must invalidate layout"
+            );
+            assert!(st_play.layout_invalid);
+            assert_eq!(v_to.get(), v_play.get());
+
+            for frame in 1..=200_u64 {
+                let at = start + Duration::from_millis(16 * frame);
+                let s1 = m_to.tick(at);
+                let s2 = m_play.tick(at);
+                assert_eq!(
+                    v_to.get(),
+                    v_play.get(),
+                    "frame {frame} ({repeat:?}): to={} vs play={}",
+                    v_to.get(),
+                    v_play.get()
+                );
+                assert_eq!(s1.animating, s2.animating);
+                if !s1.animating {
+                    break;
+                }
+            }
+            assert!(!v_to.is_animating());
+            let expected_rest = if repeat.rests_at_start() { 0.0 } else { 100.0 };
+            assert_eq!(v_to.get(), expected_rest);
+            assert_eq!(v_play.get(), expected_rest);
+        }
+
+        // Delayed reversed spring via `Motion::to`: holds 0.0 during delay,
+        // does not invalidate layout early, then runs from 100.0 toward 0.0.
+        let delayed_curve = base
+            .delayed(Duration::from_millis(200))
+            .repeat(Repeat::ONCE.reverse());
+        let m = Motion::new();
+        let k = key!();
+        let _ = m.to(k, &delayed_curve, 0.0_f32);
+        let v = m.to(k, &delayed_curve, 100.0_f32);
+        v.mark_tier(Tier::Layout);
+        assert_eq!(v.get(), 0.0, "delayed reversed spring must hold prior pose");
+
+        let start = Instant::now();
+        let s0 = m.tick(start);
+        assert!(s0.animating);
+        assert!(!s0.layout_invalid, "holding during delay must not relayout");
+
+        for step in 1..=3_u64 {
+            let s = m.tick(start + Duration::from_millis(50 * step));
+            assert!(s.animating);
+            assert!(!s.layout_invalid);
+            assert_eq!(v.get(), 0.0);
+        }
+
+        // Past 200ms delay: jumps to the reversed spring trajectory from 100.0 -> 0.0.
+        let _ = m.tick(start + Duration::from_millis(200));
+        let s_after = m.tick(start + Duration::from_millis(216));
+        assert!(s_after.layout_invalid || v.get() > 80.0);
+        assert!(
+            v.get() > 80.0 && v.get() <= 100.0,
+            "after delay, reversed spring starts near 100.0: {}",
+            v.get()
+        );
+    }
+
+    /// Round 3 Issue #15: a discrete `FilterList` transition timed by a cubic
+    /// Bézier with an early spike above 0.5 narrower than 1/4096 must switch
+    /// at the early crossing, not miss it and wait for the later crossing.
+    #[test]
+    fn discrete_filter_timeline_catches_narrow_early_cubic_bezier_crossing() {
+        use crate::Easing;
+        use crate::filter::{FilterAnimation, FilterList};
+        use crate::structured::Discrete;
+        use crate::timing::TimingFunction;
+        use crate::values::Length;
+
+        let motion = Motion::new();
+        let filter_key = key!();
+        let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
+        // Peaks briefly above 0.5 strictly inside (0, 1/4096) so a 4096-step
+        // uniform grid misses it and would delay the switch until near 1.0.
+        let early_spike = TimingFunction::CubicBezier(0.0, 140.0, 1.0, -20_000.0);
+        let crossing = early_spike.first_crossing(0.5);
+        assert!(
+            crossing > 0.0 && crossing < 1.0 / 4096.0,
+            "early spike crossing should be in (0, 1/4096), got {crossing}"
+        );
+
+        let options = FilterAnimation {
+            discrete: Discrete::Timeline {
+                duration: Duration::from_secs(1),
+                easing: early_spike,
+            },
+            ..FilterAnimation::default()
+        };
+
+        let from = FilterList::default().blur(Length::px(4.0));
+        let to = FilterList::default().grayscale(1.0);
+        let _ = motion.to_with(filter_key, &curve, from.clone(), options.clone());
+        let handle = motion.to_with(filter_key, &curve, to.clone(), options);
+
+        let mut now = Instant::now();
+        let _ = motion.tick(now); // establish clock (dt = 0)
+        assert_eq!(handle.get(), from);
+
+        // Advance to 50ms (well past the early crossing, far before ~730ms).
+        now += Duration::from_millis(50);
+        let _ = motion.tick(now);
+        assert_eq!(
+            handle.get(),
+            to,
+            "narrow early cubic-bezier crossing must switch discrete filter by 50ms"
         );
     }
 }

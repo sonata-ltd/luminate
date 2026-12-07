@@ -30,9 +30,8 @@ use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
-use iced::widget::space;
-use iced::widget::{container, scrollable};
-use iced::{Color, Degrees, Event, Padding, Rectangle, Size, mouse, window};
+use iced::widget::{button, container, scrollable, slider, space};
+use iced::{Color, Degrees, Event, Padding, Point, Rectangle, Size, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{clip_allocations, headless_tiny_skia};
@@ -650,5 +649,328 @@ mod gpu {
                 case.name
             );
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn rounded_gpu_genie_rejects_clicks_in_clipped_corners_flat_and_3d() {
+        use iced_texture_cache::{Genie, GenieShape};
+
+        let far_px = Genie::new(0.5, GenieShape::default()).far_edge() * 200.0;
+        let far_y = (far_px - 12.0).floor();
+        for in_3d in [false, true] {
+            let (shot, clicks) = run_rounded_genie_click_scene(
+                headless_wgpu(),
+                in_3d,
+                &[
+                    Point::new(2.5, 2.5),
+                    Point::new(12.5, 40.5),
+                    Point::new(12.5, far_y + 0.5),
+                ],
+            );
+            let pixel = |x: usize, y: usize| {
+                let i = (y * 200 + x) * 4;
+                [shot[i], shot[i + 1], shot[i + 2]]
+            };
+            assert_eq!(pixel(2, 2), [255, 255, 255], "in_3d={in_3d}");
+            let neck = pixel(12, 40);
+            assert!(neck[0] > 200 && neck[1] < 50 && neck[2] < 50, "{neck:?}");
+            let near_far = pixel(12, far_y as usize);
+            assert!(
+                near_far[0] > 200 && near_far[1] < 50 && near_far[2] < 50,
+                "{near_far:?}"
+            );
+            assert_eq!(clicks, [false, true, true], "in_3d={in_3d}");
+        }
+    }
+}
+
+#[test]
+fn flat_rounded_layer_rejects_clicks_and_hover_in_clipped_corners() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Msg {
+        Pressed,
+    }
+
+    let size = Size::new(40.0, 40.0);
+    let mut renderer = headless_tiny_skia();
+    let now = Instant::now() + Duration::from_millis(16);
+
+    let root: iced_texture_cache::Element<'static, Msg> = layer(
+        button(space())
+            .width(40.0)
+            .height(40.0)
+            .style(|_, _| button::Style {
+                background: Some(Color::from_rgb8(220, 20, 20).into()),
+                ..button::Style::default()
+            })
+            .on_press(Msg::Pressed),
+    )
+    .border_radius(20.0)
+    .into();
+
+    let mut ui: UserInterface<'_, Msg, iced::Theme, Renderer> =
+        UserInterface::build(root, size, user_interface::Cache::default(), &mut renderer);
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(now))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut Vec::new(),
+    );
+    renderer.reset(Rectangle::with_size(size));
+    ui.draw(
+        &mut renderer,
+        &iced::Theme::Light,
+        &renderer::Style {
+            text_color: Color::BLACK,
+        },
+        mouse::Cursor::Unavailable,
+    );
+    let shot = renderer.screenshot(Size::new(40, 40), 1.0, Color::WHITE);
+    let pixel = |x: usize, y: usize| {
+        let i = (y * 40 + x) * 4;
+        [shot[i], shot[i + 1], shot[i + 2]]
+    };
+    assert_eq!(pixel(2, 2), [255, 255, 255]);
+    let centre = pixel(20, 20);
+    assert!(
+        centre[0] > 200 && centre[1] < 50 && centre[2] < 50,
+        "{centre:?}"
+    );
+
+    // 2. Hover at (2, 2) is rejected; hover at (20, 20) hits the button.
+    let corner = Point::new(2.0, 2.0);
+    let middle = Point::new(20.0, 20.0);
+    let hover = |ui: &mut UserInterface<'_, Msg, iced::Theme, Renderer>,
+                 renderer: &mut Renderer,
+                 point: Point| {
+        let mut msgs = Vec::new();
+        let (state, _) = ui.update(
+            &[Event::Mouse(mouse::Event::CursorMoved { position: point })],
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut msgs,
+        );
+        match state {
+            user_interface::State::Updated {
+                mouse_interaction, ..
+            } => mouse_interaction,
+            user_interface::State::Outdated => panic!("expected updated UI state"),
+        }
+    };
+    assert_eq!(
+        hover(&mut ui, &mut renderer, corner),
+        mouse::Interaction::None
+    );
+    assert_eq!(
+        hover(&mut ui, &mut renderer, middle),
+        mouse::Interaction::Pointer
+    );
+
+    // 3. Clicking at (2, 2) does NOT publish Pressed; clicking at (20, 20) DOES.
+    let click = |ui: &mut UserInterface<'_, Msg, iced::Theme, Renderer>,
+                 renderer: &mut Renderer,
+                 point: Point| {
+        let mut msgs = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut msgs,
+        );
+        msgs
+    };
+    assert_eq!(
+        click(&mut ui, &mut renderer, corner),
+        Vec::<Msg>::new(),
+        "clicking inside a clipped corner must not publish Pressed"
+    );
+    assert_eq!(click(&mut ui, &mut renderer, middle), vec![Msg::Pressed]);
+}
+
+#[test]
+fn flat_rounded_layer_preserves_active_drag_capture_through_clipped_corners() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Msg {
+        Dragged(f32),
+    }
+
+    let size = Size::new(40.0, 40.0);
+    let corner = Point::new(2.0, 2.0);
+    let middle = Point::new(20.0, 20.0);
+    let mut renderer = headless_tiny_skia();
+    let mut drag_ui: UserInterface<'_, Msg, iced::Theme, Renderer> = UserInterface::build(
+        layer(
+            slider(0.0..=100.0, 50.0, Msg::Dragged)
+                .width(40.0)
+                .height(40.0),
+        )
+        .border_radius(20.0),
+        size,
+        user_interface::Cache::default(),
+        &mut renderer,
+    );
+
+    // Press outside the rounded corner is rejected.
+    let mut drag_messages = Vec::new();
+    let _ = drag_ui.update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: corner }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(corner),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut drag_messages,
+    );
+    assert!(
+        drag_messages.is_empty(),
+        "pressing a slider in a clipped corner must be rejected, got {drag_messages:?}"
+    );
+
+    // Press inside at (20, 20), then drag into the clipped corner (2, 2).
+    let _ = drag_ui.update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: middle }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(middle),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut drag_messages,
+    );
+    drag_messages.clear();
+    let _ = drag_ui.update(
+        &[Event::Mouse(mouse::Event::CursorMoved { position: corner })],
+        mouse::Cursor::Available(corner),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut drag_messages,
+    );
+    assert!(
+        drag_messages
+            .iter()
+            .any(|msg| matches!(msg, Msg::Dragged(v) if *v < 20.0)),
+        "dragging from inside the rounded shape out into a clipped corner must stay captured, got {drag_messages:?}"
+    );
+    let _ = drag_ui.update(
+        &[Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        ))],
+        mouse::Cursor::Available(corner),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut drag_messages,
+    );
+}
+
+fn run_rounded_genie_click_scene(
+    mut renderer: Renderer,
+    in_3d: bool,
+    probes: &[Point],
+) -> (Vec<u8>, Vec<bool>) {
+    use iced_texture_cache::GenieShape;
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Msg {
+        Pressed,
+    }
+
+    let size = Size::new(200.0, 200.0);
+    let now = Instant::now() + Duration::from_millis(16);
+    let genie_layer = layer(
+        button(space())
+            .width(size.width)
+            .height(size.height)
+            .style(|_, _| button::Style {
+                background: Some(Color::from_rgb8(220, 20, 20).into()),
+                ..button::Style::default()
+            })
+            .on_press(Msg::Pressed),
+    )
+    .border_radius(40.0)
+    .genie(0.5, GenieShape::default());
+
+    let root: iced_texture_cache::Element<'static, Msg> = if in_3d {
+        layer(genie_layer)
+            .transform_style(TransformStyle::Preserve3d)
+            .into()
+    } else {
+        genie_layer.into()
+    };
+
+    let mut ui: UserInterface<'_, Msg, iced::Theme, Renderer> =
+        UserInterface::build(root, size, user_interface::Cache::default(), &mut renderer);
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(now))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut Vec::new(),
+    );
+    renderer.reset(Rectangle::with_size(size));
+    ui.draw(
+        &mut renderer,
+        &iced::Theme::Light,
+        &renderer::Style {
+            text_color: Color::BLACK,
+        },
+        mouse::Cursor::Unavailable,
+    );
+    let shot = renderer.screenshot(Size::new(200, 200), 1.0, Color::WHITE);
+    let clicks = probes
+        .iter()
+        .map(|&point| {
+            let mut msgs = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut msgs,
+            );
+            msgs == [Msg::Pressed]
+        })
+        .collect();
+    (shot, clicks)
+}
+
+#[test]
+fn rounded_tiny_skia_genie_matches_affine_source_space_clip_flat_and_3d() {
+    for in_3d in [false, true] {
+        let (shot, clicks) = run_rounded_genie_click_scene(
+            headless_tiny_skia(),
+            in_3d,
+            &[
+                Point::new(2.5, 2.5),
+                Point::new(50.5, 50.5),
+                Point::new(12.5, 150.5),
+            ],
+        );
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            [shot[i], shot[i + 1], shot[i + 2]]
+        };
+        assert_eq!(pixel(2, 2), [255, 255, 255], "in_3d={in_3d}");
+        let centre = pixel(50, 50);
+        assert!(
+            centre[0] > 200 && centre[1] < 50 && centre[2] < 50,
+            "{centre:?}"
+        );
+        assert_eq!(pixel(12, 150), [255, 255, 255], "in_3d={in_3d}");
+        assert_eq!(clicks, [false, true, false], "in_3d={in_3d}");
     }
 }

@@ -1077,6 +1077,7 @@ impl TextureRenderer for TinySkiaRenderer {
         };
         let origin = (raster.x as i32, raster.y as i32);
         let mut sample_id = cache.id();
+        let mut _mip_guard = None;
         if let Some(sampling) = composite.snapshot.as_ref() {
             let logical = sampling.pixels.level_size(0);
             let grid_size = resample.window.map_or(
@@ -1092,11 +1093,24 @@ impl TextureRenderer for TinySkiaRenderer {
                 );
                 let level = crate::snapshot::mip_level_for_read(&source_read, centre, logical);
                 if level > 0
-                    && let Some(mip) = sampling.pixels.ensure_level(self, level)
+                    && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
+                        &source_read,
+                        raster,
+                        (0, 0),
+                        grid_size,
+                        sampling.pixels.level_size(level),
+                        crate::snapshot::MIP_WINDOW_HALO,
+                    )
+                    && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
                 {
                     sample_id = mip.cache.id();
-                    resample.window =
-                        Some([0.0, 0.0, mip.size.width as f32, mip.size.height as f32]);
+                    resample.window = Some([
+                        mip.origin.0 as f32,
+                        mip.origin.1 as f32,
+                        mip.level_size.width as f32,
+                        mip.level_size.height as f32,
+                    ]);
+                    _mip_guard = Some(mip);
                 }
             }
         }
@@ -1337,6 +1351,20 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
             .snapshot_reduce(source, target, levels, offset, size, scale_factor)
     }
 
+    fn snapshot_reduce_clipped(
+        &mut self,
+        source: &TextureCache,
+        target: &TextureCache,
+        levels: u32,
+        offset: (i32, i32),
+        size: Size<u32>,
+        scale_factor: f32,
+        clip: Option<[u32; 4]>,
+    ) -> bool {
+        self.store
+            .snapshot_reduce_clipped(source, target, levels, offset, size, scale_factor, clip)
+    }
+
     fn draw_grouped_glass(
         &mut self,
         identity: crate::TextureCacheId,
@@ -1531,6 +1559,7 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         source: &TextureCache,
         publisher: Option<crate::effect::Publisher>,
         uses_placement: bool,
+        demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     ) {
         crate::publication::interest(
@@ -1539,6 +1568,7 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
             source,
             publisher,
             uses_placement,
+            demand,
             interest,
         );
     }

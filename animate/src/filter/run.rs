@@ -326,10 +326,10 @@ impl<T: Sample> PairwiseSum<T> {
 /// Built as a binary counter: [`push`](Self::push) adds a term to the
 /// partial sum of each complete subtree below it (the set low bits of the
 /// count), [`total`](Self::total) folds the remaining partials from the
-/// smallest up. The wgpu filter shader runs the same tree
-/// (`texture_cache`'s `shader/pairwise.wgsl`), each sum and product kept
-/// from the compiler's contraction and reassociation, so both backends
-/// round every sum alike.
+/// smallest up. The software CPU executor uses this tree for `f32`
+/// intermediates ([`IntermediatePrecision::Float32`](super::IntermediatePrecision::Float32)),
+/// whereas the `wgpu` shader runs standard sequential loops on half-float
+/// intermediates ([`IntermediatePrecision::Float16`](super::IntermediatePrecision::Float16)).
 #[derive(Debug, Clone)]
 pub(crate) struct Pairwise {
     inner: PairwiseSum<[f32; 4]>,
@@ -429,11 +429,12 @@ impl Plan {
     /// The plan on `input` (transparent outside it), drawn over `output`.
     #[must_use]
     pub fn run(&self, input: &Image, output: TexelRect) -> Image {
-        let supports = supports(self.passes(), input);
-        let Some(drawn) = eval(self.passes(), &supports, input, output) else {
+        let stages = stage_supports(self.passes(), input.rect());
+        let Some(drawn) = eval(self.passes(), &stages, input, output) else {
+            let bounds: Vec<TexelRect> = stages.iter().map(|s| bounds(s)).collect();
             return stream::run(
                 self.passes(),
-                &supports,
+                &bounds,
                 output,
                 &|x, y| input.at(x, y),
                 false,
@@ -769,19 +770,41 @@ thread_local! {
 
 /// Where each pass's input can be non-zero, and (last) the plan's output:
 /// bounding boxes of the extents, pass by pass.
+#[cfg(test)]
 fn supports(passes: &[Pass], input: &Image) -> Vec<TexelRect> {
     supports_rect(passes, input.rect())
 }
 
-fn supports_rect(passes: &[Pass], input: TexelRect) -> Vec<TexelRect> {
+fn stage_supports(passes: &[Pass], input: TexelRect) -> Vec<Vec<TexelRect>> {
     let mut supports = Vec::with_capacity(passes.len() + 1);
-    let mut support = vec![input];
+    let mut support = super::chain::simplify(vec![input]);
     for pass in passes {
-        supports.push(bounds(&support));
+        supports.push(support.clone());
         support = extent_of_passes(std::slice::from_ref(pass), &support);
     }
-    supports.push(bounds(&support));
+    supports.push(support);
     supports
+}
+
+fn supports_rect(passes: &[Pass], input: TexelRect) -> Vec<TexelRect> {
+    stage_supports(passes, input)
+        .into_iter()
+        .map(|support| bounds(&support))
+        .collect()
+}
+
+/// Pairwise non-empty intersections of two disjoint region lists.
+fn cut_regions(region: &[TexelRect], support: &[TexelRect]) -> Vec<TexelRect> {
+    let mut out = Vec::new();
+    for &r in region {
+        for &s in support {
+            let hit = intersect(r, s);
+            if !hit.is_empty() {
+                out.push(hit);
+            }
+        }
+    }
+    out
 }
 
 /// The plan's passes on `input`, over `output` cut to the output's support.
@@ -791,29 +814,27 @@ fn supports_rect(passes: &[Pass], input: TexelRect) -> Vec<TexelRect> {
 /// Each pass runs once (review r1 #10): first, back from `output`, the
 /// region of each stage the rest of the chain reads (its windows; for a
 /// shadow both its content and its blurred alpha), merged where parts meet
-/// and cut to where the stage can be non-zero; then, forward, each pass
-/// over its stage's region from the stage before. A texel's value depends
-/// only on its position (every sum is anchored to absolute indices and the
-/// windows are conservative), so this computes exactly what evaluating
-/// each pass afresh for every reader would, without the work growing with
-/// the number of readers (a chain of shadows was exponential).
+/// and cut to where the stage can be non-zero (keeping disconnected regions
+/// separate so empty gaps between source and distant shadows never inflate
+/// intermediates); then, forward, each pass over its stage's region from the
+/// stage before. A texel's value depends only on its position (every sum is
+/// anchored to absolute indices and the windows are conservative), so this
+/// computes exactly what evaluating each pass afresh for every reader would,
+/// without the work growing with the number of readers (a chain of shadows
+/// was exponential).
 fn eval(
     passes: &[Pass],
-    supports: &[TexelRect],
+    supports: &[Vec<TexelRect>],
     input: &Image,
     output: TexelRect,
 ) -> Option<Image> {
     let n = passes.len();
-    let cut = |region: Vec<TexelRect>, support: TexelRect| -> Vec<TexelRect> {
-        region
-            .into_iter()
-            .map(|r| intersect(r, support))
-            .filter(|r| !r.is_empty())
-            .collect()
-    };
     let mut needed: Vec<Vec<TexelRect>> = vec![Vec::new(); n + 1];
-    needed[n] = cut(vec![output], supports[n]);
+    needed[n] = cut_regions(&[output], &supports[n]);
     for k in (0..n).rev() {
+        if needed[k + 1].is_empty() {
+            continue;
+        }
         let windows = Plan::windows(&passes[k]);
         let grown = needed[k + 1]
             .iter()
@@ -824,7 +845,7 @@ fn eval(
                     .map(move |&(wx, wy)| grow(*r, wx, wy))
             })
             .collect();
-        needed[k] = cut(super::chain::simplify(grown), supports[k]);
+        needed[k] = cut_regions(&super::chain::simplify(grown), &supports[k]);
     }
     let mut stage: Vec<Image> = needed[0]
         .iter()
@@ -847,13 +868,14 @@ fn eval(
                     }
                     Pass::Blur(blur) => {
                         let read = grow(rect, blur.x().window(), blur.y().window());
-                        let source = gather(&before, intersect(read, supports[k]))?;
+                        let source = gather(&before, bounds(&cut_regions(&[read], &supports[k])))?;
                         try_separable(&source, blur.x(), blur.y(), rect)
                     }
                     Pass::Shadow(shadow) => {
-                        let content = gather(&before, intersect(rect, supports[k]))?;
+                        let content = gather(&before, bounds(&cut_regions(&[rect], &supports[k])))?;
                         let read = grow(rect, shadow.x().window(), shadow.y().window());
-                        let source = gather_alpha(&before, intersect(read, supports[k]))?;
+                        let source =
+                            gather_alpha(&before, bounds(&cut_regions(&[read], &supports[k])))?;
                         let blurred = try_blur_alpha(&source, shadow.x(), shadow.y(), rect)?;
                         merge_shadow(&content, &blurred, shadow.color(), rect)
                     }
@@ -863,7 +885,7 @@ fn eval(
         stage = next;
     }
     let parts: Vec<&Image> = stage.iter().collect();
-    gather(&parts, intersect(output, supports[n]))
+    gather(&parts, bounds(&cut_regions(&[output], &supports[n])))
 }
 
 /// `parts` (disjoint) over `rect`, transparent where none covers it.

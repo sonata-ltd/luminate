@@ -2637,4 +2637,50 @@ mod gpu {
         assert_unkeepables_in_order("reset false", &pixels, errors);
         assert_eq!(pixels, expected, "reset and begin_frame draw identically");
     }
+
+    /// Issue #6: an opaque black/red gradient with a leading stop at `-1e9`
+    /// and tightly spaced opaque stops across the right half of a `96×4` box
+    /// over a white background must never leak white through prefix integral
+    /// cancellation (under both linear default and `iced_wgpu/web-colors`).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn opaque_gradient_with_extreme_leading_stop_stays_opaque_on_gpu() {
+        assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(&mut headless_wgpu());
+    }
+}
+
+fn assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(renderer: &mut Renderer) {
+    let red = Color::from_rgb(1.0, 0.0, 0.0);
+    let black = Color::BLACK;
+    let mut grad = Gradient::linear(Side::Right).stop_at(black, LineOffset::amount(-1e9));
+    // Tightly spaced opaque stops across the right half (`x = 48..96`), so
+    // each pixel spans > 8 segments and hits the prefix-sum path in `avg_clamped`.
+    for i in 0..=480_u32 {
+        let pos = 48.0 + f32::from(i as u16) * 0.1;
+        let color = if i % 2 == 0 { black } else { red };
+        grad = grad.stop_at(color, LineOffset::amount(pos));
+    }
+    let size = Size::new(96.0, 4.0);
+    let el: El<'static> = gradient(grad).dither(false).width(96).height(4).into();
+    let pixels = shot(renderer, el, size, 1.0, Color::WHITE);
+    for y in 0..4_usize {
+        for x in 0..96_usize {
+            let idx = (y * 96 + x) * 4;
+            let px = [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ];
+            assert!(
+                px[1] <= 2 && px[2] <= 2 && px[3] == 255,
+                "white background bled through opaque gradient at ({x}, {y}): {px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opaque_gradient_with_extreme_leading_stop_stays_opaque_on_cpu() {
+    assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(&mut headless_tiny_skia());
 }

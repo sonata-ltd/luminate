@@ -15,15 +15,17 @@ use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 use super::{
-    CAPTURING, Damage, EXACT_LEVELS, MAX_LEVEL, Node, PLANNING, Picture, SourceRead, Strategy,
-    TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped, context_group_filter, covered,
-    device_scale, draw_tile, everything, everything_rect, forget_context, forget_for_glass,
-    hash_attachment, hash_entry_placement, hash_f32, hash_filter_list, hash_held, hash_opt_picture,
-    hash_rect, hash_texel_rect, matrix_of_homography, member_damage, mip, note_for_glass,
-    note_past_exact, note_reader, note_visible, owner_placement, placed_stamp, placement, placing,
-    published_snapshot, reader_layer, reader_tile_sampling, recorded, render_context, spacing,
-    stretch_at, surface_evidence, surface_tiles_forced, tile_composite, tile_of, tiles,
-    visible_local, visible_part, visible_tiles, visible_within, want, with_plan_scale,
+    CAPTURING, Damage, DemandRegion, EXACT_LEVELS, MAX_LEVEL, Node, OutputDemand, PLANNING,
+    Picture, SourceRead, Strategy, TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped,
+    context_group_filter, covered, device_scale, draw_tile, everything, everything_rect,
+    forget_context, forget_for_glass, hash_attachment, hash_entry_placement, hash_f32,
+    hash_filter_list, hash_held, hash_opt_picture, hash_rect, hash_texel_rect,
+    matrix_of_homography, member_damage, mip, note_for_glass, note_past_exact, note_reader,
+    note_visible, output_demand, owner_placement, placed_stamp, placement, placing,
+    published_snapshot, reader_layer, reader_tile_sampling, recorded, render_context,
+    snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence, surface_tiles_forced,
+    tile_composite, tile_of, tiles, to_window, visible_local, visible_part, visible_tiles, want,
+    with_plan_scale,
 };
 
 /// The 4×4 form of an iced transformation (a translation and a scale).
@@ -182,6 +184,12 @@ pub(crate) fn render<R: SnapshotRenderer>(
     // folded once at the operation's paint position by the deferred
     // evaluator.
     let run_group = picture.effects.backdrop.is_some();
+    if run_group && !PLANNING.with(Cell::get) && CAPTURING.with(Cell::get) == 0 {
+        node.glass_state.parent_to_window.set(to_window(
+            renderer,
+            to_current.unwrap_or(Matrix3d::IDENTITY).flatten(),
+        ));
+    }
     let drawn_here = composite(picture.composite.clone());
     let mut grouped_read = run_group
         .then(|| prepare_grouped_glass_read(node, &picture, renderer, drawn_here.as_ref()));
@@ -284,10 +292,18 @@ pub(crate) fn render<R: SnapshotRenderer>(
                         picture.geometry.texture_scale,
                     ));
                     if run_group {
-                        let post_filter = if picture.effects.filter.is_identity() {
+                        let post_filter = if picture.effects.filter.is_identity()
+                            || PLANNING.with(Cell::get)
+                        {
                             None
                         } else {
-                            match bounded_group_filter(&picture, renderer, region, shown) {
+                            let demand = output_demand(
+                                &composite,
+                                viewport,
+                                region,
+                                picture.geometry.texture_scale,
+                            );
+                            match bounded_group_filter(&picture, renderer, region, shown, demand) {
                                 Ok(planned) => Some(crate::record::GroupedGlassFilter {
                                     filter: picture.effects.filter.clone(),
                                     source_bounds: planned.source_bounds,
@@ -324,6 +340,8 @@ pub(crate) fn render<R: SnapshotRenderer>(
                                                 height: (part.owned.y1 - part.owned.y0) as f32
                                                     / picture.geometry.texture_scale,
                                             },
+                                            region_bounds: part.region_bounds,
+                                            region_index: part.region_index,
                                         })
                                         .collect(),
                                 }),
@@ -346,7 +364,6 @@ pub(crate) fn render<R: SnapshotRenderer>(
                                 Err(Filtered::Unprepared) => {
                                     panic!("a post-group CSS filter needs a prepared P surface")
                                 }
-                                Err(Filtered::Refused(why)) => panic!("{why}"),
                                 Err(Filtered::Failed | Filtered::Done { .. }) => {
                                     unreachable!("filter_job does not run the filter")
                                 }
@@ -1009,7 +1026,14 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
     // payload. C additionally needs every storage-only witness retained by
     // `planes_of`: they own source texels even though they paint no role.
     let source_pictures: Vec<_> = (0..planes.len()).collect();
-    let post_filter = context_group_filter(picture, renderer, &planes, &pictures, &source_pictures);
+    let post_filter = context_group_filter(
+        picture,
+        renderer,
+        &planes,
+        &pictures,
+        &source_pictures,
+        viewport,
+    );
     let backdrop = backdrops[0].clone();
     let authored_scope = authored_scope(node, &backdrops[0]);
     let mut owns_reader = true;
@@ -1081,7 +1105,7 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
     renderer: &mut R,
     drawn: Option<&Composite>,
 ) -> GroupedGlassRead {
-    let Some((_, backdrop)) = &picture.effects.backdrop else {
+    let Some((list, backdrop)) = &picture.effects.backdrop else {
         return GroupedGlassRead::Unavailable;
     };
     let Some(named) = backdrop.source() else {
@@ -1116,12 +1140,23 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
         return named_transparent_grouped_read();
     };
 
-    note_reader(node, named, renderer);
+    let drawn_to_window = to_window(renderer, drawn.transform.flatten());
+    let region = DemandRegion::for_node(
+        node,
+        picture,
+        list,
+        backdrop,
+        drawn_to_window,
+        None,
+        renderer,
+    );
+    note_reader(node, named, renderer, region);
     let read = SourceRead::configured(
         named.clone(),
         backdrop.publisher(),
         backdrop.mapping().unwrap_or_default(),
-    );
+    )
+    .with_demand(region);
     let Some(snapshot) = read.resolve(renderer, &mut node.glass_state.source_read.borrow_mut())
     else {
         // D19: the first/closed-source read has transparent B, but remains a
@@ -1324,6 +1359,23 @@ pub(super) fn draw_own_plane<R: SnapshotRenderer>(
             if let Some(mut composite) = drawn {
                 let shown = tiles(node, picture, renderer, &composite, viewport);
                 let grid = addressed(node, picture);
+                if PLANNING.with(Cell::get) {
+                    let node_to_window = to_window(renderer, composite.transform.flatten());
+                    let demanded =
+                        snapshot_demanded_source_rects(node, picture, renderer, node_to_window);
+                    if !demanded.is_empty() {
+                        let identity = composite.clone().transform(Transform::IDENTITY).clip(None);
+                        for rect in demanded {
+                            let extra = visible_tiles(
+                                &grid,
+                                &identity,
+                                rect,
+                                picture.geometry.texture_scale,
+                            );
+                            want(node, &extra);
+                        }
+                    }
+                }
                 composite.snapshot = reader_tile_sampling(&grid, renderer, &shown);
                 if composite.snapshot.is_some() {
                     composite.sample_family = crate::sampling::fresh_family();
@@ -2416,8 +2468,6 @@ pub(super) enum Filtered {
     Unprepared,
     /// The picture fits one texture, its filter's extent does not.
     PastOneTexture,
-    /// Not representable; why, for the log.
-    Refused(&'static str),
 }
 
 /// Filters `source` — `picture` over `region` (its layout space), of which
@@ -2578,13 +2628,19 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
     let Some(extent) = extent else {
         return Err(Filtered::Nothing);
     };
-    let (Ok(w), Ok(h)) = (
-        u32::try_from(extent.x1 - extent.x0),
-        u32::try_from(extent.y1 - extent.y0),
+    let (Some(w), Some(h)) = (
+        extent
+            .x1
+            .checked_sub(extent.x0)
+            .and_then(|s| u32::try_from(s).ok()),
+        extent
+            .y1
+            .checked_sub(extent.y0)
+            .and_then(|s| u32::try_from(s).ok()),
     ) else {
-        return Err(Filtered::Refused(
-            "a filtered layer's extent is past a texture",
-        ));
+        // The picture fits, its filter's extent overflows a single texture's
+        // dimensions: route to the windowed chunked filter path.
+        return Err(Filtered::PastOneTexture);
     };
     let size = Size::new(w, h);
     if !renderer.fits(size) {
@@ -2606,6 +2662,39 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
     });
     let job = crate::effect::FilterJob::new(plan, (extent.x0, extent.y0), size, scale, mask);
     Ok((job, extent, size, mask))
+}
+
+/// Whether the filter's output consists of multiple disconnected regions whose
+/// combined bounding box is large and mostly transparent (such as a distant
+/// drop shadow), so filtering each region in chunks avoids allocating an
+/// oversized transparent texture.
+pub(super) fn is_sparse_disconnected(picture: &Picture, region: Rectangle) -> bool {
+    use iced_animate::filter::chain::TexelRect;
+
+    let scale = picture.geometry.texture_scale;
+    let width = (region.width * scale).round().max(1.0) as i64;
+    let height = (region.height * scale).round().max(1.0) as i64;
+    let plan = picture.effects.filter.plan(scale);
+    let regions = plan.extent(&[TexelRect::new(0, 0, width, height)]);
+    regions.len() > 1
+        && bounding_texels(regions.iter().copied()).is_some_and(|bbox| {
+            let area = |r: TexelRect| {
+                let w = if r.x1 > r.x0 {
+                    u128::from(r.x1.abs_diff(r.x0))
+                } else {
+                    0
+                };
+                let h = if r.y1 > r.y0 {
+                    u128::from(r.y1.abs_diff(r.y0))
+                } else {
+                    0
+                };
+                w.saturating_mul(h)
+            };
+            let bbox_area = area(bbox);
+            let occupied: u128 = regions.iter().copied().map(area).sum();
+            bbox_area > 65_536 && bbox_area > occupied.saturating_mul(4)
+        })
 }
 
 /// Draws `node` through its CSS filter: its picture — the group surface of
@@ -2671,13 +2760,15 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
     } else {
         picture.content
     };
+    if is_sparse_disconnected(picture, region) {
+        return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
+    }
     let planned = match plan_filtered(node, picture, renderer, &source, region, shown) {
         Ok(planned) => planned,
         Err(Filtered::Nothing) => return true,
         Err(Filtered::PastOneTexture | Filtered::Unprepared) => {
             return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
         }
-        Err(Filtered::Refused(why)) => return refuse(node, why),
         Err(Filtered::Failed | Filtered::Done { .. }) => return false,
     };
     let (filtered, bounds, size, stamp) = (
@@ -2706,7 +2797,6 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
             Filtered::Unprepared | Filtered::PastOneTexture => {
                 return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
             }
-            Filtered::Refused(why) => return refuse(node, why),
             Filtered::Nothing | Filtered::Failed => return false,
         }
     }
@@ -2797,6 +2887,8 @@ pub(super) fn meet(
 
 #[derive(Debug, Clone)]
 pub(super) struct BoundedGroupFilterPart {
+    pub(super) region_index: usize,
+    pub(super) region_bounds: Rectangle,
     pub(super) owned: iced_animate::filter::chain::TexelRect,
     pub(super) output: iced_animate::filter::chain::TexelRect,
     pub(super) source_bounds: Rectangle,
@@ -2812,42 +2904,50 @@ pub(super) struct BoundedGroupFilter {
     pub(super) parts: Vec<BoundedGroupFilterPart>,
 }
 
+/// Expands `owned` by [`CHUNK_GUTTER`] on every side and clamps to `region`.
+fn with_gutter(
+    owned: iced_animate::filter::chain::TexelRect,
+    region: iced_animate::filter::chain::TexelRect,
+) -> iced_animate::filter::chain::TexelRect {
+    use iced_animate::filter::chain::TexelRect;
+    meet(
+        TexelRect::new(
+            owned.x0.saturating_sub(CHUNK_GUTTER),
+            owned.y0.saturating_sub(CHUNK_GUTTER),
+            owned.x1.saturating_add(CHUNK_GUTTER),
+            owned.y1.saturating_add(CHUNK_GUTTER),
+        ),
+        region,
+    )
+    .unwrap_or(owned)
+}
+
+/// Partitions `visible` (a subset of one disconnected output `region`) into
+/// non-overlapping owned windows whose guttered storage fits the backend.
 pub(super) fn bounded_group_windows(
-    whole: iced_animate::filter::chain::TexelRect,
-    whole_input: iced_animate::filter::chain::TexelRect,
+    region: iced_animate::filter::chain::TexelRect,
+    visible: iced_animate::filter::chain::TexelRect,
     fits: impl Fn(iced_animate::filter::chain::TexelRect) -> bool,
 ) -> Result<Vec<iced_animate::filter::chain::TexelRect>, Filtered> {
     use iced_animate::filter::chain::TexelRect;
-    if fits(whole) && fits(whole_input) {
-        return Ok(vec![whole]);
+    if fits(with_gutter(visible, region)) {
+        return Ok(vec![visible]);
     }
     let mut side = CHUNK_TEXELS;
     loop {
         let cells = || {
-            (whole.y0.div_euclid(side)..=(whole.y1 - 1).div_euclid(side)).flat_map(|cy| {
-                (whole.x0.div_euclid(side)..=(whole.x1 - 1).div_euclid(side)).filter_map(
+            (visible.y0.div_euclid(side)..=(visible.y1 - 1).div_euclid(side)).flat_map(|cy| {
+                (visible.x0.div_euclid(side)..=(visible.x1 - 1).div_euclid(side)).filter_map(
                     move |cx| {
                         meet(
                             TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side),
-                            whole,
+                            visible,
                         )
                     },
                 )
             })
         };
-        let valid = cells().all(|part| {
-            let output = meet(
-                TexelRect::new(
-                    part.x0 - CHUNK_GUTTER,
-                    part.y0 - CHUNK_GUTTER,
-                    part.x1 + CHUNK_GUTTER,
-                    part.y1 + CHUNK_GUTTER,
-                ),
-                whole,
-            )
-            .unwrap_or(part);
-            fits(output)
-        });
+        let valid = cells().all(|part| fits(with_gutter(part, region)));
         if valid {
             return Ok(cells().collect());
         }
@@ -2859,17 +2959,26 @@ pub(super) fn bounded_group_windows(
 }
 
 /// Plans one logical post-C filter as bounded storage windows. Planning is
-/// performed in the source's global texel lattice: output gutters may
-/// overlap, but `owned` partitions G exactly and every job reads only the
-/// intersection of its mathematical reach with finite C support.
+/// performed in the source's global texel lattice: disconnected regions from
+/// `Plan::extent` stay separate and are intersected with `demand` before
+/// tiling, output gutters may overlap within a region, `owned` partitions the
+/// visible non-empty support without overlap, and tiles whose mathematical
+/// reach misses finite C support are skipped.
+#[allow(clippy::too_many_lines)]
 pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
     picture: &Picture,
     renderer: &R,
     source_bounds: Rectangle,
     output_content: Rectangle,
+    demand: OutputDemand,
 ) -> Result<BoundedGroupFilter, Filtered> {
     use iced_animate::filter::chain::TexelRect;
 
+    let demand_rect = match demand {
+        OutputDemand::Empty => return Err(Filtered::Nothing),
+        OutputDemand::Unbounded => None,
+        OutputDemand::Rect(rect) => Some(rect),
+    };
     let scale = picture.geometry.texture_scale;
     let texels = |value: f32| (f64::from(value) * f64::from(scale)).round() as i64;
     let source_texels = TexelRect::new(
@@ -2879,58 +2988,77 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
         texels(source_bounds.height).max(1),
     );
     let plan = std::sync::Arc::new(picture.effects.filter.plan(scale));
-    let Some(whole) = bounding_texels(plan.extent(&[source_texels])) else {
+    let mut regions: Vec<(TexelRect, TexelRect)> = plan
+        .extent(&[source_texels])
+        .into_iter()
+        .filter_map(|region| {
+            let visible = match demand_rect {
+                Some(demand) => meet(region, demand)?,
+                None => region,
+            };
+            Some((region, visible))
+        })
+        .collect();
+    if regions.is_empty() {
         return Err(Filtered::Nothing);
-    };
+    }
+    regions.sort_by_key(|&(_, visible)| (visible.y0, visible.x0, visible.y1, visible.x1));
+    debug_assert!(
+        regions
+            .iter()
+            .enumerate()
+            .all(|(i, &(_, a))| regions[i + 1..].iter().all(|&(_, b)| meet(a, b).is_none())),
+        "Plan::extent returns strictly disjoint regions"
+    );
     let local = |rect: TexelRect| Rectangle {
         x: (f64::from(source_bounds.x) + rect.x0 as f64 / f64::from(scale)) as f32,
         y: (f64::from(source_bounds.y) + rect.y0 as f64 / f64::from(scale)) as f32,
-        width: ((rect.x1 - rect.x0) as f64 / f64::from(scale)) as f32,
-        height: ((rect.y1 - rect.y0) as f64 / f64::from(scale)) as f32,
+        width: ((rect.x1 as f64 - rect.x0 as f64) / f64::from(scale)) as f32,
+        height: ((rect.y1 as f64 - rect.y0 as f64) / f64::from(scale)) as f32,
     };
-    let output_bounds = local(whole);
     let fits = |rect: TexelRect| {
-        u32::try_from(rect.x1 - rect.x0)
-            .ok()
-            .zip(u32::try_from(rect.y1 - rect.y0).ok())
+        rect.x1
+            .checked_sub(rect.x0)
+            .and_then(|width| u32::try_from(width).ok())
+            .zip(
+                rect.y1
+                    .checked_sub(rect.y0)
+                    .and_then(|height| u32::try_from(height).ok()),
+            )
             .is_some_and(|(width, height)| renderer.fits(Size::new(width, height)))
     };
-    let input_for = |output: TexelRect| {
-        bounding_texels(plan.input_for(&[output]))
-            .and_then(|input| meet(input, source_texels))
-            // A job still needs a concrete C window when its mathematical
-            // reach misses finite support entirely; using C is conservative
-            // and preserves the transparent result without inventing input.
-            .unwrap_or(source_texels)
+    let input_for = |output: TexelRect| -> Option<TexelRect> {
+        bounding_texels(
+            plan.input_for(&[output])
+                .into_iter()
+                .filter_map(|input| meet(input, source_texels)),
+        )
     };
-    let whole_input = input_for(whole);
-    let owned = bounded_group_windows(whole, whole_input, fits)?;
 
     let corners = picture.composite.corners;
     let radii = <[f32; 4]>::from(corners);
-    let parts = owned
-        .into_iter()
-        .map(|owned| {
-            let output = meet(
-                TexelRect::new(
-                    owned.x0 - CHUNK_GUTTER,
-                    owned.y0 - CHUNK_GUTTER,
-                    owned.x1 + CHUNK_GUTTER,
-                    owned.y1 + CHUNK_GUTTER,
-                ),
-                whole,
-            )
-            .unwrap_or(owned);
-            let input = input_for(output);
-            let source_bounds = local(input);
+    let mut parts = Vec::new();
+    let mut next_region_index = 0usize;
+    for (region, visible) in regions {
+        if input_for(with_gutter(visible, region)).is_none() {
+            continue;
+        }
+        let owned_windows = bounded_group_windows(region, visible, fits)?;
+        let start = parts.len();
+        for owned in owned_windows {
+            let output = with_gutter(owned, region);
+            let Some(input) = input_for(output) else {
+                continue;
+            };
+            let part_source = local(input);
             let streamed = !fits(input);
             let mask = crate::cached::has_corners(corners).then(|| {
                 crate::effect::CornerMask::new(
                     [
-                        (output_content.x - source_bounds.x) * scale,
-                        (output_content.y - source_bounds.y) * scale,
-                        (output_content.x + output_content.width - source_bounds.x) * scale,
-                        (output_content.y + output_content.height - source_bounds.y) * scale,
+                        (output_content.x - part_source.x) * scale,
+                        (output_content.y - part_source.y) * scale,
+                        (output_content.x + output_content.width - part_source.x) * scale,
+                        (output_content.y + output_content.height - part_source.y) * scale,
                     ],
                     radii.map(|radius| radius * scale),
                 )
@@ -2946,15 +3074,35 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
                 mask,
             )
             .with_anchor((input.x0, input.y0));
-            BoundedGroupFilterPart {
+            parts.push(BoundedGroupFilterPart {
+                region_index: next_region_index,
+                region_bounds: Rectangle::new(source_bounds.position(), Size::ZERO),
                 owned,
                 output,
-                source_bounds,
+                source_bounds: part_source,
                 streamed,
                 job,
+            });
+        }
+        if parts.len() > start {
+            let region_bounds = local(
+                bounding_texels(parts[start..].iter().map(|part| part.output))
+                    .expect("non-empty region parts"),
+            );
+            for part in &mut parts[start..] {
+                part.region_bounds = region_bounds;
             }
-        })
-        .collect::<Vec<_>>();
+            next_region_index += 1;
+        }
+    }
+    let Some(whole_output) = bounding_texels(parts.iter().map(|part| part.output)) else {
+        return Err(Filtered::Nothing);
+    };
+    let output_bounds = local(whole_output);
+    crate::diagnostics::add(
+        |local| &local.planned_group_filter_parts,
+        parts.len() as u64,
+    );
     crate::diagnostics::add(
         |local| &local.streamed_group_filter_parts,
         parts.iter().filter(|part| part.streamed).count() as u64,
@@ -3164,74 +3312,73 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         texels(region.height).max(1),
     );
     let plan = std::sync::Arc::new(picture.effects.filter.plan(scale));
-    let Some(whole) = bounding_texels(plan.extent(&[picture_texels])) else {
-        return Err(true);
+    let demand_rect = match output_demand(drawn, viewport, region, scale) {
+        OutputDemand::Empty => return Err(true),
+        OutputDemand::Unbounded => None,
+        OutputDemand::Rect(rect) => Some(rect),
     };
+    let mut visible_regions: Vec<(TexelRect, TexelRect)> = plan
+        .extent(&[picture_texels])
+        .into_iter()
+        .filter_map(|ext_region| {
+            let vis = match demand_rect {
+                Some(demand) => meet(ext_region, demand)?,
+                None => ext_region,
+            };
+            Some((ext_region, vis))
+        })
+        .collect();
+    if visible_regions.is_empty() {
+        return Err(true);
+    }
+    visible_regions.sort_by_key(|&(_, vis)| (vis.y0, vis.x0, vis.y1, vis.x1));
     let local = |r: TexelRect| Rectangle {
         x: (f64::from(region.x) + r.x0 as f64 / f64::from(scale)) as f32,
         y: (f64::from(region.y) + r.y0 as f64 / f64::from(scale)) as f32,
-        width: ((r.x1 - r.x0) as f64 / f64::from(scale)) as f32,
-        height: ((r.y1 - r.y0) as f64 / f64::from(scale)) as f32,
-    };
-    let whole_local = local(whole);
-    // What of the filtered picture is in view, on its grid.
-    let Some(seen) = visible_within(drawn, viewport, whole_local) else {
-        return Err(true);
-    };
-    let window = TexelRect::new(
-        ((f64::from(seen.x - region.x)) * f64::from(scale)).floor() as i64,
-        ((f64::from(seen.y - region.y)) * f64::from(scale)).floor() as i64,
-        ((f64::from(seen.x + seen.width - region.x)) * f64::from(scale)).ceil() as i64,
-        ((f64::from(seen.y + seen.height - region.y)) * f64::from(scale)).ceil() as i64,
-    );
-    let Some(window) = meet(window, whole) else {
-        return Err(true);
+        width: ((r.x1 as f64 - r.x0 as f64) / f64::from(scale)) as f32,
+        height: ((r.y1 as f64 - r.y0 as f64) / f64::from(scale)) as f32,
     };
     let fits = |rect: TexelRect| {
-        u32::try_from(rect.x1 - rect.x0)
-            .ok()
-            .zip(u32::try_from(rect.y1 - rect.y0).ok())
+        rect.x1
+            .checked_sub(rect.x0)
+            .and_then(|width| u32::try_from(width).ok())
+            .zip(
+                rect.y1
+                    .checked_sub(rect.y0)
+                    .and_then(|height| u32::try_from(height).ok()),
+            )
             .is_some_and(|(width, height)| renderer.fits(Size::new(width, height)))
     };
-    let input_for = |output: TexelRect| {
-        bounding_texels(plan.input_for(&[output]))
-            .and_then(|input| meet(input, picture_texels))
-            .unwrap_or(TexelRect::new(
-                output.x0,
-                output.y0,
-                output.x0 + 1,
-                output.y0 + 1,
-            ))
+    let input_for = |output: TexelRect| -> Option<TexelRect> {
+        bounding_texels(
+            plan.input_for(&[output])
+                .into_iter()
+                .filter_map(|input| meet(input, picture_texels)),
+        )
     };
-    // The chunk side: the largest whose actual finite-source read and
-    // filtered storage fit one texture. A filter's mathematical reach may
-    // be arbitrarily wider than C without requiring that transparent area
-    // to be allocated.
+    // The chunk side: the largest whose filtered storage (with gutter) fits
+    // one texture across all surviving disconnected regions. A filter's
+    // mathematical reach may be arbitrarily wider than C without requiring
+    // that transparent area to be allocated.
     let mut side = CHUNK_TEXELS;
     loop {
         let mut valid = true;
-        'cells: for cy in window.y0.div_euclid(side)..=(window.y1 - 1).div_euclid(side) {
-            for cx in window.x0.div_euclid(side)..=(window.x1 - 1).div_euclid(side) {
-                let cell = TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
-                let Some(part) = meet(cell, whole) else {
-                    continue;
-                };
-                let output = meet(
-                    TexelRect::new(
-                        part.x0 - CHUNK_GUTTER,
-                        part.y0 - CHUNK_GUTTER,
-                        part.x1 + CHUNK_GUTTER,
-                        part.y1 + CHUNK_GUTTER,
-                    ),
-                    whole,
-                )
-                .unwrap_or(part);
-                // G storage must fit. Its finite C read may be wider than a
-                // texture; that is consumed through bounded recorded windows
-                // below rather than drawing the picture unfiltered.
-                if !fits(output) {
-                    valid = false;
-                    break 'cells;
+        'regions: for &(ext_region, vis) in &visible_regions {
+            for cy in vis.y0.div_euclid(side)..=(vis.y1 - 1).div_euclid(side) {
+                for cx in vis.x0.div_euclid(side)..=(vis.x1 - 1).div_euclid(side) {
+                    let cell =
+                        TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
+                    let Some(part) = meet(cell, ext_region) else {
+                        continue;
+                    };
+                    let output = with_gutter(part, ext_region);
+                    // G storage must fit. Its finite C read may be wider than a
+                    // texture; that is consumed through bounded recorded windows
+                    // below rather than drawing the picture unfiltered.
+                    if !fits(output) {
+                        valid = false;
+                        break 'regions;
+                    }
                 }
             }
         }
@@ -3245,36 +3392,45 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         );
         side = (side / 2).max(1);
     }
-    // On a grid of whole chunks from the picture's corner, so a chunk keeps
-    // its texels (and its cache) as the view moves.
-    let mut chunks = Vec::new();
-    for cy in window.y0.div_euclid(side)..=(window.y1 - 1).div_euclid(side) {
-        for cx in window.x0.div_euclid(side)..=(window.x1 - 1).div_euclid(side) {
-            let cell = TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
-            if let Some(part) = meet(cell, whole) {
-                chunks.push(part);
+    // On a grid of whole chunks from the picture's corner, per surviving
+    // disconnected region so empty transparent gaps are never tiled and a
+    // chunk keeps its texels (and its cache) as the view moves.
+    let mut jobs: Vec<(TexelRect, TexelRect, TexelRect, bool)> = Vec::new();
+    for &(ext_region, vis) in &visible_regions {
+        for cy in vis.y0.div_euclid(side)..=(vis.y1 - 1).div_euclid(side) {
+            for cx in vis.x0.div_euclid(side)..=(vis.x1 - 1).div_euclid(side) {
+                let cell = TexelRect::new(cx * side, cy * side, (cx + 1) * side, (cy + 1) * side);
+                let Some(part) = meet(cell, ext_region) else {
+                    continue;
+                };
+                let out = with_gutter(part, ext_region);
+                let Some(input) = input_for(out) else {
+                    continue;
+                };
+                jobs.push((part, out, input, !fits(input)));
             }
         }
     }
-    // Each chunk: the part it draws, the texels it filters (with a gutter),
-    // and the window it reads.
-    let jobs: Vec<(TexelRect, TexelRect, TexelRect, bool)> = chunks
-        .iter()
-        .map(|&part| {
-            let out = meet(
-                TexelRect::new(
-                    part.x0 - CHUNK_GUTTER,
-                    part.y0 - CHUNK_GUTTER,
-                    part.x1 + CHUNK_GUTTER,
-                    part.y1 + CHUNK_GUTTER,
-                ),
-                whole,
-            )
-            .unwrap_or(part);
-            let input = input_for(out);
-            (part, out, input, !fits(input))
-        })
-        .collect();
+    if jobs.is_empty() {
+        return Err(true);
+    }
+    let fits_whole_grid = |r: TexelRect| {
+        const LIMIT: i64 = 1 << 23;
+        r.x0 >= -LIMIT
+            && r.y0 >= -LIMIT
+            && r.x1 <= LIMIT
+            && r.y1 <= LIMIT
+            && r.x1.checked_sub(r.x0).is_some_and(|w| w <= LIMIT)
+            && r.y1.checked_sub(r.y0).is_some_and(|h| h <= LIMIT)
+    };
+    let whole_ext = bounding_texels(visible_regions.iter().map(|&(ext_region, _)| ext_region));
+    let Some(whole) = whole_ext
+        .filter(|&r| fits_whole_grid(r))
+        .or_else(|| bounding_texels(jobs.iter().map(|job| job.1)))
+    else {
+        return Err(true);
+    };
+    let whole_local = local(whole);
     // The own tiles' grid aimed once, at every window read.
     if node.lifecycle_state.strategy.get() == Strategy::Tiled {
         let reads = bounding_texels(jobs.iter().map(|job| job.2));
@@ -3292,6 +3448,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         });
         return Err(true);
     }
+    crate::diagnostics::add(|local| &local.planned_filter_chunks, jobs.len() as u64);
     if node.lifecycle_state.strategy.get() == Strategy::Live
         && !record_list(node, picture, renderer)
     {

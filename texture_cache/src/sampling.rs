@@ -121,10 +121,19 @@ impl WindowRead {
             });
         }
         let layer = plane.layer();
-        let [x, y, w, h] = plane.window.map_or(
-            [0.0, 0.0, texture.width as f32, texture.height as f32],
-            |(whole, scale)| crate::geometry::tile_window(plane.bounds, whole, scale),
-        );
+        let [x, y, w, h] = if let Some(((ox, oy), level_size)) = plane.mip_window {
+            [
+                ox as f32,
+                oy as f32,
+                level_size.width as f32,
+                level_size.height as f32,
+            ]
+        } else {
+            plane.window.map_or(
+                [0.0, 0.0, texture.width as f32, texture.height as f32],
+                |(whole, scale)| crate::geometry::tile_window(plane.bounds, whole, scale),
+            )
+        };
         let (transform, near_domain) = sampling_frame(plane);
         let map = Map64::from_affine(to_device).then_after(Map64::from_plane(transform));
         let near = near_w(&transform.to_array(), near_domain)?;
@@ -238,6 +247,26 @@ impl WindowRead {
     }
 }
 
+/// Like [`owner`], but allows sparse sample families (such as region-bounded
+/// or budget-capped named snapshots) where a point inside the logical source
+/// extent has no retained part; returns `None` instead of panicking.
+#[cfg(any(feature = "tiny-skia", test))]
+pub(crate) fn owner_if_retained(
+    index: usize,
+    pixel: (i64, i64),
+    family: impl Fn(usize) -> u64,
+    read: impl Fn(usize) -> Option<WindowRead>,
+    count: usize,
+) -> Option<usize> {
+    let id = family(index);
+    if id == 0 {
+        return Some(index);
+    }
+    (0..count).find(|&candidate| {
+        family(candidate) == id && read(candidate).is_some_and(|r| r.owns(pixel))
+    })
+}
+
 /// The unique owning storage window, independent of clipping/paint order.
 /// Repeated geometric pieces of that same window are interchangeable.
 #[cfg(any(feature = "tiny-skia", test))]
@@ -249,16 +278,13 @@ pub(crate) fn owner(
     count: usize,
 ) -> Option<usize> {
     let id = family(index);
-    if id == 0 {
-        return Some(index);
+    let found = owner_if_retained(index, pixel, family, &read, count);
+    if id != 0 {
+        assert!(
+            found.is_some() || read(index).is_none_or(|r| r.point(pixel, false).is_none()),
+            "sample family {id} has no retained centre owner at {pixel:?}"
+        );
     }
-    let found = (0..count).find(|&candidate| {
-        family(candidate) == id && read(candidate).is_some_and(|r| r.owns(pixel))
-    });
-    assert!(
-        found.is_some() || read(index).is_none_or(|r| r.point(pixel, false).is_none()),
-        "sample family {id} has no retained centre owner at {pixel:?}"
-    );
     found
 }
 

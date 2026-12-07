@@ -45,6 +45,7 @@ pub(super) struct DropdownWidget<'a, Message> {
     pub(super) shared: Rc<Shared<'a>>,
     pub(super) menu: Option<Element<'a, Message>>,
     pub(super) indices: Option<Rc<Vec<usize>>>,
+    pub(super) keys_fresh: bool,
 }
 
 pub(super) struct State {
@@ -71,8 +72,9 @@ struct FilterCache {
     has_search_key: bool,
     case_sensitive: bool,
     query: String,
-    /// Normalized search matchers, rebuilt only when option metadata or case
-    /// sensitivity changes.
+    /// Normalised search matchers, rebuilt when option metadata or case
+    /// sensitivity changes, or once per rebuild when no `options_revision`
+    /// is provided.
     matchers: Vec<String>,
     indices: Option<Rc<Vec<usize>>>,
 }
@@ -126,7 +128,7 @@ impl<'a, Message: Clone + 'a> DropdownWidget<'a, Message> {
         self.options.select.is_some()
     }
 
-    fn filtered(&self, cache: &mut FilterCache) -> Option<Rc<Vec<usize>>> {
+    fn filtered(&mut self, cache: &mut FilterCache) -> Option<Rc<Vec<usize>>> {
         if !self.searchable || !self.filter {
             return None;
         }
@@ -136,7 +138,9 @@ impl<'a, Message: Clone + 'a> DropdownWidget<'a, Message> {
             return None;
         }
 
+        let unversioned = self.options.revision.is_none();
         let stale = !cache.valid
+            || (unversioned && !self.keys_fresh)
             || cache.case_sensitive != self.search_case_sensitive
             || cache.options_ptr != self.options.ptr
             || cache.options_len != self.options.count
@@ -154,6 +158,7 @@ impl<'a, Message: Clone + 'a> DropdownWidget<'a, Message> {
                 .map(|i| search::normalize(&(self.options.key)(i), self.search_case_sensitive))
                 .collect();
             cache.indices = None;
+            self.keys_fresh = true;
         }
 
         if cache.indices.is_none() || cache.query != self.query {
@@ -172,7 +177,7 @@ impl<'a, Message: Clone + 'a> DropdownWidget<'a, Message> {
         cache.indices.clone()
     }
 
-    fn open(&self, state: &mut State, shell: &mut Shell<'_, Message>) {
+    fn open(&mut self, state: &mut State, shell: &mut Shell<'_, Message>) {
         state.open = true;
         state.reveal = true;
 

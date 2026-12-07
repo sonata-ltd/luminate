@@ -482,6 +482,30 @@ pub(crate) fn clamp_radii(size: Size, radii: [f32; 4]) -> [f32; 4] {
     radii.map(|radius| (f64::from(radius) * scale) as f32)
 }
 
+/// Whether `point` lies inside `bounds` with rounded corner `radii`
+/// (`[top_left, top_right, bottom_right, bottom_left]`), normalised per CSS
+/// Backgrounds 3 via [`clamp_radii`].
+pub(crate) fn point_in_rounded_rect(point: Point, bounds: Rectangle, radii: [f32; 4]) -> bool {
+    if !bounds.contains(point) {
+        return false;
+    }
+    if radii == [0.0; 4] {
+        return true;
+    }
+    let radii = clamp_radii(bounds.size(), radii);
+    if radii == [0.0; 4] {
+        return true;
+    }
+    let left = f64::from(point.x) - f64::from(bounds.x);
+    let top = f64::from(point.y) - f64::from(bounds.y);
+    let right = f64::from(bounds.width) - left;
+    let bottom = f64::from(bounds.height) - top;
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+        .into_iter()
+        .zip(radii.map(f64::from))
+        .all(|((x, y), r)| x >= r || y >= r || (r - x).hypot(r - y) <= r)
+}
+
 /// Where and how large a texture is recorded and composited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CompositeGeometry {

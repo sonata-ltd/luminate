@@ -622,19 +622,34 @@ impl PendingRun {
             None => rect,
         };
         element.plane.clip = Some(clip_polygon);
-        let clip = match element.plane.transform.flatten().to_affine() {
-            Some(affine) => {
-                let Some(extent) = affine
-                    .bounds_of(element.plane.content)
-                    .expand(2.0)
-                    .intersection(&clip)
-                else {
-                    self.retain_warp_source(element, to_root);
-                    return;
-                };
-                extent
+        // Include post-filter output planes (e.g. drop-shadow or blur spill
+        // beyond the pane's border box) in the drawn extent so `run.clip`
+        // never clips visible filter output.
+        let mut drawn_extent = None::<Rectangle>;
+        let mut add_extent = |plane: &ContextPlane| {
+            let extent = match plane.transform.flatten().to_affine() {
+                Some(affine) => affine.bounds_of(plane.draw_rect()).expand(2.0),
+                None => clip,
+            };
+            drawn_extent = Some(match drawn_extent {
+                Some(whole) => whole.union(&extent),
+                None => extent,
+            });
+        };
+        add_extent(&element.plane);
+        if let Some(filter) = element
+            .plane
+            .glass
+            .as_ref()
+            .and_then(|glass| glass.post_filter.as_ref())
+        {
+            for output in &filter.output_planes {
+                add_extent(output);
             }
-            None => clip,
+        }
+        let Some(clip) = drawn_extent.and_then(|extent| extent.intersection(&clip)) else {
+            self.retain_warp_source(element, to_root);
+            return;
         };
         let space = *self.space.get_or_insert(to_root);
         let Some(plane) = carried(element.plane, to_root, space) else {

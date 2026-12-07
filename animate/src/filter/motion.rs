@@ -39,7 +39,7 @@ use crate::engine::Target;
 use crate::key::MotionKey;
 use crate::structured::{
     ColorAnimation, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, components,
-    instant, leaf_space, plan_color, premultiply, timeline, unpremultiply,
+    instant, leaf_space, plan_color, plan_settled_color, premultiply, timeline, unpremultiply,
 };
 use crate::track::Curve;
 use crate::values::Length;
@@ -206,6 +206,7 @@ impl Function {
 
     /// Points the function at `filter` (of its kind), keeping its motion.
     fn retarget(&mut self, filter: Filter, options: &FilterAnimation, leaves: &mut Leaves<'_>) {
+        let previous = self.target;
         self.target = filter;
         match (&mut self.leaves, filter) {
             (Numbers::One(leaf), other) => leaves.retarget(*leaf, number(&other)),
@@ -223,9 +224,20 @@ impl Function {
                 leaves.retarget(*y, shadow.offset().y);
                 leaves.retarget(*blur, shadow.blur().to_px());
                 let target = StopColor::from(shadow.color());
-                if let Some(plan) =
-                    plan_color(color, *space, &target, options.shadow_colors, leaves)
+                let expected = leaf_space(options.shadow_colors, true, true);
+                let plan = if let Filter::DropShadow(prev) = previous
+                    && color.iter().all(|&leaf| leaves.rests_at_declaration(leaf))
+                    && *space != expected
                 {
+                    plan_settled_color(
+                        &StopColor::from(prev.color()),
+                        &target,
+                        options.shadow_colors,
+                    )
+                } else {
+                    plan_color(color, *space, &target, options.shadow_colors, leaves)
+                };
+                if let Some(plan) = plan {
                     apply_color(color, space, plan, leaves);
                 } else {
                     // Not representable leaf by leaf (a leaf past `f32` in
@@ -436,6 +448,37 @@ impl Live {
         }
     }
 
+    /// Refreshes any settled drop-shadow colour whose [`LeafSpace`] came from
+    /// an earlier transition back to its authored colour in the space the
+    /// current options assign a legacy colour.
+    fn refresh_settled_shadows(&mut self, leaves: &mut Leaves<'_>) {
+        let expected = leaf_space(self.options.shadow_colors, true, true);
+        for function in &mut self.functions {
+            let (Filter::DropShadow(shadow), Numbers::Shadow { color, space, .. }) =
+                (function.target, &mut function.leaves)
+            else {
+                continue;
+            };
+            if *space == expected || !color.iter().all(|&leaf| leaves.rests_at_declaration(leaf)) {
+                continue;
+            }
+            let (c, alpha) = components(&StopColor::from(shadow.color()), expected.space);
+            let values = premultiply(
+                expected.space,
+                c.map(|v| v.unwrap_or(0.0)),
+                alpha.unwrap_or(0.0),
+            );
+            if !values.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for (&leaf, value) in color.iter().zip(values) {
+                leaves.reseat(leaf, value, 0.0, value);
+            }
+            *space = expected;
+            leaves.mutated = true;
+        }
+    }
+
     fn prune(&mut self, leaves: &mut Leaves<'_>) {
         if let Some(change) = &self.length_change
             && leaves.rests_at(change.progress, 1.0)
@@ -447,6 +490,7 @@ impl Live {
             self.length_change = None;
             self.truncate(self.target_len, leaves);
         }
+        self.refresh_settled_shadows(leaves);
     }
 
     fn read(&self, reader: &dyn Reader) -> FilterList {

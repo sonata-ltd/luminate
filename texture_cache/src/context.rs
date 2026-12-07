@@ -89,6 +89,9 @@ pub struct ContextPlane {
     /// For a tile of a layer, or a surface of part of one: the layer's
     /// rectangle and texels per unit.
     pub(crate) window: Option<(Rectangle, f32)>,
+    /// For a bounded mip window of a snapshot: `(origin, full_level_size)` in
+    /// the mip level's texel grid.
+    pub(crate) mip_window: Option<((u32, u32), Size<u32>)>,
     /// D83: storage pieces share one centre-selected source, independently
     /// of their clipped footprints and their paint order.
     pub(crate) sample_family: u64,
@@ -196,6 +199,7 @@ impl ContextPlane {
             clip: None,
             shape: None,
             window: None,
+            mip_window: None,
             sample_family: 0,
             sample_grid: None,
             sample_owned: None,
@@ -234,23 +238,6 @@ impl ContextPlane {
             backface: self.backface,
         }
     }
-}
-
-fn point_in_rounded_rect(point: Point, bounds: Rectangle, radii: [f32; 4]) -> bool {
-    if !bounds.contains(point) {
-        return false;
-    }
-    if radii == [0.0; 4] {
-        return true;
-    }
-    let left = f64::from(point.x) - f64::from(bounds.x);
-    let top = f64::from(point.y) - f64::from(bounds.y);
-    let right = f64::from(bounds.width) - left;
-    let bottom = f64::from(bounds.height) - top;
-    [(left, top), (right, top), (right, bottom), (left, bottom)]
-        .into_iter()
-        .zip(radii.map(f64::from))
-        .all(|((x, y), r)| x >= r || y >= r || (r - x).hypot(r - y) <= r)
 }
 
 /// One inward unit-normal half-plane edge of a convex device-space fragment.
@@ -858,10 +845,17 @@ fn project_plane_2d(
     Some((poly, tags))
 }
 
-/// Computes `z(x, y)` of a supporting `Matrix3d` in post-projective device
-/// space at `(x, y)` in `f64`, or `None` if edge-on/singular.
+/// Computes post-projective depth `z(x, y)` of a supporting `Matrix3d` in
+/// device space at `(dx, dy)` in `f64`, together with a scale-invariant
+/// rounding magnitude for coplanar tie comparison (matching
+/// [`scene::front_most`]'s depth scale), or `None` if edge-on/singular.
 #[allow(clippy::many_single_char_names)]
-fn support_depth_at(support: Matrix3d, to_device: Affine, dx: f64, dy: f64) -> Option<f64> {
+fn support_depth_with_scale(
+    support: Matrix3d,
+    to_device: Affine,
+    dx: f64,
+    dy: f64,
+) -> Option<(f64, f64)> {
     let mat = (Matrix3d::from(to_device) * support).to_array();
     // Solve `(M * [u, v, 0, 1]^T) = w * [dx, dy, z, 1]^T` for `(u, v)`.
     let m = |row: usize, col: usize| f64::from(mat[col * 4 + row]);
@@ -884,7 +878,29 @@ fn support_depth_at(support: Matrix3d, to_device: Affine, dx: f64, dy: f64) -> O
         return None;
     }
     let z = (m(2, 0) * u + m(2, 1) * v + m(2, 3)) / w;
-    z.is_finite().then_some(z)
+    if !z.is_finite() {
+        return None;
+    }
+    let z_mag = (m(2, 0) * u).abs() + (m(2, 1) * v).abs() + m(2, 3).abs();
+    let w_mag = (m(3, 0) * u).abs() + (m(3, 1) * v).abs() + m(3, 3).abs();
+    let scale = (z_mag + z.abs() * w_mag) / w;
+    let scale = if scale.is_finite() { scale } else { z.abs() };
+    Some((z, scale))
+}
+
+/// Computes `z(x, y)` of a supporting `Matrix3d` in post-projective device
+/// space at `(x, y)` in `f64`, or `None` if edge-on/singular.
+fn support_depth_at(support: Matrix3d, to_device: Affine, dx: f64, dy: f64) -> Option<f64> {
+    support_depth_with_scale(support, to_device, dx, dy).map(|(z, _)| z)
+}
+
+/// Coplanar tie tolerance for post-projective `f64` depth comparison in
+/// [`LastContext::hit`], matching drawing's `f64`-precision tolerances
+/// (`scene::order` / `Splitter::distance` when `floor == 0.0`, and
+/// `nested_plane_distance` when `floor == 1e-7`).
+fn depth_tie_tolerance(za: f64, scale_a: f64, zb: f64, scale_b: f64, floor: f64) -> f64 {
+    let scale = scale_a.max(scale_b) + (za - zb).abs();
+    (64.0 * f64::EPSILON * scale).max(floor)
 }
 
 /// Computes `z(x, y)` of `plane`'s supporting plane in post-projective device
@@ -1259,6 +1275,7 @@ pub(crate) fn build_fragments(
                         .collect();
                     items.push(NestedItem {
                         plane: i,
+                        order: slot,
                         poly,
                         verts,
                         tags,
@@ -1269,7 +1286,7 @@ pub(crate) fn build_fragments(
             }
             if !single_coplanar_class {
                 let mut ordered = Vec::with_capacity(items.len());
-                bsp_nested_order(items, 0, &mut ordered);
+                bsp_nested_order(items, &mut ordered);
                 for item in ordered {
                     if let Some(df) = DeviceFragment::from_polygon(
                         item.plane,
@@ -1417,13 +1434,93 @@ fn support_plane_equation(
     Some((n, p0))
 }
 
+/// Maximum evenly spaced candidate splitters evaluated per nested `BSP` node.
+const MAX_NESTED_SPLITTER_CANDIDATES: usize = 12;
+
+type NestedPlaneEq = ([f64; 3], [f64; 3]);
+
 struct NestedItem {
     plane: usize,
+    order: usize,
     poly: Vec<[f64; 2]>,
     verts: Vec<[f64; 3]>,
     tags: Vec<scene::Edge>,
-    eq: Option<([f64; 3], [f64; 3])>,
+    eq: Option<NestedPlaneEq>,
     support_class: Option<usize>,
+}
+
+fn nested_plane_distance(p: [f64; 3], normal: [f64; 3], centre: [f64; 3]) -> (f64, f64) {
+    let mut d = 0.0;
+    let mut scale = 0.0;
+    for k in 0..3 {
+        let away = p[k] - centre[k];
+        d += normal[k] * away;
+        scale += normal[k].abs() * (p[k].abs() + centre[k].abs() + away.abs());
+    }
+    (d, (16.0 * f64::EPSILON * scale).max(1e-7))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NestedSide {
+    Coplanar,
+    Front,
+    Back,
+    Spanning,
+}
+
+fn classify_nested_side(
+    item: &NestedItem,
+    pivot_class: Option<usize>,
+    normal: [f64; 3],
+    centre: [f64; 3],
+) -> NestedSide {
+    if pivot_class.is_some() && item.support_class == pivot_class {
+        return NestedSide::Coplanar;
+    }
+    if item.verts.len() < 3 {
+        return NestedSide::Coplanar;
+    }
+    let (mut any_front, mut any_back) = (false, false);
+    for &p in &item.verts {
+        let (d, tol) = nested_plane_distance(p, normal, centre);
+        any_front |= d > tol;
+        any_back |= d < -tol;
+        if any_front && any_back {
+            return NestedSide::Spanning;
+        }
+    }
+    match (any_front, any_back) {
+        (false, false) => NestedSide::Coplanar,
+        (true, false) => NestedSide::Front,
+        (false, true) => NestedSide::Back,
+        (true, true) => NestedSide::Spanning,
+    }
+}
+
+enum NestedPartition {
+    Coplanar(NestedItem),
+    Front(NestedItem),
+    Back(NestedItem),
+    Spanning(NestedItem, NestedItem),
+}
+
+fn classify_nested_item(
+    item: NestedItem,
+    pivot_class: Option<usize>,
+    normal: [f64; 3],
+    centre: [f64; 3],
+) -> NestedPartition {
+    match classify_nested_side(&item, pivot_class, normal, centre) {
+        NestedSide::Coplanar => NestedPartition::Coplanar(item),
+        NestedSide::Front => NestedPartition::Front(item),
+        NestedSide::Back => NestedPartition::Back(item),
+        NestedSide::Spanning => match split_nested_item(&item, normal, centre) {
+            (Some(b), Some(f)) => NestedPartition::Spanning(b, f),
+            (Some(b), None) => NestedPartition::Back(b),
+            (None, Some(f)) => NestedPartition::Front(f),
+            (None, None) => NestedPartition::Coplanar(item),
+        },
+    }
 }
 
 #[allow(clippy::many_single_char_names, clippy::too_many_lines)]
@@ -1436,17 +1533,11 @@ fn split_nested_item(
     if n < 3 {
         return (None, None);
     }
-    let dist = |p: [f64; 3]| -> (f64, f64) {
-        let mut d = 0.0;
-        let mut scale = 0.0;
-        for k in 0..3 {
-            let away = p[k] - centre[k];
-            d += normal[k] * away;
-            scale += normal[k].abs() * (p[k].abs() + centre[k].abs() + away.abs());
-        }
-        (d, (16.0 * f64::EPSILON * scale).max(1e-7))
-    };
-    let ds: Vec<(f64, f64)> = item.verts.iter().map(|&p| dist(p)).collect();
+    let ds: Vec<(f64, f64)> = item
+        .verts
+        .iter()
+        .map(|&p| nested_plane_distance(p, normal, centre))
+        .collect();
     let any_back = ds.iter().any(|&(d, tol)| d < -tol);
     let any_front = ds.iter().any(|&(d, tol)| d > tol);
     if !any_back && !any_front {
@@ -1456,6 +1547,7 @@ fn split_nested_item(
         return (
             Some(NestedItem {
                 plane: item.plane,
+                order: item.order,
                 poly: item.poly.clone(),
                 verts: item.verts.clone(),
                 tags: item.tags.clone(),
@@ -1470,6 +1562,7 @@ fn split_nested_item(
             None,
             Some(NestedItem {
                 plane: item.plane,
+                order: item.order,
                 poly: item.poly.clone(),
                 verts: item.verts.clone(),
                 tags: item.tags.clone(),
@@ -1496,15 +1589,24 @@ fn split_nested_item(
         let (db, tb) = ds[j];
         let a_back = da <= ta;
         let a_front = da >= -ta;
+        let a_on = a_back && a_front;
         if a_back {
             bp.push(item.poly[i]);
             bv.push(a);
-            bt.push(item.tags[i]);
+            bt.push(if a_on && db > tb {
+                scene::Edge::Split
+            } else {
+                item.tags[i]
+            });
         }
         if a_front {
             fp.push(item.poly[i]);
             fv.push(a);
-            ft.push(item.tags[i]);
+            ft.push(if a_on && db < -tb {
+                scene::Edge::Split
+            } else {
+                item.tags[i]
+            });
         }
         if (da > ta && db < -tb) || (da < -ta && db > tb) {
             let t = (da / (da - db)).clamp(0.0, 1.0);
@@ -1533,6 +1635,7 @@ fn split_nested_item(
     }
     let back = (bp.len() >= 3).then_some(NestedItem {
         plane: item.plane,
+        order: item.order,
         poly: bp,
         verts: bv,
         tags: bt,
@@ -1541,6 +1644,7 @@ fn split_nested_item(
     });
     let front = (fp.len() >= 3).then_some(NestedItem {
         plane: item.plane,
+        order: item.order,
         poly: fp,
         verts: fv,
         tags: ft,
@@ -1550,40 +1654,390 @@ fn split_nested_item(
     (back, front)
 }
 
-fn bsp_nested_order(items: Vec<NestedItem>, depth: usize, out: &mut Vec<NestedItem>) {
-    if items.len() <= 1 || depth >= 64 {
-        out.extend(items);
-        return;
+#[derive(Debug, Clone, Copy)]
+struct NestedAabb2d {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl NestedAabb2d {
+    fn of(item: &NestedItem) -> Self {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[x, y] in &item.poly {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        Self {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
     }
-    let mut iter = items.into_iter();
-    let pivot = iter.next().unwrap();
-    let Some((normal, centre)) = pivot.eq else {
-        out.push(pivot);
-        bsp_nested_order(iter.collect(), depth + 1, out);
-        return;
+
+    fn is_non_empty(&self) -> bool {
+        self.min_x <= self.max_x && self.min_y <= self.max_y
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.min_x < other.max_x
+            && other.min_x < self.max_x
+            && self.min_y < other.max_y
+            && other.min_y < self.max_y
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        self.is_non_empty()
+            && other.is_non_empty()
+            && self.min_x <= other.min_x
+            && self.max_x >= other.max_x
+            && self.min_y <= other.min_y
+            && self.max_y >= other.max_y
+    }
+}
+
+struct NestedDisjointSet {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl NestedDisjointSet {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (mut ra, mut rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        if self.size[ra] < self.size[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+    }
+}
+
+/// Partitions `items` into connected components by 2D screen-space `AABB`
+/// overlap, ordering components by their earliest input index and preserving
+/// painting order within each component. Disjoint screen regions can never
+/// occlude or split each other.
+fn nested_connected_components(items: Vec<NestedItem>) -> Vec<Vec<NestedItem>> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![items];
+    }
+    let aabbs: Vec<NestedAabb2d> = items.iter().map(NestedAabb2d::of).collect();
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_unstable_by(|&a, &b| {
+        aabbs[a]
+            .min_x
+            .total_cmp(&aabbs[b].min_x)
+            .then_with(|| aabbs[b].max_x.total_cmp(&aabbs[a].max_x))
+    });
+    let mut dsu = NestedDisjointSet::new(n);
+    let mut active: Vec<(usize, NestedAabb2d)> = Vec::new();
+    for i in by_x {
+        let aabb = aabbs[i];
+        active.retain(|(_, b)| b.max_x > aabb.min_x);
+        let mut covered = false;
+        for &(j, b) in &active {
+            if b.contains(&aabb) {
+                dsu.union(i, j);
+                covered = true;
+                break;
+            }
+            if b.overlaps(&aabb) {
+                dsu.union(i, j);
+            }
+        }
+        if !covered {
+            active.push((i, aabb));
+        }
+    }
+    let mut slot = vec![usize::MAX; n];
+    let mut components: Vec<Vec<NestedItem>> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let root = dsu.find(i);
+        let comp = if slot[root] == usize::MAX {
+            let idx = components.len();
+            slot[root] = idx;
+            components.push(Vec::new());
+            idx
+        } else {
+            slot[root]
+        };
+        components[comp].push(item);
+    }
+    components
+}
+
+/// Chooses a splitter from a bounded evenly spaced sample (always testing the
+/// middle element first) minimising split count and breaking ties by balance
+/// `|front - back|`. Returns `(pivot, eq, split_count)`.
+fn select_nested_splitter(items: &[NestedItem]) -> Option<(usize, NestedPlaneEq, usize)> {
+    let m = items.len();
+    let mid = (m - 1) / 2;
+    let mut candidates = [0_usize; MAX_NESTED_SPLITTER_CANDIDATES];
+    let mut count = 0;
+    let mut add = |idx: usize| {
+        if count < candidates.len() && !candidates[..count].contains(&idx) {
+            candidates[count] = idx;
+            count += 1;
+        }
     };
-    let pivot_class = pivot.support_class;
-    let mut back = Vec::new();
-    let mut coplanar = vec![pivot];
-    let mut front = Vec::new();
-    for item in iter {
-        if pivot_class.is_some() && item.support_class == pivot_class {
-            coplanar.push(item);
+    add(mid);
+    if m <= MAX_NESTED_SPLITTER_CANDIDATES {
+        for i in 0..m {
+            add(i);
+        }
+    } else {
+        let samples = MAX_NESTED_SPLITTER_CANDIDATES - 1;
+        for s in 0..samples {
+            let idx = s * (m - 1) / (samples - 1);
+            add(idx);
+        }
+    }
+
+    let good_balance = (m / 8).max(1);
+    let mut best: Option<(usize, NestedPlaneEq, usize, usize)> = None;
+    for &idx in &candidates[..count] {
+        let Some(eq @ (normal, centre)) = items[idx].eq else {
+            continue;
+        };
+        let pivot_class = items[idx].support_class;
+        let (mut splits, mut front, mut back) = (0_usize, 0_usize, 0_usize);
+        let mut aborted = false;
+        for (i, item) in items.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            match classify_nested_side(item, pivot_class, normal, centre) {
+                NestedSide::Coplanar => {}
+                NestedSide::Front => front += 1,
+                NestedSide::Back => back += 1,
+                NestedSide::Spanning => {
+                    splits += 1;
+                    front += 1;
+                    back += 1;
+                    if best.is_some_and(|(_, _, best_splits, _)| splits > best_splits) {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if aborted {
             continue;
         }
-        match split_nested_item(&item, normal, centre) {
-            (None, None) => coplanar.push(item),
-            (Some(b), None) => back.push(b),
-            (None, Some(f)) => front.push(f),
-            (Some(b), Some(f)) => {
-                back.push(b);
-                front.push(f);
+        let imbalance = front.abs_diff(back);
+        if best.is_none_or(|(_, _, best_splits, best_imbalance)| {
+            (splits, imbalance) < (best_splits, best_imbalance)
+        }) {
+            best = Some((idx, eq, splits, imbalance));
+            if splits == 0 && imbalance <= good_balance {
+                break;
             }
         }
     }
-    bsp_nested_order(back, depth + 1, out);
-    out.extend(coplanar);
-    bsp_nested_order(front, depth + 1, out);
+
+    if let Some((pivot, eq, splits, _)) = best {
+        return Some((pivot, eq, splits));
+    }
+
+    // Fallback when none of the sampled candidates had a usable plane equation.
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(eq @ (normal, centre)) = item.eq {
+            let pivot_class = item.support_class;
+            let splits = items
+                .iter()
+                .enumerate()
+                .filter(|&(i, other)| {
+                    i != idx
+                        && classify_nested_side(other, pivot_class, normal, centre)
+                            == NestedSide::Spanning
+                })
+                .count();
+            return Some((idx, eq, splits));
+        }
+    }
+    None
+}
+
+fn nested_centroid_z(item: &NestedItem) -> f64 {
+    let n = item.verts.len();
+    if n == 0 {
+        return f64::NEG_INFINITY;
+    }
+    item.verts.iter().map(|v| v[2]).sum::<f64>() / n as f64
+}
+
+fn centroid_depth_sort_nested(items: &mut Vec<NestedItem>) {
+    let mut keys: Vec<f64> = items.iter().map(nested_centroid_z).collect();
+    // Items sharing an explicit `Some(support_class)` are coplanar by
+    // construction; assign them a shared class depth so painting order
+    // (`order`) always breaks ties within the class without reordering
+    // coplanar siblings on a tilted plane.
+    if items.iter().any(|item| item.support_class.is_some()) {
+        let mut class_stats: std::collections::HashMap<usize, (f64, usize)> =
+            std::collections::HashMap::new();
+        for (item, &z) in items.iter().zip(&keys) {
+            if let Some(cls) = item.support_class {
+                let entry = class_stats.entry(cls).or_insert((0.0, 0));
+                entry.0 += z;
+                entry.1 += 1;
+            }
+        }
+        for (item, key) in items.iter().zip(&mut keys) {
+            if let Some(cls) = item.support_class
+                && let Some(&(sum, count)) = class_stats.get(&cls)
+                && count > 1
+            {
+                *key = sum / count as f64;
+            }
+        }
+    }
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    indices.sort_by(|&a, &b| {
+        keys[a]
+            .total_cmp(&keys[b])
+            .then_with(|| items[a].order.cmp(&items[b].order))
+    });
+    let mut slots: Vec<Option<NestedItem>> = items.drain(..).map(Some).collect();
+    for idx in indices {
+        if let Some(item) = slots[idx].take() {
+            items.push(item);
+        }
+    }
+}
+
+/// Orders `items` back-to-front using an iterative, balanced, split-minimising
+/// `BSP` traversal over each 2D-overlapping connected component, preserving
+/// coplanar support-class equivalence and input painting order, and falling
+/// back to ascending post-projective centroid `z` (with painting-order
+/// tie-breaking) if [`scene::MAX_FRAGMENTS`] is exceeded.
+fn bsp_nested_order(items: Vec<NestedItem>, out: &mut Vec<NestedItem>) {
+    bsp_nested_order_with_budget(items, scene::MAX_FRAGMENTS, out);
+}
+
+fn bsp_nested_order_with_budget(
+    mut items: Vec<NestedItem>,
+    max_fragments: usize,
+    out: &mut Vec<NestedItem>,
+) {
+    enum Work {
+        Partition(Vec<NestedItem>),
+        Emit(Vec<NestedItem>),
+    }
+
+    if items.len() <= 1 {
+        out.extend(items);
+        return;
+    }
+    for (idx, item) in items.iter_mut().enumerate() {
+        item.order = idx;
+    }
+    let mut total_fragments = items.len();
+    let components = nested_connected_components(items);
+    let mut budget_hit = false;
+
+    for component in components {
+        if component.len() <= 1 {
+            out.extend(component);
+            continue;
+        }
+        let mut pending = vec![Work::Partition(component)];
+        while let Some(work) = pending.pop() {
+            let mut batch = match work {
+                Work::Partition(batch) => batch,
+                Work::Emit(batch) => {
+                    out.extend(batch);
+                    continue;
+                }
+            };
+            if batch.len() <= 1 {
+                out.extend(batch);
+                continue;
+            }
+            if budget_hit {
+                centroid_depth_sort_nested(&mut batch);
+                out.extend(batch);
+                continue;
+            }
+            let Some((pivot, (normal, centre), expected_splits)) = select_nested_splitter(&batch)
+            else {
+                // No item in `batch` has a usable 3D plane equation (for
+                // example, coplanar near-clipped siblings on a tilted support
+                // plane); preserve their exact painting order.
+                out.extend(batch);
+                continue;
+            };
+            if expected_splits > 0
+                && total_fragments.saturating_add(expected_splits) > max_fragments
+            {
+                budget_hit = true;
+                log::warn!(
+                    "3D nested BSP fragment budget ({max_fragments}) reached; \
+                     falling back to centroid depth sort for remaining planes"
+                );
+                centroid_depth_sort_nested(&mut batch);
+                out.extend(batch);
+                continue;
+            }
+            let pivot_class = batch[pivot].support_class;
+            let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
+            let (front, back) = if normal[2] >= 0.0 {
+                (&mut near, &mut far)
+            } else {
+                (&mut far, &mut near)
+            };
+            for (i, item) in batch.into_iter().enumerate() {
+                if i == pivot {
+                    same.push(item);
+                    continue;
+                }
+                match classify_nested_item(item, pivot_class, normal, centre) {
+                    NestedPartition::Coplanar(it) => same.push(it),
+                    NestedPartition::Front(it) => front.push(it),
+                    NestedPartition::Back(it) => back.push(it),
+                    NestedPartition::Spanning(b, f) => {
+                        total_fragments += 1;
+                        back.push(b);
+                        front.push(f);
+                    }
+                }
+            }
+            if !near.is_empty() {
+                pending.push(Work::Partition(near));
+            }
+            pending.push(Work::Emit(same));
+            if !far.is_empty() {
+                pending.push(Work::Partition(far));
+            }
+        }
+    }
 }
 
 /// Re-orders contiguous runs of coplanar fragments that share a nested 3D
@@ -1623,7 +2077,8 @@ fn reorder_nested(
         }
         let items: Vec<NestedItem> = run
             .iter()
-            .map(|f| {
+            .enumerate()
+            .map(|(order, f)| {
                 let p = &planes[f.plane];
                 let (_, nested_mat) = p.nested_order[level];
                 let eq = support_plane_equation(nested_mat, to_device, p.draw_rect());
@@ -1637,6 +2092,7 @@ fn reorder_nested(
                     .collect();
                 NestedItem {
                     plane: f.plane,
+                    order,
                     poly: f.polygon.clone(),
                     verts,
                     tags: f.edge_tags.clone(),
@@ -1646,7 +2102,7 @@ fn reorder_nested(
             })
             .collect();
         let mut ordered = Vec::with_capacity(items.len());
-        bsp_nested_order(items, 0, &mut ordered);
+        bsp_nested_order(items, &mut ordered);
         let mut sub_out = Vec::with_capacity(ordered.len());
         for item in ordered {
             if let Some(df) = DeviceFragment::from_polygon(item.plane, item.poly, item.tags, None) {
@@ -2361,7 +2817,7 @@ impl HitPlane {
         if self.hit_radii == [0.; 4] {
             return true;
         }
-        point_in_rounded_rect(point, bounds, self.hit_radii)
+        crate::geometry::point_in_rounded_rect(point, bounds, self.hit_radii)
     }
 }
 
@@ -2372,6 +2828,7 @@ impl HitPlane {
 pub(crate) struct LastContext {
     scale: f32,
     planes: Vec<HitPlane>,
+    shared_support_blocks: std::collections::HashSet<u32>,
     captures: std::collections::HashMap<crate::TextureCacheId, CapturePlane>,
 }
 
@@ -2382,8 +2839,28 @@ impl LastContext {
         planes: Vec<HitPlane>,
         captures: std::collections::HashMap<crate::TextureCacheId, CapturePlane>,
     ) {
+        let mut seen_supports: std::collections::HashSet<(u32, [u32; 16])> =
+            std::collections::HashSet::new();
+        let mut shared_support_blocks = std::collections::HashSet::new();
+        for plane in &planes {
+            if !plane.as_scene_plane().is_shown() {
+                continue;
+            }
+            let Some(sup) = plane.support else {
+                continue;
+            };
+            let arr = sup.to_array();
+            if arr.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            let key = arr.map(|v| if v == 0.0 { 0_u32 } else { v.to_bits() });
+            if !seen_supports.insert((plane.block, key)) {
+                shared_support_blocks.insert(plane.block);
+            }
+        }
         self.scale = scale;
         self.planes = planes;
+        self.shared_support_blocks = shared_support_blocks;
         self.captures = captures;
     }
 
@@ -2422,7 +2899,7 @@ impl LastContext {
         } else {
             1.0
         };
-        let mut best: Option<(usize, Point, u32, f64)> = None;
+        let mut best: Option<(usize, Point, u32, f64, f64)> = None;
         for (i, plane) in self.planes.iter().enumerate() {
             let scene_plane = plane.as_scene_plane();
             if !scene_plane.draws(scale) {
@@ -2455,19 +2932,21 @@ impl LastContext {
             // Check rounded corners on `shape()`.
             let shape = plane.shape();
             let radii = crate::geometry::clamp_radii(shape.size(), plane.corners.into());
-            if radii != [0.0; 4] && !point_in_rounded_rect(local, shape, radii) {
+            if radii != [0.0; 4] && !crate::geometry::point_in_rounded_rect(local, shape, radii) {
                 continue;
             }
-            // Undo genie warp and check baked hit box/radii.
+            // Undo genie warp (applying destination-space rounded corners when
+            // `warp.corners` is active) and check baked hit box/radii.
             let Some(source_pt) = plane.warp.map_or(Some(local), |warp| {
-                warp.warp.source_point(true, warp.content, local)
+                warp.warp
+                    .source_point_with_corners(warp.content, warp.corners, local)
             }) else {
                 continue;
             };
             if !plane.hits_source(source_pt) {
                 continue;
             }
-            let Some(z) = support_depth_at(
+            let Some((z, z_scale)) = support_depth_with_scale(
                 plane.support.unwrap_or(plane.transform),
                 Affine::IDENTITY,
                 f64::from(point.x),
@@ -2477,7 +2956,7 @@ impl LastContext {
             };
             let replaces = match best {
                 None => true,
-                Some((best_i, _, best_block, best_z)) => {
+                Some((best_i, _, best_block, best_z, best_scale)) => {
                     match plane.block.cmp(&best_block) {
                         Ordering::Greater => true,
                         Ordering::Less => false,
@@ -2485,7 +2964,13 @@ impl LastContext {
                             let best_plane = &self.planes[best_i];
                             let same_support =
                                 plane.support.is_some() && plane.support == best_plane.support;
-                            let tol = 1e-5 * (1.0 + z.abs().max(best_z.abs()));
+                            let outer_floor = if self.shared_support_blocks.contains(&plane.block) {
+                                1e-7
+                            } else {
+                                0.0
+                            };
+                            let tol =
+                                depth_tie_tolerance(z, z_scale, best_z, best_scale, outer_floor);
                             if !same_support && z > best_z + tol {
                                 true
                             } else if !same_support && z < best_z - tol {
@@ -2500,21 +2985,25 @@ impl LastContext {
                                     if s_a != s_b {
                                         break;
                                     }
-                                    if let (Some(za), Some(zb)) = (
-                                        support_depth_at(
+                                    if m_a == m_b {
+                                        continue;
+                                    }
+                                    if let (Some((za, scale_a)), Some((zb, scale_b))) = (
+                                        support_depth_with_scale(
                                             *m_a,
                                             Affine::IDENTITY,
                                             f64::from(point.x),
                                             f64::from(point.y),
                                         ),
-                                        support_depth_at(
+                                        support_depth_with_scale(
                                             *m_b,
                                             Affine::IDENTITY,
                                             f64::from(point.x),
                                             f64::from(point.y),
                                         ),
                                     ) {
-                                        let ntol = 1e-5 * (1.0 + za.abs().max(zb.abs()));
+                                        let ntol =
+                                            depth_tie_tolerance(za, scale_a, zb, scale_b, 1e-7);
                                         if za > zb + ntol {
                                             decided = Some(true);
                                             break;
@@ -2531,10 +3020,10 @@ impl LastContext {
                 }
             };
             if replaces {
-                best = Some((i, source_pt, plane.block, z));
+                best = Some((i, source_pt, plane.block, z, z_scale));
             }
         }
-        let (index, source_pt, _, _) = best?;
+        let (index, source_pt, _, _, _) = best?;
         Some((self.planes[index].owner, source_pt))
     }
 
@@ -2611,6 +3100,450 @@ mod tests {
         assert_eq!(
             last.hit(Point::new(50.0, 50.0)).map(|(id, _)| id),
             Some(a.id())
+        );
+    }
+
+    #[test]
+    fn shared_support_71_plane_stack_orders_front_plane_after_depth_64() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let mut planes = Vec::with_capacity(71);
+        // Two planes sharing `support = Some(Matrix3d::IDENTITY)` at Z = 0
+        // trigger `has_shared_support && !single_coplanar_class` -> `bsp_nested_order`.
+        for _ in 0..2 {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+            p.support = Some(Matrix3d::IDENTITY);
+            planes.push(p);
+        }
+        for z in 1..=68 {
+            let t = Matrix3d::with_translation(0.0, 0.0, z as f32);
+            planes.push(ContextPlane::new(TextureCache::new(), rect, rect, t));
+        }
+        // Z = 70 declared BEFORE Z = 69 (indices 70 and 71? -> 2 + 68 = 70, wait: 72 planes;
+        // let's make it exact 71: 2 at Z=0, 67 at Z=1..=67, Z=70 at index 69, Z=69 at index 70).
+        planes.pop(); // Z = 1..=67 -> 69 planes so far
+        let z70_idx = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            Matrix3d::with_translation(0.0, 0.0, 70.0),
+        ));
+        let z69_idx = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            Matrix3d::with_translation(0.0, 0.0, 69.0),
+        ));
+        assert_eq!(planes.len(), 71);
+
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        assert_eq!(frags.len(), 71);
+
+        let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
+        // Shared-support Z=0 pair preserves painting order [0, 1].
+        assert_eq!(&order[0..2], &[0, 1]);
+        // Z=1..=67 follow in ascending Z order.
+        let expected_mid: Vec<usize> = (2..69).collect();
+        assert_eq!(&order[2..69], expected_mid.as_slice());
+        // Z=69 must paint BEFORE Z=70 even though Z=70 was declared first.
+        assert_eq!(order[69], z69_idx);
+        assert_eq!(order[70], z70_idx);
+    }
+
+    #[test]
+    fn shared_support_500_reverse_z_planes_order_accurately() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(80.0, 80.0));
+        let mut planes = Vec::with_capacity(500);
+        // 498 planes in strictly descending Z order: Z = 498 down to Z = 1.
+        for k in 0..498 {
+            let z = (498 - k) as f32;
+            planes.push(ContextPlane::new(
+                TextureCache::new(),
+                rect,
+                rect,
+                Matrix3d::with_translation(0.0, 0.0, z),
+            ));
+        }
+        // Two shared-support planes at Z = 0 at the end of declaration order.
+        for _ in 0..2 {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+            p.support = Some(Matrix3d::IDENTITY);
+            planes.push(p);
+        }
+        assert_eq!(planes.len(), 500);
+
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        assert_eq!(frags.len(), 500);
+
+        let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
+        // Z=0 pair first in painting order [498, 499], then Z=1..=498 => indices 497 down to 0.
+        assert_eq!(&order[0..2], &[498, 499]);
+        let expected_rest: Vec<usize> = (0..498).rev().collect();
+        assert_eq!(&order[2..], expected_rest.as_slice());
+    }
+
+    #[test]
+    fn deep_stack_with_intersecting_planes_splits_and_orders_accurately() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let mut planes = Vec::new();
+        // Two shared-support planes at Z = 0.
+        for _ in 0..2 {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+            p.support = Some(Matrix3d::IDENTITY);
+            planes.push(p);
+        }
+        // 70 parallel planes at Z = 1..=70.
+        for z in 1..=70 {
+            planes.push(ContextPlane::new(
+                TextureCache::new(),
+                rect,
+                rect,
+                Matrix3d::with_translation(0.0, 0.0, z as f32),
+            ));
+        }
+        // Two intersecting tilted planes centred at Z = 150 (strictly in front of Z=0..=70).
+        let around = |deg: f32| {
+            Matrix3d::with_translation(50.0, 50.0, 150.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+        let cross_a = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            around(45.0),
+        ));
+        let cross_b = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            around(-45.0),
+        ));
+        // And two more parallel planes in front of the crossing pair, reversed in declaration order.
+        let front_far = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            Matrix3d::with_translation(0.0, 0.0, 260.0),
+        ));
+        let front_near = planes.len();
+        planes.push(ContextPlane::new(
+            TextureCache::new(),
+            rect,
+            rect,
+            Matrix3d::with_translation(0.0, 0.0, 250.0),
+        ));
+
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        // The two crossing planes must split into >= 3 fragments total.
+        let cross_frags: Vec<&DeviceFragment> = frags
+            .iter()
+            .filter(|f| f.plane == cross_a || f.plane == cross_b)
+            .collect();
+        assert!(
+            cross_frags.len() >= 3,
+            "crossing planes in deep stack must split; got {} fragments",
+            cross_frags.len()
+        );
+        // All Z=0..=70 fragments must precede the crossing fragments.
+        let first_cross = frags
+            .iter()
+            .position(|f| f.plane == cross_a || f.plane == cross_b)
+            .expect("crossing fragments present");
+        let last_cross = frags
+            .iter()
+            .rposition(|f| f.plane == cross_a || f.plane == cross_b)
+            .expect("crossing fragments present");
+        assert_eq!(first_cross, 72);
+        // Front parallel planes (Z=250 before Z=260) must follow the crossing fragments.
+        assert_eq!(frags[last_cross + 1].plane, front_near);
+        assert_eq!(frags[last_cross + 2].plane, front_far);
+    }
+
+    #[test]
+    fn nested_order_deep_scope_orders_past_depth_64() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(60.0, 60.0));
+        let mut planes = Vec::with_capacity(80);
+        // All 80 planes are coplanar in the outer context (`support = Some(IDENTITY)`),
+        // but belong to a shared nested 3D scope `scope_id = 42` with Z=0..=77, then Z=79 before Z=78.
+        for z in 0..78 {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+            p.support = Some(Matrix3d::IDENTITY);
+            p.nested_order
+                .push((42, Matrix3d::with_translation(0.0, 0.0, z as f32)));
+            planes.push(p);
+        }
+        let z79_idx = planes.len();
+        let mut p79 = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+        p79.support = Some(Matrix3d::IDENTITY);
+        p79.nested_order
+            .push((42, Matrix3d::with_translation(0.0, 0.0, 79.0)));
+        planes.push(p79);
+
+        let z78_idx = planes.len();
+        let mut p78 = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+        p78.support = Some(Matrix3d::IDENTITY);
+        p78.nested_order
+            .push((42, Matrix3d::with_translation(0.0, 0.0, 78.0)));
+        planes.push(p78);
+
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        assert_eq!(frags.len(), 80);
+        let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
+        assert_eq!(order[78], z78_idx);
+        assert_eq!(order[79], z79_idx);
+    }
+
+    #[test]
+    fn nested_bsp_budget_fallback_sorts_by_centroid_z_with_painting_order_ties() {
+        let make_plane = |plane: usize, z_left: f64, z_right: f64, normal: [f64; 3]| NestedItem {
+            plane,
+            order: 0,
+            poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            verts: vec![
+                [0.0, 0.0, z_left],
+                [10.0, 0.0, z_right],
+                [10.0, 10.0, z_right],
+                [0.0, 10.0, z_left],
+            ],
+            tags: vec![scene::Edge::Original; 4],
+            eq: Some((normal, [5.0, 5.0, f64::midpoint(z_left, z_right)])),
+            support_class: None,
+        };
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        // Mutually intersecting tilted planes so `expected_splits > 0` for every candidate,
+        // triggering fallback immediately when `max_fragments == items.len()`.
+        let items = vec![
+            make_plane(0, 20.0, 40.0, [-s, 0.0, s]), // centroid z = 30, order 0
+            make_plane(1, 0.0, 20.0, [-s, 0.0, s]),  // centroid z = 10, order 1
+            make_plane(2, 20.0, 0.0, [s, 0.0, s]),   // centroid z = 10, order 2
+            make_plane(3, 40.0, 20.0, [s, 0.0, s]),  // centroid z = 30, order 3
+        ];
+        let mut ordered = Vec::new();
+        bsp_nested_order_with_budget(items, 4, &mut ordered);
+        let planes: Vec<usize> = ordered.iter().map(|it| it.plane).collect();
+        // Centroid z = 10 pair (1 before 2 by painting order), then centroid z = 30 pair (0 before 3).
+        assert_eq!(planes, vec![1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn shared_support_classes_preserve_painting_order_across_middle_pivots() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(50.0, 50.0));
+        let sup_back = Matrix3d::IDENTITY;
+        let sup_front = Matrix3d::with_translation(0.0, 0.0, 10.0);
+
+        let make_supported = |sup: Matrix3d| {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, sup);
+            p.support = Some(sup);
+            p
+        };
+
+        // Interleave two coplanar classes (Z=0 and Z=10) so the middle pivot is inside
+        // a class with earlier and later siblings in painting order.
+        let planes = [
+            make_supported(sup_front), // 0: Z=10 (first in front class)
+            make_supported(sup_back),  // 1: Z=0  (first in back class)
+            make_supported(sup_front), // 2: Z=10 (second in front class)
+            make_supported(sup_back),  // 3: Z=0  (second in back class)
+            make_supported(sup_front), // 4: Z=10 (third in front class)
+            make_supported(sup_back),  // 5: Z=0  (third in back class)
+        ];
+
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
+        assert_eq!(order, vec![1, 3, 5, 0, 2, 4]);
+    }
+
+    #[test]
+    fn large_z_hit_matches_drawing_for_positive_negative_and_coplanar_planes() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let centre = Point::new(50.0, 50.0);
+
+        let check_pair =
+            |front_z: f32, rear_z: f32, expected_front_idx: usize, with_shared: bool| {
+                let a = TextureCache::new();
+                let b = TextureCache::new();
+                let mut planes = Vec::new();
+                let mut ids = Vec::new();
+                if with_shared {
+                    // Add two background shared-support planes at a far rear depth so
+                    // the block takes the `has_shared_support` / `bsp_nested_order` path.
+                    let bg = Matrix3d::with_translation(0.0, 0.0, front_z.min(rear_z) - 10.0);
+                    for _ in 0..2 {
+                        let c = TextureCache::new();
+                        let mut p = ContextPlane::new(c.clone(), rect, rect, bg);
+                        p.support = Some(bg);
+                        planes.push(p);
+                        ids.push(c.id());
+                    }
+                }
+                let offset = planes.len();
+                planes.push(ContextPlane::new(
+                    a.clone(),
+                    rect,
+                    rect,
+                    Matrix3d::with_translation(0.0, 0.0, front_z),
+                ));
+                ids.push(a.id());
+                planes.push(ContextPlane::new(
+                    b.clone(),
+                    rect,
+                    rect,
+                    Matrix3d::with_translation(0.0, 0.0, rear_z),
+                ));
+                ids.push(b.id());
+
+                let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+                let drawn_top = frags.last().expect("non-empty fragments").plane;
+                assert_eq!(
+                    drawn_top,
+                    offset + expected_front_idx,
+                    "drawing top plane mismatch for ({front_z}, {rear_z}), shared={with_shared}"
+                );
+
+                let mut last = LastContext::default();
+                last.update(1.0, &planes, &ids);
+                let hit = last.hit(centre).expect("hit at centre").0;
+                assert_eq!(
+                    hit,
+                    ids[offset + expected_front_idx],
+                    "hit owner mismatch for ({front_z}, {rear_z}), shared={with_shared}"
+                );
+            };
+
+        for with_shared in [false, true] {
+            // Positive large Z: front plane declared first (Z = 100_000.5) beats rear (Z = 100_000.0).
+            check_pair(100_000.5, 100_000.0, 0, with_shared);
+            // Negative large Z: front plane declared first (Z = -100_000.0) beats rear (Z = -100_000.5).
+            check_pair(-100_000.0, -100_000.5, 0, with_shared);
+            // Exact coplanar at large Z: declaration / painting order wins (index 1 beats index 0).
+            check_pair(100_000.0, 100_000.0, 1, with_shared);
+            check_pair(-100_000.0, -100_000.0, 1, with_shared);
+        }
+
+        // Nested 3D scope at large Z: front nested plane (Z = 100_000.5) declared first
+        // must beat rear nested plane (Z = 100_000.0) in both drawing and hit-testing.
+        let nested_front = TextureCache::new();
+        let nested_rear = TextureCache::new();
+        let mut pf = ContextPlane::new(nested_front.clone(), rect, rect, Matrix3d::IDENTITY);
+        pf.support = Some(Matrix3d::IDENTITY);
+        pf.nested_order
+            .push((7, Matrix3d::with_translation(0.0, 0.0, 100_000.5)));
+        let mut pr = ContextPlane::new(nested_rear.clone(), rect, rect, Matrix3d::IDENTITY);
+        pr.support = Some(Matrix3d::IDENTITY);
+        pr.nested_order
+            .push((7, Matrix3d::with_translation(0.0, 0.0, 100_000.0)));
+        let nested_planes = [pf, pr];
+        let nested_ids = [nested_front.id(), nested_rear.id()];
+
+        let frags = build_fragments(&nested_planes, Affine::IDENTITY, None, None);
+        assert_eq!(frags.last().expect("nested fragments").plane, 0);
+        let mut last = LastContext::default();
+        last.update(1.0, &nested_planes, &nested_ids);
+        assert_eq!(last.hit(centre).map(|(id, _)| id), Some(nested_front.id()));
+
+        // Nested 3D scope exact coplanar at large Z: painting order wins.
+        let nested_a = TextureCache::new();
+        let nested_b = TextureCache::new();
+        let mut pa = ContextPlane::new(nested_a.clone(), rect, rect, Matrix3d::IDENTITY);
+        pa.support = Some(Matrix3d::IDENTITY);
+        pa.nested_order
+            .push((7, Matrix3d::with_translation(0.0, 0.0, 100_000.0)));
+        let mut pb = ContextPlane::new(nested_b.clone(), rect, rect, Matrix3d::IDENTITY);
+        pb.support = Some(Matrix3d::IDENTITY);
+        pb.nested_order
+            .push((7, Matrix3d::with_translation(0.0, 0.0, 100_000.0)));
+        let nested_coplanar = [pa, pb];
+        let nested_coplanar_ids = [nested_a.id(), nested_b.id()];
+
+        let frags = build_fragments(&nested_coplanar, Affine::IDENTITY, None, None);
+        assert_eq!(frags.last().expect("nested coplanar fragments").plane, 1);
+        last.update(1.0, &nested_coplanar, &nested_coplanar_ids);
+        assert_eq!(last.hit(centre).map(|(id, _)| id), Some(nested_b.id()));
+    }
+
+    #[test]
+    fn context_hit_clips_rounded_gpu_genie_in_destination_space() {
+        use crate::warp::{Genie, GenieShape, SampleWarp, Warp};
+
+        let bounds = Rectangle::with_size(Size::new(200.0, 200.0));
+        let genie = Genie::new(0.5, GenieShape::default());
+        let front = TextureCache::new();
+        let back = TextureCache::new();
+
+        // Unfiltered rounded GPU genie in front of a rear plane: corners are
+        // stored on `plane.warp.corners` (with `plane.corners` zeroed).
+        let mut front_plane = ContextPlane::new(
+            front.clone(),
+            bounds,
+            bounds,
+            Matrix3d::with_translation(0.0, 0.0, 10.0),
+        );
+        front_plane.hit = Some(bounds);
+        front_plane.warp = Some(SampleWarp {
+            warp: Warp::Genie(genie),
+            content: bounds,
+            corners: border::Radius::from(40.0),
+            reader: None,
+        });
+        let back_plane = ContextPlane::new(back.clone(), bounds, bounds, Matrix3d::IDENTITY);
+
+        let mut last = LastContext::default();
+        last.update(1.0, &[back_plane, front_plane], &[back.id(), front.id()]);
+
+        // Clipped corner (2.5, 2.5) misses the front genie and hits the rear plane.
+        assert_eq!(
+            last.hit(Point::new(2.5, 2.5)).map(|(id, _)| id),
+            Some(back.id())
+        );
+        // Visible neck interior hits the front genie.
+        assert_eq!(
+            last.hit(Point::new(12.0, 40.0)).map(|(id, _)| id),
+            Some(front.id())
+        );
+        // Visible near-far-edge pixel hits the front genie even though source-space
+        // rounded-rect hit-testing would falsely reject it.
+        let far_px = genie.far_edge() * bounds.height;
+        assert_eq!(
+            last.hit(Point::new(12.0, far_px - 12.0)).map(|(id, _)| id),
+            Some(front.id())
+        );
+
+        // Filtered rounded GPU genie: corners are baked into `hit_radii` in
+        // source space and `warp.corners` is zeroed.
+        let mut filtered_front = ContextPlane::new(
+            front.clone(),
+            bounds,
+            bounds,
+            Matrix3d::with_translation(0.0, 0.0, 10.0),
+        );
+        filtered_front.hit = Some(bounds);
+        filtered_front.hit_radii = [40.0; 4];
+        filtered_front.warp = Some(SampleWarp {
+            warp: Warp::Genie(genie),
+            content: bounds,
+            corners: border::Radius::default(),
+            reader: None,
+        });
+        let back_plane2 = ContextPlane::new(back.clone(), bounds, bounds, Matrix3d::IDENTITY);
+        last.update(
+            1.0,
+            &[back_plane2, filtered_front],
+            &[back.id(), front.id()],
+        );
+        // In source space, (2.5, 2.5) maps to ~(20.76, 83.04) which IS inside the
+        // source-space rounded rect, while near-far-edge (12, far - 12) maps outside it.
+        assert_eq!(
+            last.hit(Point::new(2.5, 2.5)).map(|(id, _)| id),
+            Some(front.id())
+        );
+        assert_eq!(
+            last.hit(Point::new(12.0, far_px - 12.0)).map(|(id, _)| id),
+            Some(back.id())
         );
     }
 }

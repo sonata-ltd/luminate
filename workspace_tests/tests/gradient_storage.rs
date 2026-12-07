@@ -542,6 +542,82 @@ fn partitions_store_the_same_bytes() {
     check_partitions(&mut headless_tiny_skia(), "cpu");
 }
 
+/// Live cross-fades and frozen snapshots evaluate and blend in the renderer's
+/// storage encoding (linear under gamma correction, sRGB-encoded under
+/// `iced/web-colors` and `tiny-skia`), never double-darkening grey `128`.
+fn check_cross_fade_and_snapshot(renderer: &mut Renderer, backend: &str) {
+    use iced_texture_cache::iced_animate::gradient::GradientMix;
+
+    let space = space::Space::of(renderer);
+    let gray = Gradient::linear(Side::Right).stop(Color::from_rgb8(128, 128, 128));
+    let half_gray = Gradient::linear(Side::Right).stop(Color::from_rgba8(128, 128, 128, 0.5));
+    let half_white = Gradient::linear(Side::Right).stop(Color::from_rgba8(255, 255, 255, 0.5));
+    let size = Size::new(16.0, 16.0);
+
+    for (label, mix) in [
+        (
+            "live opaque gray",
+            GradientMix::new([(0.5, gray.clone()), (0.5, gray.clone())]),
+        ),
+        (
+            "frozen opaque gray",
+            GradientMix::frozen([(0.5, gray.clone()), (0.5, gray)]),
+        ),
+    ] {
+        let pixels = shot(
+            renderer,
+            gradient(mix).dither(false).width(16).height(16).into(),
+            size,
+            1.0,
+            Color::BLACK,
+        );
+        let center = &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        assert_eq!(
+            center,
+            &[128, 128, 128, 255],
+            "{backend} {label}: got {center:?}"
+        );
+    }
+
+    // 50/50 translucent mix of gray 128 @ 0.5 and white @ 0.5 over black:
+    // premultiplied colour in storage space is 0.5 * (0.5 * c(128)) + 0.5 * (0.5 * c(255)).
+    let want_steps = space
+        .to_encoded(0.25 * space.of_encoded(128.0 / 255.0) + 0.25 * space.of_encoded(1.0))
+        * 255.0;
+    for (label, mix) in [
+        (
+            "live translucent mix",
+            GradientMix::new([(0.5, half_gray.clone()), (0.5, half_white.clone())]),
+        ),
+        (
+            "frozen translucent mix",
+            GradientMix::frozen([(0.5, half_gray), (0.5, half_white)]),
+        ),
+    ] {
+        let pixels = shot(
+            renderer,
+            gradient(mix).dither(false).width(16).height(16).into(),
+            size,
+            1.0,
+            Color::BLACK,
+        );
+        let center = &pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        for ch in 0..3 {
+            assert!(
+                space::holds(center[ch], want_steps),
+                "{backend} {label} ch {ch}: got {}, expected {want_steps:.3} (center {center:?})",
+                center[ch]
+            );
+        }
+        assert_eq!(center[3], 255);
+    }
+}
+
+#[test]
+fn cross_fade_and_snapshot_match_storage_encoding() {
+    check_cross_fade_and_snapshot(&mut headless_tiny_skia(), "cpu");
+}
+
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::*;
@@ -589,5 +665,11 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn partitions_store_the_same_bytes() {
         check_partitions(&mut headless_wgpu(), "gpu");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn cross_fade_and_snapshot_match_storage_encoding() {
+        check_cross_fade_and_snapshot(&mut headless_wgpu(), "gpu");
     }
 }

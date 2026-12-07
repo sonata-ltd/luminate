@@ -44,10 +44,10 @@ pub(crate) enum Space {
 impl Space {
     /// The space `renderer` blends in.
     pub(crate) fn of(renderer: &iced_texture_cache::Renderer) -> Self {
-        use iced_texture_cache::TextureRenderer as _;
-        match renderer.backend() {
-            iced_texture_cache::Backend::TinySkia => Self::Encoded,
-            _ => Self::Linear,
+        use iced_texture_cache::GradientRenderer as _;
+        match renderer.gradient_encoding() {
+            iced_texture_cache::iced_animate::gradient::Encoding::Srgb => Self::Encoded,
+            iced_texture_cache::iced_animate::gradient::Encoding::Linear => Self::Linear,
         }
     }
 

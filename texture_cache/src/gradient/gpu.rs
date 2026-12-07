@@ -1,4 +1,4 @@
-//! Static GPU gradient pipeline for CPU-baked premultiplied linear-sRGB ramps.
+//! Static GPU gradient pipeline for CPU-baked premultiplied ramps.
 //!
 //! Draws every gradient (linear, radial, zero-width, solid, conic, repeating,
 //! cross-fades, and frozen snapshots) with a single static WGSL shader compiled
@@ -843,10 +843,97 @@ fn decimate_segments(src: &[BakedSegment], max_segs: usize) -> Vec<BakedSegment>
     out
 }
 
+/// Computes the conic gradient angle (in `[0, 360)`) at the reference offset
+/// `(rx, ry)` relative to the conic centre and starting angle `from` (degrees),
+/// matching `conic_angle` in `gradient.wgsl`. Falls back to `180.0` at the
+/// centre itself.
+fn conic_anchor(rx: f64, ry: f64, from: f64) -> f64 {
+    if rx.hypot(ry) <= 1e-12 {
+        return 180.0;
+    }
+    let deg = rx.atan2(-ry).to_degrees() - from;
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped.is_finite() && wrapped < 360.0 {
+        wrapped
+    } else {
+        0.0
+    }
+}
+
+/// Recomputes the stored cumulative prefix integrals for `count` emitted
+/// segments starting at `out[start_out]`, accumulated outwards in `f64` from
+/// `anchor_shifted` so segments near the viewport stay small and accurate.
+fn rebase_prefixes(out: &mut [[f32; 4]], start_out: usize, count: usize, anchor_shifted: f64) {
+    let mut lo = 0_usize;
+    let mut hi = count - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if f64::from(out[start_out + mid * SEG_LEN][1]) < anchor_shifted {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let anchor_idx = lo;
+
+    let read_seg = |buf: &[[f32; 4]], k: usize| {
+        let idx = start_out + k * SEG_LEN;
+        (
+            f64::from(buf[idx][0]),
+            f64::from(buf[idx][1]),
+            buf[idx + 1],
+            buf[idx + 2],
+        )
+    };
+    let (s_a, e_a, c0_a, c1_a) = read_seg(out, anchor_idx);
+    let u = anchor_shifted.clamp(s_a, e_a);
+    let frac = if e_a > s_a {
+        (u - s_a) / (e_a - s_a)
+    } else {
+        0.0
+    };
+    let left_len = u - s_a;
+    let right_len = e_a - u;
+    let mut left_int = [0.0_f64; 4];
+    let mut right_int = [0.0_f64; 4];
+    for ch in 0..4 {
+        let v0 = f64::from(c0_a[ch]);
+        let v1 = f64::from(c1_a[ch]);
+        let vu = v0 + (v1 - v0) * frac;
+        left_int[ch] = left_len * 0.5 * (v0 + vu);
+        right_int[ch] = right_len * 0.5 * (vu + v1);
+    }
+
+    let mut back = left_int.map(|v| -v);
+    out[start_out + anchor_idx * SEG_LEN + 3] = back.map(clamp_f32);
+    for k in (0..anchor_idx).rev() {
+        let (s, e, c0, c1) = read_seg(out, k);
+        let len = e - s;
+        for (ch, slot) in back.iter_mut().enumerate() {
+            *slot -= len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
+        }
+        out[start_out + k * SEG_LEN + 3] = back.map(clamp_f32);
+    }
+
+    let mut fwd = right_int;
+    for k in (anchor_idx + 1)..count {
+        out[start_out + k * SEG_LEN + 3] = fwd.map(clamp_f32);
+        let (s, e, c0, c1) = read_seg(out, k);
+        let len = e - s;
+        for (ch, slot) in fwd.iter_mut().enumerate() {
+            *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
+        }
+    }
+}
+
 /// Encodes a ramp's baked segments shifted into local coordinates around `t_ref`
-/// (and wrapped by whole periods near `t_anchor` when repeating). If the store's
-/// remaining vector budget is smaller than the full segment list, decimates
-/// uniformly so the gradient still renders cleanly on the GPU.
+/// (and wrapped by whole periods near `t_anchor` when repeating). Cumulative
+/// prefix integrals are accumulated in `f64` outwards from the exact anchor
+/// position `t_anchor` (wrapped into the period for repeating gradients) so
+/// every segment near the viewport keeps small, well-conditioned `f32` prefixes
+/// even when earlier stops lie at extreme offsets such as `-1e9`. If the
+/// store's remaining vector budget is smaller than the full segment list,
+/// decimates uniformly so the gradient still renders cleanly on the GPU.
 fn pack_segments(
     ramp: &BakedRamp,
     t_ref: f64,
@@ -856,7 +943,7 @@ fn pack_segments(
 ) -> (u32, f32, f32, f32, f32) {
     let (base, first_shift, period_len, has_period) = match ramp.period {
         Some((p_first, p_len)) if p_len > 0.0 && p_len.is_finite() => {
-            let k = ((t_anchor - p_first) / p_len).round();
+            let k = ((t_anchor - p_first) / p_len).floor();
             let k = if k.is_finite() { k } else { 0.0 };
             let shifted_first = (-k).mul_add(-p_len, p_first - t_ref);
             if shifted_first.is_finite() && (p_len as f32).is_finite() && (p_len as f32) > 0.0 {
@@ -874,26 +961,11 @@ fn pack_segments(
         return (0, first, last, period_len, has_period);
     }
 
-    // For non-repeating gradients, subtract the prefix integral at the first
-    // segment reaching `t_anchor` so `prefix` near the viewport stays small
-    // even when an earlier stop was at `-1e9`.
-    let prefix_base = if has_period > 0.5 {
-        [0.0_f64; 4]
-    } else {
-        let idx = ramp
-            .segments
-            .partition_point(|s| s.end < t_anchor)
-            .min(ramp.segments.len() - 1);
-        ramp.segments[idx].prefix
-    };
-
     let decimated =
         (ramp.segments.len() > max_segs).then(|| decimate_segments(&ramp.segments, max_segs));
     let segs: &[BakedSegment] = decimated.as_deref().unwrap_or(&ramp.segments);
 
     let mut count = 0_u32;
-    let mut running_clamped = [0.0_f64; 4];
-    let mut recompute_prefix = false;
     let start_out = out.len();
 
     for seg in segs {
@@ -908,7 +980,6 @@ fn pack_segments(
             continue;
         }
         let (c0, c1) = if s_clamped != s_raw || e_clamped != e_raw {
-            recompute_prefix = true;
             let span = e_raw - s_raw;
             (
                 lerp4_f64(seg.c0, seg.c1, (s_clamped - s_raw) / span),
@@ -923,19 +994,10 @@ fn pack_segments(
             continue;
         }
         let inv_len = 1.0 / (e_f32 - s_f32);
-        let prefix = if recompute_prefix {
-            running_clamped.map(clamp_f32)
-        } else {
-            [0, 1, 2, 3].map(|ch| clamp_f32(seg.prefix[ch] - prefix_base[ch]))
-        };
-        let len = f64::from(e_f32) - f64::from(s_f32);
-        for (ch, slot) in running_clamped.iter_mut().enumerate() {
-            *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
-        }
         out.push([s_f32, e_f32, inv_len, 0.0]);
         out.push(c0);
         out.push(c1);
-        out.push(prefix);
+        out.push([0.0; 4]);
         count += 1;
     }
 
@@ -944,8 +1006,38 @@ fn pack_segments(
         let last = clamp_f32((ramp.last - base) + first_shift);
         return (0, first, last, period_len, has_period);
     }
+
+    // Rebase cumulative integrals at the exact anchor position (wrapped into
+    // `[p_first, p_first + p_len)` when repeating) and accumulate outwards in
+    // `f64` over the emitted segments. This keeps `prefix` centred at `0` near
+    // the viewport for clamped, repeating, decimated, and extreme-stop ramps
+    // alike without losing precision even when a leading segment spans `1e15`.
+    let anchor_orig = if has_period > 0.5 {
+        if let Some((p_first, p_len)) = ramp.period {
+            let rem = (t_anchor - p_first).rem_euclid(p_len);
+            if rem.is_finite() {
+                p_first + rem
+            } else {
+                p_first
+            }
+        } else {
+            t_anchor
+        }
+    } else {
+        t_anchor
+    };
+    let anchor_shifted_raw = (anchor_orig - base) + first_shift;
+    let anchor_shifted = if anchor_shifted_raw.is_finite() {
+        anchor_shifted_raw
+    } else {
+        0.0
+    };
+
+    let n = count as usize;
+    rebase_prefixes(out, start_out, n, anchor_shifted);
+
     let first = out[start_out][0];
-    let last = out[start_out + (count as usize - 1) * SEG_LEN][1];
+    let last = out[start_out + (n - 1) * SEG_LEN][1];
     (count, first, last, period_len, has_period)
 }
 
@@ -1064,6 +1156,24 @@ fn prepare_snapshot(
         )
     };
     (key, snap_k, snap_off)
+}
+
+/// Encodes the shader's target-format flag bits (`2` = sRGB-encoded linear
+/// conversion in shader, `4` = direct 8-bit unorm quantisation in shader).
+fn target_format_flags(format: wgpu::TextureFormat) -> u32 {
+    if iced_graphics::color::GAMMA_CORRECTION && format.is_srgb() {
+        2
+    } else if matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+    ) {
+        4
+    } else {
+        0
+    }
 }
 
 impl Primitive for GradientPrimitive {
@@ -1301,7 +1411,7 @@ impl Primitive for GradientPrimitive {
                                         cscale as f32,
                                     ],
                                     0.0,
-                                    180.0,
+                                    conic_anchor(rx, ry, from),
                                     None,
                                 )
                             } else {
@@ -1384,17 +1494,9 @@ impl Primitive for GradientPrimitive {
             dither_phase(box_origin_dev[0]) as f32,
             dither_phase(box_origin_dev[1]) as f32,
         ];
-        let mut flags = 0_u32;
+        let mut flags = target_format_flags(pipeline.format);
         if self.paint.dither() {
             flags |= 1;
-        }
-        if pipeline.format.is_srgb() {
-            flags |= 2;
-        } else if matches!(
-            pipeline.format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) {
-            flags |= 4;
         }
         if has_corners {
             flags |= 8;
@@ -1582,5 +1684,215 @@ mod tests {
             rect: [64, 0, 128, 64],
         };
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn target_flags_and_baked_ramp_follow_gamma_correction() {
+        use iced_animate::gradient::{Encoding, Gradient, Side};
+        use iced_core::{Color, Size};
+
+        let expected_encoding = if iced_graphics::color::GAMMA_CORRECTION {
+            assert_eq!(crate::CACHE_FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba8UnormSrgb), 2);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Bgra8UnormSrgb), 2);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba8Unorm), 4);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Bgra8Unorm), 4);
+            Encoding::Linear
+        } else {
+            assert_eq!(crate::CACHE_FORMAT, wgpu::TextureFormat::Rgba8Unorm);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba8Unorm), 4);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Bgra8Unorm), 4);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba8UnormSrgb), 4);
+            assert_eq!(target_format_flags(wgpu::TextureFormat::Bgra8UnormSrgb), 4);
+            Encoding::Srgb
+        };
+        assert_eq!(target_format_flags(wgpu::TextureFormat::Rgb10a2Unorm), 0);
+        assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba16Float), 0);
+
+        let resolved = Gradient::linear(Side::Right)
+            .stop(Color::from_rgb8(128, 128, 128))
+            .resolve_for(Size::new(16.0, 16.0), expected_encoding)
+            .unwrap();
+        let ramp = resolved.baked_ramp();
+        let fill = ramp.solid.unwrap_or(ramp.before);
+        assert_eq!(ramp.before, fill);
+        assert_eq!(ramp.after, fill);
+        let want = if iced_graphics::color::GAMMA_CORRECTION {
+            iced_animate::dither::srgb_decoded()[128]
+        } else {
+            128.0 / 255.0
+        };
+        for (ch, &val) in fill[..3].iter().enumerate() {
+            assert!(
+                (val - want).abs() < 1e-6,
+                "channel {ch}: got {val}, want {want}",
+            );
+        }
+        assert_eq!(fill[3], 1.0);
+    }
+
+    fn make_ramp(segments: Vec<BakedSegment>, period: Option<(f64, f64)>) -> BakedRamp {
+        let first = segments.first().map_or(0.0, |s| s.start);
+        let last = segments.last().map_or(0.0, |s| s.end);
+        BakedRamp {
+            geometry: BakedGeometry::Linear {
+                start: [0.0, 0.0],
+                direction: [1.0, 0.0],
+            },
+            first,
+            last,
+            before: segments.first().map_or([0.0; 4], |s| s.c0),
+            after: segments.last().map_or([0.0; 4], |s| s.c1),
+            period,
+            period_avg: [0.0; 4],
+            segments,
+            solid: None,
+            empty: false,
+        }
+    }
+
+    fn build_baked_segments(specs: &[(f64, f64, [f32; 4], [f32; 4])]) -> Vec<BakedSegment> {
+        let mut running = [0.0_f64; 4];
+        let mut out = Vec::with_capacity(specs.len());
+        for &(start, end, c0, c1) in specs {
+            out.push(BakedSegment {
+                start,
+                end,
+                c0,
+                c1,
+                prefix: running,
+            });
+            let len = end - start;
+            for (ch, slot) in running.iter_mut().enumerate() {
+                *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pack_segments_rebases_prefix_at_anchor_past_leading_extreme_stop() {
+        // Leading segment spans `[-1e9, 48.0]`, followed by tightly spaced
+        // opaque red/black segments across `[48.0, 96.0]`. Anchor is `48.0`.
+        let mut specs = vec![(
+            -1e9_f64,
+            48.0_f64,
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+        )];
+        for i in 0..240_u32 {
+            let s = 48.0 + f64::from(i) * 0.2;
+            let e = s + 0.2;
+            let c0 = if i % 2 == 0 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
+            let c1 = if i % 2 == 0 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            specs.push((s, e, c0, c1));
+        }
+        let ramp = make_ramp(build_baked_segments(&specs), None);
+        let mut out = Vec::new();
+        let (count, _, _, _, has_period) = pack_segments(&ramp, 48.0, 48.0, 1024, &mut out);
+        assert_eq!(count, 241);
+        assert_eq!(has_period, 0.0);
+
+        // Segment 1 starts right at the anchor (`48.0` -> shifted `0.0`), so
+        // its rebased prefix must be 0 instead of ~1e9.
+        let p1 = out[SEG_LEN + 3];
+        assert!(
+            p1.iter().all(|v| v.abs() < 1e-4),
+            "prefix at anchor should be ~0, got {p1:?}"
+        );
+        // Any range spanning > 8 tightly packed segments near x = 60 (`k = 60..75`)
+        // must preserve alpha integral accurately without f32 cancellation.
+        let p_lo = out[61 * SEG_LEN + 3];
+        let p_hi = out[75 * SEG_LEN + 3];
+        let alpha_sum = p_hi[3] - p_lo[3];
+        let expected = 14.0 * 0.2;
+        assert!(
+            (alpha_sum - expected).abs() < 1e-4,
+            "alpha integral over 14 segments: got {alpha_sum}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn pack_segments_rebases_repeating_decimated_and_clamped_ramps() {
+        // 1. Repeating ramp with a huge leading segment and dense stops near
+        //    the wrapped anchor (`t_anchor = 2e9 + 1e9 + 10.0`).
+        let mut rep_specs = vec![(0.0, 1e9, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0])];
+        for i in 0..40_u32 {
+            let s = 1e9 + f64::from(i) * 0.5;
+            rep_specs.push((s, s + 0.5, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+        }
+        let p_len = 1e9 + 20.0;
+        let rep_ramp = make_ramp(build_baked_segments(&rep_specs), Some((0.0, p_len)));
+        let mut rep_out = Vec::new();
+        let t_anchor = 2.0 * p_len + 1e9 + 10.0;
+        let (rep_count, _, _, _, has_period) =
+            pack_segments(&rep_ramp, t_anchor, t_anchor, 1024, &mut rep_out);
+        assert_eq!(rep_count, 41);
+        assert_eq!(has_period, 1.0);
+        // Near the wrapped anchor (`k = 15..30`), prefixes must stay small and exact.
+        let p_lo = rep_out[15 * SEG_LEN + 3];
+        let p_hi = rep_out[30 * SEG_LEN + 3];
+        assert!(
+            p_lo[3].abs() < 20.0 && p_hi[3].abs() < 20.0,
+            "repeating prefixes near anchor must stay small: lo={p_lo:?}, hi={p_hi:?}"
+        );
+        let diff = p_hi[3] - p_lo[3];
+        assert!(
+            (diff - 7.5).abs() < 1e-4,
+            "repeating alpha integral: got {diff}, expected 7.5"
+        );
+
+        // 2. Decimated ramp (`max_segs = 10` on 41 segments).
+        let mut dec_out = Vec::new();
+        let (dec_count, _, _, _, _) =
+            pack_segments(&rep_ramp, t_anchor, t_anchor, 10, &mut dec_out);
+        assert!(dec_count > 1 && dec_count <= 10);
+        let last_k = dec_count as usize - 1;
+        let last_p = dec_out[last_k * SEG_LEN + 3];
+        assert!(
+            last_p[3].abs() < 100.0,
+            "decimated prefix near anchor must stay small: {last_p:?}"
+        );
+
+        // 3. Clamped ramp: leading stop at `-1e30` gets clamped to `-SAFE_F32_LIMIT`
+        //    (`-1e15`), where naive forward f64 accumulation would lose small
+        //    segments near `0.0`. Outward accumulation from anchor must preserve
+        //    full precision for segments around `t_anchor = 50.0`.
+        let mut clamp_specs = vec![(-1e30_f64, 50.0, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0])];
+        for i in 0..30_u32 {
+            let s = 50.0 + f64::from(i) * 0.1;
+            clamp_specs.push((s, s + 0.1, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+        }
+        let clamp_ramp = make_ramp(build_baked_segments(&clamp_specs), None);
+        let mut clamp_out = Vec::new();
+        let (clamp_count, _, _, _, _) =
+            pack_segments(&clamp_ramp, 50.0, 50.0, 1024, &mut clamp_out);
+        assert_eq!(clamp_count, 31);
+        let c_lo = clamp_out[5 * SEG_LEN + 3];
+        let c_hi = clamp_out[25 * SEG_LEN + 3];
+        let c_diff = c_hi[3] - c_lo[3];
+        assert!(
+            (c_diff - 2.0).abs() < 1e-4,
+            "clamped alpha integral near anchor: got {c_diff}, expected 2.0 (lo={c_lo:?}, hi={c_hi:?})"
+        );
+    }
+
+    #[test]
+    fn conic_anchor_matches_wgsl_angle_convention() {
+        assert!((conic_anchor(0.0, -10.0, 0.0) - 0.0).abs() < 1e-9);
+        assert!((conic_anchor(10.0, 0.0, 0.0) - 90.0).abs() < 1e-9);
+        assert!((conic_anchor(0.0, 10.0, 0.0) - 180.0).abs() < 1e-9);
+        assert!((conic_anchor(-10.0, 0.0, 0.0) - 270.0).abs() < 1e-9);
+        assert!((conic_anchor(10.0, 0.0, 30.0) - 60.0).abs() < 1e-9);
+        assert!((conic_anchor(0.0, -10.0, 30.0) - 330.0).abs() < 1e-9);
+        assert!((conic_anchor(0.0, 0.0, 45.0) - 180.0).abs() < 1e-9);
     }
 }
